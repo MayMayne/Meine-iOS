@@ -225,7 +225,8 @@ var TVLIVE_FPT_TOKEN = "";
 var TVLIVE_FPT_CATALOG = null;      /* [{id,title,norm}] */
 var TVLIVE_FPT_CATALOG_AT = 0;
 var TVLIVE_FPT_CATALOG_TTL = 10 * 60 * 1000;
-var TVLIVE_FPT_CATALOG_RETRY = 2 * 60 * 1000;
+var TVLIVE_FPT_CATALOG_RETRY = 30 * 60 * 1000;
+var TVLIVE_FPT_EMPTY_KEY = "tvlive_fpt_catalog_empty_at_v1";
 
 /* Bỏ dấu, lowercase, gộp khoảng trắng */
 function tlvFptNorm(v) {
@@ -319,13 +320,27 @@ function tlvFptApiJson(path, extra, token) {
     return { status: r.status, data: (j && j.data) ? j.data : null };
 }
 
-/* Danh mục kênh FPT (cache 10 phút) để biết kênh nào FPT có */
-function tlvFptCatalog() {
+/* Danh mục kênh FPT (cache 10 phút; rỗng retry sau 30 phút). cacheOnly=true bỏ qua HTTP khi chưa có cache sống. */
+function tlvFptCatalog(cacheOnly) {
     if (!TVLIVE_FPT_ENABLE) return null;
-    var catTtl = (TVLIVE_FPT_CATALOG && TVLIVE_FPT_CATALOG.length) ? TVLIVE_FPT_CATALOG_TTL : TVLIVE_FPT_CATALOG_RETRY;
-    if (TVLIVE_FPT_CATALOG && (Date.now() - TVLIVE_FPT_CATALOG_AT) < catTtl) {
+    var now = Date.now();
+    if (TVLIVE_FPT_CATALOG && TVLIVE_FPT_CATALOG.length && (now - TVLIVE_FPT_CATALOG_AT) < TVLIVE_FPT_CATALOG_TTL) {
         return TVLIVE_FPT_CATALOG;
     }
+    if (TVLIVE_FPT_CATALOG && !TVLIVE_FPT_CATALOG.length && (now - TVLIVE_FPT_CATALOG_AT) < TVLIVE_FPT_CATALOG_RETRY) {
+        return null;
+    }
+    try {
+        if (typeof localStorage !== "undefined") {
+            var emptyAt = parseInt(localStorage.getItem(TVLIVE_FPT_EMPTY_KEY) || "0", 10);
+            if (emptyAt && (now - emptyAt) < TVLIVE_FPT_CATALOG_RETRY) {
+                TVLIVE_FPT_CATALOG = [];
+                TVLIVE_FPT_CATALOG_AT = emptyAt;
+                return null;
+            }
+        }
+    } catch (e) {}
+    if (cacheOnly) return null;
     var token = tlvFptGetToken();
     var map = {}, arr = [];
     for (var b = 0; b < TVLIVE_FPT_BLOCKS.length; b++) {
@@ -350,8 +365,14 @@ function tlvFptCatalog() {
     }
     TVLIVE_FPT_CATALOG = arr;
     TVLIVE_FPT_CATALOG_AT = Date.now();
+    try {
+        if (typeof localStorage !== "undefined") {
+            if (arr.length) localStorage.removeItem(TVLIVE_FPT_EMPTY_KEY);
+            else localStorage.setItem(TVLIVE_FPT_EMPTY_KEY, String(TVLIVE_FPT_CATALOG_AT));
+        }
+    } catch (e) {}
     if (arr.length) tlvLog("FPT catalog: " + arr.length + " kênh");
-    else tlvLog("FPT catalog rỗng (thử lại sau)");
+    else tlvLog("FPT catalog rỗng (thử lại sau 30 phút)");
     return arr;
 }
 
@@ -445,9 +466,9 @@ function tlvFptResolve(s) {
 }
 
 /* Entry server FPT (ảo) để chèn vào danh sách server của kênh */
-function tlvFptEntryFor(c) {
+function tlvFptEntryFor(c, cacheOnly) {
     if (!TVLIVE_FPT_ENABLE || !c) return null;
-    var catalog = tlvFptCatalog();
+    var catalog = tlvFptCatalog(cacheOnly);
     var hit = tlvFptMatch(c, catalog);
     if (!hit) return null;
     return {
@@ -843,7 +864,7 @@ function tlvRank(s) {
 }
 
 /* Danh sách server của kênh, sắp theo Freem3u → vmttv → json → dash → VietMiTV. */
-function tlvServersOf(c) {
+function tlvServersOf(c, cacheOnly) {
     var out = [];
     if (!c) return out;
     var seen = {};
@@ -876,7 +897,7 @@ function tlvServersOf(c) {
     }
     /* FPT Play động → chèn làm server thứ 2 (sau server ưu tiên đầu tiên).
        Link lấy tươi mỗi lần resolve, KHÔNG lưu URL vào JSON. */
-    var fpt = tlvFptEntryFor(c);
+    var fpt = tlvFptEntryFor(c, cacheOnly);
     if (fpt) {
         var pos = out.length > 0 ? 1 : 0;
         out.splice(pos, 0, fpt);
@@ -936,15 +957,19 @@ function tlvResolveOne(s) {
 }
 
 /* Trả JSON stream cho KÊNH.
-   serverTag = "srv-0".."srv-N": chọn đúng server đó trước, các server khác sau.
+   serverTag = "srv-N": chọn đúng server đó trước, các server khác sau.
    Không có tag: xoay từ server ưu tiên. */
 function tlvStreamJsonFor(channelId, serverTag) {
     tlvLoadData();
     var ch = TVLIVE_MAP[channelId];
     if (!ch) return "";
 
-    var servers = tlvServersOf(ch);
+    var servers = tlvServersOf(ch, true);
     var order = servers.slice();
+    var triedFpt = false;
+    for (var fi = 0; fi < servers.length; fi++) {
+        if (servers[fi] && servers[fi].sourceId === "fpt-dynamic") { triedFpt = true; break; }
+    }
 
     if (serverTag) {
         var want = parseInt(String(serverTag).replace("srv-", ""), 10);
@@ -964,6 +989,20 @@ function tlvStreamJsonFor(channelId, serverTag) {
         if (out && out.url) {
             tlvLog("kênh " + channelId + " → " + (sv.name || "?") + " OK");
             return JSON.stringify(out);
+        }
+    }
+    if (!triedFpt) {
+        var lazyFpt = tlvFptEntryFor(ch, false);
+        if (lazyFpt) {
+            try {
+                var fptOut = tlvResolveOne(lazyFpt);
+                if (fptOut && fptOut.url) {
+                    tlvLog("kênh " + channelId + " → FPT Play (fallback) OK");
+                    return JSON.stringify(fptOut);
+                }
+            } catch (eFpt) {
+                tlvLog("resolve FPT fallback lỗi: " + (eFpt && eFpt.message ? eFpt.message : eFpt));
+            }
         }
     }
     tlvLog("kênh " + channelId + " hết server khả dụng");
@@ -990,7 +1029,7 @@ function tlvChannelDetailJson(channelId, folderId) {
     if (at > 0) channels.unshift(channels.splice(at, 1)[0]);
 
     var episodes = channels.map(function (c) {
-        var sources = tlvServersOf(c);
+        var sources = tlvServersOf(c, true);
         var ids = [];
         sources.forEach(function (source) {
             var u = String(source.url || "");

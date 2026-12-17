@@ -214,6 +214,9 @@ struct AudioPlayerView: View {
     @State private var shareUseCustomColor = false
     @State private var shareCustomColor: Color = Color(hex: "#1B2845")
     @State private var shareCustomPhotoItem: PhotosPickerItem?
+    @State private var showLyricsVideoStudio = false
+    @State private var studioInitialLineID: Int? = nil
+    @State private var showKaraokePopover = false
     @State private var shareCustomPhoto: UIImage?
     @State private var sharePhotoBlur = true
     @State private var shareIncludeTranslation = true
@@ -265,6 +268,24 @@ struct AudioPlayerView: View {
             }
             .sheet(item: $glossSheetText) { gloss in
                 glossExplanationSheet(gloss)
+            }
+            .fullScreenCover(isPresented: $showLyricsVideoStudio) {
+                LyricsVideoStudioView(
+                    track: current,
+                    sourceID: currentSourceID,
+                    displayTitle: embeddedTitle ?? current.title,
+                    displayArtist: embeddedArtist ?? current.artist ?? current.subtitle,
+                    lines: lines,
+                    syncMode: lyricSyncMode,
+                    translations: aiTranslatedLines,
+                    artwork: displayedArtwork,
+                    fallbackBackdrop: displayedBackdropImage,
+                    initialLineID: studioInitialLineID,
+                    initialOffset: effectiveLyricTimeOffset,
+                    engine: engine,
+                    onSeek: { t in seekTrack(to: t) },
+                    onImportFontURL: { url in importCustomLyricFont(url) }
+                )
             }
     }
 
@@ -2362,9 +2383,37 @@ struct AudioPlayerView: View {
 
             Spacer(minLength: 4)
 
-            // Compact 3-Orb Lyrics Controls: Effect & Color Menu · Settings · Close
+            // Compact Lyrics Controls: Karaoke Vocal Remover · Effect & Color Menu · Settings · Close
             MeineGlassContainer(spacing: 8) {
                 HStack(spacing: 6) {
+                    if !isSpokenWordStage {
+                        Button {
+                            toggleKaraokeVocalRemoval()
+                        } label: {
+                            Image(systemName: engine.vocalRemovalEnabled ? "mic.slash.fill" : "mic")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(engine.vocalRemovalEnabled ? Color.white : stageInk)
+                                .frame(width: 44, height: 44)
+                                .background(
+                                    engine.vocalRemovalEnabled ? app.theme.filledAccentColor.opacity(0.85) : Color.clear,
+                                    in: Circle()
+                                )
+                                .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: isLightStageBackdrop ? .white : nil)
+                        }
+                        .buttonStyle(.plain)
+                        .simultaneousGesture(
+                            LongPressGesture(minimumDuration: 0.42).onEnded { _ in
+                                HapticTap.medium()
+                                showKaraokePopover = true
+                            }
+                        )
+                        .popover(isPresented: $showKaraokePopover) {
+                            karaokeQuickPopover
+                        }
+                        .accessibilityLabel(engine.vocalRemovalEnabled ? "Đang tắt tiếng ca sĩ (Karaoke)" : "Bật chế độ Karaoke (tắt tiếng ca sĩ)")
+                        .accessibilityHint("Nhấn để bật hoặc tắt; nhấn giữ để chỉnh mức độ tách giọng")
+                    }
+
                     Menu {
                         Section {
                             Toggle(isOn: autoFormatLyricStyleBinding) {
@@ -2384,7 +2433,7 @@ struct AudioPlayerView: View {
                                 }
                             }
                         }
-                        Section("Màu & Toàn màn hình") {
+                        Section("Màu & Sáng tạo") {
                             Menu("Màu hiệu ứng lời") {
                                 ForEach(LyricEffectColorMode.allCases) { mode in
                                     Button {
@@ -2409,6 +2458,13 @@ struct AudioPlayerView: View {
                                 } label: {
                                     Label("Bảng màu chi tiết…", systemImage: "paintpalette")
                                 }
+                            }
+                            Button {
+                                HapticTap.light()
+                                studioInitialLineID = lines.indices.contains(activeLine) ? lines[activeLine].id : lines.first?.id
+                                showLyricsVideoStudio = true
+                            } label: {
+                                Label("Thiết kế Lyrics Video", systemImage: "film.stack")
                             }
                             Button {
                                 HapticTap.selection()
@@ -2560,10 +2616,21 @@ struct AudioPlayerView: View {
 
                     Spacer(minLength: 4)
 
-                    Button {
-                        HapticTap.light()
-                        sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
-                        activeModal = .share
+                    Menu {
+                        Button {
+                            HapticTap.light()
+                            studioInitialLineID = lines.indices.contains(activeLine) ? lines[activeLine].id : lines.first?.id
+                            showLyricsVideoStudio = true
+                        } label: {
+                            Label("Thiết kế Lyrics Video", systemImage: "film.stack")
+                        }
+                        Button {
+                            HapticTap.light()
+                            sharePicks = lines.isEmpty ? [] : [max(0, activeLine)]
+                            activeModal = .share
+                        } label: {
+                            Label("Thiệp trích dẫn lời nhạc", systemImage: "text.quote")
+                        }
                     } label: {
                         Image(systemName: "text.quote")
                             .font(.subheadline.weight(.semibold))
@@ -2571,8 +2638,7 @@ struct AudioPlayerView: View {
                             .frame(width: 44, height: 44)
                             .meinePlayerGlassCircle(tone: .orb, interactive: true, tint: stageGlassTint)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Thiệp trích dẫn lời nhạc")
+                    .accessibilityLabel("Tạo Lyrics Video hoặc thiệp lời nhạc")
                 }
             }
             .foregroundStyle(stageInk)
@@ -2735,6 +2801,13 @@ struct AudioPlayerView: View {
                 activeModal = .share
             } label: {
                 Label("Tạo thiệp lời nhạc", systemImage: "text.quote")
+            }
+            Button {
+                HapticTap.light()
+                studioInitialLineID = lines.indices.contains(activeLine) ? lines[activeLine].id : lines.first?.id
+                showLyricsVideoStudio = true
+            } label: {
+                Label("Thiết kế Lyrics Video", systemImage: "film.stack")
             }
             Button {
                 activeModal = .lyricImport
@@ -3815,11 +3888,17 @@ struct AudioPlayerView: View {
                                 ? (currentActive < 0 ? (line.id + 1) : (line.id - currentActive))
                                 : 0
                             let distance = max(1, abs(signedDistance))
+                            let isUpcoming = signedDistance > 0
                             let lineOpacity: Double = !lyricsAreSynced
                                 ? 0.92
-                                : (isActive ? 1.0 : max(fullScreenFlow ? 0.24 : 0.30, (displayStyle == .bilingualFocus ? 0.66 : 0.58) - Double(distance) * 0.11))
+                                : {
+                                    if isActive { return 1.0 }
+                                    if distance == 1 { return isUpcoming ? 0.60 : 0.42 }
+                                    if distance == 2 { return isUpcoming ? 0.44 : 0.30 }
+                                    return max(0.24, (isUpcoming ? 0.36 : 0.26) - Double(distance - 2) * 0.04)
+                                }()
                             let depthBlurRadius: CGFloat = (allowStaticDepthBlur && !isActive)
-                                ? (distance == 1 ? 1.0 : (distance == 2 ? 2.0 : 3.2))
+                                ? (distance == 1 ? 0 : (distance == 2 ? 0.65 : 1.25))
                                 : 0
                             let inactiveScale: CGFloat = (!isActive && lyricsAreSynced && displayStyle == .editorialCinemaWave && !reduceMotion)
                                 ? 0.96
@@ -3871,6 +3950,12 @@ struct AudioPlayerView: View {
                                     requestAILyricGloss(line: line)
                                 } label: {
                                     Label("Giải thích & dịch nghĩa AI", systemImage: "sparkles")
+                                }
+                                Button {
+                                    studioInitialLineID = line.id
+                                    showLyricsVideoStudio = true
+                                } label: {
+                                    Label("Tạo video từ câu này", systemImage: "film.stack")
                                 }
                                 Button {
                                     sharePicks = [line.id]
@@ -3992,7 +4077,7 @@ struct AudioPlayerView: View {
             VStack(alignment: inactiveAlign, spacing: 6) {
                 Text(line.text)
                     .font(font.weight(displayStyle == .bilingualFocus || displayStyle == .kineticFlip || displayStyle == .appleVocalStage || displayStyle == .editorialCinemaWave ? .semibold : .medium))
-                    .foregroundStyle(stageInk.opacity(0.66))
+                    .foregroundStyle(stageInk)
                     .fixedSize(horizontal: false, vertical: true)
 
                 if !line.backgroundLines.isEmpty {
@@ -5382,6 +5467,9 @@ struct AudioPlayerView: View {
                         lyricFontChip("system-sans", "SF Pro", vnOK: true)
                         lyricFontChip("system-rounded", "SF Rounded", vnOK: true)
                         lyricFontChip("system-serif", "Serif", vnOK: true)
+                        ForEach(CustomFontManager.curatedLyricFonts.filter { $0.fileName != nil }) { spec in
+                            lyricFontChip(spec.id, spec.displayName, vnOK: spec.supportsVietnamese)
+                        }
                         ForEach(app.customFonts) { rec in
                             lyricFontChip(rec.postScriptName, rec.displayName, vnOK: rec.supportsVietnamese)
                         }
@@ -5715,6 +5803,46 @@ struct AudioPlayerView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
             }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: engine.vocalRemovalEnabled ? "mic.slash.fill" : "mic")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(engine.vocalRemovalEnabled ? app.theme.filledAccentColor : .secondary)
+                        .frame(width: 26)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Karaoke · Tắt tiếng ca sĩ")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Lọc giọng hát trung tâm, giữ lại beat & bass")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { engine.vocalRemovalEnabled },
+                        set: { enabled in
+                            HapticTap.selection()
+                            engine.applyVocalRemoval(enabled: enabled)
+                            if enabled && engine.isCurrentStreamHLS {
+                                app.showHUD("Luồng HLS (.m3u8) chưa hỗ trợ tách giọng trực tiếp; hãy đổi nguồn MP3/M4A.")
+                            } else if enabled && engine.needsAutoFallbackUpgrade {
+                                triggerLocalDSPFallbackUpgrade()
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(app.theme.filledAccentColor)
+                }
+                if engine.vocalRemovalEnabled {
+                    karaokeStrengthControls
+                }
+            }
+            .padding(14)
+            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                    .strokeBorder(engine.vocalRemovalEnabled ? app.theme.filledAccentColor.opacity(0.6) : app.theme.hairlineBorderColor, lineWidth: engine.vocalRemovalEnabled ? 1 : 0.65)
+            )
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Không gian")
@@ -6492,10 +6620,107 @@ struct AudioPlayerView: View {
         }
     }
 
+    private func toggleKaraokeVocalRemoval() {
+        HapticTap.selection()
+        let next = !engine.vocalRemovalEnabled
+        engine.applyVocalRemoval(enabled: next)
+        if next {
+            if engine.isCurrentStreamHLS {
+                app.showHUD("Luồng HLS (.m3u8) chưa hỗ trợ tách giọng trực tiếp; hãy đổi nguồn MP3/M4A.")
+            } else {
+                app.showHUD("Đã bật tắt tiếng ca sĩ (\(Int(engine.vocalRemovalStrength * 100))%) · Nhấn giữ để chỉnh")
+                if engine.needsAutoFallbackUpgrade {
+                    triggerLocalDSPFallbackUpgrade()
+                }
+            }
+        } else {
+            app.showHUD("Đã tắt chế độ Karaoke")
+        }
+    }
+
+    @ViewBuilder
+    private var karaokeStrengthControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Mức độ tách giọng")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(Int(engine.vocalRemovalStrength * 100))%")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+            }
+            Slider(
+                value: Binding(
+                    get: { Double(engine.vocalRemovalStrength) },
+                    set: { engine.applyVocalRemoval(enabled: true, strength: Float($0)) }
+                ),
+                in: 0.25...1.0
+            )
+            .tint(app.theme.filledAccentColor)
+
+            HStack(spacing: 6) {
+                ForEach([("Nhẹ", Float(0.55)), ("Karaoke", Float(0.85)), ("Tối đa", Float(1.0))], id: \.0) { label, val in
+                    let active = abs(engine.vocalRemovalStrength - val) < 0.05
+                    Button {
+                        HapticTap.selection()
+                        engine.applyVocalRemoval(enabled: true, strength: val)
+                    } label: {
+                        Text(label)
+                            .font(.caption2.weight(active ? .bold : .medium))
+                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .background(active ? app.theme.filledAccentColor : app.theme.chipUnselectedFill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Toggle("Giữ âm Bass & Trống (<140 Hz)", isOn: Binding(
+                get: { engine.vocalRemovalPreserveBass },
+                set: { engine.applyVocalRemoval(enabled: engine.vocalRemovalEnabled, preserveBass: $0) }
+            ))
+            .font(.caption)
+            .tint(app.theme.filledAccentColor)
+
+            if engine.isMonoTrackDetected {
+                Text("Bản nhạc dạng Mono — không thể tách giọng ca sĩ (chỉ hỗ trợ nhạc Stereo).")
+                    .font(.caption2)
+                    .foregroundStyle(app.theme.warningColor)
+            } else if engine.isCurrentStreamHLS {
+                Text("Luồng nhạc HLS (.m3u8) chưa hỗ trợ tách giọng trực tiếp.")
+                    .font(.caption2)
+                    .foregroundStyle(app.theme.warningColor)
+            }
+        }
+    }
+
+    private var karaokeQuickPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Tắt tiếng ca sĩ", systemImage: "mic.slash.fill")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { engine.vocalRemovalEnabled },
+                    set: { engine.applyVocalRemoval(enabled: $0) }
+                ))
+                .labelsHidden()
+                .tint(app.theme.filledAccentColor)
+            }
+            karaokeStrengthControls
+        }
+        .padding(16)
+        .frame(width: 280)
+        .presentationCompactAdaptation(.popover)
+    }
+
     private func triggerLocalDSPFallbackUpgrade() {
         let track = current
         let trackID = track.id
         let srcKey = currentSourceID.rawValue
+        let resolvedDirect = engine.resolvedActiveStreamURL
+        let qTag = (resolvedMusicQuality ?? app.preferredMusicQuality).rawValue
         engine.markFallbackAttempted()
         dspCacheTask?.cancel()
         engine.preparingLocalDSP = true
@@ -6503,12 +6728,17 @@ struct AudioPlayerView: View {
             defer {
                 if current.id == trackID { dspCacheTask = nil }
             }
-            let cached = await AudioStreamCache.shared.cachedURL(for: track)
+            let cached = await AudioStreamCache.shared.cachedURL(for: track, qualityTag: qTag)
             let local: URL?
             if let cached {
                 local = cached
             } else {
-                local = await AudioStreamCache.shared.cacheInBackground(item: track, sourceIDKey: srcKey)
+                local = await AudioStreamCache.shared.cacheInBackground(
+                    item: track,
+                    sourceIDKey: srcKey,
+                    resolvedDirectURL: resolvedDirect,
+                    qualityTag: qTag
+                )
             }
             guard !Task.isCancelled, current.id == trackID else { return }
             if let local {
@@ -8551,7 +8781,13 @@ struct AudioPlayerView: View {
             if musicSchemeRaw == nil {
                 loadLyricsAndMetadata(for: playableItem)
             }
-            scheduleBackgroundCacheAndPrefetch(currentTrack: playableItem, sourceIDKey: sid.rawValue)
+            scheduleBackgroundCacheAndPrefetch(
+                currentTrack: playableItem,
+                sourceIDKey: sid.rawValue,
+                cacheKeyItem: track,
+                resolvedDirectURL: playableItem.streamURL.flatMap(MediaLocator.url),
+                qualityTag: preferredQ.rawValue
+            )
         }
     }
 
@@ -8568,10 +8804,19 @@ struct AudioPlayerView: View {
         updateNowPlaying()
     }
 
-    private func scheduleBackgroundCacheAndPrefetch(currentTrack: CatalogItem, sourceIDKey: String) {
+    private func scheduleBackgroundCacheAndPrefetch(
+        currentTrack: CatalogItem,
+        sourceIDKey: String,
+        cacheKeyItem: CatalogItem? = nil,
+        resolvedDirectURL: URL? = nil,
+        qualityTag: String? = nil
+    ) {
         prefetchTask?.cancel()
         if audioExperience == .liveRadio { return }
         let trackID = currentTrack.id
+        let cacheItem = cacheKeyItem ?? currentTrack
+        let effectiveDirectURL = resolvedDirectURL ?? engine.resolvedActiveStreamURL ?? currentTrack.streamURL.flatMap(MediaLocator.url)
+        let effectiveQualityTag = qualityTag ?? (resolvedMusicQuality ?? app.preferredMusicQuality).rawValue
         let alreadyLocal = engine.isUsingLocalDSPEngine
         let spoken = isSpokenWordStage
         let automixOn = !spoken && app.audioAutomixEnabled
@@ -8593,7 +8838,12 @@ struct AudioPlayerView: View {
                 ? engine.requiresLocalEngineFallback
                 : (engine.requiresLocalEngineFallback || automixOn || (spoken && app.spokenWordTrimSilence))
             if !alreadyLocal && (needsLocalFile || !isCloudTrack) {
-                let saved = await AudioStreamCache.shared.cacheInBackground(item: currentTrack, sourceIDKey: sourceIDKey)
+                let saved = await AudioStreamCache.shared.cacheInBackground(
+                    item: cacheItem,
+                    sourceIDKey: sourceIDKey,
+                    resolvedDirectURL: (effectiveDirectURL?.isFileURL == true) ? nil : effectiveDirectURL,
+                    qualityTag: effectiveQualityTag
+                )
                 guard !Task.isCancelled else { return }
                 if let saved, current.id == trackID, (engine.requiresLocalEngineFallback || automixOn || (spoken && app.spokenWordTrimSilence)) {
                     if engine.requiresLocalEngineFallback {
@@ -10374,6 +10624,9 @@ final class AudioPlaybackEngine {
     var vibeMode: AudioVibeMode = .none
     var ambientLayer: AmbientBeatLayer = .none
     var ambientLevel: Float = 0.35
+    var vocalRemovalEnabled: Bool = false
+    var vocalRemovalStrength: Float = 0.85
+    var vocalRemovalPreserveBass: Bool = true
 
     private(set) var isSpokenWordMode: Bool = false
     private(set) var spokenWordRate: Float = 1.0
@@ -10386,6 +10639,15 @@ final class AudioPlaybackEngine {
 
     var isUsingLocalDSPEngine: Bool { usingEngine }
     var isLiveDSPActive: Bool { usingEngine || streamingTapActive }
+    var resolvedActiveStreamURL: URL? { activeStreamURL }
+    var resolvedOriginalStreamURL: URL? { originalStreamURL }
+    var resolvedLocalEngineURL: URL? { currentLocalEngineURL }
+    var isCurrentStreamHLS: Bool {
+        if let u = activeStreamURL, HLSAdCleaner.isHLSURL(u) { return true }
+        if let u = activeURLAsset?.url, HLSAdCleaner.isHLSURL(u) { return true }
+        return false
+    }
+    var isMonoTrackDetected: Bool { activeDSPProcessor.snapshotMonoDetected() }
 
     var effectiveVarispeedRate: Float {
         if isSpokenWordMode {
@@ -10414,6 +10676,7 @@ final class AudioPlaybackEngine {
             || lastBass > 0.1
             || lastBands.contains { abs($0) > 0.1 }
             || (customReverbMix ?? 0) > 0.01
+            || (vocalRemovalEnabled && vocalRemovalStrength > 0.01)
     }
 
     /// True when streaming via AVPlayer, DSP is requested, and MTAudioProcessingTap has NOT verified live execution.
@@ -10734,8 +10997,18 @@ final class AudioPlaybackEngine {
             outputGain: engineGain,
             ambientLayer: isSpokenWordMode ? .none : ambientLayer,
             ambientLevel: isSpokenWordMode ? 0 : ambientLevel,
-            stereoWidth: isSpokenWordMode ? 1.0 : resolvedStereoWidth()
+            stereoWidth: isSpokenWordMode ? 1.0 : resolvedStereoWidth(),
+            vocalRemovalStrength: (isSpokenWordMode || !vocalRemovalEnabled) ? 0 : vocalRemovalStrength,
+            vocalRemovalPreserveBass: vocalRemovalPreserveBass
         )
+    }
+
+    func applyVocalRemoval(enabled: Bool, strength: Float? = nil, preserveBass: Bool? = nil) {
+        vocalRemovalEnabled = enabled
+        if let strength { vocalRemovalStrength = min(max(strength, 0), 1) }
+        if let preserveBass { vocalRemovalPreserveBass = preserveBass }
+        syncDSPParameters()
+        attachStreamingTapIfNeeded()
     }
 
     /// Allocates an isolated `MeineAudioDSPProcessor` per audio session (seeded with live parameters)
@@ -10757,6 +11030,12 @@ final class AudioPlaybackEngine {
               tapHandle == nil, tapAttachTask == nil,
               let asset = activeURLAsset,
               let playerItem = player?.currentItem else { return }
+        // CoreMedia rejects/ignores MTAudioProcessingTap on HLS `.m3u8` AVURLAssets.
+        if HLSAdCleaner.isHLSURL(asset.url) || isCurrentStreamHLS {
+            tapAttachStartedAt = Date()
+            log("TAP", "Skipping MTAudioProcessingTap on HLS stream")
+            return
+        }
         let gen = streamGeneration
         let proc = makeFreshDSPProcessor(forEngine: false)
         tapAttachStartedAt = Date()

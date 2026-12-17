@@ -33,9 +33,9 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Meine kết nối máy chủ AI và TTS trong mạng LAN nội bộ khi bạn tự cấu hình địa chỉ IP.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Meine dùng thư viện ảnh khi bạn chọn ảnh nền trang chủ hoặc ảnh bìa bài hát.</string>
+	<string>Meine dùng thư viện ảnh khi bạn chọn ảnh/video nền cho trang chủ, ảnh bìa hoặc Lyrics Video Studio.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Meine lưu thiệp trích dẫn lời bài hát vào Ảnh khi bạn chia sẻ.</string>
+	<string>Meine lưu thiệp trích dẫn lời bài hát và Lyrics Video bạn xuất vào Ảnh.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Meine dùng nhận dạng giọng nói để tạo phụ đề trực tiếp từ luồng âm thanh nội bộ của phim.</string>
 	<key>UIBackgroundModes</key>
@@ -286,6 +286,15 @@
 		<string>ComicSystem_PressStart2P.ttf</string>
 		<string>ComicThought_CasinoHand.ttf</string>
 		<string>ComicThought_NeetsHand.ttf</string>
+		<string>Lyric_Anton-Regular.ttf</string>
+		<string>Lyric_BeVietnamPro-Bold.ttf</string>
+		<string>Lyric_DancingScript-VF.ttf</string>
+		<string>Lyric_JetBrainsMono-VF.ttf</string>
+		<string>Lyric_LoraItalic-VF.ttf</string>
+		<string>Lyric_PatrickHand-Regular.ttf</string>
+		<string>Lyric_PlayfairDisplay-VF.ttf</string>
+		<string>Lyric_Quicksand-VF.ttf</string>
+		<string>Lyric_SpaceGrotesk-VF.ttf</string>
 	</array>
 </dict>
 </plist>

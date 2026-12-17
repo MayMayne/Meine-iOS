@@ -40,24 +40,65 @@ var XIAO_DEVICE_ID = (function () {
     } catch (e) { return "00000000-0000-4000-8000-000000000000"; }
 })();
 
-/* Tự cập nhật server_origin từ config worker (giống app 8.x). Chỉ chạy 1 lần/lần nạp.
-   Nếu fetch fail -> giữ BASE_URL hardcode. */
-(function xiaoSyncServerOrigin() {
+var XIAO_ORIGIN_KEY = "xiao_server_origin_v1";
+var XIAO_ORIGIN_TTL = 30 * 60 * 1000;
+var XIAO_ORIGIN_SYNCED_AT = 0;
+
+function xiaoIsFirstPartyUrl(url) {
+    var u = String(url || "").trim();
+    if (!u) return false;
+    var m = u.match(/^https?:\/\/([^\/:?#]+)/i);
+    if (!m) return false;
+    var host = m[1].toLowerCase();
+    return host.indexOf("xiaophim") !== -1 || host.indexOf("xiaofilm") !== -1;
+}
+
+/* Đọc origin đã cache (KHÔNG gọi HTTP khi nạp script). */
+(function xiaoLoadCachedOrigin() {
     try {
-        if (typeof httpRequest !== "function") return;
+        if (typeof localStorage === "undefined") return;
+        var raw = localStorage.getItem(XIAO_ORIGIN_KEY);
+        if (!raw) return;
+        var cached = JSON.parse(raw);
+        if (cached && cached.origin && /^https?:\/\//i.test(cached.origin) &&
+            cached.ts && (Date.now() - Number(cached.ts)) < XIAO_ORIGIN_TTL) {
+            BASEURL = String(cached.origin).replace(/\/+$/, "");
+            XIAO_CONFIG.BASE_URL = BASEURL;
+            XIAO_ORIGIN_SYNCED_AT = Number(cached.ts);
+        }
+    } catch (e) {}
+})();
+
+/* Chỉ gọi config worker lazy khi request thất bại (TTL 30 phút). */
+function xiaoSyncServerOrigin(force) {
+    try {
+        var now = Date.now();
+        if (!force && XIAO_ORIGIN_SYNCED_AT && (now - XIAO_ORIGIN_SYNCED_AT) < XIAO_ORIGIN_TTL) return false;
+        if (typeof httpRequest !== "function") return false;
+        XIAO_ORIGIN_SYNCED_AT = now;
         var r = httpRequest("https://api1.xiaofilm.workers.dev/config.json", {
             method: "GET",
-            headers: { "Accept": "application/json", "User-Agent": XIAO_CONFIG.USER_AGENT }
+            headers: { "Accept": "application/json", "User-Agent": XIAO_CONFIG.USER_AGENT },
+            timeout: 5000
         });
-        if (!r || !r.body) return;
+        if (!r || !r.body) return false;
         var cfg = JSON.parse(String(r.body));
-        if (cfg && cfg.server_origin) {
-            BASEURL = String(cfg.server_origin).replace(/\/+$/, "");
+        if (cfg && cfg.server_origin && /^https?:\/\//i.test(cfg.server_origin)) {
+            var next = String(cfg.server_origin).replace(/\/+$/, "");
+            var changed = (next !== BASEURL);
+            BASEURL = next;
             XIAO_CONFIG.BASE_URL = BASEURL;
-            xiaoLog("server_origin cập nhật: " + BASEURL);
+            try {
+                if (typeof localStorage !== "undefined") {
+                    localStorage.setItem(XIAO_ORIGIN_KEY, JSON.stringify({ origin: BASEURL, ts: now }));
+                }
+            } catch (e) {}
+            if (changed) xiaoLog("server_origin cập nhật: " + BASEURL);
+            return changed;
         }
     } catch (e) { xiaoLog("sync server_origin lỗi (dùng mặc định): " + e.message); }
-})();
+    return false;
+}
 
 /* _zGkKfTdV1x là JWT access token được WebView gửi lại dưới dạng Bearer. */
 function xiaoTokenFromCookie() {
@@ -93,7 +134,7 @@ function xiaoParseJson(raw, fallback) {
     }
 }
 
-function xiaoHeaders(includeAuth) {
+function xiaoHeaders(includeAuth, targetUrl) {
     if (includeAuth) xiaoEnsureToken();
     var headers = {
         "Accept": "application/json, text/plain, */*",
@@ -107,7 +148,9 @@ function xiaoHeaders(includeAuth) {
         headers.Authorization = "Bearer " + XIAO_ACCESS_TOKEN;
         headers["X-Auth-Token"] = XIAO_ACCESS_TOKEN;
     }
-    if (XIAO_CONFIG.COOKIE) headers.Cookie = XIAO_CONFIG.COOKIE;
+    if (XIAO_CONFIG.COOKIE && (!targetUrl || xiaoIsFirstPartyUrl(targetUrl))) {
+        headers.Cookie = XIAO_CONFIG.COOKIE;
+    }
     return headers;
 }
 
@@ -119,25 +162,49 @@ function xiaoHttp(url, method, body, includeAuth) {
 
     var options = {
         method: method || "GET",
-        headers: xiaoHeaders(includeAuth),
+        headers: xiaoHeaders(includeAuth, url),
         body: body ? JSON.stringify(body) : undefined
     };
 
     try {
         var response = httpRequest(url, options);
+        var st = response ? Number(response.status || response.statusCode || 0) : 0;
         xiaoLog((method || "GET") + " " + url +
-            " -> status=" + (response ? response.status : "null") +
+            " -> status=" + (response ? st : "null") +
             " ok=" + (response ? response.isSuccessful : false) +
             " bodyLen=" + (response && response.body ? response.body.length : 0));
+        if ((!response || st === 0 || st >= 500) && String(url || "").indexOf(BASEURL) === 0) {
+            var oldBase = BASEURL;
+            if (xiaoSyncServerOrigin(false) && BASEURL !== oldBase) {
+                var retryUrl = BASEURL + String(url).substring(oldBase.length);
+                var retryOpts = {
+                    method: method || "GET",
+                    headers: xiaoHeaders(includeAuth, retryUrl),
+                    body: options.body
+                };
+                response = httpRequest(retryUrl, retryOpts);
+            }
+        }
         return response;
     } catch (e) {
         xiaoLog("HTTP exception: " + e.message + " | url=" + url);
+        var oldBaseErr = BASEURL;
+        if (String(url || "").indexOf(oldBaseErr) === 0 && xiaoSyncServerOrigin(false) && BASEURL !== oldBaseErr) {
+            try {
+                var retryUrl2 = BASEURL + String(url).substring(oldBaseErr.length);
+                return httpRequest(retryUrl2, {
+                    method: method || "GET",
+                    headers: xiaoHeaders(includeAuth, retryUrl2),
+                    body: options.body
+                });
+            } catch (e2) {}
+        }
         return null;
     }
 }
 
 function xiaoHttpPlayback(url, context) {
-    var headers = xiaoHeaders(true);
+    var headers = xiaoHeaders(true, url);
     headers["X-Playback-Context"] = String(context || "");
     try {
         var response = httpRequest(url, { method: "GET", headers: headers });
@@ -164,8 +231,10 @@ function xiaoWithAuth(url) {
     /* App cắt phần sau pipe rồi dùng nó làm HTTP header. */
     xiaoEnsureToken();
     var headers = [];
-    if (XIAO_ACCESS_TOKEN) headers.push(["Authorization", "Bearer " + XIAO_ACCESS_TOKEN]);
-    if (XIAO_CONFIG.COOKIE) headers.push(["Cookie", XIAO_CONFIG.COOKIE]);
+    if (xiaoIsFirstPartyUrl(url)) {
+        if (XIAO_ACCESS_TOKEN) headers.push(["Authorization", "Bearer " + XIAO_ACCESS_TOKEN]);
+        if (XIAO_CONFIG.COOKIE) headers.push(["Cookie", XIAO_CONFIG.COOKIE]);
+    }
     if (!headers.length) return url;
     var parts = [];
     for (var i = 0; i < headers.length; i++) {
@@ -422,7 +491,10 @@ function xiaoSniffer4kScript() {
         "function sendStream(m3u8OrUrl,baseUrl,ctx,isPlaylist){" +
             "if(sent)return;sent=true;" +
             "var hdrs={Referer:location.href,Origin:'https://xiaophim.site','User-Agent':navigator.userAgent};" +
-            "if(document.cookie)hdrs.Cookie=document.cookie;" +
+            "var _tgt=String(baseUrl||m3u8OrUrl||'');" +
+            "var _hm=_tgt.match(/^https?:\\/\\/([^\\/:?#]+)/i);" +
+            "var _fp=_hm&&(_hm[1].toLowerCase().indexOf('xiaophim')>=0||_hm[1].toLowerCase().indexOf('xiaofilm')>=0);" +
+            "if(_fp&&document.cookie)hdrs.Cookie=document.cookie;" +
             "if(bearer)hdrs.Authorization='Bearer '+bearer;" +
             "if(ctx||lastCtx)hdrs['X-Playback-Context']=ctx||lastCtx;" +
             "var hdrStr=JSON.stringify(hdrs);" +
@@ -1208,7 +1280,7 @@ function xiaoResolveNative(ticket) {
     /* App 8.x dùng native_playback_grant.php: body {ticket, device_id, client:android_tv}
        + header Authorization/X-Auth-Token Bearer. Trả m3u8 PLAIN (không pack). */
     xiaoEnsureToken();
-    var gHeaders = xiaoHeaders(false);
+    var gHeaders = xiaoHeaders(false, BASEURL + "/api/native_playback_grant.php");
     if (XIAO_ACCESS_TOKEN) {
         gHeaders["Authorization"] = "Bearer " + XIAO_ACCESS_TOKEN;
         gHeaders["X-Auth-Token"] = XIAO_ACCESS_TOKEN;
@@ -1227,6 +1299,24 @@ function xiaoResolveNative(ticket) {
             headers: gHeaders,
             body: grantBody
         });
+        var gStatus = grantResponse ? Number(grantResponse.status || grantResponse.statusCode || 0) : 0;
+        if (!grantResponse || gStatus === 0 || gStatus >= 500) {
+            var prevBase = BASEURL;
+            if (xiaoSyncServerOrigin(false) && BASEURL !== prevBase) {
+                var rgHeaders = xiaoHeaders(false, BASEURL + "/api/native_playback_grant.php");
+                if (XIAO_ACCESS_TOKEN) {
+                    rgHeaders["Authorization"] = "Bearer " + XIAO_ACCESS_TOKEN;
+                    rgHeaders["X-Auth-Token"] = XIAO_ACCESS_TOKEN;
+                }
+                rgHeaders["User-Agent"] = "XiaoFilm-TV/8.1.0";
+                rgHeaders["Accept"] = "application/json";
+                grantResponse = httpRequest(BASEURL + "/api/native_playback_grant.php", {
+                    method: "POST",
+                    headers: rgHeaders,
+                    body: grantBody
+                });
+            }
+        }
         xiaoLog("grant(native) status=" + (grantResponse && grantResponse.status) +
             " bodyLen=" + (grantResponse && grantResponse.body ? grantResponse.body.length : 0));
     } catch (e) { xiaoLog("grant(native) exception: " + e.message); }
@@ -1244,19 +1334,22 @@ function xiaoResolveNative(ticket) {
     var decoded = xiaoDecodePack(mediaResponse && mediaResponse.body);
     if (decoded.indexOf("#EXTM3U") === 0) {
         xiaoLog("Native giải mã thành công playlist length=" + decoded.length + " " + xiaoPlaylistSummary(decoded));
+        var plHeaders = {
+            "Referer": BASEURL + "/xem-phim/" + (ticketUrl.match(/session\/([^/?#]+)/)?.[1] || ""),
+            "Origin": BASEURL,
+            "User-Agent": XIAO_CONFIG.USER_AGENT,
+            "X-Playback-Context": String(grant.c || "").trim()
+        };
+        if (XIAO_CONFIG.COOKIE && xiaoIsFirstPartyUrl(grant.url || ticketUrl)) {
+            plHeaders["Cookie"] = XIAO_CONFIG.COOKIE;
+        }
         XIAO_NATIVE_CACHE[ticketUrl] = {
             /* grant.url trả payload mã hóa khi tải lại; chỉ dùng làm base cho URI segment. */
             url: ticketUrl,
             content: decoded,
             baseUrl: grant.url,
             context: grant.c || "",
-            headers: {
-                "Referer": BASEURL + "/xem-phim/" + (ticketUrl.match(/session\/([^/?#]+)/)?.[1] || ""),
-                "Origin": BASEURL,
-                "User-Agent": XIAO_CONFIG.USER_AGENT,
-                "Cookie": XIAO_CONFIG.COOKIE,
-                "X-Playback-Context": String(grant.c || "").trim()
-            }
+            headers: plHeaders
         };
         return XIAO_NATIVE_CACHE[ticketUrl];
     }
@@ -1374,7 +1467,12 @@ function getStreamLink(episodeId, datasend) {
                  Object.keys(nativeHeaders).forEach(function(k) { headers[k] = nativeHeaders[k]; });
                   headers.Referer = headers.Referer || (BASEURL + "/xem-phim/" + (info.slug || ""));
                   headers.Origin = headers.Origin || BASEURL;
-                  if (XIAO_CONFIG.COOKIE && !headers.Cookie) headers.Cookie = XIAO_CONFIG.COOKIE;
+                  if (xiaoIsFirstPartyUrl(playUrl)) {
+                      if (XIAO_CONFIG.COOKIE && !headers.Cookie) headers.Cookie = XIAO_CONFIG.COOKIE;
+                  } else {
+                      delete headers.Cookie;
+                      delete headers.cookie;
+                  }
 
                  if (nativePl.context && !headers["X-Playback-Context"]) headers["X-Playback-Context"] = nativePl.context;
                  return JSON.stringify({
@@ -1395,35 +1493,40 @@ function getStreamLink(episodeId, datasend) {
          xiaoLog("4K fallback player=" + playerUrl + " | eid=" + (info.eid || "missing") +
              " sid=" + (info.sid || "missing"));
         var nextEpisodeUrl = xiaoFindNextEpisode(info);
+        var embedHeaders = {
+            Referer: BASEURL + "/",
+            "Custom-Js": xiaoSniffer4kScript()
+        };
+        if (XIAO_CONFIG.COOKIE && xiaoIsFirstPartyUrl(playerUrl)) {
+            embedHeaders.Cookie = XIAO_CONFIG.COOKIE;
+        }
         return JSON.stringify({
             url: playerUrl,
             isEmbed: true,
             mimeType: "",
             sniffer: true,
-              headers: {
-                  Referer: BASEURL + "/",
-                  Cookie: XIAO_CONFIG.COOKIE,
-                  "Custom-Js": xiaoSniffer4kScript()
-              },
-
+            headers: embedHeaders,
             subtitles: []
         });
 
      }
 
 
-    var streamUrl = String(episodeId || "").replace(/^xiaofilm:/, "");
+    var streamUrl = String(episodeId || "").replace(/^xiaofilm:/, "").split("|")[0];
     xiaoLog("getStreamLink url=" + xiaoPreview(streamUrl, 180));
+    var directHeaders = {
+        Referer: BASEURL + "/",
+        Origin: BASEURL,
+        "User-Agent": XIAO_CONFIG.USER_AGENT
+    };
+    if (XIAO_CONFIG.COOKIE && xiaoIsFirstPartyUrl(streamUrl)) {
+        directHeaders.Cookie = XIAO_CONFIG.COOKIE;
+    }
     return JSON.stringify({
         url: streamUrl,
         isEmbed: false,
         mimeType: "application/x-mpegURL",
-        headers: {
-            Referer: BASEURL + "/",
-            Origin: BASEURL,
-            "User-Agent": XIAO_CONFIG.USER_AGENT,
-            Cookie: XIAO_CONFIG.COOKIE
-        },
+        headers: directHeaders,
         subtitles: xiaoSubtitle(datasend)
     });
 }
@@ -1448,8 +1551,9 @@ function parseDetailResponse(raw, apiUrl, datasend) {
             var cached = XIAO_NATIVE_CACHE[resultMarker[1]];
             if (!cached) throw new Error("Native result cache miss: " + resultMarker[1]);
             var isPlaylist = !!cached.content;
+            var resUrl = isPlaylist ? (cached.baseUrl || BASEURL + "/") : (cached.url || "");
             var result = {
-                url: isPlaylist ? (cached.baseUrl || BASEURL + "/") : (cached.url || ""),
+                url: resUrl,
                 m3u8Content: isPlaylist ? cached.content : "",
                 baseUrl: cached.baseUrl || BASEURL + "/",
                 isEmbed: false,
@@ -1460,6 +1564,10 @@ function parseDetailResponse(raw, apiUrl, datasend) {
                      Object.keys(source).forEach(function(k) { h[k] = source[k]; });
                      h.Referer = h.Referer || BASEURL + "/";
                      h.Origin = h.Origin || BASEURL;
+                     if (!xiaoIsFirstPartyUrl(resUrl)) {
+                         delete h.Cookie;
+                         delete h.cookie;
+                     }
                      if (cached.context && !h["X-Playback-Context"]) h["X-Playback-Context"] = cached.context;
                      return h;
                  })(),

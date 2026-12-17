@@ -414,13 +414,14 @@ function parseDetailResponse(html, url) {
         log("parseDetailResponse[url]: \n" + url);
         var streamUrl = String(url || "").split("|")[0].trim();
         var isHls = /\.m3u8(\?|$)/i.test(streamUrl);
+        var refOrigin = String(BASEURL || "https://gamomephim.org").replace(/\/+$/, "");
         return JSON.stringify({
             "url": streamUrl,
             "isEmbed": false,
             "mimeType": isHls ? "application/x-mpegURL" : "video/mp4",
             "headers": {
-                "Referer": BASEURL + "/",
-                "Origin": BASEURL,
+                "Referer": refOrigin + "/",
+                "Origin": refOrigin,
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             },
             "subtitles": []
@@ -433,6 +434,10 @@ function parseDetailResponse(html, url) {
             isEmbed: false, headers: {}, subtitles: [] 
         });
     }
+}
+
+function getStreamLink(id, datasend) {
+    return parseDetailResponse("", id);
 }
 
 function sortEpisodesByName(data) {

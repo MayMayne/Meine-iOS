@@ -7,8 +7,7 @@ var HOTPLOT_CONFIG = {
   BASE_URL: 'https://hotplot.ai',
   API_URL: 'https://hotplot.ai/api/v1',
   LOCALE: 'vi',
-  COOKIE: 'hp_anon=0440a86c-0824-d817-5327-5eb4f4bb3fd1; visitor_id=0440a86c-0824-d817-5327-5eb4f4bb3fd1; hp_device=f55d2e87b9ef7fc0379e10cdd62ce959; cf_clearance=CphdnOshaHC6NvONnMzxM3P7nRY_ZHee9F7fAenvtpyVim7qqOq0OgCUlAjopVcrBElnEV-cI2T_nP_yHX8drHzqYNKfKlFBNQBwZTkGF2VRW89QuCbeWmVxdyXDMjcYoa8tNQiPtbgCHsJBwm3ctsug2FdJ99lgkW6CSdFragmlGw9PpVduX9BcOkjgkTH-Z75CPE5vobY91Rsx_hNpknw673jR9tDdw5VnnFOyMxgUbvnpbG_UdBgLolW96SuYwCcnWv2OrGP2uTmfkIGGxwKCgGEmiX6JDEdFiG01dQsMveeHaDlmdzsKx5iT7uuAAQgvCeG0xFPuRcI; _ga=GA1.1.1141811250.1793698833; g_state={"i_l":0,"i_ll":1793698855590,"i_b":"7lmuGmeLNodv23oR2RLQl1Z8HhmTy9qGb1FybcPnVjI","i_e":{"enable_itp_optimization":24},"i_et":1793698855590}; hp_session=pfYz2yuemBmbZbZm6_J-WOkSUcg-WZ_GulyCkx7S5zw; _ga_XW84Y5W4D4=GS2.1.s1793698832$o1$g1$t1793698884$j8$l0$h0',
-  USER_AGENT: 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36',
+  USER_AGENT: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1',
   REFERER: 'https://hotplot.ai/',
   ORIGIN: 'https://hotplot.ai'
 };
@@ -20,7 +19,6 @@ function hpHeaders() {
   return {
     Accept: '*/*',
     'Content-Type': 'application/json',
-    Cookie: HOTPLOT_CONFIG.COOKIE,
     Origin: HOTPLOT_CONFIG.ORIGIN,
     Referer: HOTPLOT_CONFIG.REFERER,
     'User-Agent': HOTPLOT_CONFIG.USER_AGENT

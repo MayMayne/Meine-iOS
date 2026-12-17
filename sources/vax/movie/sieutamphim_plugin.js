@@ -349,48 +349,79 @@ function stpParseServerLinks(html) {
     return out;
 }
 
+var STP_HTML_CACHE = {};
+var STP_HTML_CACHE_TTL = 60 * 1000;
+
+function stpNormUrl(u) {
+    return String(u || "").split("|")[0].trim().replace(/#.*$/, "").replace(/\/+$/, "");
+}
+
+function stpCachedGet(u, referer) {
+    var key = stpNormUrl(u);
+    var now = Date.now();
+    var hit = STP_HTML_CACHE[key];
+    if (hit && (now - hit.ts) < STP_HTML_CACHE_TTL) return hit.html;
+    var res = httpRequest(u, {
+        method: "GET",
+        headers: { "User-Agent": STP_UA, "Referer": referer || (BASE_URL + "/") }
+    });
+    if (res && res.isSuccessful && res.body) {
+        var body = String(res.body);
+        STP_HTML_CACHE[key] = { html: body, ts: now };
+        var finalKey = stpNormUrl(res.finalUrl || res.url);
+        if (finalKey && finalKey !== key) STP_HTML_CACHE[finalKey] = { html: body, ts: now };
+        return body;
+    }
+    return "";
+}
+
 function parseMovieDetail(html, url, datasend) {
     try {
         var page = String(html || "");
         var movieUrl = (page.match(/<meta property="og:url" content="([^"]+)"/i) || [])[1] || url;
         var servers = stpParseServers(page);
-        var epTotal = 0;
-        for (var si = 0; si < servers.length; si++) epTotal += servers[si].episodes.length;
+        var fetched = {};
+        var urlKey = stpNormUrl(url);
+        var movieKey = stpNormUrl(movieUrl);
+        if (urlKey) fetched[urlKey] = true;
+        if (movieKey) fetched[movieKey] = true;
 
-        // Trang detail thuong chi co tap dau. Tai watch cua tung server de lay du tap.
+        // Trang detail thuong chi co tap dau. Tai watch cua tung server de lay du tap (khong tai trung URL).
         if (typeof httpRequest === "function") {
+            var watchUrl = "";
             var firstEp = page.match(/href=["']([^"']*\/xem-phim\/[^"']*\/tap-[^"']*?-server\/?)["']/i);
             if (firstEp) {
-                var watchUrl = stpAbs(firstEp[1]);
-                try {
-                    var wres = httpRequest(watchUrl, {
-                        method: "GET",
-                        headers: { "User-Agent": STP_UA, "Referer": BASE_URL + "/" }
-                    });
-                    if (wres && wres.isSuccessful && wres.body) {
-                        page = String(wres.body);
-                        servers = stpParseServers(page);
-                    }
-                } catch (eWatch) { log("watch fetch err: " + eWatch.message); }
+                watchUrl = stpAbs(firstEp[1]);
+                var watchKey = stpNormUrl(watchUrl);
+                if (watchKey && !fetched[watchKey]) {
+                    try {
+                        fetched[watchKey] = true;
+                        var wBody = stpCachedGet(watchUrl, BASE_URL + "/");
+                        if (wBody) {
+                            page = wBody;
+                            var wOg = (page.match(/<meta property="og:url" content="([^"]+)"/i) || [])[1];
+                            if (wOg) fetched[stpNormUrl(wOg)] = true;
+                            servers = stpParseServers(page);
+                        }
+                    } catch (eWatch) { log("watch fetch err: " + eWatch.message); }
+                }
             }
             var serverLinks = stpParseServerLinks(page);
-            var loaded = {};
-            for (var existing = 0; existing < servers.length; existing++) loaded[servers[existing].name] = true;
             for (var code in serverLinks) {
                 if (!Object.prototype.hasOwnProperty.call(serverLinks, code)) continue;
                 var link = serverLinks[code];
+                var linkKey = stpNormUrl(link);
+                if (!linkKey || fetched[linkKey]) continue;
                 var already = false;
                 for (var si2 = 0; si2 < servers.length; si2++) {
                     if (servers[si2].name === stpServerName(code) && servers[si2].episodes.length > 1) { already = true; break; }
                 }
                 if (already) continue;
                 try {
-                    var sres = httpRequest(link, {
-                        method: "GET",
-                        headers: { "User-Agent": STP_UA, "Referer": watchUrl || BASE_URL + "/" }
-                    });
-                    if (sres && sres.isSuccessful && sres.body) {
-                        var parsed = stpParseServers(String(sres.body));
+                    fetched[linkKey] = true;
+                    var sBody = stpCachedGet(link, watchUrl || BASE_URL + "/");
+                    if (sBody) {
+                        var parsed = stpParseServers(sBody);
                         for (var pi = 0; pi < parsed.length; pi++) {
                             var target = null;
                             for (var ti = 0; ti < servers.length; ti++) {

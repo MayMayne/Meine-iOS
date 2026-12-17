@@ -537,7 +537,7 @@ function parseMovieDetail(htmlContent) {
             country: countries.join(", "),
             director: director,
             casts: actors.join(", "),
-            extra: extraUrl
+            extra: servers.length > 0 ? "" : extraUrl
         });
     } catch (error) {
         return "null";
@@ -661,19 +661,32 @@ function _phcsBase64Encode(str) {
     return output;
 }
 
+var _phcsAjaxCache = {};
+var _phcsAjaxCacheTTL = 60 * 1000;
+
 function _phcsJsonRequest(url, method, body, headers) {
     if (typeof httpRequest !== "function") return "";
+    var m = String(method || "GET").toUpperCase();
+    var isAjaxEp = (m === "GET" && /\/ajax\/episodes\//i.test(String(url || "")));
+    if (isAjaxEp) {
+        var hit = _phcsAjaxCache[url];
+        if (hit && (Date.now() - hit.ts) < _phcsAjaxCacheTTL) return hit.body;
+    }
     try {
         var response = httpRequest(url, {
-            method: method || "GET",
+            method: m,
             body: body || undefined,
             headers: headers || { "User-Agent": "Mozilla/5.0", "Accept": "application/json,*/*" }
         });
         if (!response) return "";
+        var out = "";
         if (response.isSuccessful !== undefined) {
-            return response.isSuccessful ? String(response.body || "") : "";
+            out = response.isSuccessful ? String(response.body || "") : "";
+        } else {
+            out = String(response.body !== undefined ? response.body : response);
         }
-        return String(response.body !== undefined ? response.body : response);
+        if (isAjaxEp && out) _phcsAjaxCache[url] = { body: out, ts: Date.now() };
+        return out;
     } catch (e) { return ""; }
 }
 

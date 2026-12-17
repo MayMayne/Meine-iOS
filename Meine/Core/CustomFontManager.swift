@@ -267,6 +267,146 @@ enum CustomFontManager {
         registerBundledComicFonts()
     }
 
+    // MARK: - Bundled Vietnamese-Ready Studio Lyric Fonts (OFL Google Fonts)
+
+    struct LyricStudioFontSpec: Identifiable, Hashable, Sendable {
+        let id: String              // choice key (system-* or PostScript name)
+        let displayName: String
+        let category: String        // "Hiện đại", "Cổ điển", "Viết tay", "Poster", "Hệ thống", "Đã nhập"
+        let fileName: String?       // nil for system fonts
+        let postScriptName: String
+        let isVariable: Bool
+        let supportsVietnamese: Bool
+        let defaultWeight: Double   // 100...900
+        let samplePreview: String
+    }
+
+    static let curatedLyricFonts: [LyricStudioFontSpec] = [
+        // Bundled Vietnamese-complete (22/22) OFL fonts
+        .init(id: "BeVietnamPro-Bold", displayName: "Be Vietnam Pro", category: "Hiện đại", fileName: "Lyric_BeVietnamPro-Bold.ttf", postScriptName: "BeVietnamPro-Bold", isVariable: false, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Giai điệu êm đềm"),
+        .init(id: "PlayfairDisplay-Regular", displayName: "Playfair Display", category: "Cổ điển", fileName: "Lyric_PlayfairDisplay-VF.ttf", postScriptName: "PlayfairDisplay-Regular", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Mùa thu ở lại"),
+        .init(id: "Lora-Italic", displayName: "Lora Italic", category: "Cổ điển", fileName: "Lyric_LoraItalic-VF.ttf", postScriptName: "Lora-Italic", isVariable: true, supportsVietnamese: true, defaultWeight: 600, samplePreview: "Lời thì thầm nhẹ"),
+        .init(id: "DancingScript-Regular", displayName: "Dancing Script", category: "Viết tay", fileName: "Lyric_DancingScript-VF.ttf", postScriptName: "DancingScript-Regular", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Thương nhớ dịu dàng"),
+        .init(id: "PatrickHand-Regular", displayName: "Patrick Hand", category: "Viết tay", fileName: "Lyric_PatrickHand-Regular.ttf", postScriptName: "PatrickHand-Regular", isVariable: false, supportsVietnamese: true, defaultWeight: 400, samplePreview: "Nhật ký chiều mưa"),
+        .init(id: "Quicksand-Light", displayName: "Quicksand", category: "Hiện đại", fileName: "Lyric_Quicksand-VF.ttf", postScriptName: "Quicksand-Light", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Đêm trôi lặng lẽ"),
+        .init(id: "SpaceGrotesk-Light", displayName: "Space Grotesk", category: "Hiện đại", fileName: "Lyric_SpaceGrotesk-VF.ttf", postScriptName: "SpaceGrotesk-Light", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Ánh đèn thành phố"),
+        .init(id: "Anton-Regular", displayName: "Anton", category: "Poster", fileName: "Lyric_Anton-Regular.ttf", postScriptName: "Anton-Regular", isVariable: false, supportsVietnamese: true, defaultWeight: 400, samplePreview: "BÙNG CHÁY ĐÊM NAY"),
+        .init(id: "JetBrainsMono-Regular", displayName: "JetBrains Mono", category: "Poster", fileName: "Lyric_JetBrainsMono-VF.ttf", postScriptName: "JetBrainsMono-Regular", isVariable: true, supportsVietnamese: true, defaultWeight: 600, samplePreview: "00:42 · lofi night"),
+        // Built-in iOS Vietnamese-safe fonts
+        .init(id: "system-sans", displayName: "SF Pro", category: "Hệ thống", fileName: nil, postScriptName: "system-sans", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Rõ nét từng chữ"),
+        .init(id: "system-rounded", displayName: "SF Rounded", category: "Hệ thống", fileName: nil, postScriptName: "system-rounded", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Mềm mại tự nhiên"),
+        .init(id: "system-serif", displayName: "New York", category: "Hệ thống", fileName: nil, postScriptName: "system-serif", isVariable: true, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Cổ điển sang trọng"),
+        .init(id: "Georgia", displayName: "Georgia", category: "Hệ thống", fileName: nil, postScriptName: "Georgia", isVariable: false, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Đậm chất điện ảnh"),
+        .init(id: "Palatino", displayName: "Palatino", category: "Hệ thống", fileName: nil, postScriptName: "Palatino-Roman", isVariable: false, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Trang sách chiều thu"),
+        .init(id: "AvenirNext-Bold", displayName: "Avenir Next", category: "Hệ thống", fileName: nil, postScriptName: "AvenirNext-Bold", isVariable: false, supportsVietnamese: true, defaultWeight: 700, samplePreview: "Thanh lịch cân đối")
+    ]
+
+    private static let lyricFontRegLock = NSLock()
+    private static var lyricFontsRegistered = false
+
+    static func registerBundledLyricFonts() {
+        lyricFontRegLock.lock()
+        if lyricFontsRegistered {
+            lyricFontRegLock.unlock()
+            return
+        }
+        lyricFontRegLock.unlock()
+
+        let bundle = Bundle.main
+        for spec in curatedLyricFonts {
+            guard let fileName = spec.fileName else { continue }
+            let stem = (fileName as NSString).deletingPathExtension
+            let ext = (fileName as NSString).pathExtension
+            guard let url = bundle.url(forResource: stem, withExtension: ext)
+                    ?? bundle.url(forResource: stem, withExtension: ext, subdirectory: "Fonts") else {
+                continue
+            }
+            var regErr: Unmanaged<CFError>?
+            _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &regErr)
+        }
+
+        lyricFontRegLock.lock()
+        lyricFontsRegistered = true
+        lyricFontRegLock.unlock()
+    }
+
+    static func uiFontWeight(fromNumeric w: Double) -> UIFont.Weight {
+        switch w {
+        case ..<250: return .ultraLight
+        case 250..<350: return .light
+        case 350..<450: return .regular
+        case 450..<550: return .medium
+        case 550..<650: return .semibold
+        case 650..<750: return .bold
+        case 750..<850: return .heavy
+        default: return .black
+        }
+    }
+
+    /// Resolves a fixed-pixel `UIFont` with optional variable `wght` axis (100...900) and italic trait,
+    /// ensuring identical typography in both live SwiftUI previews and offline CoreText video export.
+    static func resolvedStudioUIFont(
+        choice: String,
+        size: CGFloat,
+        weight: Double = 700,
+        italic: Bool = false
+    ) -> UIFont {
+        registerBundledLyricFonts()
+        let pt = max(10, min(size, 260))
+        let clampedW = min(max(weight, 100), 900)
+        let uiWeight = uiFontWeight(fromNumeric: clampedW)
+        let base: UIFont
+        switch choice {
+        case "", "system-sans":
+            base = UIFont.systemFont(ofSize: pt, weight: uiWeight)
+        case "system-rounded":
+            let sys = UIFont.systemFont(ofSize: pt, weight: uiWeight)
+            if let desc = sys.fontDescriptor.withDesign(.rounded) {
+                base = UIFont(descriptor: desc, size: pt)
+            } else {
+                base = sys
+            }
+        case "system-serif":
+            let sys = UIFont.systemFont(ofSize: pt, weight: uiWeight)
+            if let desc = sys.fontDescriptor.withDesign(.serif) {
+                base = UIFont(descriptor: desc, size: pt)
+            } else {
+                base = sys
+            }
+        case "system-mono":
+            base = UIFont.monospacedSystemFont(ofSize: pt, weight: uiWeight)
+        case "Georgia":
+            base = UIFont(name: clampedW >= 600 ? (italic ? "Georgia-BoldItalic" : "Georgia-Bold") : (italic ? "Georgia-Italic" : "Georgia"), size: pt)
+                ?? UIFont.systemFont(ofSize: pt, weight: uiWeight)
+        case "Palatino":
+            base = UIFont(name: clampedW >= 600 ? (italic ? "Palatino-BoldItalic" : "Palatino-Bold") : (italic ? "Palatino-Italic" : "Palatino-Roman"), size: pt)
+                ?? UIFont.systemFont(ofSize: pt, weight: uiWeight)
+        default:
+            let psName = curatedLyricFonts.first(where: { $0.id == choice })?.postScriptName ?? choice
+            if let custom = resolveCustomUIFont(postScriptName: psName, size: pt) {
+                let spec = curatedLyricFonts.first(where: { $0.id == choice || $0.postScriptName == choice })
+                if spec?.isVariable == true {
+                    let wghtAxis = NSNumber(value: UInt32(0x77676874)) // 'wght'
+                    let attrs: [CFString: Any] = [
+                        kCTFontVariationAttribute: [wghtAxis: NSNumber(value: clampedW)]
+                    ]
+                    let desc = CTFontDescriptorCreateWithAttributes(attrs as CFDictionary)
+                    base = CTFontCreateCopyWithAttributes(custom as CTFont, pt, nil, desc) as UIFont
+                } else {
+                    base = custom
+                }
+            } else {
+                base = UIFont.systemFont(ofSize: pt, weight: uiWeight)
+            }
+        }
+        if italic && !base.fontDescriptor.symbolicTraits.contains(.traitItalic) {
+            if let itDesc = base.fontDescriptor.withSymbolicTraits(base.fontDescriptor.symbolicTraits.union(.traitItalic)) {
+                return UIFont(descriptor: itDesc, size: pt)
+            }
+        }
+        return base
+    }
+
     static func defaultBundledComicFont(for role: MangaFontRole) -> CustomFontRecord? {
         _ = registerBundledComicFonts()
         bundledCache.lock.lock()
@@ -684,6 +824,10 @@ enum CustomFontManager {
         case "IowanOldStyle-Roman":
             return .custom("IowanOldStyle-Roman", size: clamped, relativeTo: .body)
         default:
+            if let spec = curatedLyricFonts.first(where: { $0.id == choice || $0.postScriptName == choice }) {
+                let ui = resolvedStudioUIFont(choice: spec.id, size: scaledSystem, weight: spec.defaultWeight, italic: false)
+                return Font(ui)
+            }
             return .custom(choice, size: clamped, relativeTo: .body)
         }
     }

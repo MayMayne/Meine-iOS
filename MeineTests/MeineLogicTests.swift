@@ -11202,7 +11202,7 @@ final class MeineLogicTests: XCTestCase {
 
         // 4) Format-Signature Display Styles (`TTML`, `KRC`/`QRC`/`YRC`, `ELRC`, `LRC`)
         XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .ttml, syncMode: .wordSynced), .appleVocalStage)
-        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .ttml, syncMode: .lineSynced), .appleVocalStage)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .ttml, syncMode: .lineSynced), .editorialCinemaWave)
         XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .krc, syncMode: .wordSynced), .karaokeNeonBounce)
         XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .qrc, syncMode: .wordSynced), .karaokeNeonBounce)
         XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .yrc, syncMode: .wordSynced), .karaokeNeonBounce)
@@ -13335,6 +13335,181 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertNil(written)
         XCTAssertFalse(FileManager.default.fileExists(atPath: tmpDest.path))
+    }
+
+    func testV559EngineVocalRemoverLyricsMotionAndVideoStudio() {
+        // 1) sanitizeExplicitOriginHeader & sanitizeThirdPartyEmbedTransition
+        XCTAssertEqual(VaxUpstreamEngine.sanitizeExplicitOriginHeader("https://playembed.vip/"), "https://playembed.vip")
+        XCTAssertEqual(VaxUpstreamEngine.sanitizeExplicitOriginHeader("  null "), "null")
+        XCTAssertNil(VaxUpstreamEngine.sanitizeExplicitOriginHeader("   "))
+
+        var explicitHeaders: [String: String] = [
+            "Origin": "https://playembed.vip/",
+            "Referer": "https://xink.pro/",
+            "Cookie": "stale=1"
+        ]
+        var explicitJS: String? = "window.__xSniff=1;"
+        VaxUpstreamEngine.sanitizeThirdPartyEmbedTransition(
+            newURL: "https://playembed.vip/player/123/sub",
+            pluginOrigin: "https://api.xink.pro",
+            previousURL: "https://api.xink.pro/api/content/phim/test",
+            headers: &explicitHeaders,
+            customJS: &explicitJS,
+            isAutomaticIframeTransition: false,
+            hasExplicitCookie: false
+        )
+        XCTAssertEqual(explicitJS, "window.__xSniff=1;", "Explicit plugin Custom-Js must be preserved on cross-host embed")
+        XCTAssertEqual(explicitHeaders["Origin"], "https://playembed.vip", "Explicit Origin must be preserved and normalized without trailing slash")
+        XCTAssertEqual(explicitHeaders["Referer"], "https://xink.pro/", "Explicit Referer must be preserved")
+        XCTAssertNil(explicitHeaders["Cookie"], "Non-explicit cross-host Cookie must still be stripped")
+
+        var autoHeaders: [String: String] = [
+            "Origin": "https://api.xink.pro/",
+            "Referer": "https://api.xink.pro/watch",
+            "Cookie": "sid=abc"
+        ]
+        var autoJS: String? = "window.__old=1;"
+        VaxUpstreamEngine.sanitizeThirdPartyEmbedTransition(
+            newURL: "https://thirdparty.example.net/embed/9",
+            pluginOrigin: "https://api.xink.pro",
+            previousURL: "https://api.xink.pro/watch",
+            headers: &autoHeaders,
+            customJS: &autoJS,
+            isAutomaticIframeTransition: true,
+            hasExplicitCookie: false
+        )
+        XCTAssertNil(autoJS, "Automatic iframe unwrap must strip old-domain Custom-Js")
+        XCTAssertNil(autoHeaders["Origin"], "Automatic iframe unwrap must strip old Origin")
+        XCTAssertNil(autoHeaders["Cookie"], "Automatic iframe unwrap must strip Cookie")
+
+        // 2) SpectralVocalRemover: cancels dead-center 1000 Hz vocal while preserving 70 Hz bass & hard-panned 2400 Hz guitar
+        let sr: Double = 44_100
+        let total = 12_288
+        let warmup = 4_096
+        var dryL = [Float](repeating: 0, count: total)
+        var dryR = [Float](repeating: 0, count: total)
+        for i in 0..<total {
+            let t = Double(i) / sr
+            let bass = Float(0.30 * sin(2.0 * .pi * 70.0 * t))        // center sub-bass
+            let vocal = Float(0.35 * sin(2.0 * .pi * 1000.0 * t))     // dead-center vocal
+            let guitar = Float(0.30 * sin(2.0 * .pi * 2400.0 * t))    // hard-panned left
+            dryL[i] = bass + vocal + guitar
+            dryR[i] = bass + vocal
+        }
+        func toneMagDB(_ buf: [Float], freq: Double) -> Double {
+            var re = 0.0, im = 0.0
+            let n = total - warmup
+            let w = 2.0 * .pi * freq / sr
+            for i in warmup..<total {
+                let s = Double(buf[i])
+                let ang = w * Double(i)
+                re += s * cos(ang)
+                im -= s * sin(ang)
+            }
+            let mag = sqrt(re * re + im * im) / Double(max(1, n))
+            return 20.0 * log10(max(mag, 1e-9))
+        }
+
+        // 2a) Zero-strength bypass is bit-identical
+        let remover = SpectralVocalRemover()
+        var bypL = dryL, bypR = dryR
+        bypL.withUnsafeMutableBufferPointer { lb in
+            bypR.withUnsafeMutableBufferPointer { rb in
+                remover.processInPlace(left: lb.baseAddress!, right: rb.baseAddress!, frameCount: total, sampleRate: sr, strength: 0, preserveBass: true)
+            }
+        }
+        XCTAssertEqual(bypL[5000], dryL[5000])
+
+        // 2b) Full karaoke vocal suppression
+        var wetL = dryL, wetR = dryR
+        wetL.withUnsafeMutableBufferPointer { lb in
+            wetR.withUnsafeMutableBufferPointer { rb in
+                remover.processInPlace(left: lb.baseAddress!, right: rb.baseAddress!, frameCount: total, sampleRate: sr, strength: 1.0, preserveBass: true)
+            }
+        }
+        let dryVocalDB = toneMagDB(dryL, freq: 1000.0)
+        let wetVocalDB = toneMagDB(wetL, freq: 1000.0)
+        let dryBassDB = toneMagDB(dryL, freq: 70.0)
+        let wetBassDB = toneMagDB(wetL, freq: 70.0)
+        let dryGuitarDB = toneMagDB(dryL, freq: 2400.0)
+        let wetGuitarDB = toneMagDB(wetL, freq: 2400.0)
+        XCTAssertLessThan(wetVocalDB - dryVocalDB, -12.0, "Center 1 kHz vocal must be attenuated >= 12 dB (delta=\(wetVocalDB - dryVocalDB))")
+        XCTAssertLessThan(abs(wetBassDB - dryBassDB), 2.5, "Center 70 Hz bass must be preserved (delta=\(wetBassDB - dryBassDB))")
+        XCTAssertLessThan(abs(wetGuitarDB - dryGuitarDB), 3.0, "Hard-panned 2.4 kHz guitar must be preserved (delta=\(wetGuitarDB - dryGuitarDB))")
+
+        // 2c) Mono input bypass safety
+        let monoRem = SpectralVocalRemover()
+        var monoL = dryL, monoR = dryL
+        monoL.withUnsafeMutableBufferPointer { lb in
+            monoR.withUnsafeMutableBufferPointer { rb in
+                monoRem.processInPlace(left: lb.baseAddress!, right: rb.baseAddress!, frameCount: total, sampleRate: sr, strength: 1.0, preserveBass: true, isMonoInput: true)
+            }
+        }
+        XCTAssertTrue(monoRem.isEffectivelyMono)
+        XCTAssertEqual(monoL[5000], dryL[5000])
+
+        // 3) Synced lyric format routing & sequential word-wrapped synthetic slicing
+        XCTAssertEqual(LyricDisplayStyle.appleVocalStage.symbol, "wand.and.rays")
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .ttml, syncMode: .wordSynced), .appleVocalStage)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .ttml, syncMode: .lineSynced), .editorialCinemaWave)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .ass, syncMode: .wordSynced), .karaokeSweep)
+        XCTAssertEqual(LyricDisplayStyle.signatureStyle(for: .lrc, syncMode: .lineSynced), .editorialCinemaWave)
+
+        let synth = ActiveKineticLyricRowView.sequentialSyntheticWords(from: "Tình yêu bấy lâu nay có khiến em thôi ngừng nghĩ suy?")
+        XCTAssertEqual(synth.count, 12)
+        XCTAssertEqual(synth.first?.time ?? -1, 0.0, accuracy: 0.001)
+        XCTAssertEqual(synth.last?.endTime ?? -1, 1.0, accuracy: 0.001)
+        for i in 1..<synth.count {
+            XCTAssertGreaterThan(synth[i].time, synth[i - 1].time)
+        }
+
+        // 4) Bundled Vietnamese studio fonts & variable-weight resolution
+        let bundledStudio = CustomFontManager.curatedLyricFonts.filter { $0.fileName != nil }
+        XCTAssertEqual(bundledStudio.count, 9)
+        XCTAssertTrue(bundledStudio.allSatisfy(\.supportsVietnamese))
+        XCTAssertEqual(CustomFontManager.resolvedStudioUIFont(choice: "BeVietnamPro-Bold", size: 32, weight: 700).pointSize, 32, accuracy: 0.5)
+        XCTAssertEqual(CustomFontManager.resolvedStudioUIFont(choice: "PlayfairDisplay-Regular", size: 28, weight: 800, italic: true).pointSize, 28, accuracy: 0.5)
+
+        // 5) LyricsVideoProject geometry, per-line overrides & CoreText WYSIWYG frame rendering
+        for asp in LyricsVideoAspect.allCases {
+            for res in LyricsVideoResolution.allCases {
+                let sz = asp.pixelSize(for: res)
+                XCTAssertEqual(Int(sz.width) % 2, 0)
+                XCTAssertEqual(Int(sz.height) % 2, 0)
+            }
+        }
+        var proj = LyricsVideoProject()
+        proj.baseFont.fontSize = 44
+        proj.baseFont.strokeWidth = 1.5
+        proj.lineOverrides[0] = LyricsVideoLineOverride(fontChoice: "DancingScript-Regular", fontSize: 56, isUppercase: false)
+        XCTAssertEqual(proj.effectiveFontStyle(forLineID: 0).fontChoice, "DancingScript-Regular")
+        XCTAssertEqual(proj.effectiveFontStyle(forLineID: 0).fontSize, 56)
+        XCTAssertEqual(proj.effectiveFontStyle(forLineID: 1).fontSize, 44)
+
+        let sampleLines = [
+            LyricLine(id: 0, time: 0.0, endTime: 4.0, text: "Tình yêu bấy lâu nay có khiến em thôi ngừng nghĩ suy?", words: [], translation: "Has this longtime love made you stop overthinking?"),
+            LyricLine(id: 1, time: 4.2, endTime: 8.0, text: "Mỗi đêm mình anh u hoài", words: [])
+        ]
+        proj.motionStyle = .karaokeSweep
+        let img = LyricsVideoFrameRenderer.renderPreviewImage(
+            size: CGSize(width: 270, height: 480),
+            time: 1.8,
+            duration: 10.0,
+            project: proj,
+            lines: sampleLines,
+            syncMode: .lineSynced,
+            translations: [:],
+            title: "Như Một Người Dưng",
+            artist: "OSAD & Hà An Huy",
+            primaryBackground: nil,
+            nextBackground: nil,
+            crossfade: 0,
+            artwork: nil,
+            audioEnergy: 0.65
+        )
+        XCTAssertNotNil(img)
+        XCTAssertEqual(Int(img?.cgImage?.width ?? 0), 270)
+        XCTAssertEqual(Int(img?.cgImage?.height ?? 0), 480)
     }
 }
 

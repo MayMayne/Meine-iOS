@@ -780,11 +780,18 @@ function checkEpisodeAlive(vodId, epId) {
 
         // ⚠️ QUAN TRỌNG: field "url"/"url_hls_h265" đôi khi là LINK DRM CHẾT (path chứa -drm-),
         // không phải bản thường. Phải loại các url có path drm khỏi danh sách "non-DRM".
-        var candNoDrm = [d.url, d.url_hls_h265, d.url_hls_av1, d.url_dash_no_drm, d.url_dash_h265, d.url_dash_av1];
+        var candNoDrm = [d.url_hls_no_drm, d.url_hls, d.url_hls_h264, d.url, d.url_hls_h265, d.url_hls_av1];
         var u = "";
         for (var ci = 0; ci < candNoDrm.length; ci++) {
             var cu = candNoDrm[ci];
-            if (cu && !isDrmUrl(cu)) { u = String(cu); break; }   // chỉ nhận url KHÔNG phải drm
+            if (cu && !isDrmUrl(cu) && !/\.mpd(\?|$)|\/dash_|\/dash\//i.test(String(cu))) { u = String(cu); break; }
+        }
+        if (!u && _checkDrmSupported()) {
+            var dashNoDrm = [d.url_dash_no_drm, d.url_dash_h265, d.url_dash_av1, d.url];
+            for (var di = 0; di < dashNoDrm.length; di++) {
+                var du = dashNoDrm[di];
+                if (du && !isDrmUrl(du)) { u = String(du); break; }
+            }
         }
         var drmUrl = d.url_hls_drm || d.url_dash_drm || d.url_hls_drm_h265 || d.url_dash_drm_h265 || "";
 
@@ -863,10 +870,9 @@ function parseMovieDetail(html, apiUrl) {
         var _drmNow = _checkDrmSupported();
         drmLog("parseMovieDetail: status=" + status + " DRM_SUPPORTED(now)=" + (!!_drmNow) + " nguồn=" + (_drmNow || "none"));
         if (status === "drm" && !_drmNow) {
-            // Native/WebView chưa bật DRM → chặn kèm thông báo (an toàn)
-            log("parseMovieDetail: phim DRM + DRM_SUPPORTED=false → chặn render tập");
-            vaxToast("Phim này là bản quyền, chỉ xem được trên ứng dụng chính thức. Vui lòng xem phim khác.", 5000);
-            servers = [{ name: "Phim bản quyền (không hỗ trợ)", episodes: [] }];
+            // Native/WebView chưa bật DRM → giữ tập để parseDetailResponse mở WebView fptplay.vn fallback
+            log("parseMovieDetail: phim DRM + DRM_SUPPORTED=false → giữ tập cho WebView fallback");
+            servers = [{ name: "Film 5 (WebView)", episodes: eps }];
         } else if (status === "drm") {
             // DRM_SUPPORTED=true → vẫn render tập để parseDetailResponse trả luồng DRM
             log("parseMovieDetail: phim DRM + DRM_SUPPORTED=true → render tập, để player lo license");
@@ -1097,42 +1103,60 @@ function parseDetailResponse(html, apiUrl, datasend) {
         // (có thể data nằm trực tiếp hoặc trong data.data tùy gateway)
         var d = (data.data && typeof data.data === "object") ? data.data : data;
 
-        // ⚠️ Chọn URL KHÔNG-DRM: loại bỏ các url có path chứa drm (đôi khi nguồn nhét link DRM vào field url)
-        var cands = [d.url, d.url_hls_h265, d.url_hls_av1, d.url_dash_no_drm, d.url_dash_h265, d.url_pack];
+        // ⚠️ Chọn URL KHÔNG-DRM: ưu tiên HLS (bỏ qua .mpd khi có HLS, hạ ưu tiên av1)
+        var isDash = function (u) { return /\.mpd(\?|$)|\/dash_|\/dash\//i.test(String(u || "")); };
+        var hlsCands = [d.url_hls_no_drm, d.url_hls, d.url_hls_h264, d.url, d.url_hls_h265, d.url_pack, d.url_hls_av1];
         var streamUrl = "";
-        for (var cI = 0; cI < cands.length; cI++) {
-            if (cands[cI] && !isDrmUrl(cands[cI])) { streamUrl = cands[cI]; break; }
+        for (var cI = 0; cI < hlsCands.length; cI++) {
+            if (hlsCands[cI] && !isDrmUrl(hlsCands[cI]) && !isDash(hlsCands[cI])) { streamUrl = hlsCands[cI]; break; }
+        }
+        // Chỉ fallback DASH non-DRM khi native hỗ trợ (không chọn DASH thay vì HLS)
+        if (!streamUrl && _checkDrmSupported()) {
+            var dashCands = [d.url_dash_no_drm, d.url_dash_h265, d.url];
+            for (var dI = 0; dI < dashCands.length; dI++) {
+                if (dashCands[dI] && !isDrmUrl(dashCands[dI])) { streamUrl = dashCands[dI]; break; }
+            }
         }
         var mime = /\.mpd(\?|$)/i.test(streamUrl) ? "application/dash+xml" : "application/x-mpegURL";
         var isDrm = false;
 
         // ⭐ Có bản DRM sống? (kể cả khi url thường là link drm-chết)
-        var hasDrmOnly = (!streamUrl) && !!(d.url_hls_drm || d.url_dash_drm || d.url_hls_drm_h265 || d.url_dash_drm_h265 || d.url_hls_drm_av1 || d.url_dash_drm_av1);
+        var hasDrmOnly = (!streamUrl) && !!(d.url_hls_drm || d.url_dash_drm || d.url_hls_drm_h265 || d.url_dash_drm_h265 || d.url_hls_drm_av1 || d.url_dash_drm_av1 || (d.url && isDrmUrl(d.url)) || /sigmadrm\.com/i.test(String(d.license_url || d.drm_license_url || d.url_license || "")));
         // (vẫn cho phép fallback stream_profiles / trailer phía dưới nếu có)
 
         // Fallback cấu trúc cũ (stream_profiles)
         if (!streamUrl && (d.stream_profiles || data.stream_profiles)) {
             var profiles = d.stream_profiles || data.stream_profiles || [];
             var chosen = null;
+            var chosenAv1 = null;
             for (var i = 0; i < profiles.length; i++) {
                 var p = profiles[i];
-                if (p && (p.url || p.playback_url || p.manifest)) chosen = p;
+                var pu = p && (p.url || p.playback_url || p.manifest || "");
+                if (!pu || isDrmUrl(pu) || isDash(pu)) continue;
+                var codec = String(p.codec || p.video_codec || p.name || pu || "").toLowerCase();
+                if (codec.indexOf("av1") !== -1) chosenAv1 = pu;
+                else chosen = pu;
             }
-            if (!chosen && profiles.length) chosen = profiles[profiles.length - 1];
-            if (chosen) streamUrl = chosen.url || chosen.playback_url || chosen.manifest || "";
+            streamUrl = chosen || chosenAv1 || "";
         }
         if (!streamUrl && (data.trailer_url || d.trailer_url)) streamUrl = data.trailer_url || d.trailer_url;
 
         // ⭐ Phim chỉ có DRM (không có bản thường):
-        //  - Nếu native đã bật DRM (window.__VAX_DRM_SUPPORTED__ === true) → trả luồng DRM.
-        //  - Nếu chưa → chặn kèm thông báo (giữ nguyên hành vi film5 gốc, không để lỗi im lặng).
+        //  - Nếu native đã bật DRM (globalThis.__VAX_DRM_SUPPORTED__ === true) → trả luồng DRM.
+        //  - Nếu chưa → trả URL xem trên https://fptplay.vn/... dạng isEmbed: true (WebView fallback) thay vì trả rỗng im lặng.
         if (!streamUrl && hasDrmOnly) {
             var _drmNow2 = _checkDrmSupported();
             drmLog("hasDrmOnly: DRM_SUPPORTED(now)=" + (!!_drmNow2) + " nguồn=" + (_drmNow2 || "none"));
             if (!_drmNow2) {
-                drmLog("Phim DRM nhưng native chưa bật DRM → chặn");
-                vaxToast("Phim này là bản quyền, chỉ xem được trên ứng dụng chính thức. Vui lòng xem phim khác.", 5000);
-                return JSON.stringify({ url: "", mimeType: "", isEmbed: false, headers: {}, error: "drm_protected", _lockEpisodes: true });
+                var watchUrl = d.share_url || d.web_url || d.url_web || (d.slug ? (WEB + "/xem-video/" + d.slug) : (WEB + "/xem-video/" + encodeURIComponent(vodId || "")));
+                drmLog("Phim Widevine DRM-only nhưng native chưa bật DRM → WebView fallback: " + watchUrl);
+                return JSON.stringify({
+                    url: watchUrl,
+                    mimeType: "text/html",
+                    isEmbed: true,
+                    headers: { "User-Agent": UA, "Referer": WEB + "/", "Origin": WEB },
+                    subtitles: []
+                });
             }
             var drmPick = pickDrmStream(d);
             if (!drmPick || !drmPick.url) {

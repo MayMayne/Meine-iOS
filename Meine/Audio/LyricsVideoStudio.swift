@@ -1,0 +1,1476 @@
+import AVFoundation
+import CoreGraphics
+import PhotosUI
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+// MARK: - PhotosPicker Video Transferable
+
+private struct PickedStudioVideo: Transferable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("meine_lvs_picks", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+            let copy = dir.appendingPathComponent("vid_\(UUID().uuidString).\(ext)")
+            try? FileManager.default.removeItem(at: copy)
+            try FileManager.default.copyItem(at: received.file, to: copy)
+            return Self(url: copy)
+        }
+    }
+}
+
+// MARK: - Lyrics Video Studio View
+
+struct LyricsVideoStudioView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AppModel.self) private var app
+
+    let track: CatalogItem
+    let sourceID: SourceID
+    let displayTitle: String
+    let displayArtist: String
+    let lines: [LyricLine]
+    let syncMode: LyricSyncMode
+    let translations: [Int: String]
+    let artwork: UIImage?
+    let fallbackBackdrop: UIImage?
+    let initialLineID: Int?
+    let initialOffset: Double
+    let engine: AudioPlaybackEngine
+    let onSeek: (Double) -> Void
+    let onImportFontURL: (URL) -> Void
+
+    private enum InspectorTab: String, CaseIterable, Identifiable {
+        case media
+        case layout
+        case typography
+        case colors
+        case effects
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .media: return "Nền"
+            case .layout: return "Bố cục"
+            case .typography: return "Chữ & Font"
+            case .colors: return "Màu sắc"
+            case .effects: return "Hiệu ứng"
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .media: return "photo.on.rectangle"
+            case .layout: return "square.grid.2x2"
+            case .typography: return "textformat"
+            case .colors: return "paintpalette"
+            case .effects: return "sparkles"
+            }
+        }
+    }
+
+    private enum FontEditTarget: String, CaseIterable, Identifiable {
+        case global
+        case selectedLine
+        case title
+        case translation
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .global: return "Toàn bài"
+            case .selectedLine: return "Câu chọn"
+            case .title: return "Tiêu đề"
+            case .translation: return "Dòng dịch"
+            }
+        }
+    }
+
+    @State private var project = LyricsVideoProject()
+    @State private var activeTab: InspectorTab = .media
+    @State private var fontTarget: FontEditTarget = .global
+    @State private var selectedLineID: Int? = nil
+    @State private var selectedClipID: UUID? = nil
+
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var isLoadingMedia = false
+    @State private var showFontImporter = false
+
+    // Preview cache (all CGImages scaled & blurred once per media/blur change)
+    @State private var previewImage: UIImage? = nil
+    @State private var cachedBlurredKey: String = ""
+    @State private var cachedFallbackBG: CGImage? = nil
+    @State private var cachedClipImages: [UUID: CGImage] = [:]
+    @State private var clipThumbnails: [UUID: UIImage] = [:]
+    @State private var cachedArtworkCG: CGImage? = nil
+    @State private var dragStartOffset: CGSize? = nil
+    @State private var scrubPreviewTime: Double? = nil
+
+    // Export modal state
+    @State private var isExporting = false
+    @State private var exportProgress: Double = 0
+    @State private var exportStatus: String = ""
+    @State private var exportedURL: URL? = nil
+    @State private var exportError: String? = nil
+    @State private var showExportSheet = false
+    @State private var showShareSheet = false
+    @State private var savedToPhotos = false
+    @State private var exportTask: Task<Void, Never>? = nil
+
+    private let tealFill = Color(red: 23.0 / 255.0, green: 122.0 / 255.0, blue: 148.0 / 255.0)
+    private let studioBG = Color(red: 11.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0)
+    private let panelBG = Color(red: 20.0 / 255.0, green: 24.0 / 255.0, blue: 30.0 / 255.0)
+
+    private var trackDuration: Double {
+        max(1.0, engine.duration.isFinite && engine.duration > 1 ? engine.duration : (track.duration ?? 180))
+    }
+
+    private var currentPreviewTime: Double {
+        scrubPreviewTime ?? engine.effectiveAudioSeconds
+    }
+
+    var body: some View {
+        ZStack {
+            studioBG.ignoresSafeArea()
+            VStack(spacing: 0) {
+                topBar
+                previewStage
+                transportStrip
+                inspectorTabBar
+                inspectorContent
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            setupInitialState()
+        }
+        .onDisappear {
+            exportTask?.cancel()
+            cleanupSessionTempFiles()
+        }
+        .onChange(of: pickerItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
+            loadPickedMedia(newItems)
+        }
+        .onChange(of: project) { _, _ in
+            refreshPreviewFrame(at: currentPreviewTime)
+        }
+        .onChange(of: project.backgroundBlur) { _, _ in
+            rebuildBlurredCaches()
+        }
+        .onChange(of: project.mediaClips.map(\.id)) { _, _ in
+            rebuildBlurredCaches()
+        }
+        .sheet(isPresented: $showFontImporter) {
+            DocumentPicker(contentTypes: [.font, .zip, .data, .item]) { url in
+                onImportFontURL(url)
+                if let latest = app.customFonts.last {
+                    applyFontChoice(latest.postScriptName, defaultWeight: 700)
+                }
+            }
+        }
+        .sheet(isPresented: $showExportSheet, onDismiss: {
+            if isExporting {
+                exportTask?.cancel()
+                isExporting = false
+            }
+        }) {
+            exportProgressSheet
+        }
+    }
+
+    // MARK: - Top Navigation Bar
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                HapticTap.light()
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(Color.white.opacity(0.10), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Đóng trình thiết kế Lyrics Video")
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Lyrics Video Studio")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text("\(project.aspect.title) · \(project.resolution.title) · \(lines.count) câu")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.62))
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                HapticTap.medium()
+                startExport()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.caption.weight(.bold))
+                    Text("Xuất video")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .frame(height: 44)
+                .background(tealFill, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Xuất video hoàn chỉnh")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    // MARK: - Interactive Live Preview Stage
+
+    private var previewStage: some View {
+        GeometryReader { geo in
+            let availW = max(120, geo.size.width - 32)
+            let availH = max(120, geo.size.height - 12)
+            let ratio = project.aspect.ratio
+            let fitW = min(availW, availH * ratio)
+            let fitH = fitW / ratio
+
+            TimelineView(.periodic(from: .now, by: engine.playing ? 0.055 : 0.45)) { ctx in
+                let t = scrubPreviewTime ?? (engine.playing ? engine.currentLiveSeconds(at: ctx.date) : engine.effectiveAudioSeconds)
+                let frameImg = renderedCanvasImage(at: t, canvasSize: CGSize(width: fitW, height: fitH))
+                ZStack {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(Color.black)
+                    if let frameImg {
+                        Image(uiImage: frameImg)
+                            .resizable()
+                            .scaledToFill()
+                    }
+                    // Subtle center alignment guides while dragging
+                    if dragStartOffset != nil {
+                        if abs(project.offsetX) < 0.015 {
+                            Rectangle()
+                                .fill(Color.cyan.opacity(0.7))
+                                .frame(width: 1)
+                        }
+                        if abs(project.offsetY) < 0.015 {
+                            Rectangle()
+                                .fill(Color.cyan.opacity(0.7))
+                                .frame(height: 1)
+                        }
+                    }
+                }
+                .frame(width: fitW, height: fitH)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
+                )
+                .shadow(color: .black.opacity(0.5), radius: 18, y: 8)
+                .gesture(
+                    DragGesture(minimumDistance: 6)
+                        .onChanged { val in
+                            if dragStartOffset == nil {
+                                dragStartOffset = CGSize(width: project.offsetX, height: project.offsetY)
+                            }
+                            let base = dragStartOffset ?? .zero
+                            var nx = Double(base.width) + Double(val.translation.width / max(1, fitW))
+                            var ny = Double(base.height) + Double(val.translation.height / max(1, fitH))
+                            if abs(nx) < 0.014 { nx = 0 }
+                            if abs(ny) < 0.014 { ny = 0 }
+                            project.offsetX = min(max(nx, -0.30), 0.30)
+                            project.offsetY = min(max(ny, -0.35), 0.35)
+                        }
+                        .onEnded { _ in
+                            dragStartOffset = nil
+                            HapticTap.light()
+                        }
+                )
+                .onChange(of: t) { _, newT in
+                    let idx = LyricsVideoFrameRenderer.activeLineIndex(at: newT + project.lyricTimeOffset, in: lines, syncMode: syncMode)
+                    if idx >= 0 && idx < lines.count && fontTarget != .selectedLine {
+                        selectedLineID = lines[idx].id
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(minHeight: 230, maxHeight: 390)
+    }
+
+    // MARK: - Compact Transport & Karaoke Toggle Strip
+
+    private var transportStrip: some View {
+        HStack(spacing: 10) {
+            Button {
+                HapticTap.medium()
+                engine.toggle()
+            } label: {
+                Image(systemName: engine.playing ? "pause.fill" : "play.fill")
+                    .font(.body.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(engine.playing ? "Tạm dừng xem trước" : "Phát xem trước")
+
+            Text(formatTime(currentPreviewTime))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.75))
+                .monospacedDigit()
+                .frame(width: 40, alignment: .trailing)
+
+            Slider(
+                value: Binding(
+                    get: { currentPreviewTime },
+                    set: { scrubPreviewTime = $0 }
+                ),
+                in: 0...trackDuration,
+                onEditingChanged: { editing in
+                    if !editing, let target = scrubPreviewTime {
+                        onSeek(target)
+                        scrubPreviewTime = nil
+                    }
+                }
+            )
+            .tint(tealFill)
+
+            Text(formatTime(trackDuration))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.55))
+                .monospacedDigit()
+                .frame(width: 40, alignment: .leading)
+
+            Button {
+                HapticTap.selection()
+                toggleStudioVocalRemoval()
+            } label: {
+                Image(systemName: project.vocalRemovalEnabled ? "mic.slash.fill" : "mic")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(project.vocalRemovalEnabled ? .white : .white.opacity(0.75))
+                    .frame(width: 44, height: 44)
+                    .background(project.vocalRemovalEnabled ? tealFill : Color.white.opacity(0.10), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(project.vocalRemovalEnabled ? "Đang tắt tiếng ca sĩ (Karaoke)" : "Bật tắt tiếng ca sĩ (Karaoke)")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+    }
+
+    // MARK: - 5-Tab Bottom Inspector
+
+    private var inspectorTabBar: some View {
+        HStack(spacing: 4) {
+            ForEach(InspectorTab.allCases) { tab in
+                let active = (activeTab == tab)
+                Button {
+                    HapticTap.selection()
+                    activeTab = tab
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: tab.symbol)
+                            .font(.subheadline.weight(active ? .bold : .medium))
+                        Text(tab.title)
+                            .font(.caption2.weight(active ? .semibold : .regular))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(active ? .white : .white.opacity(0.56))
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .background(
+                        active ? tealFill.opacity(0.32) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(panelBG)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.5)
+        }
+    }
+
+    private var inspectorContent: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 18) {
+                switch activeTab {
+                case .media:
+                    mediaInspector
+                case .layout:
+                    layoutInspector
+                case .typography:
+                    typographyInspector
+                case .colors:
+                    colorsInspector
+                case .effects:
+                    effectsInspector
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 290)
+        .background(panelBG)
+    }
+
+    // MARK: - Tab 1: Background & User Media
+
+    @ViewBuilder
+    private var mediaInspector: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Tỉ lệ khung hình")
+            HStack(spacing: 8) {
+                ForEach(LyricsVideoAspect.allCases) { asp in
+                    let sel = (project.aspect == asp)
+                    Button {
+                        HapticTap.selection()
+                        project.aspect = asp
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text(asp.title).font(.caption.weight(.bold))
+                            Text(asp.subtitle).font(.caption2).opacity(0.75).lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(sel ? tealFill : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                sectionTitle("Nguồn nền")
+                Spacer()
+                PhotosPicker(
+                    selection: $pickerItems,
+                    maxSelectionCount: 12,
+                    matching: .any(of: [.images, .videos]),
+                    photoLibrary: .shared()
+                ) {
+                    Label("Thêm ảnh / video", systemImage: "plus.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(tealFill, in: Capsule())
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricsVideoBackgroundMode.allCases) { mode in
+                        pillButton(mode.title, symbol: mode.symbol, selected: project.backgroundMode == mode) {
+                            project.backgroundMode = mode
+                        }
+                    }
+                }
+            }
+
+            if isLoadingMedia {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Đang nạp ảnh/video…").font(.caption).foregroundStyle(.white.opacity(0.7))
+                }
+            }
+
+            if !project.mediaClips.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(Array(project.mediaClips.enumerated()), id: \.element.id) { idx, clip in
+                            clipThumbCard(clip: clip, index: idx)
+                        }
+                    }
+                }
+                if let selID = selectedClipID,
+                   let idx = project.mediaClips.firstIndex(where: { $0.id == selID }),
+                   project.mediaClips[idx].kind == .image {
+                    studioSlider(
+                        title: "Thời lượng ảnh #\(idx + 1)",
+                        value: Binding(
+                            get: { project.mediaClips[idx].duration },
+                            set: { project.mediaClips[idx].duration = $0 }
+                        ),
+                        range: 1.5...20.0,
+                        valueText: String(format: "%.1fs", project.mediaClips[idx].duration)
+                    )
+                }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Chuyển động & hiển thị nền")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricsVideoBackgroundMotion.allCases) { m in
+                        pillButton(m.title, selected: project.backgroundMotion == m) {
+                            project.backgroundMotion = m
+                        }
+                    }
+                    ForEach(LyricsVideoBackgroundFit.allCases) { f in
+                        pillButton(f.title, selected: project.backgroundFit == f) {
+                            project.backgroundFit = f
+                        }
+                    }
+                }
+            }
+            studioSlider(title: "Làm mờ nền", value: $project.backgroundBlur, range: 0...32, valueText: "\(Int(project.backgroundBlur))")
+            studioSlider(title: "Phủ tối (tăng độ rõ chữ)", value: $project.backgroundDim, range: 0...0.85, valueText: "\(Int(project.backgroundDim * 100))%")
+            studioSlider(title: "Tối 4 góc (Vignette)", value: $project.vignetteStrength, range: 0...1.0, valueText: "\(Int(project.vignetteStrength * 100))%")
+        }
+    }
+
+    @ViewBuilder
+    private func clipThumbCard(clip: LyricsVideoMediaClip, index: Int) -> some View {
+        let isSel = (selectedClipID == clip.id)
+        VStack(spacing: 6) {
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if let thumb = clipThumbnails[clip.id] {
+                        Image(uiImage: thumb).resizable().scaledToFill()
+                    } else {
+                        Color.white.opacity(0.10)
+                    }
+                }
+                .frame(width: 68, height: 68)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(isSel ? tealFill : Color.white.opacity(0.18), lineWidth: isSel ? 2 : 0.7)
+                )
+                .overlay(alignment: .bottomLeading) {
+                    Text(clip.kind == .video ? "VID" : String(format: "%.0fs", clip.duration))
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                        .padding(3)
+                }
+                .onTapGesture {
+                    HapticTap.selection()
+                    selectedClipID = clip.id
+                }
+
+                Button {
+                    HapticTap.light()
+                    removeClip(clip.id)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.white, Color.black.opacity(0.75))
+                }
+                .offset(x: 4, y: -4)
+            }
+            HStack(spacing: 12) {
+                Button {
+                    moveClip(at: index, delta: -1)
+                } label: {
+                    Image(systemName: "chevron.left").font(.caption2).foregroundStyle(index > 0 ? .white : .white.opacity(0.25))
+                }
+                .disabled(index == 0)
+                Button {
+                    moveClip(at: index, delta: 1)
+                } label: {
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(index + 1 < project.mediaClips.count ? .white : .white.opacity(0.25))
+                }
+                .disabled(index + 1 >= project.mediaClips.count)
+            }
+        }
+    }
+
+    // MARK: - Tab 2: Layout & Arrangement
+
+    @ViewBuilder
+    private var layoutInspector: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Bố cục lời")
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                ForEach(LyricsVideoLayoutPreset.allCases) { preset in
+                    let sel = (project.layoutPreset == preset)
+                    Button {
+                        HapticTap.selection()
+                        project.layoutPreset = preset
+                        project.offsetX = 0
+                        project.offsetY = 0
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: preset.symbol).font(.caption.weight(.bold))
+                            Text(preset.title).font(.caption2.weight(.semibold)).lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                        .background(sel ? tealFill : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Căn lề & vị trí (có thể kéo trực tiếp trên ảnh)")
+            HStack(spacing: 8) {
+                ForEach(LyricsVideoAlignment.allCases) { al in
+                    pillButton(al.title, symbol: al.symbol, selected: project.alignment == al) {
+                        project.alignment = al
+                    }
+                }
+                Spacer()
+                Button("Về tâm") {
+                    HapticTap.light()
+                    project.offsetX = 0
+                    project.offsetY = 0
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.cyan)
+                .frame(minHeight: 44)
+            }
+            studioSlider(title: "Vị trí dọc (Y)", value: $project.offsetY, range: -0.35...0.35, valueText: "\(Int(project.offsetY * 100))%")
+            studioSlider(title: "Vị trí ngang (X)", value: $project.offsetX, range: -0.30...0.30, valueText: "\(Int(project.offsetX * 100))%")
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle("Thành phần hiển thị")
+            Toggle("Hiện bìa & tên bài hát", isOn: $project.showTrackInfo).tint(tealFill)
+            Toggle("Hiện dải sóng âm thanh", isOn: $project.showVisualizer).tint(tealFill)
+            Toggle("Hiện dòng dịch song ngữ", isOn: $project.showTranslation).tint(tealFill)
+        }
+        .font(.subheadline)
+        .foregroundStyle(.white)
+    }
+
+    // MARK: - Tab 3: Multi-Font & Per-Line Typography
+
+    @ViewBuilder
+    private var typographyInspector: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                sectionTitle("Áp dụng cho")
+                Spacer()
+                Button {
+                    HapticTap.light()
+                    showFontImporter = true
+                } label: {
+                    Label("Nhập font", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(FontEditTarget.allCases) { target in
+                    let sel = (fontTarget == target)
+                    Button {
+                        HapticTap.selection()
+                        fontTarget = target
+                        if target == .selectedLine && selectedLineID == nil {
+                            let idx = LyricsVideoFrameRenderer.activeLineIndex(at: currentPreviewTime + project.lyricTimeOffset, in: lines, syncMode: syncMode)
+                            selectedLineID = lines.indices.contains(idx) ? lines[idx].id : lines.first?.id
+                        }
+                    } label: {
+                        Text(target.title)
+                            .font(.caption.weight(sel ? .bold : .medium))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .background(sel ? tealFill : Color.white.opacity(0.08), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if fontTarget == .selectedLine, !lines.isEmpty {
+                lineSelectorStrip
+            }
+
+            // Curated Vietnamese-ready fonts + user-imported fonts (rendered in their own typeface!)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(CustomFontManager.curatedLyricFonts) { spec in
+                        fontChoiceCard(id: spec.id, title: spec.displayName, category: spec.category, defaultWeight: spec.defaultWeight, vnOK: spec.supportsVietnamese)
+                    }
+                    ForEach(app.customFonts) { rec in
+                        fontChoiceCard(id: rec.postScriptName, title: rec.displayName, category: "Đã nhập", defaultWeight: 700, vnOK: rec.supportsVietnamese)
+                    }
+                }
+            }
+        }
+
+        if fontTarget == .global || fontTarget == .selectedLine {
+            let activeStyle = currentEditingFontStyle
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    sectionTitle(fontTarget == .selectedLine ? "Tuỳ chỉnh riêng cho câu đang chọn" : "Tuỳ chỉnh kiểu chữ")
+                    Spacer()
+                    if fontTarget == .selectedLine, let sid = selectedLineID, project.lineOverrides[sid] != nil {
+                        Button("Đặt lại câu") {
+                            HapticTap.light()
+                            project.lineOverrides.removeValue(forKey: sid)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    }
+                }
+                studioSlider(
+                    title: "Cỡ chữ",
+                    value: Binding(get: { activeStyle.fontSize }, set: { updateFontStyle { $0.fontSize = $1 }($0) }),
+                    range: 22...76,
+                    valueText: "\(Int(activeStyle.fontSize))"
+                )
+                studioSlider(
+                    title: "Độ đậm (Weight)",
+                    value: Binding(get: { activeStyle.weight }, set: { updateFontStyle { $0.weight = $1 }($0) }),
+                    range: 300...900,
+                    valueText: "\(Int(round(activeStyle.weight / 100) * 100))"
+                )
+                studioSlider(
+                    title: "Giãn chữ (Tracking)",
+                    value: Binding(get: { activeStyle.tracking }, set: { updateFontStyle { $0.tracking = $1 }($0) }),
+                    range: -3...12,
+                    valueText: String(format: "%.1f", activeStyle.tracking)
+                )
+                if fontTarget == .global {
+                    studioSlider(
+                        title: "Giãn dòng",
+                        value: $project.baseFont.lineSpacing,
+                        range: 0...28,
+                        valueText: "\(Int(project.baseFont.lineSpacing))"
+                    )
+                }
+                studioSlider(
+                    title: "Viền chữ (Stroke)",
+                    value: Binding(get: { activeStyle.strokeWidth }, set: { updateFontStyle { $0.strokeWidth = $1 }($0) }),
+                    range: 0...6,
+                    valueText: String(format: "%.1f", activeStyle.strokeWidth)
+                )
+                if fontTarget == .global {
+                    studioSlider(
+                        title: "Đổ bóng",
+                        value: $project.baseFont.shadowRadius,
+                        range: 0...18,
+                        valueText: "\(Int(project.baseFont.shadowRadius))"
+                    )
+                }
+                HStack(spacing: 8) {
+                    pillButton("In nghiêng", symbol: "italic", selected: activeStyle.isItalic) {
+                        updateFontStyle { $0.isItalic = $1 }(!activeStyle.isItalic)
+                    }
+                    pillButton("IN HOA", symbol: "textformat.size.larger", selected: activeStyle.isUppercase) {
+                        updateFontStyle { $0.isUppercase = $1 }(!activeStyle.isUppercase)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var lineSelectorStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(lines) { line in
+                    let isSel = (selectedLineID == line.id)
+                    let hasOverride = (project.lineOverrides[line.id]?.isEmpty == false)
+                    Button {
+                        HapticTap.selection()
+                        selectedLineID = line.id
+                        onSeek(max(0, line.time - project.lyricTimeOffset + 0.05))
+                    } label: {
+                        HStack(spacing: 5) {
+                            if hasOverride {
+                                Circle().fill(Color.cyan).frame(width: 6, height: 6)
+                            }
+                            Text(line.text)
+                                .font(.caption2.weight(isSel ? .bold : .regular))
+                                .lineLimit(1)
+                                .frame(maxWidth: 160, alignment: .leading)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                        .background(isSel ? tealFill : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func fontChoiceCard(id: String, title: String, category: String, defaultWeight: Double, vnOK: Bool) -> some View {
+        let isSel = (currentEditingFontChoice == id)
+        let ui = CustomFontManager.resolvedStudioUIFont(choice: id, size: 15, weight: defaultWeight)
+        Button {
+            HapticTap.selection()
+            applyFontChoice(id, defaultWeight: defaultWeight)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(Font(ui))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(category)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.62))
+                    if !vnOK {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(minWidth: 112, minHeight: 52, alignment: .leading)
+            .background(isSel ? tealFill : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(isSel ? Color.white.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Tab 4: Colors & Palettes
+
+    @ViewBuilder
+    private var colorsInspector: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Bảng màu nhanh")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(LyricsVideoColorPalette.presets) { pal in
+                        Button {
+                            HapticTap.selection()
+                            project.applyPalette(pal)
+                        } label: {
+                            VStack(spacing: 5) {
+                                HStack(spacing: 0) {
+                                    pal.bgTop.swiftUIColor
+                                    pal.active.swiftUIColor
+                                    pal.accent.swiftUIColor
+                                }
+                                .frame(width: 66, height: 34)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7))
+                                Text(pal.name)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Tuỳ chỉnh từng màu")
+            colorRow("Chữ đang hát", binding: rgbaBinding(\.activeColor))
+            colorRow("Chữ chờ hát", binding: rgbaBinding(\.inactiveColor))
+            colorRow("Màu nhấn / quét Karaoke", binding: rgbaBinding(\.accentColor))
+            colorRow("Màu viền chữ", binding: rgbaBinding(\.strokeColor))
+            colorRow("Màu đổ bóng", binding: rgbaBinding(\.shadowColor))
+            colorRow("Màu phủ nền (Tint)", binding: rgbaBinding(\.tintColor), supportsOpacity: true)
+            if project.backgroundMode == .gradient {
+                colorRow("Gradient trên", binding: rgbaBinding(\.gradientTop))
+                colorRow("Gradient dưới", binding: rgbaBinding(\.gradientBottom))
+            }
+        }
+    }
+
+    private func colorRow(_ title: String, binding: Binding<Color>, supportsOpacity: Bool = false) -> some View {
+        ColorPicker(title, selection: binding, supportsOpacity: supportsOpacity)
+            .font(.subheadline)
+            .foregroundStyle(.white)
+            .frame(minHeight: 38)
+    }
+
+    // MARK: - Tab 5: Motion Effects, Karaoke Vocal Remover & Trim
+
+    @ViewBuilder
+    private var effectsInspector: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Hiệu ứng chạy lời trong video")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LyricsVideoMotionStyle.allCases) { st in
+                        pillButton(st.title, symbol: st.symbol, selected: project.motionStyle == st) {
+                            project.motionStyle = st
+                        }
+                    }
+                }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Karaoke · Tắt tiếng ca sĩ (chỉ để beat)")
+            Toggle("Tắt tiếng ca sĩ khi phát & xuất video", isOn: Binding(
+                get: { project.vocalRemovalEnabled },
+                set: { enabled in
+                    project.vocalRemovalEnabled = enabled
+                    engine.applyVocalRemoval(enabled: enabled, strength: project.vocalRemovalStrength, preserveBass: project.vocalRemovalPreserveBass)
+                }
+            ))
+            .font(.subheadline)
+            .foregroundStyle(.white)
+            .tint(tealFill)
+
+            if project.vocalRemovalEnabled {
+                studioSlider(
+                    title: "Mức độ tách giọng",
+                    value: Binding(
+                        get: { Double(project.vocalRemovalStrength) },
+                        set: { v in
+                            project.vocalRemovalStrength = Float(v)
+                            engine.applyVocalRemoval(enabled: true, strength: Float(v), preserveBass: project.vocalRemovalPreserveBass)
+                        }
+                    ),
+                    range: 0.25...1.0,
+                    valueText: "\(Int(project.vocalRemovalStrength * 100))%"
+                )
+                HStack(spacing: 8) {
+                    pillButton("Nhẹ 55%", selected: abs(project.vocalRemovalStrength - 0.55) < 0.05) {
+                        setVocalStrength(0.55)
+                    }
+                    pillButton("Karaoke 85%", selected: abs(project.vocalRemovalStrength - 0.85) < 0.05) {
+                        setVocalStrength(0.85)
+                    }
+                    pillButton("Tối đa 100%", selected: project.vocalRemovalStrength >= 0.96) {
+                        setVocalStrength(1.0)
+                    }
+                }
+                Toggle("Giữ âm Bass & Trống (<140 Hz)", isOn: Binding(
+                    get: { project.vocalRemovalPreserveBass },
+                    set: { pb in
+                        project.vocalRemovalPreserveBass = pb
+                        engine.applyVocalRemoval(enabled: true, strength: project.vocalRemovalStrength, preserveBass: pb)
+                    }
+                ))
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.85))
+                .tint(tealFill)
+
+                if engine.isMonoTrackDetected {
+                    Text("Bản nhạc dạng Mono — không thể tách giọng ca sĩ (chỉ hỗ trợ nhạc Stereo).")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else if engine.isCurrentStreamHLS {
+                    Text("Luồng nhạc HLS (.m3u8) chưa hỗ trợ tách giọng trực tiếp; hãy đổi nguồn MP3/M4A.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Độ phân giải & cắt đoạn xuất")
+            HStack(spacing: 8) {
+                ForEach(LyricsVideoResolution.allCases) { res in
+                    pillButton(res.title, selected: project.resolution == res) {
+                        project.resolution = res
+                    }
+                }
+            }
+            Toggle("Chỉ xuất một đoạn (Shorts / Reels)", isOn: $project.useTrim)
+                .font(.subheadline)
+                .foregroundStyle(.white)
+                .tint(tealFill)
+            if project.useTrim {
+                let r = project.effectiveClipRange(trackDuration: trackDuration)
+                HStack(spacing: 8) {
+                    Button("Đặt đầu (\(formatTime(r.start)))") {
+                        HapticTap.light()
+                        project.trimStart = min(currentPreviewTime, max(0, trackDuration - 2))
+                        if let e = project.trimEnd, e <= project.trimStart + 1 {
+                            project.trimEnd = min(trackDuration, project.trimStart + 15)
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    .buttonStyle(.plain)
+
+                    Button("Đặt cuối (\(formatTime(r.end)))") {
+                        HapticTap.light()
+                        project.trimEnd = max(currentPreviewTime, project.trimStart + 1)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    .buttonStyle(.plain)
+                }
+                Text("Độ dài xuất: \(formatTime(r.end - r.start))")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .monospacedDigit()
+            }
+        }
+    }
+
+    // MARK: - Export Progress & Completion Sheet
+
+    private var exportProgressSheet: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Spacer()
+                if let url = exportedURL, !isExporting {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 56))
+                        .foregroundStyle(.green)
+                    Text("Xuất video thành công")
+                        .font(.title3.weight(.bold))
+                    Text("\(project.aspect.title) · \(project.resolution.title)\(project.vocalRemovalEnabled ? " · Đã tắt tiếng ca sĩ" : "")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    VStack(spacing: 10) {
+                        Button {
+                            Task {
+                                do {
+                                    try await LyricsVideoExporter.saveVideoToPhotos(url)
+                                    savedToPhotos = true
+                                    HapticTap.medium()
+                                } catch {
+                                    exportError = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            Label(savedToPhotos ? "Đã lưu vào Ảnh" : "Lưu vào Ảnh", systemImage: savedToPhotos ? "checkmark" : "square.and.arrow.down")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, minHeight: 50)
+                                .background(tealFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(savedToPhotos)
+
+                        Button {
+                            showShareSheet = true
+                        } label: {
+                            Label("Chia sẻ tệp MP4", systemImage: "square.and.arrow.up")
+                                .font(.body.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 50)
+                                .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 8)
+                } else if let err = exportError, !isExporting {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.orange)
+                    Text("Không thể xuất video")
+                        .font(.title3.weight(.bold))
+                    Text(err)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                } else {
+                    ProgressView(value: exportProgress, total: 1.0)
+                        .progressViewStyle(.linear)
+                        .tint(tealFill)
+                        .padding(.horizontal, 12)
+                    Text("\(Int(exportProgress * 100))%")
+                        .font(.title2.weight(.bold))
+                        .monospacedDigit()
+                    Text(exportStatus)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("Huỷ xuất", role: .destructive) {
+                        exportTask?.cancel()
+                        isExporting = false
+                        showExportSheet = false
+                    }
+                    .padding(.top, 8)
+                }
+                Spacer()
+            }
+            .padding(24)
+            .navigationTitle("Xuất Lyrics Video")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if !isExporting {
+                        Button("Xong") { showExportSheet = false }
+                    }
+                }
+            }
+            .sheet(isPresented: $showShareSheet) {
+                if let url = exportedURL {
+                    ShareSheet(items: [url])
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+
+    // MARK: - Small Reusable Controls
+
+    private func sectionTitle(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white.opacity(0.68))
+    }
+
+    private func pillButton(_ title: String, symbol: String? = nil, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            HapticTap.selection()
+            action()
+        } label: {
+            HStack(spacing: 5) {
+                if let symbol {
+                    Image(systemName: symbol).font(.caption.weight(.semibold))
+                }
+                Text(title).font(.caption.weight(selected ? .bold : .medium)).lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 40)
+            .background(selected ? tealFill : Color.white.opacity(0.08), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func studioSlider(title: String, value: Binding<Double>, range: ClosedRange<Double>, valueText: String) -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(title).font(.caption).foregroundStyle(.white.opacity(0.78))
+                Spacer()
+                Text(valueText).font(.caption.weight(.semibold)).foregroundStyle(.white).monospacedDigit()
+            }
+            Slider(value: value, in: range).tint(tealFill)
+        }
+    }
+
+    private func rgbaBinding(_ keyPath: WritableKeyPath<LyricsVideoProject, LyricsVideoRGBA>) -> Binding<Color> {
+        Binding(
+            get: { project[keyPath: keyPath].swiftUIColor },
+            set: { project[keyPath: keyPath] = LyricsVideoRGBA(color: $0) }
+        )
+    }
+
+    // MARK: - Font Editing Helpers
+
+    private var currentEditingFontChoice: String {
+        switch fontTarget {
+        case .global: return project.baseFont.fontChoice
+        case .selectedLine:
+            if let sid = selectedLineID, let ov = project.lineOverrides[sid]?.fontChoice { return ov }
+            return project.baseFont.fontChoice
+        case .title: return project.titleFontChoice
+        case .translation: return project.translationFontChoice
+        }
+    }
+
+    private var currentEditingFontStyle: LyricsVideoFontStyle {
+        if fontTarget == .selectedLine, let sid = selectedLineID {
+            return project.effectiveFontStyle(forLineID: sid)
+        }
+        return project.baseFont
+    }
+
+    private func applyFontChoice(_ id: String, defaultWeight: Double) {
+        switch fontTarget {
+        case .global:
+            project.baseFont.fontChoice = id
+            project.baseFont.weight = defaultWeight
+        case .selectedLine:
+            guard let sid = selectedLineID else { return }
+            var ov = project.lineOverrides[sid] ?? LyricsVideoLineOverride()
+            ov.fontChoice = id
+            ov.weight = defaultWeight
+            project.lineOverrides[sid] = ov
+        case .title:
+            project.titleFontChoice = id
+        case .translation:
+            project.translationFontChoice = id
+        }
+    }
+
+    private func updateFontStyle<T>(_ mutate: @escaping (inout LyricsVideoFontStyle, T) -> Void) -> (T) -> Void {
+        return { newValue in
+            if fontTarget == .selectedLine, let sid = selectedLineID {
+                var merged = project.effectiveFontStyle(forLineID: sid)
+                mutate(&merged, newValue)
+                var ov = project.lineOverrides[sid] ?? LyricsVideoLineOverride()
+                ov.fontChoice = merged.fontChoice == project.baseFont.fontChoice ? nil : merged.fontChoice
+                ov.fontSize = merged.fontSize == project.baseFont.fontSize ? nil : merged.fontSize
+                ov.weight = merged.weight == project.baseFont.weight ? nil : merged.weight
+                ov.isItalic = merged.isItalic == project.baseFont.isItalic ? nil : merged.isItalic
+                ov.isUppercase = merged.isUppercase == project.baseFont.isUppercase ? nil : merged.isUppercase
+                ov.tracking = merged.tracking == project.baseFont.tracking ? nil : merged.tracking
+                ov.strokeWidth = merged.strokeWidth == project.baseFont.strokeWidth ? nil : merged.strokeWidth
+                project.lineOverrides[sid] = ov.isEmpty ? nil : ov
+            } else {
+                mutate(&project.baseFont, newValue)
+            }
+        }
+    }
+
+    // MARK: - State, Media Loading & Rendering
+
+    private func setupInitialState() {
+        CustomFontManager.registerBundledLyricFonts()
+        project.lyricTimeOffset = initialOffset
+        project.vocalRemovalEnabled = engine.vocalRemovalEnabled
+        project.vocalRemovalStrength = engine.vocalRemovalStrength
+        project.vocalRemovalPreserveBass = engine.vocalRemovalPreserveBass
+        if !app.theme.lyricFontName.isEmpty {
+            project.baseFont.fontChoice = app.theme.lyricFontName
+        }
+        if let initID = initialLineID, let line = lines.first(where: { $0.id == initID }) {
+            selectedLineID = initID
+            onSeek(max(0, line.time - initialOffset + 0.05))
+        } else {
+            let idx = LyricsVideoFrameRenderer.activeLineIndex(at: engine.effectiveAudioSeconds + initialOffset, in: lines, syncMode: syncMode)
+            selectedLineID = lines.indices.contains(idx) ? lines[idx].id : lines.first?.id
+        }
+        if syncMode == .lineSynced {
+            project.motionStyle = .spotifyFlow
+        }
+        if let art = artwork?.cgImage {
+            cachedArtworkCG = art
+        }
+        rebuildBlurredCaches()
+    }
+
+    private func rebuildBlurredCaches() {
+        let previewSize = CGSize(width: 480, height: 480)
+        if let fb = (fallbackBackdrop ?? artwork)?.cgImage {
+            cachedFallbackBG = project.backgroundBlur > 0.5
+                ? LyricsVideoFrameRenderer.makeBlurredImage(fb, radius: project.backgroundBlur, targetSize: previewSize)
+                : fb
+        }
+        var nextCache: [UUID: CGImage] = [:]
+        for clip in project.mediaClips {
+            if let raw = (clipThumbnails[clip.id]?.cgImage) ?? LyricsVideoFrameRenderer.downsampleImage(at: clip.fileURL, maxPixel: 720) {
+                nextCache[clip.id] = project.backgroundBlur > 0.5
+                    ? LyricsVideoFrameRenderer.makeBlurredImage(raw, radius: project.backgroundBlur, targetSize: previewSize)
+                    : raw
+            }
+        }
+        cachedClipImages = nextCache
+        refreshPreviewFrame(at: currentPreviewTime)
+    }
+
+    private func refreshPreviewFrame(at time: Double) {
+        let ratio = project.aspect.ratio
+        let w: CGFloat = ratio >= 1 ? 480 : 340
+        let h: CGFloat = w / ratio
+        previewImage = renderedCanvasImage(at: time, canvasSize: CGSize(width: w, height: h))
+    }
+
+    private func renderedCanvasImage(at time: Double, canvasSize: CGSize) -> UIImage? {
+        let scale: CGFloat = 1.4
+        let size = CGSize(width: max(120, canvasSize.width * scale), height: max(120, canvasSize.height * scale))
+        let energy = engine.playing ? Double(engine.liveVocalEnergy()) : 0.28
+        var primaryBG = cachedFallbackBG
+        var nextBG: CGImage? = nil
+        var cf: Double = 0
+        if project.backgroundMode == .userMedia,
+           let info = project.clipIndexAndLocalTime(at: max(0, time - project.effectiveClipRange(trackDuration: trackDuration).start)) {
+            let clip = project.mediaClips[info.index]
+            primaryBG = cachedClipImages[clip.id] ?? cachedFallbackBG
+            if let ni = info.nextIndex, info.crossfade > 0.005 {
+                nextBG = cachedClipImages[project.mediaClips[ni].id] ?? cachedFallbackBG
+                cf = info.crossfade
+            }
+        }
+        return LyricsVideoFrameRenderer.renderPreviewImage(
+            size: size,
+            time: time,
+            duration: trackDuration,
+            project: project,
+            lines: lines,
+            syncMode: syncMode,
+            translations: translations,
+            title: displayTitle,
+            artist: displayArtist,
+            primaryBackground: primaryBG,
+            nextBackground: nextBG,
+            crossfade: cf,
+            artwork: cachedArtworkCG,
+            audioEnergy: energy
+        )
+    }
+
+    private func loadPickedMedia(_ items: [PhotosPickerItem]) {
+        isLoadingMedia = true
+        Task {
+            defer {
+                Task { @MainActor in
+                    isLoadingMedia = false
+                    pickerItems = []
+                }
+            }
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("meine_lvs_picks", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var addedClips: [LyricsVideoMediaClip] = []
+            var addedThumbs: [UUID: UIImage] = [:]
+            for item in items {
+                if item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) }),
+                   let picked = try? await item.loadTransferable(type: PickedStudioVideo.self) {
+                    let asset = AVURLAsset(url: picked.url)
+                    let dur = (try? await asset.load(.duration).seconds) ?? 5.0
+                    let safeDur = max(1.0, dur.isFinite ? dur : 5.0)
+                    let clip = LyricsVideoMediaClip(kind: .video, fileURL: picked.url, duration: safeDur, naturalDuration: safeDur)
+                    addedClips.append(clip)
+                    let gen = AVAssetImageGenerator(asset: asset)
+                    gen.appliesPreferredTrackTransform = true
+                    gen.maximumSize = CGSize(width: 720, height: 720)
+                    if let cg = try? gen.copyCGImage(at: .zero, actualTime: nil) {
+                        addedThumbs[clip.id] = UIImage(cgImage: cg)
+                    }
+                } else if let data = try? await item.loadTransferable(type: Data.self),
+                          !data.isEmpty {
+                    let dest = dir.appendingPathComponent("img_\(UUID().uuidString).jpg")
+                    try? data.write(to: dest)
+                    if let cg = LyricsVideoFrameRenderer.downsampleImage(at: dest, maxPixel: 720) {
+                        let clip = LyricsVideoMediaClip(kind: .image, fileURL: dest, duration: 4.5, naturalDuration: 4.5)
+                        addedClips.append(clip)
+                        addedThumbs[clip.id] = UIImage(cgImage: cg)
+                    }
+                }
+            }
+            await MainActor.run {
+                guard !addedClips.isEmpty else { return }
+                for (k, v) in addedThumbs { clipThumbnails[k] = v }
+                project.mediaClips.append(contentsOf: addedClips)
+                project.backgroundMode = .userMedia
+                if project.backgroundBlur == 14 { project.backgroundBlur = 0 }
+                selectedClipID = addedClips.last?.id
+                rebuildBlurredCaches()
+            }
+        }
+    }
+
+    private func removeClip(_ id: UUID) {
+        project.mediaClips.removeAll { $0.id == id }
+        clipThumbnails.removeValue(forKey: id)
+        cachedClipImages.removeValue(forKey: id)
+        if selectedClipID == id { selectedClipID = project.mediaClips.first?.id }
+        if project.mediaClips.isEmpty && project.backgroundMode == .userMedia {
+            project.backgroundMode = .artworkBlur
+        }
+    }
+
+    private func moveClip(at index: Int, delta: Int) {
+        let target = index + delta
+        guard project.mediaClips.indices.contains(index), project.mediaClips.indices.contains(target) else { return }
+        HapticTap.light()
+        project.mediaClips.swapAt(index, target)
+    }
+
+    private func toggleStudioVocalRemoval() {
+        project.vocalRemovalEnabled.toggle()
+        engine.applyVocalRemoval(enabled: project.vocalRemovalEnabled, strength: project.vocalRemovalStrength, preserveBass: project.vocalRemovalPreserveBass)
+    }
+
+    private func setVocalStrength(_ val: Float) {
+        project.vocalRemovalStrength = val
+        engine.applyVocalRemoval(enabled: project.vocalRemovalEnabled, strength: val, preserveBass: project.vocalRemovalPreserveBass)
+    }
+
+    private func startExport() {
+        if engine.playing { engine.toggle() }
+        isExporting = true
+        exportProgress = 0.01
+        exportStatus = "Đang tìm nguồn âm thanh…"
+        exportedURL = nil
+        exportError = nil
+        savedToPhotos = false
+        showExportSheet = true
+
+        let projSnapshot = project
+        let linesSnapshot = lines
+        let syncSnapshot = syncMode
+        let transSnapshot = translations
+        let titleSnapshot = displayTitle
+        let artistSnapshot = displayArtist
+        let artCG = artwork?.cgImage
+        let fbCG = (fallbackBackdrop ?? artwork)?.cgImage
+        let trackSnapshot = track
+        let sidSnapshot = sourceID
+        let downloads = app.downloads
+        let prefQ = app.preferredMusicQuality
+
+        exportTask?.cancel()
+        exportTask = Task {
+            var tempAudioToDelete: URL? = nil
+            defer {
+                if let tempAudioToDelete { try? FileManager.default.removeItem(at: tempAudioToDelete) }
+            }
+            do {
+                let resolved = try await LyricsVideoExporter.resolveLocalAudioURL(
+                    track: trackSnapshot,
+                    sourceID: sidSnapshot,
+                    downloads: downloads,
+                    engine: engine,
+                    preferredQuality: prefQ
+                )
+                if resolved.isTemporary { tempAudioToDelete = resolved.url }
+                let output = try await Task.detached(priority: .userInitiated) {
+                    try await LyricsVideoExporter.export(
+                        audioURL: resolved.url,
+                        project: projSnapshot,
+                        lines: linesSnapshot,
+                        syncMode: syncSnapshot,
+                        translations: transSnapshot,
+                        title: titleSnapshot,
+                        artist: artistSnapshot,
+                        artworkCG: artCG,
+                        fallbackBackdropCG: fbCG,
+                        onProgress: { p, status in
+                            Task { @MainActor in
+                                self.exportProgress = p
+                                self.exportStatus = status
+                            }
+                        }
+                    )
+                }.value
+                await MainActor.run {
+                    self.exportedURL = output
+                    self.isExporting = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.exportError = error.localizedDescription
+                    self.isExporting = false
+                }
+            }
+        }
+    }
+
+    private func cleanupSessionTempFiles() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("meine_lvs_picks", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func formatTime(_ sec: Double) -> String {
+        guard sec.isFinite && sec >= 0 else { return "0:00" }
+        let s = Int(sec)
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}

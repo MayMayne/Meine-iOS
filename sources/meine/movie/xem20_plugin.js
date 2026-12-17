@@ -133,9 +133,12 @@ function _loginSharedAccount() {
 
   var r2 = httpRequest(loginUrl, {
     method: "POST",
+    noRedirect: true,
+    redirect: "manual",
     headers: {
       "User-Agent": UA,
       "Content-Type": "application/x-www-form-urlencoded",
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       "Referer": loginUrl,
       "Origin": BASE,
       "Cookie": _cookieJarToString(jar)
@@ -143,6 +146,12 @@ function _loginSharedAccount() {
     body: postBody
   });
   if (!r2) return "";
+  var r2Status = Number(r2.status || r2.statusCode) || 0;
+  var r2Loc = (r2.headers && (r2.headers.location || r2.headers.Location)) ? String(r2.headers.location || r2.headers.Location) : "";
+  if (r2Status === 405 || /\/login(?:[?#]|$)/i.test(r2Loc)) {
+    console.log("[xem20] POST /login thất bại status=" + r2Status + " loc=" + r2Loc);
+    return "";
+  }
   _extractCookiesFromRes(r2, jar);
   try {
     if (typeof getCookie === "function") {
@@ -160,13 +169,15 @@ function _loginSharedAccount() {
   if (finalCookie && finalCookie.indexOf("phimhdchill-session") !== -1) {
     _sharedCookieCache = finalCookie;
     _sharedCookieExpire = now + (12 * 3600 * 1000); // 12h
+    var sessKey = _extractSessionKey(finalCookie);
+    if (sessKey) _cachedCookieValidity[sessKey] = { valid: true, time: now };
     try {
       if (typeof localStorage !== "undefined") {
         localStorage.setItem("xem20_shared_session_v2", finalCookie);
         localStorage.setItem("xem20_shared_expire_v2", String(_sharedCookieExpire));
       }
     } catch (e) {}
-    console.log("[xem20] ✓ Đăng nhập tài khoản dùng chung thành công");
+    console.log("[xem20] ✓ Đăng nhập tài khoản dùng chung thành công (status=" + r2Status + ")");
     return finalCookie;
   }
   return "";
@@ -175,11 +186,20 @@ function _loginSharedAccount() {
 // Kiểm tra xem cookie có thực sự đã đăng nhập hay chỉ là cookie khách
 var _cachedCookieValidity = {};
 
+function _extractSessionKey(cookieStr) {
+  var m = String(cookieStr || "").match(/(?:^|;\s*)phimhdchill-session=([^;]+)/);
+  return m ? m[1].trim() : String(cookieStr || "");
+}
+
 function _isCookieLoggedIn(cookieStr) {
   if (!cookieStr || String(cookieStr).indexOf("phimhdchill-session") === -1) return false;
+  var key = _extractSessionKey(cookieStr);
   var now = Date.now();
-  if (_cachedCookieValidity[cookieStr] && (now - _cachedCookieValidity[cookieStr].time) < 1800000) { // 30 phút
-    return _cachedCookieValidity[cookieStr].valid;
+  if (_sharedCookieCache && now < _sharedCookieExpire && key === _extractSessionKey(_sharedCookieCache)) {
+    return true;
+  }
+  if (_cachedCookieValidity[key] && (now - _cachedCookieValidity[key].time) < 1800000) { // 30 phút
+    return _cachedCookieValidity[key].valid;
   }
 
   var r = httpRequest(BASE + "/", {
@@ -196,7 +216,7 @@ function _isCookieLoggedIn(cookieStr) {
       isValid = true;
     }
   }
-  _cachedCookieValidity[cookieStr] = { valid: isValid, time: now };
+  _cachedCookieValidity[key] = { valid: isValid, time: now };
   return isValid;
 }
 
@@ -519,7 +539,18 @@ function parseDetailResponse(html, apiUrl, datasend) {
   console.log("payload:", payload ? JSON.stringify(payload).slice(0, 200) : "NULL");
   if (!payload || !payload.a) { console.error("✗ payload rỗng"); return JSON.stringify({ url: "", isEmbed: false }); }
 
-  // 2. Lấy cookie NATIVE (không login, không worker)
+  // 2. Lấy cookie NATIVE (nếu html hiện tại đã đăng nhập và có _token thì đánh dấu session hiện tại hợp lệ, tránh gọi lại GET /)
+  if (html && String(html).indexOf('id="cd-login-form"') === -1 && /name="_token"\s+value="/.test(String(html))) {
+    try {
+      if (typeof getCookie === "function") {
+        var curCk = String(getCookie(BASE) || "");
+        var curKey = _extractSessionKey(curCk);
+        if (curKey && curCk.indexOf("phimhdchill-session") !== -1) {
+          _cachedCookieValidity[curKey] = { valid: true, time: Date.now() };
+        }
+      }
+    } catch (eCk) {}
+  }
   var cookie = _checkCookieOrWarn();
   if (!cookie) return JSON.stringify({ url: "", isEmbed: false });
 

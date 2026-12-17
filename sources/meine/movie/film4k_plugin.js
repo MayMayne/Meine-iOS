@@ -250,6 +250,8 @@ function getUrlDetail(slug) {
 
 function episodesFromWatch(watch) {
     var out = [];
+    var movie = (watch && watch.movie) || {};
+    var slugMeta = movie.slug ? JSON.stringify({ slug: String(movie.slug) }) : "";
     var eps = (watch && watch.episodes) || [];
     if (eps.length) {
         for (var i = 0; i < eps.length; i++) {
@@ -267,13 +269,13 @@ function episodesFromWatch(watch) {
                 id: ids[0].url,
                 name: epName,
                 slug: "s" + (ep.season || 1) + "-ep" + (ep.episode || (i + 1)),
+                datasend: slugMeta,
                 ids: ids
             });
         }
     }
     if (!out.length) {
-        // Phim lẻ: dùng sources hoặc hlsUrl
-        var movie = (watch && watch.movie) || {};
+        // Phim lẻ: dùng sources, hlsUrl, hoặc okruId fallback
         var single = (watch && watch.sources) || [];
         var urls = [];
         for (var s = 0; s < single.length; s++) {
@@ -281,8 +283,12 @@ function episodesFromWatch(watch) {
             if (su) urls.push({ name: single[s].label || ("Server " + (s + 1)), url: su });
         }
         if (!urls.length && movie.hlsUrl) urls.push({ name: "Server 1", url: fix(movie.hlsUrl) });
+        if (!urls.length && movie.okruId) {
+            var okId = String(movie.okruId).trim();
+            if (okId) urls.push({ name: "OK.ru", url: "https://ok.ru/videoembed/" + encodeURIComponent(okId) });
+        }
         if (urls.length) {
-            out.push({ id: urls[0].url, name: "Full", slug: "full", ids: urls });
+            out.push({ id: urls[0].url, name: "Full", slug: "full", datasend: slugMeta, ids: urls });
         }
     }
     return out;
@@ -319,25 +325,157 @@ function parseMovieDetail(raw, url) {
     }
 }
 
-// ---------- Stream ----------
-function parseDetailResponse(raw, url, datasend) {
+// ---------- Play Ticket ----------
+var F4K_TICKET_CACHE = { token: "", expiresAt: 0 };
+var F4K_TICKET_MARGIN_MS = 60 * 1000;
+
+function f4kNeedsPlayTicket(u) {
+    return /\/api\/(?:hls|live|proxy|tv)\//i.test(String(u || ""));
+}
+
+function f4kExtractSlug(target, datasend, movie) {
+    if (movie && movie.slug) return String(movie.slug).trim();
+    if (datasend) {
+        var ds = datasend;
+        if (typeof ds === "string") {
+            try { ds = JSON.parse(ds); } catch (e) {
+                var sm = String(datasend).match(/(?:^|[&|])slug=([^&|]+)/i);
+                if (sm) return decodeURIComponent(sm[1]).trim();
+                ds = null;
+            }
+        }
+        if (ds && typeof ds === "object" && ds.slug) return String(ds.slug).trim();
+    }
+    var t = String(target || "");
+    var m = t.match(/\/(?:api\/)?watch\/([^/?#|]+)/i);
+    if (m && m[1]) {
+        try { return decodeURIComponent(m[1]).trim(); } catch (e) { return m[1].trim(); }
+    }
+    return "";
+}
+
+function ensurePlayTicket(force) {
+    var now = Date.now();
+    if (!force && F4K_TICKET_CACHE.token && F4K_TICKET_CACHE.expiresAt > (now + F4K_TICKET_MARGIN_MS)) {
+        return { ok: true, token: F4K_TICKET_CACHE.token, expiresAt: F4K_TICKET_CACHE.expiresAt };
+    }
+    if (typeof httpRequest !== "function") {
+        return { ok: false, turnstile: false, reason: "no_http" };
+    }
     try {
-        var target = String(url || "").split("|")[0];
-        // Nếu là URL hls trực tiếp thì trả luôn
-        if (/\.m3u8([?#]|$)/i.test(target)) {
+        var reqHeaders = {
+            "User-Agent": UA,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+            "Content-Type": "application/json",
+            "Referer": SITE + "/",
+            "Origin": SITE
+        };
+        var r = httpRequest(API + "/play-ticket", {
+            method: "POST",
+            headers: reqHeaders,
+            body: "{}",
+            timeout: 10000
+        });
+        var status = Number(r && (r.status || r.statusCode)) || 0;
+        var body = String((r && r.body) || "").replace(/^\uFEFF/, "").trim();
+        var j = null;
+        if (body && body.charAt(0) === "{") {
+            try { j = JSON.parse(body); } catch (e) { j = null; }
+        }
+        var code = String((j && j.code) || "");
+        if (code === "TURNSTILE_REQUIRED" || (status === 403 && /turnstile/i.test(body))) {
+            _f4kWarn("play-ticket requires turnstile status=" + status);
+            return { ok: false, turnstile: true, code: code || "TURNSTILE_REQUIRED" };
+        }
+        var tok = (j && (j.token || j.ticket || (j.data && j.data.token))) ? String(j.token || j.ticket || j.data.token).trim() : "";
+        if (tok) {
+            var expMs = 0;
+            var rawExp = (j && (j.expiresAt !== undefined ? j.expiresAt : j.expires_at));
+            var rawIn = (j && (j.expiresIn !== undefined ? j.expiresIn : (j.expires_in !== undefined ? j.expires_in : j.ttl)));
+            if (rawExp !== undefined && rawExp !== null && rawExp !== "") {
+                var numExp = Number(rawExp);
+                if (isFinite(numExp) && numExp > 0) expMs = numExp > 1e12 ? numExp : numExp * 1000;
+                else {
+                    var parsed = Date.parse(String(rawExp));
+                    if (isFinite(parsed) && parsed > 0) expMs = parsed;
+                }
+            } else if (rawIn !== undefined && rawIn !== null && rawIn !== "") {
+                var numIn = Number(rawIn);
+                if (isFinite(numIn) && numIn > 0) expMs = now + numIn * 1000;
+            }
+            if (!expMs) expMs = now + 10 * 60 * 1000;
+            F4K_TICKET_CACHE = { token: tok, expiresAt: expMs };
+            _f4kLog("play-ticket OK len=" + tok.length + " ttl=" + Math.round((expMs - now) / 1000) + "s");
+            return { ok: true, token: tok, expiresAt: expMs };
+        }
+        _f4kWarn("play-ticket failed status=" + status + " code=" + code);
+        return { ok: false, turnstile: false, status: status, code: code };
+    } catch (e) {
+        _f4kWarn("play-ticket err", e.message);
+        return { ok: false, turnstile: false, reason: e.message };
+    }
+}
+
+function f4kBuildStreamResult(streamUrl, slug) {
+    if (!streamUrl) return JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });
+    if (/ok\.ru\/videoembed\//i.test(streamUrl)) {
+        return JSON.stringify({
+            url: streamUrl,
+            mimeType: "",
+            isEmbed: true,
+            sniffer: true,
+            headers: { "User-Agent": UA, "Referer": SITE + "/", "Sniffer": "true" },
+            subtitles: []
+        });
+    }
+    var headers = { "User-Agent": UA, "Referer": SITE + "/", "Origin": SITE };
+    if (f4kNeedsPlayTicket(streamUrl)) {
+        var tk = ensurePlayTicket(false);
+        if (tk && tk.turnstile) {
+            var watchUrl = slug ? (SITE + "/watch/" + encodeURIComponent(slug)) : (SITE + "/");
             return JSON.stringify({
-                url: target,
-                mimeType: "application/x-mpegURL",
-                isEmbed: false,
-                headers: { "User-Agent": UA, "Referer": SITE + "/", "Origin": SITE },
+                url: watchUrl,
+                mimeType: "text/html",
+                isEmbed: true,
+                sniffer: true,
+                headers: {
+                    "User-Agent": UA,
+                    "Referer": SITE + "/",
+                    "Origin": SITE,
+                    "Sniffer": "true"
+                },
                 subtitles: []
             });
         }
-        // Nếu là /api/watch/<slug> -> lấy hlsUrl
+        if (tk && tk.ok && tk.token) {
+            headers["X-F4K-PT"] = tk.token;
+        }
+    }
+    return JSON.stringify({
+        url: streamUrl,
+        mimeType: "application/x-mpegURL",
+        isEmbed: false,
+        headers: headers,
+        subtitles: []
+    });
+}
+
+// ---------- Stream ----------
+function parseDetailResponse(raw, url, datasend) {
+    try {
+        var target = String(url || "").split("|")[0].trim();
+        var slug = f4kExtractSlug(target, datasend, null);
+        // Nếu là URL hls / api stream / ok.ru trực tiếp
+        if (/ok\.ru\/videoembed\//i.test(target) || /\.m3u8([?#]|$)/i.test(target) || f4kNeedsPlayTicket(target)) {
+            return f4kBuildStreamResult(fix(target), slug);
+        }
+        // Nếu là /api/watch/<slug> -> lấy hlsUrl / sources / okruId
         var j = null;
         try { j = JSON.parse(String(raw || "")); } catch (e) { j = getJSON(target); }
         if (j) {
             var m = j.movie || {};
+            slug = f4kExtractSlug(target, datasend, m);
             var hls = m.hlsUrl || "";
             if (!hls) {
                 var srcs = j.sources || [];
@@ -350,13 +488,15 @@ function parseDetailResponse(raw, url, datasend) {
             if (hls) {
                 var full = fix(hls);
                 _f4kLog("stream hls=" + full.slice(0, 120));
-                return JSON.stringify({
-                    url: full,
-                    mimeType: "application/x-mpegURL",
-                    isEmbed: false,
-                    headers: { "User-Agent": UA, "Referer": SITE + "/", "Origin": SITE },
-                    subtitles: []
-                });
+                return f4kBuildStreamResult(full, slug);
+            }
+            if (m.okruId) {
+                var okId = String(m.okruId).trim();
+                if (okId) {
+                    var okUrl = "https://ok.ru/videoembed/" + encodeURIComponent(okId);
+                    _f4kLog("stream okru fallback=" + okUrl);
+                    return f4kBuildStreamResult(okUrl, slug);
+                }
             }
         }
         _f4kWarn("stream no hls url=" + target);
@@ -364,6 +504,10 @@ function parseDetailResponse(raw, url, datasend) {
         _f4kWarn("parseDetailResponse err", e.message);
     }
     return JSON.stringify({ url: "", isEmbed: false, headers: {}, subtitles: [] });
+}
+
+function getStreamLink(id, datasend) {
+    return parseDetailResponse("", id, datasend);
 }
 
 // ---------- Categories (tĩnh) ----------

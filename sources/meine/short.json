@@ -292,7 +292,7 @@
       "version": "19",
       "type": "SHORT",
       "kind": "vbookJS",
-      "file": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/plugin.zip",
+      "file": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/video/hongguo/plugin.zip",
       "pluginZipURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/video/hongguo/plugin.zip",
       "baseUrl": "https://hongguoduanju.com",
       "iconUrl": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/icon.png",

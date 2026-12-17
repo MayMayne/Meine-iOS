@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 import MediaToolbox
@@ -62,6 +63,8 @@ struct AudioDSPParameters: Equatable, Sendable {
     var ambientLayer: AmbientBeatLayer = .none
     var ambientLevel: Float = 0.35     // 0.0 ... 1.0
     var stereoWidth: Float = 1.0       // 0.5 ... 1.8
+    var vocalRemovalStrength: Float = 0 // 0.0 (off) ... 1.0 (full karaoke beat-only)
+    var vocalRemovalPreserveBass: Bool = true
 
     init(
         eqGains: [Float] = [],
@@ -75,7 +78,9 @@ struct AudioDSPParameters: Equatable, Sendable {
         outputGain: Float = 1.0,
         ambientLayer: AmbientBeatLayer = .none,
         ambientLevel: Float = 0.35,
-        stereoWidth: Float = 1.0
+        stereoWidth: Float = 1.0,
+        vocalRemovalStrength: Float = 0,
+        vocalRemovalPreserveBass: Bool = true
     ) {
         self.eqGains = EQGains10(eqGains)
         self.bassBoostDB = bassBoostDB
@@ -89,6 +94,8 @@ struct AudioDSPParameters: Equatable, Sendable {
         self.ambientLayer = ambientLayer
         self.ambientLevel = ambientLevel
         self.stereoWidth = stereoWidth
+        self.vocalRemovalStrength = min(max(vocalRemovalStrength, 0), 1)
+        self.vocalRemovalPreserveBass = vocalRemovalPreserveBass
     }
 
     var hasActiveEQ: Bool {
@@ -104,6 +111,7 @@ struct AudioDSPParameters: Equatable, Sendable {
             || reverbMix > 0.01
             || ambientLayer != .none
             || abs(stereoWidth - 1.0) > 0.02
+            || vocalRemovalStrength > 0.01
     }
 }
 
@@ -844,6 +852,286 @@ final class ProceduralBeatSynth {
     }
 }
 
+// MARK: - Zero-Allocation STFT Phase-Coherence Vocal Remover (Karaoke Beat-Only DSP)
+
+/// Real-time & offline stereo vocal suppressor using 1024-pt real FFT (75% root-Hann overlap-add, ~23 ms latency).
+/// Computes per-bin L/R phase-amplitude coherence `Re(L·conj(R)) / (0.5*(|L|²+|R|²))` with temporal smoothing
+/// and frequency-band weighting so dead-center vocals are suppressed cleanly while punchy bass/kick (`<140 Hz`),
+/// panned stereo instruments, and high-frequency shimmer remain intact. Automatically bypasses mono inputs.
+final class SpectralVocalRemover: @unchecked Sendable {
+    static let fftSize = 1024
+    static let halfSize = 512
+    static let hopSize = 256
+    private static let log2n: vDSP_Length = 10
+    private static let ringCap = 2048
+    private static let ringMask = 2047
+
+    private let fftSetup: FFTSetup?
+    private let window: UnsafeMutablePointer<Float>
+    private let inRingL: UnsafeMutablePointer<Float>
+    private let inRingR: UnsafeMutablePointer<Float>
+    private let outRingL: UnsafeMutablePointer<Float>
+    private let outRingR: UnsafeMutablePointer<Float>
+    private let timeL: UnsafeMutablePointer<Float>
+    private let timeR: UnsafeMutablePointer<Float>
+    private let realL: UnsafeMutablePointer<Float>
+    private let imagL: UnsafeMutablePointer<Float>
+    private let realR: UnsafeMutablePointer<Float>
+    private let imagR: UnsafeMutablePointer<Float>
+    private let prevMask: UnsafeMutablePointer<Float>
+    private let bandWeight: UnsafeMutablePointer<Float>
+
+    private var inWritePos: Int = 1024
+    private var outReadPos: Int = 0
+    private var samplesSinceHop: Int = 0
+    private var configuredSampleRate: Double = 0
+    private var configuredPreserveBass: Bool = true
+    private var smoothedStrength: Float = 0
+    private var smoothedSideRatio: Float = 0.25
+    private var monoGuardGain: Float = 1.0
+    private(set) var isEffectivelyMono: Bool = false
+
+    init() {
+        let n = Self.fftSize
+        let h = Self.halfSize
+        let cap = Self.ringCap
+        fftSetup = vDSP_create_fftsetup(Self.log2n, FFTRadix(kFFTRadix2))
+        window = .allocate(capacity: n)
+        for i in 0..<n {
+            let hann = 0.5 * (1.0 - cos(2.0 * Float.pi * Float(i) / Float(n)))
+            window[i] = sqrt(max(0, hann))
+        }
+        inRingL = .allocate(capacity: cap)
+        inRingR = .allocate(capacity: cap)
+        outRingL = .allocate(capacity: cap)
+        outRingR = .allocate(capacity: cap)
+        timeL = .allocate(capacity: n)
+        timeR = .allocate(capacity: n)
+        realL = .allocate(capacity: h)
+        imagL = .allocate(capacity: h)
+        realR = .allocate(capacity: h)
+        imagR = .allocate(capacity: h)
+        prevMask = .allocate(capacity: h)
+        bandWeight = .allocate(capacity: h)
+        reset()
+    }
+
+    deinit {
+        if let fftSetup { vDSP_destroy_fftsetup(fftSetup) }
+        window.deallocate()
+        inRingL.deallocate()
+        inRingR.deallocate()
+        outRingL.deallocate()
+        outRingR.deallocate()
+        timeL.deallocate()
+        timeR.deallocate()
+        realL.deallocate()
+        imagL.deallocate()
+        realR.deallocate()
+        imagR.deallocate()
+        prevMask.deallocate()
+        bandWeight.deallocate()
+    }
+
+    func reset() {
+        inRingL.initialize(repeating: 0, count: Self.ringCap)
+        inRingR.initialize(repeating: 0, count: Self.ringCap)
+        outRingL.initialize(repeating: 0, count: Self.ringCap)
+        outRingR.initialize(repeating: 0, count: Self.ringCap)
+        prevMask.initialize(repeating: 0, count: Self.halfSize)
+        inWritePos = Self.fftSize
+        outReadPos = 0
+        samplesSinceHop = 0
+        smoothedStrength = 0
+        smoothedSideRatio = 0.25
+        monoGuardGain = 1.0
+        isEffectivelyMono = false
+    }
+
+    private func rebuildBandWeights(sampleRate: Double, preserveBass: Bool) {
+        configuredSampleRate = sampleRate
+        configuredPreserveBass = preserveBass
+        let lowCut: Double = preserveBass ? 140.0 : 80.0
+        let lowFull: Double = preserveBass ? 240.0 : 140.0
+        let highFull: Double = 4400.0
+        let highTail: Double = 8200.0
+        let binHz = sampleRate / Double(Self.fftSize)
+        bandWeight[0] = 0
+        for k in 1..<Self.halfSize {
+            let f = Double(k) * binHz
+            let w: Double
+            if f <= lowCut {
+                w = 0.0
+            } else if f < lowFull {
+                let t = (f - lowCut) / (lowFull - lowCut)
+                w = 0.5 - 0.5 * cos(Double.pi * t)
+            } else if f <= highFull {
+                w = 1.0
+            } else if f < highTail {
+                let t = (f - highFull) / (highTail - highFull)
+                w = 1.0 - 0.65 * (0.5 - 0.5 * cos(Double.pi * t))
+            } else {
+                w = 0.15
+            }
+            bandWeight[k] = Float(w)
+        }
+    }
+
+    /// Processes stereo buffers in-place. Zero heap allocations; safe for real-time CoreAudio threads.
+    func processInPlace(
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        frameCount: Int,
+        sampleRate: Double,
+        strength: Float,
+        preserveBass: Bool,
+        isMonoInput: Bool = false
+    ) {
+        let target = isMonoInput ? Float(0) : min(max(strength, 0), 1)
+        if isMonoInput {
+            isEffectivelyMono = true
+            return
+        }
+        guard target > 0.005 || smoothedStrength > 0.002, fftSetup != nil else {
+            return
+        }
+        let sr = min(max(8000, sampleRate), 192_000)
+        if abs(sr - configuredSampleRate) > 10 || preserveBass != configuredPreserveBass {
+            rebuildBandWeights(sampleRate: sr, preserveBass: preserveBass)
+        }
+        let fadeAlpha = Float(min(0.05, 1.0 - exp(-1.0 / max(1.0, sr * 0.025))))
+        for i in 0..<frameCount {
+            smoothedStrength += fadeAlpha * (target - smoothedStrength)
+            let wIdx = inWritePos & Self.ringMask
+            let dryIdx = (inWritePos &- Self.fftSize) & Self.ringMask
+            let dryL = inRingL[dryIdx]
+            let dryR = inRingR[dryIdx]
+            inRingL[wIdx] = left[i]
+            inRingR[wIdx] = right[i]
+            inWritePos &+= 1
+
+            let rIdx = outReadPos & Self.ringMask
+            let wetL = outRingL[rIdx]
+            let wetR = outRingR[rIdx]
+            outRingL[rIdx] = 0
+            outRingR[rIdx] = 0
+            outReadPos &+= 1
+
+            // Blend smoothly toward processed signal during engagement/disengagement
+            let mix = min(1.0, smoothedStrength * 8.0)
+            left[i] = dryL + (wetL - dryL) * mix
+            right[i] = dryR + (wetR - dryR) * mix
+
+            samplesSinceHop += 1
+            if samplesSinceHop >= Self.hopSize {
+                samplesSinceHop = 0
+                processSTFTFrame()
+            }
+        }
+    }
+
+    private func processSTFTFrame() {
+        guard let setup = fftSetup else { return }
+        let n = Self.fftSize
+        let h = Self.halfSize
+        let baseIn = inWritePos &- n
+        for j in 0..<n {
+            let idx = (baseIn &+ j) & Self.ringMask
+            let w = window[j]
+            timeL[j] = inRingL[idx] * w
+            timeR[j] = inRingR[idx] * w
+        }
+
+        var splitL = DSPSplitComplex(realp: realL, imagp: imagL)
+        var splitR = DSPSplitComplex(realp: realR, imagp: imagR)
+        timeL.withMemoryRebound(to: DSPComplex.self, capacity: h) { ptr in
+            vDSP_ctoz(ptr, 2, &splitL, 1, vDSP_Length(h))
+        }
+        timeR.withMemoryRebound(to: DSPComplex.self, capacity: h) { ptr in
+            vDSP_ctoz(ptr, 2, &splitR, 1, vDSP_Length(h))
+        }
+
+        vDSP_fft_zrip(setup, &splitL, 1, Self.log2n, FFTDirection(kFFTDirection_Forward))
+        vDSP_fft_zrip(setup, &splitR, 1, Self.log2n, FFTDirection(kFFTDirection_Forward))
+
+        // Measure vocal-band stereo separation so mono tracks are never silenced
+        var midEnergy: Float = 0
+        var sideEnergy: Float = 0
+        for k in 1..<h {
+            let bw = bandWeight[k]
+            guard bw >= 0.8 else { continue }
+            let mRe = 0.5 * (realL[k] + realR[k])
+            let mIm = 0.5 * (imagL[k] + imagR[k])
+            let sRe = 0.5 * (realL[k] - realR[k])
+            let sIm = 0.5 * (imagL[k] - imagR[k])
+            midEnergy += mRe * mRe + mIm * mIm
+            sideEnergy += sRe * sRe + sIm * sIm
+        }
+        if midEnergy > 1e-4 {
+            let ratio = sqrt(sideEnergy / (midEnergy + 1e-12))
+            let alpha: Float = ratio < smoothedSideRatio ? 0.012 : 0.22
+            smoothedSideRatio += alpha * (ratio - smoothedSideRatio)
+            let looksMono = smoothedSideRatio < 0.008
+            isEffectivelyMono = looksMono
+            let targetGuard: Float = looksMono ? 0.0 : 1.0
+            monoGuardGain += (looksMono ? 0.08 : 0.25) * (targetGuard - monoGuardGain)
+        }
+
+        let effStrength = min(max(smoothedStrength * monoGuardGain, 0), 1)
+        // Leave DC (realp[0]) and Nyquist (imagp[0]) untouched
+        for k in 1..<h {
+            let bw = bandWeight[k]
+            guard bw > 0.001, effStrength > 0.001 else { continue }
+            let lRe = realL[k]; let lIm = imagL[k]
+            let rRe = realR[k]; let rIm = imagR[k]
+            let crossRe = lRe * rRe + lIm * rIm
+            let powAvg = 0.5 * (lRe * lRe + lIm * lIm + rRe * rRe + rIm * rIm)
+            let coherence = max(0, min(1, crossRe / (powAvg + 1e-12)))
+            let rawMask = powf(coherence, 1.65)
+            // Temporal smoothing removes metallic/underwater musical noise
+            let smoothMask = prevMask[k] * 0.50 + rawMask * 0.50
+            prevMask[k] = smoothMask
+
+            let att = min(0.985, effStrength * bw * smoothMask)
+            let midGain = 1.0 - att
+            let sideGain = 1.0 + 0.16 * att
+
+            let mRe = 0.5 * (lRe + rRe) * midGain
+            let mIm = 0.5 * (lIm + rIm) * midGain
+            let sRe = 0.5 * (lRe - rRe) * sideGain
+            let sIm = 0.5 * (lIm - rIm) * sideGain
+            realL[k] = mRe + sRe
+            imagL[k] = mIm + sIm
+            realR[k] = mRe - sRe
+            imagR[k] = mIm - sIm
+        }
+
+        vDSP_fft_zrip(setup, &splitL, 1, Self.log2n, FFTDirection(kFFTDirection_Inverse))
+        vDSP_fft_zrip(setup, &splitR, 1, Self.log2n, FFTDirection(kFFTDirection_Inverse))
+
+        timeL.withMemoryRebound(to: DSPComplex.self, capacity: h) { ptr in
+            vDSP_ztoc(&splitL, 1, ptr, 2, vDSP_Length(h))
+        }
+        timeR.withMemoryRebound(to: DSPComplex.self, capacity: h) { ptr in
+            vDSP_ztoc(&splitR, 1, ptr, 2, vDSP_Length(h))
+        }
+
+        // Exact COLA unity gain: 1 / (2*N from vDSP_fft_zrip * 2.0 from 75% Hann overlap)
+        var scale = 1.0 / Float(4 * n)
+        vDSP_vsmul(timeL, 1, &scale, timeL, 1, vDSP_Length(n))
+        vDSP_vsmul(timeR, 1, &scale, timeR, 1, vDSP_Length(n))
+        vDSP_vmul(timeL, 1, window, 1, timeL, 1, vDSP_Length(n))
+        vDSP_vmul(timeR, 1, window, 1, timeR, 1, vDSP_Length(n))
+
+        let baseOut = outReadPos
+        for j in 0..<n {
+            let idx = (baseOut &+ j) & Self.ringMask
+            outRingL[idx] += timeL[j]
+            outRingR[idx] += timeR[j]
+        }
+    }
+}
+
 // MARK: - Unified Lock-Free Real-Time Audio DSP Processor (Nanosecond Lock Hold, Zero Audio-Thread Malloc!)
 
 final class MeineAudioDSPProcessor: @unchecked Sendable {
@@ -887,6 +1175,7 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
     private let hallReverb = StereoHallReverb(sampleRate: 44_100)
     private let spatial8D = Binaural8DProcessor()
     private let beatSynth = ProceduralBeatSynth()
+    private let vocalRemover = SpectralVocalRemover()
     private let limiter = LookaheadStereoLimiter()
     private var vibePhase: Double = 0
     private var autoPreampTarget: Float = 1.0
@@ -896,6 +1185,7 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
     private var smoothedAmbient: Float = 0.0
     private var smoothedWidth: Float = 1.0
     private var smootherInitialized: Bool = false
+    private var lastMonoDetected: Bool = false
 
     // Live 16-bar visual spectrum levels (published under ~10ns lock)
     private let meterCount = 16
@@ -997,6 +1287,13 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         return (avg, isLive)
     }
 
+    func snapshotMonoDetected() -> Bool {
+        os_unfair_lock_lock(lock)
+        let val = lastMonoDetected
+        os_unfair_lock_unlock(lock)
+        return val
+    }
+
     private func resetFiltersOnAudioThread() {
         for i in 0..<10 {
             eqL[i].reset(); eqR[i].reset()
@@ -1017,6 +1314,7 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         hallReverb.reset()
         spatial8D.reset()
         beatSynth.reset()
+        vocalRemover.reset()
         limiter.reset()
         vibePhase = 0
         smootherInitialized = false
@@ -1175,7 +1473,8 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         left: UnsafeMutablePointer<Float>,
         right: UnsafeMutablePointer<Float>,
         frameCount: Int,
-        sampleRate: Double
+        sampleRate: Double,
+        isMonoInput: Bool = false
     ) {
         guard frameCount > 0 else { return }
 
@@ -1190,6 +1489,35 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         if doReset { resetFiltersOnAudioThread() }
         if let newPhase { spatial8D.setPhase(newPhase) }
         reconfigureFiltersIfNeeded(for: p, sampleRate: sampleRate)
+
+        // Run phase-coherence vocal remover BEFORE spatial/reverb/EQ so L/R phase alignment is preserved!
+        if p.vocalRemovalStrength > 0.005 || isMonoInput {
+            vocalRemover.processInPlace(
+                left: left,
+                right: right,
+                frameCount: frameCount,
+                sampleRate: sampleRate,
+                strength: p.vocalRemovalStrength,
+                preserveBass: p.vocalRemovalPreserveBass,
+                isMonoInput: isMonoInput
+            )
+            os_unfair_lock_lock(lock)
+            lastMonoDetected = isMonoInput || vocalRemover.isEffectivelyMono
+            os_unfair_lock_unlock(lock)
+        } else {
+            vocalRemover.processInPlace(
+                left: left,
+                right: right,
+                frameCount: frameCount,
+                sampleRate: sampleRate,
+                strength: 0,
+                preserveBass: p.vocalRemovalPreserveBass,
+                isMonoInput: false
+            )
+            os_unfair_lock_lock(lock)
+            lastMonoDetected = false
+            os_unfair_lock_unlock(lock)
+        }
 
         let eqMask = eqActiveMask
         let useEQ = eqMask != 0
@@ -1460,7 +1788,7 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
                     scratchL[i] = s
                     scratchR[i] = s
                 }
-                processStereo(left: scratchL, right: scratchR, frameCount: chunk, sampleRate: sampleRate)
+                processStereo(left: scratchL, right: scratchR, frameCount: chunk, sampleRate: sampleRate, isMonoInput: true)
                 for i in 0..<chunk {
                     mono[offset + i] = (scratchL[i] + scratchR[i]) * 0.5
                 }

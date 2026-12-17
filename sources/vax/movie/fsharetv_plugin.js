@@ -57,16 +57,16 @@ function fsAjaxHeaders(referer) {
     };
 }
 
-function fsGet(url, ajax, referer) {
+function fsGet(url, ajax, referer, timeoutMs) {
     if (typeof httpRequest !== "function") return "";
     try {
         var r = httpRequest(url, {
             method: "GET",
             headers: ajax ? fsAjaxHeaders(referer) : fsHeaders(referer),
-            timeout: 25000
+            timeout: timeoutMs || 25000
         });
         if (r && (r.isSuccessful || r.ok) && r.body) return String(r.body);
-        fsLog("get fail " + url.slice(0, 100) + " status=" + (r && r.status));
+        fsLog("get fail " + url.slice(0, 100) + " status=" + (r && (r.status || r.statusCode)));
     } catch (e) { fsLog("get err: " + e.message); }
     return "";
 }
@@ -93,27 +93,47 @@ function fsWorkerGet(url, referer) {
     return "";
 }
 
+function fsProbeUrl(url, referer) {
+    if (!url || typeof httpRequest !== "function") return 0;
+    try {
+        var r = httpRequest(url, {
+            method: "GET",
+            headers: {
+                "User-Agent": FS_UA,
+                "Referer": referer || (FS_BASE + "/"),
+                "Origin": FS_BASE,
+                "Range": "bytes=0-0"
+            },
+            timeout: 4000
+        });
+        return Number(r && (r.status || r.statusCode)) || 0;
+    } catch (e) {
+        fsLog("probe err: " + e.message);
+        return 0;
+    }
+}
+
 // /api/media/... trả 302 sang CDN (vhcdn.sbs/pwmail.cloud/...). CDN bắt buộc
 // Referer fsharetv.com. ExoPlayer mất Referer khi bị redirect cross-domain →
-// hỏng/seek lỗi. Dùng XHR HEAD (native follow redirect) để lấy responseURL =
-// URL CDN cuối, rồi trả URL CDN trực tiếp (không redirect → seek/range ổn định).
-// (Worker proxy không dùng vì timeout khi stream file lớn >100s.)
+// hỏng/seek lỗi. Dùng GET manual-redirect để lấy Location = URL CDN cuối, rồi
+// trả { url, status } (nếu đã follow thì kèm status luôn).
 function fsResolvePlayable(url, referer) {
-    if (!url) return url;
-    if (!/^https?:\/\/fsharetv\.com\/api\/media\//i.test(url)) return url;
+    if (!url) return { url: url, status: 0 };
+    if (!/^https?:\/\/fsharetv\.com\/api\/media\//i.test(url)) return { url: url, status: 0 };
     var ref = referer || (FS_BASE + "/");
     if (typeof httpRequest === "function") {
         try {
             var gr = httpRequest(url, {
                 method: "GET",
                 redirect: "manual",
+                noRedirect: true,
                 headers: {
                     "User-Agent": FS_UA,
                     "Referer": ref,
                     "Origin": FS_BASE,
                     "Range": "bytes=0-0"
                 },
-                timeout: 12000
+                timeout: 4000
             });
             var loc = "";
             if (gr && gr.headers) {
@@ -122,7 +142,7 @@ function fsResolvePlayable(url, referer) {
             var resolved = loc || ((gr && (gr.finalUrl || gr.url)) ? String(gr.finalUrl || gr.url) : "");
             if (resolved && /^https?:\/\//i.test(resolved) && !/^https?:\/\/fsharetv\.com\/api\/media\//i.test(resolved)) {
                 fsLog("resolved CDN: " + resolved.slice(0, 90));
-                return resolved;
+                return { url: resolved, status: loc ? 0 : (Number(gr && (gr.status || gr.statusCode)) || 0) };
             }
         } catch (eG) {
             fsLog("GET range resolve err: " + eG.message);
@@ -136,16 +156,18 @@ function fsResolvePlayable(url, referer) {
                     "Origin": FS_BASE,
                     "Range": "bytes=0-0"
                 },
-                timeout: 12000
+                timeout: 4000
             });
             var resolved2 = (grFollow && (grFollow.finalUrl || grFollow.url)) ? String(grFollow.finalUrl || grFollow.url) : "";
+            var st2 = Number(grFollow && (grFollow.status || grFollow.statusCode)) || 0;
             if (resolved2 && /^https?:\/\//i.test(resolved2) && !/^https?:\/\/fsharetv\.com\/api\/media\//i.test(resolved2)) {
-                fsLog("resolved CDN (follow): " + resolved2.slice(0, 90));
-                return resolved2;
+                fsLog("resolved CDN (follow): " + resolved2.slice(0, 90) + " status=" + st2);
+                return { url: resolved2, status: st2 };
             }
+            return { url: url, status: st2 };
         } catch (eF) {}
     }
-    return url;
+    return { url: url, status: 0 };
 }
 
 function fsAbs(u) {
@@ -458,7 +480,7 @@ function fsQualityLabel(q) {
     return "Auto";
 }
 
-// Lấy subtitles từ subpanda theo imdb (ưu tiên vi, rồi en)
+// Lấy subtitles từ subpanda theo imdb (ưu tiên vi, bỏ qua en nếu vi đã có)
 function fsFetchSubtitles(imdb) {
     var out = [];
     if (!imdb || !/^tt\d+/i.test(imdb)) return out;
@@ -469,7 +491,7 @@ function fsFetchSubtitles(imdb) {
         var label = langs[li][2];
         try {
             var url = FS_SUB_API + "/movie/" + encodeURIComponent(imdb) + "/subtitles?lang=" + code + "&source=open_subtitles";
-            var body = fsGet(url, true, "https://subpanda.com/");
+            var body = fsGet(url, true, "https://subpanda.com/", 3000);
             var j = fsJson(body);
             var subs = (j.data && j.data.subtitles) || [];
             subs.sort(function (a, b) { return (b.score || 0) - (a.score || 0); });
@@ -490,9 +512,19 @@ function fsFetchSubtitles(imdb) {
                 taken++;
             }
             fsLog("subs " + code + " = " + taken);
+            if (code === "vi" && taken > 0) break;
         } catch (e) { fsLog("subs " + code + " err: " + e.message); }
     }
     return out;
+}
+
+function fsParseQuality(s) {
+    if (!s) return 0;
+    var q = parseInt(s.quality, 10);
+    if (isFinite(q) && q > 0) return q;
+    var lbl = String(s.label || "").replace(/\D/g, "");
+    var ql = parseInt(lbl, 10);
+    return (isFinite(ql) && ql > 0) ? ql : 0;
 }
 
 function parseDetailResponse(raw, url, datasend) {
@@ -520,48 +552,76 @@ function parseDetailResponse(raw, url, datasend) {
         if (!d.fileId) throw new Error("Không tìm được file id");
 
         // fileId chứa base64 (+ / =) → giữ nguyên (KHÔNG encode); bọc qua worker để
-// tránh Cloudflare chặn và tránh engine re-encode làm hỏng dấu '+'.
+        // tránh Cloudflare chặn và tránh engine re-encode làm hỏng dấu '+'.
         var apiUrl = FS_BASE + "/api/file/" + d.fileId + "/source?trailer="
             + encodeURIComponent(d.trailer || "") + "&type=watch";
-        var referer = FS_BASE + "/movie/" + (d.slug || "");
-        var body = fsGet(apiUrl, true, referer) || fsWorkerGet(apiUrl, referer);
+        var apiReferer = FS_BASE + "/movie/" + (d.slug || "");
+        var streamReferer = FS_BASE + "/";
+        var body = fsGet(apiUrl, true, apiReferer) || fsWorkerGet(apiUrl, apiReferer);
         var j = fsJson(body);
         var file = (j.data && j.data.file) || {};
         var sources = file.sources || [];
         if (!sources.length) throw new Error("API không trả nguồn phát");
 
-        // Chọn chất lượng cao nhất (bỏ qua youtube trailer)
-        var best = null;
+        // Lọc nguồn thật (bỏ youtube trailer) và sắp xếp chất lượng giảm dần (1080 -> 720 -> 480 -> 360)
+        var candidates = [];
         for (var i = 0; i < sources.length; i++) {
             var s = sources[i] || {};
             if (!s.src || /youtube\.com|video\/youtube/i.test(String(s.type) + s.src)) continue;
-            if (!best || (parseInt(s.quality, 10) || 0) > (parseInt(best.quality, 10) || 0)) best = s;
+            candidates.push(s);
         }
-        if (!best) throw new Error("Chỉ có trailer, không có nguồn phim");
+        if (!candidates.length) throw new Error("Chỉ có trailer, không có nguồn phim");
+        candidates.sort(function (a, b) { return fsParseQuality(b) - fsParseQuality(a); });
 
-        var rawUrl = fsAbs(best.src);
-
-        // Resolve /api/media/... → URL CDN cuối để ExoPlayer phát trực tiếp (kèm
-        // Referer), tránh mất Referer khi redirect → seek/tua ổn định.
-        // Không gắn '#.mp4' — tránh B4.doPlay MP4 FAST-PATH phát thẳng URL gốc
-        // (mất Referer khi 302). mimeType=video/mp4 đủ để loader trust direct media,
-        // còn player sẽ dựng candidates DIRECT→vax.local→worker.
-        var playUrl = fsResolvePlayable(rawUrl, referer);
+        // Resolve từng nguồn CDN và probe Range: bytes=0-0 (4000ms), chọn nguồn ĐẦU TIÊN trả 200/206
+        var picked = null;
+        var firstResolved = null;
+        var seenUrls = {};
+        var mirrors = [];
+        for (var ci = 0; ci < candidates.length; ci++) {
+            var cand = candidates[ci];
+            var rawUrl = fsAbs(cand.src);
+            var resInfo = fsResolvePlayable(rawUrl, streamReferer);
+            var resolvedUrl = (resInfo && resInfo.url) ? resInfo.url : rawUrl;
+            var status = (resInfo && resInfo.status) ? resInfo.status : fsProbeUrl(resolvedUrl, streamReferer);
+            fsLog("probe " + fsQualityLabel(fsParseQuality(cand)) + " status=" + status + " url=" + resolvedUrl.slice(0, 80));
+            if (!firstResolved) firstResolved = { url: resolvedUrl, cand: cand };
+            if (status === 200 || status === 206) {
+                if (!picked) {
+                    picked = { url: resolvedUrl, cand: cand };
+                    seenUrls[resolvedUrl] = true;
+                    // Giữ các nguồn còn lại (chưa xác định chết) làm mirror dự phòng
+                    for (var ri = ci + 1; ri < candidates.length; ri++) {
+                        var remUrl = fsAbs(candidates[ri].src);
+                        if (remUrl && !seenUrls[remUrl]) {
+                            seenUrls[remUrl] = true;
+                            mirrors.push(remUrl);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (!picked) picked = firstResolved;
+        var playUrl = picked.url;
+        var best = picked.cand;
 
         var subs = fsFetchSubtitles(d.imdb);
 
-        fsLog("play " + fsQualityLabel(best.quality) + " | " + playUrl.slice(0, 80) + " | subs=" + subs.length);
-        return JSON.stringify({
+        fsLog("play " + fsQualityLabel(fsParseQuality(best)) + " | " + playUrl.slice(0, 80) + " | subs=" + subs.length + " | mirrors=" + mirrors.length);
+        var result = {
             url: playUrl,
             mimeType: "video/mp4",
             isEmbed: false,
             headers: {
                 "User-Agent": FS_UA,
-                "Referer": referer,
+                "Referer": streamReferer,
                 "Origin": FS_BASE
             },
             subtitles: subs
-        });
+        };
+        if (mirrors.length) result.mirrors = mirrors;
+        return JSON.stringify(result);
     } catch (e) {
         fsLog("parseDetailResponse err: " + e.message);
         return JSON.stringify({

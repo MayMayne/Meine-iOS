@@ -33,6 +33,7 @@ struct MeineApp: App {
     init() {
         MeineSecurityHardening.activateReleaseProtections()
         CustomFontManager.registerBundledComicFonts()
+        CustomFontManager.registerBundledLyricFonts()
         _ = MeineWidgetIntentRegistry.registerAll()
         BackgroundTranslateScheduler.registerIfNeeded { task in
             let once = BGTaskCompletionOnce(task)

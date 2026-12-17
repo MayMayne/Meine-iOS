@@ -642,7 +642,7 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .standard: return "text.alignleft"
         case .fullScreenFlow: return "arrow.up.left.and.arrow.down.right"
-        case .appleVocalStage: return "music.mic"
+        case .appleVocalStage: return "wand.and.rays"
         case .karaokeNeonBounce: return "wand.and.stars"
         case .enhancedWordCascade: return "text.word.spacing"
         case .editorialCinemaWave: return "waveform"
@@ -661,83 +661,83 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     var detailDescription: String {
         switch self {
         case .standard:
-            return "Cổ điển: cuộn lời căn trái phong cách Apple Music, làm mờ chiều sâu và chạm từng câu để tua."
+            return "Spotify · Cổ điển: cuộn lời căn trái rõ nét, câu sắp hát sáng nhẹ, không nhòe hay quét giả."
         case .fullScreenFlow:
             return "Toàn màn hình: giữ nguyên hiệu ứng lời bạn chọn trên toàn màn hình không vướng thanh công cụ."
         case .appleVocalStage:
-            return "Apple Vocal Stage (TTML): quét ánh kim 120Hz, mờ chiều sâu quang học, song ca đối xứng, bè x-bg kính mờ và nhịp dạo • • •."
+            return "Apple Music Sing (TTML từng chữ): quét ánh sáng mềm từng âm tiết, nâng nhẹ câu đang hát, song ca trái/phải và bè x-bg tinh tế."
         case .karaokeNeonBounce:
-            return "Karaoke Neon Bounce (KRC/QRC/YRC): quét âm tiết hai tầng màu, bật nảy đàn hồi và ngân rung vibrato 5.5Hz cho nốt kéo dài."
+            return "QQ / NetEase / KuGou (KRC·QRC·YRC): quét hai tông màu từng âm tiết, nảy đàn hồi nhẹ và ngân rung tinh tế cho nốt kéo dài."
         case .enhancedWordCascade:
-            return "Word Cascade (ELRC): từng từ nổi sáng sắc nét kèm đuôi sao băng 2 từ và thanh con trỏ mượt 120Hz."
+            return "Musixmatch · ELRC: từng từ sáng nổi sắc nét theo nhịp kèm thanh tiến độ mảnh mượt mà."
         case .editorialCinemaWave:
-            return "Cinema Line Wave (LRC/SRT/ASS): mở nét quang học 120Hz và vầng sáng nhịp thở theo năng lượng giọng hát thật."
+            return "Spotify / Apple Music (theo câu): xuất hiện êm ái không khung viền, chữ sắc nét, chiều sâu quang học dịu mắt cho LRC/TTML theo câu."
         case .karaokeSweep:
-            return "Karaoke Quét: chữ câu đang hát được quét sáng mượt từ trái sang phải theo nhịp từng giây hoặc từng chữ."
+            return "Karaoke KTV: quét sáng mượt từng dòng từ trái sang phải (tự nối tuần tự khi xuống dòng, không cắt khối)."
         case .waveRipple:
-            return "Sóng chữ: từng từ/cụm chữ nhấp nhô nhẹ theo sóng sin mượt mà đồng bộ theo tiến độ câu hát."
+            return "Sóng chữ: từng từ nhấp nhô nhẹ theo sóng sin mượt mà đồng bộ theo nhịp câu hát."
         case .typewriterGlow:
-            return "Đánh máy Neon: chữ câu đang hát hiện dần theo từng nhịp kèm con trỏ sáng neon sắc nét."
+            return "Đánh máy MV: chữ câu đang hát hiện dần từng ký tự kèm con trỏ mảnh sắc nét."
         case .cometSweep:
-            return "Sao băng: tia sáng sao băng lướt ngang câu hát để lại vệt ánh kim phát sáng mượt mà."
+            return "Sao băng: tia sáng lướt mượt qua từng từ đang hát để lại vệt nhấn ánh kim."
         case .kineticFlip:
-            return "Lật 3D: các câu lời xoay lật 3D theo trục ngang rồi hạ phẳng sắc nét khi đến lượt hát."
+            return "Lật 3D: các câu lời chuyển nghiêng 3D tinh tế rồi hạ phẳng sắc nét khi đến lượt hát."
         case .liquidPulse:
-            return "Nhịp tim: câu hát đang vang tỏa hào quang nhịp điệu cùng thanh năng lượng sóng âm bên dưới."
+            return "Nhịp tim: câu hát tỏa sáng nhẹ theo nhịp điệu cùng dải sóng âm tối giản bên dưới."
         case .centerSpotlight:
-            return "Sân khấu: tập trung cực đại vào câu đang hát ở tâm màn hình kèm câu trước và câu kế tiếp."
+            return "Sân khấu MV: tập trung câu đang hát giữa màn hình, câu kế tiếp hiện rõ để dễ hát theo."
         case .editorialWave:
-            return "Tạp chí: phông Serif nghệ thuật kèm thanh ánh sáng dọc và mốc thời gian câu đang hát."
+            return "Tạp chí Serif: phông chữ có chân thanh lịch kèm vạch nhấn mảnh dọc bên trái."
         case .bilingualFocus:
-            return "Song ngữ: thẻ kính mờ tách rõ lời gốc và bản dịch song ngữ (LRC song ngữ hoặc AI dịch)."
+            return "Song ngữ: tách rõ lời gốc và bản dịch (LRC song ngữ hoặc AI dịch) trên nền kính mờ nhẹ."
         }
     }
 
     var formatSuitabilityBadge: String {
         switch self {
         case .appleVocalStage:
-            return "TTML"
+            return "Apple · TTML"
         case .karaokeNeonBounce:
-            return "KRC · QRC · YRC"
+            return "QQ/NetEase · KRC·QRC·YRC"
         case .enhancedWordCascade:
-            return "ELRC"
+            return "Musixmatch · ELRC"
         case .editorialCinemaWave:
-            return "LRC · Theo câu"
+            return "Spotify/Apple · Theo câu"
         case .karaokeSweep, .waveRipple, .liquidPulse, .cometSweep:
-            return "Từng chữ"
+            return "Karaoke · Từng chữ"
         case .standard, .centerSpotlight, .editorialWave, .kineticFlip, .typewriterGlow:
-            return "Theo câu"
+            return "MV · Theo câu"
         case .bilingualFocus, .fullScreenFlow:
             return "Đa năng"
         }
     }
 
     static func signatureStyle(for format: LyricFormat, syncMode: LyricSyncMode) -> LyricDisplayStyle {
-        if syncMode == .unsynced {
-            return .standard
-        }
-        if format == .ttml {
-            return .appleVocalStage
-        }
         switch syncMode {
+        case .unsynced:
+            return .standard
         case .wordSynced:
             switch format {
+            case .ttml:
+                return .appleVocalStage
             case .krc, .qrc, .yrc:
                 return .karaokeNeonBounce
             case .elrc:
                 return .enhancedWordCascade
+            case .ass, .lrc:
+                return .karaokeSweep
             default:
                 return .appleVocalStage
             }
         case .lineSynced:
             switch format {
-            case .lrc, .srt, .ass, .elrc, .krc, .qrc, .yrc:
+            case .ttml, .lrc, .elrc, .srt, .ass:
                 return .editorialCinemaWave
-            default:
-                return .editorialCinemaWave
+            case .krc, .qrc, .yrc:
+                return .centerSpotlight
+            case .plain:
+                return .standard
             }
-        case .unsynced:
-            return .standard
         }
     }
 
@@ -751,19 +751,19 @@ enum LyricDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
             case .ttml:
                 candidates = syncMode == .wordSynced
                     ? [.appleVocalStage, .karaokeSweep, .waveRipple, .cometSweep, .bilingualFocus, .standard]
-                    : [.appleVocalStage, .editorialCinemaWave, .bilingualFocus, .centerSpotlight, .editorialWave, .standard]
+                    : [.editorialCinemaWave, .standard, .centerSpotlight, .editorialWave, .bilingualFocus, .karaokeSweep]
             case .krc, .qrc, .yrc:
                 candidates = syncMode == .wordSynced
-                    ? [.karaokeNeonBounce, .karaokeSweep, .waveRipple, .liquidPulse, .cometSweep, .appleVocalStage]
-                    : [.editorialCinemaWave, .kineticFlip, .centerSpotlight, .typewriterGlow, .standard]
+                    ? [.karaokeNeonBounce, .karaokeSweep, .appleVocalStage, .waveRipple, .cometSweep, .liquidPulse]
+                    : [.centerSpotlight, .editorialCinemaWave, .standard, .karaokeSweep, .editorialWave]
             case .elrc:
                 candidates = syncMode == .wordSynced
-                    ? [.enhancedWordCascade, .cometSweep, .karaokeSweep, .waveRipple, .typewriterGlow, .appleVocalStage]
-                    : [.editorialCinemaWave, .kineticFlip, .centerSpotlight, .typewriterGlow, .standard]
+                    ? [.enhancedWordCascade, .appleVocalStage, .karaokeSweep, .cometSweep, .waveRipple, .typewriterGlow]
+                    : [.editorialCinemaWave, .standard, .centerSpotlight, .typewriterGlow, .editorialWave]
             case .lrc, .srt, .ass:
                 candidates = syncMode == .wordSynced
-                    ? [.appleVocalStage, .karaokeNeonBounce, .karaokeSweep, .waveRipple, .cometSweep]
-                    : [.editorialCinemaWave, .standard, .centerSpotlight, .editorialWave, .kineticFlip, .bilingualFocus, .typewriterGlow]
+                    ? [.karaokeSweep, .appleVocalStage, .karaokeNeonBounce, .waveRipple, .cometSweep]
+                    : [.editorialCinemaWave, .standard, .centerSpotlight, .editorialWave, .bilingualFocus, .karaokeSweep, .typewriterGlow]
             case .plain:
                 candidates = [.standard, .editorialWave, .bilingualFocus]
             }

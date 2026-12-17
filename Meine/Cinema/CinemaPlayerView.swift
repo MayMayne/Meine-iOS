@@ -6770,7 +6770,15 @@ struct CinemaPlayerView: View {
                 webPlayerCandidates = resolvedVax.webCandidates
                 activeWebCandidateIndex = 0
                 if (resolvedVax.prefersWebView || resolvedVax.streamURL.isEmpty), !resolvedVax.webCandidates.isEmpty {
-                    activateWebPlayerFallback()
+                    let hasActiveChallenge = VaxUpstreamEngine.lastAuthChallenge(forURL: URL(string: resolvedVax.streamURL)) != nil
+                    activateWebPlayerFallback(
+                        reasonHUD: hasActiveChallenge ? "Trang nguồn cần xác minh · Chạm vào trình phát để tiếp tục" : nil
+                    )
+                    if hasActiveChallenge {
+                        webRawControlsMode = true
+                        webBridge.requiresInteractiveWebControls = true
+                        webBridge.setChromeless(false)
+                    }
                     return
                 }
                 guard let url = MediaLocator.url(for: resolvedVax.streamURL) else {
@@ -6862,7 +6870,15 @@ struct CinemaPlayerView: View {
                         webPlayerCandidates = resolvedVax.webCandidates
                         activeWebCandidateIndex = 0
                         if (resolvedVax.prefersWebView || resolvedVax.streamURL.isEmpty), !resolvedVax.webCandidates.isEmpty {
-                            activateWebPlayerFallback()
+                            let hasActiveChallenge = VaxUpstreamEngine.lastAuthChallenge(forURL: URL(string: resolvedVax.streamURL)) != nil
+                            activateWebPlayerFallback(
+                                reasonHUD: hasActiveChallenge ? "Trang nguồn cần xác minh · Chạm vào trình phát để tiếp tục" : nil
+                            )
+                            if hasActiveChallenge {
+                                webRawControlsMode = true
+                                webBridge.requiresInteractiveWebControls = true
+                                webBridge.setChromeless(false)
+                            }
                             return
                         }
                         guard let url = MediaLocator.url(for: resolvedVax.streamURL) else {

@@ -51,12 +51,41 @@ function fetchTokenFromWorker() {
     }
 }
 
-// Lấy token (1 lần/phiên). Có cache RAM.
-function ensureToken() {
-    if (AUTH_TOKEN) return AUTH_TOKEN;
+// Lấy token (cache RAM + localStorage 30 phút).
+var AUTH_TOKEN_AT = 0;
+var AUTH_TOKEN_TTL = 30 * 60 * 1000;
+var AUTH_TOKEN_KEY = "film5_tokenvip_cache_v1";
+
+function ensureToken(force) {
+    var now = Date.now();
+    if (force) {
+        AUTH_TOKEN = "";
+        AUTH_TOKEN_AT = 0;
+        try { if (typeof localStorage !== "undefined") localStorage.removeItem(AUTH_TOKEN_KEY); } catch (e) {}
+    }
+    if (AUTH_TOKEN && AUTH_TOKEN_AT && (now - AUTH_TOKEN_AT) < AUTH_TOKEN_TTL) return AUTH_TOKEN;
+    try {
+        if (typeof localStorage !== "undefined") {
+            var raw = localStorage.getItem(AUTH_TOKEN_KEY);
+            if (raw) {
+                var cached = JSON.parse(raw);
+                if (cached && cached.token && cached.ts && (now - Number(cached.ts)) < AUTH_TOKEN_TTL) {
+                    AUTH_TOKEN = String(cached.token);
+                    AUTH_TOKEN_AT = Number(cached.ts);
+                    return AUTH_TOKEN;
+                }
+            }
+        }
+    } catch (e) {}
     var r = fetchTokenFromWorker();
     if (r.ok) {
         AUTH_TOKEN = r.token;
+        AUTH_TOKEN_AT = now;
+        try {
+            if (typeof localStorage !== "undefined") {
+                localStorage.setItem(AUTH_TOKEN_KEY, JSON.stringify({ token: AUTH_TOKEN, ts: AUTH_TOKEN_AT }));
+            }
+        } catch (e) {}
         log("Lấy token từ Worker OK len=" + AUTH_TOKEN.length);
         return AUTH_TOKEN;
     }
@@ -578,6 +607,66 @@ function doSearch(kw, page) {
     }
     return { movies: mapItems(filtered), rawCount: filtered.length, totalCount: list.length };
 }
+var _f5HomeTabs = null;
+var _f5PageCache = {};
+
+function f5GetHomeTabs() {
+    if (_f5HomeTabs !== null) return _f5HomeTabs;
+    try {
+        var home = parseJson(apiGet("navigation/page/home"));
+        _f5HomeTabs = (home && home.data && Array.isArray(home.data.quick_tabs)) ? home.data.quick_tabs : [];
+    } catch (e) {
+        log("f5GetHomeTabs err: " + e);
+        _f5HomeTabs = [];
+    }
+    return _f5HomeTabs;
+}
+
+function f5DynamicPageFor(oldPageId) {
+    var kind = "";
+    if (oldPageId === PAGE_SERIES || oldPageId === "6a28e2611bd34e6814d33f1c") kind = "ser";
+    else if (oldPageId === PAGE_GALAXY || oldPageId === "6a28e2611bd34e6814d33f2f") kind = "gal";
+    else if (oldPageId === ANIME_PAGE_ID || oldPageId === "6a28e2611bd34e6814d33f3d") kind = "anime";
+    if (!kind) return [];
+    if (_f5PageCache[kind] !== undefined) return _f5PageCache[kind];
+
+    var cands = [];
+    try {
+        var tabs = f5GetHomeTabs();
+        var matchTab = null;
+        for (var i = 0; i < tabs.length; i++) {
+            var t = tabs[i];
+            if (!t || !t.id) continue;
+            var key = String(t.target_id || "").toLowerCase();
+            var title = String(t.title || "").toLowerCase();
+            if (kind === "ser" && (key === "series" || /phim\s*b[oộ]/i.test(title))) { matchTab = t; break; }
+            if (kind === "gal" && (key === "galaxy-play" || /galaxy/i.test(title))) { matchTab = t; break; }
+            if (kind === "anime" && (key === "anime" || /anime/i.test(title))) { matchTab = t; break; }
+        }
+        if (matchTab) {
+            var realPageId = "";
+            if (matchTab.target_id) {
+                try {
+                    var pd = parseJson(apiGet("navigation/page/" + matchTab.target_id));
+                    if (pd && pd.data && pd.data.id) realPageId = String(pd.data.id);
+                } catch (eP) {}
+            }
+            var resolvedId = realPageId || String(matchTab.id);
+            if (resolvedId && resolvedId !== oldPageId) {
+                cands.push(resolvedId);
+                if (kind === "ser") PAGE_SERIES = resolvedId;
+                else if (kind === "gal") PAGE_GALAXY = resolvedId;
+                else if (kind === "anime") ANIME_PAGE_ID = resolvedId;
+                log("dynamic page_id[" + kind + "]: " + oldPageId + " -> " + resolvedId);
+            }
+        }
+    } catch (e) {
+        log("f5DynamicPageFor err: " + e);
+    }
+    _f5PageCache[kind] = cands;
+    return cands;
+}
+
 function parseListResponse(html, apiUrl) {
     try { console.log("[film5] >>> parseListResponse() html.len=" + (html ? String(html).length : 0) + " url=" + apiUrl); } catch (e) {}
     // ⭐ Nếu là search ảo (getUrlSearch) → POST mnemosyne
@@ -601,13 +690,28 @@ function parseListResponse(html, apiUrl) {
             try { data = JSON.parse(String(html).replace(/^\uFEFF/, "").trim()); } catch (pe) { data = null; }
         }
 
-        // ── Trường hợp BLOCK: body là {data:{items:[...]}} ──
-        if (info.kind === "block" || (data && data.data && Array.isArray(data.data.items) && !data.data.blocks)) {
+        // ── Trường hợp BLOCK / CATEGORY: body là {data:{items:[...]}} ──
+        if (info.kind === "block" || info.kind === "cat" || (data && data.data && Array.isArray(data.data.items) && !data.data.blocks)) {
+            var bPath = blockPathFromUrl(apiUrl) || ("navigation/block/highlight/" + info.id);
+            var lParams = listParamsFromUrl(apiUrl);
             if (!data || !data.data) {
                 // tự fetch lại nếu native không đưa body
-                data = parseJson(apiGet(blockPathFromUrl(apiUrl) || ("navigation/block/highlight/" + info.id), listParamsFromUrl(apiUrl)));
+                data = parseJson(apiGet(bPath, lParams));
             }
             var items = (data && data.data && data.data.items) || [];
+            // Nếu page_id hardcode trả blocks/items rỗng → thử khớp từ navigation/page/home quick_tabs
+            if (!items.length && (!data || !data.data || !data.data.blocks || !data.data.blocks.length) && lParams.page_id) {
+                var altPages = f5DynamicPageFor(lParams.page_id);
+                for (var ap = 0; ap < altPages.length; ap++) {
+                    var retryParams = Object.assign({}, lParams, { page_id: altPages[ap] });
+                    var retryData = parseJson(apiGet(bPath, retryParams));
+                    var retryItems = (retryData && retryData.data && retryData.data.items) || [];
+                    if (retryItems.length) {
+                        items = retryItems;
+                        break;
+                    }
+                }
+            }
             var movies = mapItems(items);
             // Phân trang: nếu trang này có đủ item (>=20) thì còn trang sau
             var totalPages = (items.length >= 50) ? (page + 1) : page;
@@ -738,11 +842,11 @@ function checkEpisodeAlive(vodId, epId) {
 
         // ⚠️ QUAN TRỌNG: field "url"/"url_hls_h265" đôi khi là LINK DRM CHẾT (path chứa -drm-),
         // không phải bản thường. Phải loại các url có path drm khỏi danh sách "non-DRM".
-        var candNoDrm = [d.url, d.url_hls_h265, d.url_hls_av1, d.url_dash_no_drm, d.url_dash_h265, d.url_dash_av1];
+        var candNoDrm = [d.url_hls_no_drm, d.url_hls, d.url_hls_h264, d.url, d.url_hls_h265, d.url_hls_av1];
         var u = "";
         for (var ci = 0; ci < candNoDrm.length; ci++) {
             var cu = candNoDrm[ci];
-            if (cu && !isDrmUrl(cu)) { u = String(cu); break; }   // chỉ nhận url KHÔNG phải drm
+            if (cu && !isDrmUrl(cu) && !/\.mpd(\?|$)|\/dash_|\/dash\//i.test(String(cu))) { u = String(cu); break; }
         }
         var drmUrl = d.url_hls_drm || d.url_dash_drm || d.url_hls_drm_h265 || d.url_dash_drm_h265 || "";
 
@@ -986,8 +1090,7 @@ function parseDetailResponse(html, apiUrl, datasend) {
         if (_needLogin) {
             if (!_retried) {
                 _retried = true;
-                AUTH_TOKEN = "";               // buộc lấy lại
-                ensureToken();
+                ensureToken(true);
                 if (AUTH_TOKEN) {
                     res = apiGet(path);
                     data = parseJson(res, true);
@@ -1021,29 +1124,34 @@ function parseDetailResponse(html, apiUrl, datasend) {
         // (có thể data nằm trực tiếp hoặc trong data.data tùy gateway)
         var d = (data.data && typeof data.data === "object") ? data.data : data;
 
-        // ⚠️ Chọn URL KHÔNG-DRM: loại bỏ các url có path chứa drm (đôi khi nguồn nhét link DRM vào field url)
-        var cands = [d.url, d.url_hls_h265, d.url_hls_av1, d.url_dash_no_drm, d.url_dash_h265, d.url_pack];
+        // ⚠️ Chọn URL HLS KHÔNG-DRM: loại bỏ .mpd (AVPlayer iOS không phát DASH) và hạ ưu tiên url_hls_av1
+        var isDash = function (u) { return /\.mpd(\?|$)|\/dash_|\/dash\//i.test(String(u || "")); };
+        var cands = [d.url_hls_no_drm, d.url_hls, d.url_hls_h264, d.url, d.url_hls_h265, d.url_pack, d.url_hls_av1];
         var streamUrl = "";
         for (var cI = 0; cI < cands.length; cI++) {
-            if (cands[cI] && !isDrmUrl(cands[cI])) { streamUrl = cands[cI]; break; }
+            if (cands[cI] && !isDrmUrl(cands[cI]) && !isDash(cands[cI])) { streamUrl = cands[cI]; break; }
         }
-        var mime = /\.mpd(\?|$)/i.test(streamUrl) ? "application/dash+xml" : "application/x-mpegURL";
+        var mime = "application/x-mpegURL";
         var isDrm = false;
 
         // ⭐ Có bản DRM sống? (kể cả khi url thường là link drm-chết)
         var hasDrmOnly = (!streamUrl) && !!(d.url_hls_drm || d.url_dash_drm || d.url_hls_drm_h265 || d.url_dash_drm_h265 || d.url_hls_drm_av1 || d.url_dash_drm_av1);
         // (vẫn cho phép fallback stream_profiles / trailer phía dưới nếu có)
 
-        // Fallback cấu trúc cũ (stream_profiles)
+        // Fallback cấu trúc cũ (stream_profiles) — bỏ qua .mpd và hạ ưu tiên av1
         if (!streamUrl && (d.stream_profiles || data.stream_profiles)) {
             var profiles = d.stream_profiles || data.stream_profiles || [];
             var chosen = null;
+            var chosenAv1 = null;
             for (var i = 0; i < profiles.length; i++) {
                 var p = profiles[i];
-                if (p && (p.url || p.playback_url || p.manifest)) chosen = p;
+                var pu = p && (p.url || p.playback_url || p.manifest || "");
+                if (!pu || isDrmUrl(pu) || isDash(pu)) continue;
+                var codec = String(p.codec || p.video_codec || p.name || pu || "").toLowerCase();
+                if (codec.indexOf("av1") !== -1) chosenAv1 = pu;
+                else chosen = pu;
             }
-            if (!chosen && profiles.length) chosen = profiles[profiles.length - 1];
-            if (chosen) streamUrl = chosen.url || chosen.playback_url || chosen.manifest || "";
+            streamUrl = chosen || chosenAv1 || "";
         }
         if (!streamUrl && (data.trailer_url || d.trailer_url)) streamUrl = data.trailer_url || d.trailer_url;
 
