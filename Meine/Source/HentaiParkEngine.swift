@@ -1128,11 +1128,13 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             }
             req.setValue(v, forHTTPHeaderField: k)
         }
+        let explicitNonGetUA: String? = (method != "GET")
+            ? headers.first(where: { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame })?.value
+            : nil
         CloudHTTPAuthRegistry.shared.apply(to: &req)
-        let hasExplicitNonGetUA = (method != "GET") && headers.keys.contains {
-            $0.caseInsensitiveCompare("User-Agent") == .orderedSame
-        }
-        if let syncedUA, !syncedUA.isEmpty, !hasExplicitNonGetUA {
+        if let explicitNonGetUA, !explicitNonGetUA.isEmpty {
+            req.setValue(explicitNonGetUA, forHTTPHeaderField: "User-Agent")
+        } else if let syncedUA, !syncedUA.isEmpty {
             req.setValue(syncedUA, forHTTPHeaderField: "User-Agent")
         }
         // Attach domain-scoped cookies from CloudHTTPAuthRegistry, HTTPCookieStorage.shared, and per-source jar
