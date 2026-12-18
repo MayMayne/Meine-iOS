@@ -864,7 +864,7 @@ final class HeadlessWebViewFetcher: NSObject {
                     try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
                     box.finish(nil)
                 }
-                wv.callAsyncJavaScript(functionBody, arguments: arguments, in: nil, contentWorld: .page) { result in
+                wv.callAsyncJavaScript(functionBody, arguments: arguments, in: nil, in: .page) { result in
                     timer.cancel()
                     if case .success(let val) = result {
                         box.finish(val as? T)
