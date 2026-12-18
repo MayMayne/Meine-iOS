@@ -1495,16 +1495,6 @@ final class VaxJSRuntime: @unchecked Sendable {
     private static let desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
     private init() {
-        MeineNetworkRoutingManager.shared.registerSessionRebuildHandler { [weak self] in
-            guard let self else { return }
-            let old = self.noRedirectLock.withLock { () -> URLSession? in
-                let prev = self._noRedirectSession
-                self._noRedirectSession = nil
-                return prev
-            }
-            old?.finishTasksAndInvalidate()
-        }
-
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         diskDir = caches.appendingPathComponent("Meine/VaxPlugins", isDirectory: true)
@@ -1525,6 +1515,15 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
         ThermalGovernor.registerReliefHandler { [weak self] _, _ in
             self?.evictAllPooledContexts()
+        }
+        MeineNetworkRoutingManager.shared.registerSessionRebuildHandler { [weak self] in
+            guard let self else { return }
+            let old = self.noRedirectLock.withLock { () -> URLSession? in
+                let prev = self._noRedirectSession
+                self._noRedirectSession = nil
+                return prev
+            }
+            old?.finishTasksAndInvalidate()
         }
     }
 
