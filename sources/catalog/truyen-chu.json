@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.novel",
   "name": "Meine · Truyện Chữ",
-  "version": "5.50.1",
+  "version": "5.50.2",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/truyen-chu.json",
   "passwordProtected": false,
   "design": {
@@ -3224,7 +3224,8 @@
         "description": "吃瓜图文，支持分类、标签、搜索与视频",
         "version": "0.0.11",
         "nsfw": true,
-        "defaultKind": "novel"
+        "defaultKind": "novel",
+        "homepage": "https://155.fun"
       }
     },
     {
@@ -3245,7 +3246,8 @@
         "description": "吃瓜图文，支持分类、标签、搜索与视频",
         "version": "0.0.11",
         "nsfw": true,
-        "defaultKind": "novel"
+        "defaultKind": "novel",
+        "homepage": "https://mrdsk.com"
       }
     },
     {
@@ -3266,7 +3268,8 @@
         "description": "吃瓜图文，支持分类、标签、搜索与视频",
         "version": "0.0.11",
         "nsfw": true,
-        "defaultKind": "novel"
+        "defaultKind": "novel",
+        "homepage": "https://51cg1.com"
       }
     },
     {
@@ -3287,7 +3290,8 @@
         "description": "禁忌书屋小说版，支持精华、热帖、搜索与正文阅读",
         "version": "0.0.11",
         "nsfw": true,
-        "defaultKind": "novel"
+        "defaultKind": "novel",
+        "homepage": "https://www.cool18.com"
       }
     },
     {
@@ -3308,7 +3312,8 @@
         "description": "中文长篇与短篇小说，支持推荐、搜索、目录和正文阅读",
         "version": "0.0.12",
         "nsfw": true,
-        "defaultKind": "novel"
+        "defaultKind": "novel",
+        "homepage": "https://www.book18.org"
       }
     },
     {
@@ -3329,7 +3334,8 @@
         "description": "中文短篇与分篇小说，支持搜索和正文阅读",
         "version": "0.0.10",
         "nsfw": true,
-        "defaultKind": "novel"
+        "defaultKind": "novel",
+        "homepage": "https://canovel.com"
       }
     },
     {
@@ -3350,7 +3356,8 @@
         "description": "中文短篇小说，支持最新与分类阅读；站点无有效搜索",
         "version": "0.0.9",
         "nsfw": true,
-        "defaultKind": "novel"
+        "defaultKind": "novel",
+        "homepage": "https://69story.com"
       }
     },
     {
@@ -3371,7 +3378,8 @@
         "description": "英文小说与系列故事，支持排行、搜索和完整正文分页",
         "version": "0.0.10",
         "nsfw": true,
-        "defaultKind": "novel"
+        "defaultKind": "novel",
+        "homepage": "https://www.literotica.com"
       }
     },
     {
@@ -3392,7 +3400,8 @@
         "description": "英文小说社区，支持推荐、搜索与正文阅读",
         "version": "0.0.9",
         "nsfw": true,
-        "defaultKind": "novel"
+        "defaultKind": "novel",
+        "homepage": "https://www.lushstories.com"
       }
     },
     {
@@ -3413,7 +3422,8 @@
         "description": "英文长短篇与连载小说，支持推荐、搜索与章节目录；部分正文需要登录",
         "version": "0.0.9",
         "nsfw": true,
-        "defaultKind": "novel"
+        "defaultKind": "novel",
+        "homepage": "https://storiesonline.net"
       }
     }
   ],

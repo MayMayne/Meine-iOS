@@ -13322,27 +13322,41 @@ enum UpstreamRunner {
             case .vaxJS:
                 if let u = VaxUpstreamEngine.webURL(forUpstream: up) { return u }
             case .meineMusic:
-                if let raw = up.config["homepage"]?.string ?? up.config["scriptURL"]?.string, let u = URL(string: raw) { return u }
+                if let raw = up.config["homepage"]?.string, let u = URL(string: raw), !isNonWebManifestURL(u) { return u }
             case .wpManga, .stremioAddon, .suwayomi, .opds, .iptvM3U, .xtreamCodes, .podcastRSS, .directMedia, .torrServer:
-                if let raw = up.config["torrServerURL"]?.string ?? up.config["serverURL"]?.string ?? up.config["baseURL"]?.string ?? up.config["url"]?.string, let u = URL(string: raw) { return u }
+                if let raw = up.config["torrServerURL"]?.string ?? up.config["serverURL"]?.string ?? up.config["baseURL"]?.string ?? up.config["url"]?.string,
+                   let u = URL(string: raw), !isNonWebManifestURL(u) { return u }
             case .rest, .graphql:
                 let cfg = DynamicAPIConfig.parse(from: up.config)
-                if let explicit = cfg.webURL, let u = URL(string: explicit) { return u }
+                if let explicit = cfg.webURL, let u = URL(string: explicit), !isNonWebManifestURL(u) { return u }
                 if let listStr = cfg.listURL ?? cfg.popularURL, let u = URL(string: listStr),
                    let scheme = u.scheme, let host = u.host {
                     return URL(string: "\(scheme)://\(host)")
                 }
             case .scraper:
-                if let raw = up.config["url"]?.string ?? up.config["listURL"]?.string, let u = URL(string: raw) { return u }
+                if let raw = up.config["url"]?.string ?? up.config["listURL"]?.string, let u = URL(string: raw), !isNonWebManifestURL(u) { return u }
             default:
                 if let raw = up.config["url"]?.string ?? up.config["baseURL"]?.string,
                    let u = CloudDriveDetector.normalizedHTTPURL(from: raw),
-                   let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                   let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                   !isNonWebManifestURL(u) {
                     return u
                 }
             }
         }
-        return source.updateURL
+        if let fallback = source.updateURL, !isNonWebManifestURL(fallback) {
+            return fallback
+        }
+        return nil
+    }
+
+    private static func isNonWebManifestURL(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ["json", "js", "m3u", "m3u8", "xml", "rss", "txt", "zip"].contains(ext) {
+            return true
+        }
+        let host = (url.host ?? "").lowercased()
+        return host == "cdn.jsdelivr.net" || host == "raw.githubusercontent.com"
     }
 
     /// Collects all HTTP hostnames belonging to a source (used for WebView cookie status & per-source cookie clearing).

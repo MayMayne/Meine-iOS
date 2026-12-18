@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.short",
   "name": "Meine · Phim Ngắn (Shorts)",
-  "version": "5.50.1",
+  "version": "5.50.2",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/phim-ngan.json",
   "passwordProtected": false,
   "design": {
@@ -637,7 +637,8 @@
         "description": "竖屏短视频推荐，支持连续播放和搜索",
         "version": "0.0.11",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://tik.porn"
       }
     },
     {
@@ -658,7 +659,8 @@
         "description": "竖屏短视频，支持连续播放和搜索",
         "version": "0.0.8",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://fyptt.to"
       }
     },
     {
@@ -679,7 +681,8 @@
         "description": "韩国性感舞蹈与比基尼短视频，按原站标签筛选",
         "version": "0.0.8",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://vod.sooplive.co.kr"
       }
     },
     {
@@ -700,7 +703,8 @@
         "description": "竖屏短视频推荐，上下滑动连续播放",
         "version": "0.0.10",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://www.pornhub.com/shorties"
       }
     },
     {
@@ -721,7 +725,8 @@
         "description": "台湾与日本成人短视频，支持原生播放",
         "version": "0.0.7",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://swag.live"
       }
     },
     {
@@ -742,7 +747,8 @@
         "description": "韩国主播短视频，支持推荐、分页与 MP4 播放",
         "version": "0.0.6",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://www.popkontv.com"
       }
     },
     {
@@ -763,7 +769,8 @@
         "description": "短视频热门、搜索与 MP4 播放",
         "version": "0.0.6",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://www.redgifs.com"
       }
     },
     {
@@ -784,7 +791,8 @@
         "description": "匿名可看公开短视频；敏感内容需登录",
         "version": "0.0.14",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://fansly.com/explore/foryou"
       }
     },
     {
@@ -805,7 +813,8 @@
         "description": "AI短剧与漫剧，支持分类、排行、搜索和分集播放",
         "version": "0.0.13",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://aihuangdou.com"
       }
     },
     {
@@ -826,7 +835,8 @@
         "description": "AI短剧、漫剧与视频，支持推荐、分类、搜索和分集播放",
         "version": "0.0.13",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://91crdjai.com"
       }
     },
     {
@@ -847,7 +857,8 @@
         "description": "AI短剧与漫剧，支持分类、排行、搜索和分集播放",
         "version": "0.0.16",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://huangguoai.com"
       }
     },
     {
@@ -868,7 +879,8 @@
         "description": "AI短剧，支持推荐、搜索和分集播放",
         "version": "0.0.3",
         "nsfw": true,
-        "defaultKind": "shorts"
+        "defaultKind": "shorts",
+        "homepage": "https://rou.video/series"
       }
     }
   ],

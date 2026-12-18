@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.movie",
   "name": "Meine · Phim",
-  "version": "5.50.1",
+  "version": "5.50.2",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/phim.json",
   "passwordProtected": false,
   "design": {
@@ -1265,7 +1265,8 @@
         "description": "真人 ASMR 视频，支持浏览和搜索",
         "version": "0.0.4",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://eroasmr.com"
       }
     },
     {
@@ -1286,7 +1287,8 @@
         "description": "真人成人视频，支持多清晰度播放与安卓离线下载",
         "version": "0.0.15",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://missav.ai"
       }
     },
     {
@@ -1307,7 +1309,8 @@
         "description": "JAV 视频，支持热门、搜索与 HLS 播放",
         "version": "0.0.10",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://jable.tv"
       }
     },
     {
@@ -1328,7 +1331,8 @@
         "description": "JAV 视频，支持推荐、热门、搜索与 HLS 播放",
         "version": "0.0.14",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://123av.com"
       }
     },
     {
@@ -1349,7 +1353,8 @@
         "description": "JAV 视频，支持热门、搜索与多线路播放",
         "version": "0.0.12",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://supjav.com"
       }
     },
     {
@@ -1370,7 +1375,8 @@
         "description": "综合成人视频，支持推荐、搜索和多清晰度播放",
         "version": "0.0.14",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://www.pornhub.com"
       }
     },
     {
@@ -1391,7 +1397,8 @@
         "description": "综合成人视频，支持排行、搜索和高清播放",
         "version": "0.0.13",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://www.xvideos.com"
       }
     },
     {
@@ -1412,7 +1419,8 @@
         "description": "综合成人视频，支持推荐、搜索和多清晰度播放",
         "version": "0.0.3",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://xhamster.com"
       }
     },
     {
@@ -1433,7 +1441,8 @@
         "description": "成人视频社区，支持推荐、搜索和原画播放",
         "version": "0.0.13",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://91porn.com"
       }
     },
     {
@@ -1454,7 +1463,8 @@
         "description": "综合成人视频，支持推荐、搜索与多清晰度MP4；可能需浏览器确认",
         "version": "0.0.12",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://spankbang.com"
       }
     },
     {
@@ -1475,7 +1485,8 @@
         "description": "成人视频目录、搜索与多清晰度 MP4",
         "version": "0.0.12",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://www.eporner.com"
       }
     },
     {
@@ -1496,7 +1507,8 @@
         "description": "成人视频，支持热门、搜索和多清晰度 MP4 播放",
         "version": "0.0.12",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://www.thumbzilla.com"
       }
     },
     {
@@ -1517,7 +1529,8 @@
         "description": "综合成人视频搜索，常见来源优先原生播放，其他来源使用网页播放",
         "version": "0.0.20",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://www.ixxx.com"
       }
     },
     {
@@ -1538,7 +1551,8 @@
         "description": "综合成人视频搜索，常见来源优先原生播放，其他来源使用网页播放",
         "version": "0.0.11",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://tubesafari.com"
       }
     },
     {
@@ -1559,7 +1573,8 @@
         "description": "成人视频库，支持分类、搜索与原生 HLS 播放",
         "version": "0.0.3",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://rou.video"
       }
     },
     {
@@ -1580,7 +1595,8 @@
         "description": "韩国主播录播，支持热门、分页、搜索与原生播放",
         "version": "0.0.8",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://ww1.koreanbj.club"
       }
     },
     {
@@ -1601,7 +1617,8 @@
         "description": "韩国性感舞蹈与比基尼录播，按原站标签筛选",
         "version": "0.0.8",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://vod.sooplive.co.kr"
       }
     },
     {
@@ -1622,7 +1639,8 @@
         "description": "韩国主播录播，支持推荐、分页与 MP4 播放",
         "version": "0.0.6",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://www.popkontv.com/vod"
       }
     },
     {
@@ -1643,7 +1661,8 @@
         "description": "韩国、日本与中国主播录播，支持搜索和 MP4 播放",
         "version": "0.0.6",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://www.camwhoresbay.com"
       }
     },
     {
@@ -1664,7 +1683,8 @@
         "description": "登录后浏览推荐、关注博主与查看已关注列表",
         "version": "0.0.26",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://x.com"
       }
     },
     {
@@ -1685,7 +1705,8 @@
         "description": "频道订阅，公开预览与已有授权会话访问",
         "version": "0.0.13",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://t.me"
       }
     }
   ],

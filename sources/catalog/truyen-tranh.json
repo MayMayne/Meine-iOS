@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.manga",
   "name": "Meine · Truyện Tranh",
-  "version": "5.50.1",
+  "version": "5.50.2",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/truyen-tranh.json",
   "passwordProtected": false,
   "design": {
@@ -699,7 +699,8 @@
         "description": "二次元图片图集，保留站内安全、擦边与 R18 分级",
         "version": "0.0.9",
         "nsfw": false,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://danbooru.donmai.us"
       }
     },
     {
@@ -720,7 +721,8 @@
         "description": "成人插画图库，支持评分排序、搜索与原图",
         "version": "0.0.11",
         "nsfw": false,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://yande.re"
       }
     },
     {
@@ -741,7 +743,8 @@
         "description": "成人美图画廊，支持评分排序、搜索与原图",
         "version": "0.0.12",
         "nsfw": false,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://gelbooru.com"
       }
     },
     {
@@ -762,7 +765,8 @@
         "description": "插画与漫画社区，支持个性化推荐、排行、搜索和多页原图阅读",
         "version": "0.0.15",
         "nsfw": false,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://www.pixiv.net"
       }
     },
     {
@@ -1010,7 +1014,8 @@
         "description": "Cosplay 与写真图集，支持推荐、分类与搜索",
         "version": "0.0.7",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://hub.pixibb.com"
       }
     },
     {
@@ -1031,7 +1036,8 @@
         "description": "工作室写真图集，支持热门、模特搜索与整套阅读",
         "version": "0.0.9",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://xiuren.biz"
       }
     },
     {
@@ -1052,7 +1058,8 @@
         "description": "国际写真图集，支持评分榜、热门、搜索与整套原图阅读",
         "version": "0.0.12",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://www.pornpics.com"
       }
     },
     {
@@ -1073,7 +1080,8 @@
         "description": "Cosplay 写真图集，支持热门、角色搜索与整套阅读",
         "version": "0.0.7",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://cosplaytele.com"
       }
     },
     {
@@ -1094,7 +1102,8 @@
         "description": "Cosplay 写真图集，支持总热门、月热门与周热门",
         "version": "0.0.7",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://nudecosplay.biz"
       }
     },
     {
@@ -1115,7 +1124,8 @@
         "description": "历史最悠久的画廊站，标签体系完善；登录后可切换里站 ExHentai",
         "version": "0.0.23",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://e-hentai.org"
       }
     },
     {
@@ -1136,7 +1146,8 @@
         "description": "中文本子与韩漫资源丰富，支持连载分话、自动切换线路与图片还原",
         "version": "0.0.16",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://18comic.vip"
       }
     },
     {
@@ -1157,7 +1168,8 @@
         "description": "海量同人志，官方 API，支持标签语法与语言过滤",
         "version": "0.0.14",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://nhentai.net"
       }
     },
     {
@@ -1178,7 +1190,8 @@
         "description": "汉化漫画与图集，支持多话合集和自动切换线路",
         "version": "0.0.9",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://www.wnacg.com"
       }
     },
     {
@@ -1199,7 +1212,8 @@
         "description": "分区丰富的老牌漫画社区，支持多话连载（需要账号）",
         "version": "0.0.16",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://manhuabika.com"
       }
     },
     {
@@ -1220,7 +1234,8 @@
         "description": "创作社区推荐、r/社区浏览与已加入社区",
         "version": "0.0.17",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://www.reddit.com"
       }
     },
     {
@@ -1241,7 +1256,8 @@
         "description": "创作者订阅，公开图片、视频及视频预览",
         "version": "0.0.13",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://myfans.jp"
       }
     },
     {
@@ -1262,7 +1278,8 @@
         "description": "创作者订阅，公开目录与封面预览",
         "version": "0.0.8",
         "nsfw": true,
-        "defaultKind": "manga"
+        "defaultKind": "manga",
+        "homepage": "https://www.fanbox.cc"
       }
     }
   ],

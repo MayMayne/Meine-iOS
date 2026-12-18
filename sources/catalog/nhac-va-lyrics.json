@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.music",
   "name": "Meine · Âm Nhạc & Lyrics",
-  "version": "5.62.0",
+  "version": "5.62.1",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/nhac-va-lyrics.json",
   "passwordProtected": false,
   "design": {
@@ -395,7 +395,8 @@
           "Full Track",
           "Indie/EDM"
         ],
-        "description": "Mạng âm nhạc mã nguồn mở Audius — phát thẳng 320kbps MP3 trọn bài, không quảng cáo, không giới hạn 30s."
+        "description": "Mạng âm nhạc mã nguồn mở Audius — phát thẳng 320kbps MP3 trọn bài, không quảng cáo, không giới hạn 30s.",
+        "homepage": "https://audius.co"
       }
     },
     {
@@ -419,7 +420,8 @@
           "FLAC/320k",
           "YRC Word-Sync"
         ],
-        "description": "Trình phát NetEase tích hợp sẵn giải mã FLAC/320k trọn bài qua LX Hi-Fi và lời bài hát đồng bộ từng chữ YRC."
+        "description": "Trình phát NetEase tích hợp sẵn giải mã FLAC/320k trọn bài qua LX Hi-Fi và lời bài hát đồng bộ từng chữ YRC.",
+        "homepage": "https://music.163.com"
       }
     },
     {
@@ -443,7 +445,8 @@
           "Charts",
           "Auto 320k"
         ],
-        "description": "Bảng xếp hạng Deezer quốc tế — tự động khớp bản đầy đủ 320k/FLAC qua bộ giải mã Meine Hi-Fi."
+        "description": "Bảng xếp hạng Deezer quốc tế — tự động khớp bản đầy đủ 320k/FLAC qua bộ giải mã Meine Hi-Fi.",
+        "homepage": "https://www.deezer.com"
       }
     },
     {
@@ -467,7 +470,8 @@
           "Trending",
           "HLS"
         ],
-        "description": "Khám phá âm nhạc cộng đồng từ SoundCloud (ưu tiên dùng SoundCloud Full-Track phía trên để lọc sạch bản Go+ 30s)."
+        "description": "Khám phá âm nhạc cộng đồng từ SoundCloud (ưu tiên dùng SoundCloud Full-Track phía trên để lọc sạch bản Go+ 30s).",
+        "homepage": "https://soundcloud.com"
       }
     },
     {

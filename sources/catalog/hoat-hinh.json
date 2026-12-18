@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.anime",
   "name": "Meine · Hoạt Hình & Anime",
-  "version": "5.54.0",
+  "version": "5.54.1",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/hoat-hinh.json",
   "passwordProtected": false,
   "design": {
@@ -676,7 +676,8 @@
         "version": "0.0.12",
         "nsfw": true,
         "defaultKind": "cinema",
-        "isAnime": true
+        "isAnime": true,
+        "homepage": "https://hanime1.me"
       }
     },
     {
@@ -698,7 +699,8 @@
         "version": "0.0.11",
         "nsfw": true,
         "defaultKind": "cinema",
-        "isAnime": true
+        "isAnime": true,
+        "homepage": "https://hanime.tv"
       }
     },
     {
@@ -720,7 +722,8 @@
         "version": "0.0.12",
         "nsfw": true,
         "defaultKind": "cinema",
-        "isAnime": true
+        "isAnime": true,
+        "homepage": "https://rule34video.com"
       }
     },
     {
@@ -742,7 +745,8 @@
         "version": "0.0.7",
         "nsfw": true,
         "defaultKind": "cinema",
-        "isAnime": true
+        "isAnime": true,
+        "homepage": "https://www.iwara.tv"
       }
     },
     {
@@ -764,7 +768,8 @@
         "version": "0.0.6",
         "nsfw": true,
         "defaultKind": "cinema",
-        "isAnime": true
+        "isAnime": true,
+        "homepage": "https://hentaihaven.xxx"
       }
     }
   ],

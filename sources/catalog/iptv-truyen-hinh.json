@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.iptv",
   "name": "Meine · IPTV & Truyền Hình",
-  "version": "5.47",
+  "version": "5.47.1",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/iptv-truyen-hinh.json",
   "passwordProtected": false,
   "design": {
@@ -123,7 +123,8 @@
         "description": "中国与亚洲公开直播间",
         "version": "0.0.8",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://zh.stripchat.com"
       }
     },
     {
@@ -144,7 +145,8 @@
         "description": "公开直播间",
         "version": "0.0.10",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://www.cam4.com"
       }
     },
     {
@@ -165,7 +167,8 @@
         "description": "韩国性感舞蹈与比基尼直播，按原站标签筛选",
         "version": "0.0.7",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://www.sooplive.co.kr"
       }
     },
     {
@@ -186,7 +189,8 @@
         "description": "公开直播间",
         "version": "0.0.9",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://www.xlovecam.com/en/"
       }
     },
     {
@@ -207,7 +211,8 @@
         "description": "自营公开直播间",
         "version": "0.0.7",
         "nsfw": true,
-        "defaultKind": "cinema"
+        "defaultKind": "cinema",
+        "homepage": "https://sinparty.com"
       }
     }
   ],

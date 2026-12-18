@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.audio",
   "name": "Meine · Audio (Truyện Audio · Podcast · ASMR)",
-  "version": "5.48",
+  "version": "5.48.1",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/am-thanh.json",
   "passwordProtected": false,
   "design": {
@@ -254,7 +254,8 @@
         "version": "0.0.4",
         "nsfw": true,
         "defaultKind": "music",
-        "defaultAudioMode": "spokenWord"
+        "defaultAudioMode": "spokenWord",
+        "homepage": "https://hentaiasmr.moe"
       }
     },
     {
@@ -276,7 +277,8 @@
         "version": "0.0.5",
         "nsfw": true,
         "defaultKind": "music",
-        "defaultAudioMode": "spokenWord"
+        "defaultAudioMode": "spokenWord",
+        "homepage": "https://asmrhoney.com"
       }
     },
     {
@@ -298,7 +300,8 @@
         "version": "0.0.3",
         "nsfw": true,
         "defaultKind": "music",
-        "defaultAudioMode": "spokenWord"
+        "defaultAudioMode": "spokenWord",
+        "homepage": "https://www.literotica.com"
       }
     },
     {
@@ -320,7 +323,8 @@
         "version": "0.0.3",
         "nsfw": true,
         "defaultKind": "music",
-        "defaultAudioMode": "spokenWord"
+        "defaultAudioMode": "spokenWord",
+        "homepage": "https://www.jasmr.net"
       }
     },
     {
@@ -342,7 +346,8 @@
         "version": "0.0.4",
         "nsfw": true,
         "defaultKind": "music",
-        "defaultAudioMode": "spokenWord"
+        "defaultAudioMode": "spokenWord",
+        "homepage": "https://www.asmrgay.com"
       }
     },
     {
@@ -364,7 +369,8 @@
         "version": "0.0.4",
         "nsfw": true,
         "defaultKind": "music",
-        "defaultAudioMode": "spokenWord"
+        "defaultAudioMode": "spokenWord",
+        "homepage": "https://asmrmoon.com"
       }
     }
   ],
