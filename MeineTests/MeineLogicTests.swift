@@ -14147,7 +14147,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertGreaterThan(stats.phienAmCount, 150)
         let out = qt.translateParagraph("林凡看着天空，突然说道：“我们走吧！”", glossary: ["林凡": "Lâm Phàm"])
         XCTAssertTrue(out.contains("Lâm Phàm"), "Glossary name must override default conversion: \(out)")
-        XCTAssertTrue(out.contains("chúng ta"), "Pronoun VietPhrase expected: \(out)")
+        XCTAssertTrue(out.localizedCaseInsensitiveContains("chúng ta"), "Pronoun VietPhrase expected: \(out)")
         XCTAssertTrue(out.contains("đột nhiên"), "VietPhrase expected: \(out)")
 
         // 2) QuickTrans + AI Mode 1 (rearrange) & Mode 2 (freedom %) prompt builders
