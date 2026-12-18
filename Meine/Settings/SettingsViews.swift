@@ -2476,6 +2476,7 @@ struct PlayerReaderSettingsView: View {
 
                     Picker("Công cụ dịch mặc định", selection: $app.novelReaderDefaults.translateEngineRaw) {
                         Text("AI Gateway").tag("aiGateway")
+                        Text("QuickTrans").tag("quickTrans")
                         Text("Google Dịch").tag("googleWeb")
                         Text("DeepL").tag("deepLFree")
                         Text("Apple Offline").tag("appleOffline")

@@ -14359,6 +14359,89 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(encoded.contains("%2B"), "Literal '+' must be percent-encoded to %2B in Worker query: \(encoded)")
         XCTAssertEqual(req.value(forHTTPHeaderField: "X-Meine-Target-URL"), rawHLS)
     }
+
+    func testV667QuickTransOnlineHelpersAndParsers() async throws {
+        // 1) Pure mode badge & Traditional -> Simplified Chinese conversion
+        XCTAssertEqual(QuickTransMode.pure.badgeLabel, "Online")
+        let hant = "1.齊彧 一記重拳狠狠砸向沙袋，沙袋紋絲未動，少年拳頭卻已泛紅。"
+        let hans = QuickTransEngine.toSimplifiedChinese(hant)
+        XCTAssertTrue(hans.contains("纹丝未动"), "Expected Traditional->Simplified idiom conversion: \(hans)")
+        XCTAssertTrue(hans.contains("拳头"), "Expected Traditional->Simplified noun conversion: \(hans)")
+        XCTAssertTrue(hans.contains("却已"), "Expected Traditional->Simplified conversion: \(hans)")
+
+        // 2) Strict form URL encoding for +, &, =, %, spaces
+        let enc = QuickTransEngine.formURLEncode("1+1=2 & a%b=c")
+        XCTAssertEqual(enc, "1%2B1%3D2%20%26%20a%25b%3Dc")
+
+        // 3) Glossary protection works for both Traditional & Simplified keys and deduplicates values
+        let prot = QuickTransEngine.protectGlossary(
+            segments: ["1.齊彧", "看着齐彧和林凡，林凡笑了。"],
+            glossary: ["齊彧": "Tề Úc", "林凡": "Lâm Phàm"]
+        )
+        XCTAssertEqual(prot.replacements.count, 2)
+        XCTAssertFalse(QuickTransEngine.containsCJK(prot.protectedSegments[0]))
+        let restored = QuickTransEngine.restoreGlossary(
+            "Nhìn xem \(prot.replacements[0].token.lowercased()) và \(prot.replacements[1].token).",
+            replacements: prot.replacements
+        )
+        XCTAssertEqual(restored, "Nhìn xem Tề Úc và Lâm Phàm.")
+
+        // 4) mergedGlossary combines legacy dictionary + GlossaryEntry array
+        var ctx = StoryAIContext(storyID: "qt-test", glossary: ["林凡": "Lâm Phàm"])
+        ctx.glossaryEntries.append(GlossaryEntry(original: "齊彧", translated: "Tề Úc", pronoun: "hắn"))
+        let merged = QuickTransEngine.mergedGlossary(from: ctx)
+        XCTAssertEqual(merged["林凡"], "Lâm Phàm")
+        XCTAssertEqual(merged["齊彧"], "Tề Úc")
+
+        // 5) SangTacViet parser: strips BOM/tabs, normalizes NFD->NFC, splits delimiter, rejects HTML/mismatch
+        let stvRaw = "\u{FEFF}Ba\u{0300}nh!|||\tMột cái = trọng quyền."
+        let stvParsed = QuickTransEngine.parseSangTacVietResponse(stvRaw, delimiter: "|||", expectedCount: 2)
+        XCTAssertEqual(stvParsed, ["Bành!", "Một cái trọng quyền."])
+        XCTAssertNil(QuickTransEngine.parseSangTacVietResponse(stvRaw, delimiter: "|||", expectedCount: 3))
+        XCTAssertNil(QuickTransEngine.parseSangTacVietResponse("<!DOCTYPE html><html>Just a moment...</html>", delimiter: nil, expectedCount: 1))
+
+        // 6) DichHanViet parser: plainVi + tokens fallback + NFC
+        let dhvPlain = Data(#"{"plainVi":"Ba\u0300nh!\n§§§\nNguy sơn thành."}"#.utf8)
+        XCTAssertEqual(QuickTransEngine.parseDichHanVietResponse(dhvPlain, delimiter: "§§§", expectedCount: 2), ["Bành!", "Nguy sơn thành."])
+        let dhvTok = Data(#"{"tokens":[{"vi":"Xin"},{"vi":" chào"}]}"#.utf8)
+        XCTAssertEqual(QuickTransEngine.parseDichHanVietResponse(dhvTok, delimiter: nil, expectedCount: 1), ["Xin chào"])
+
+        // 7) Custom response parser: JSON text, segments array, plain text, error JSON rejection
+        XCTAssertEqual(
+            QuickTransEngine.parseCustomResponse(Data(#"{"text":"A\n§§§\nB"}"#.utf8), delimiter: "§§§", expectedCount: 2),
+            ["A", "B"]
+        )
+        XCTAssertEqual(
+            QuickTransEngine.parseCustomResponse(Data(#"{"segments":["Một","Hai"]}"#.utf8), delimiter: "§§§", expectedCount: 2),
+            ["Một", "Hai"]
+        )
+        XCTAssertEqual(
+            QuickTransEngine.parseCustomResponse(Data("Xin chào".utf8), delimiter: nil, expectedCount: 1),
+            ["Xin chào"]
+        )
+        XCTAssertNil(QuickTransEngine.parseCustomResponse(Data(#"{"error":"rate limited"}"#.utf8), delimiter: nil, expectedCount: 1))
+
+        // 8) Non-CJK segments return immediately without network call
+        let nonCJK = try await QuickTransEngine.shared.translateOnline(
+            segments: ["————", "Hello & <world>"],
+            provider: .custom,
+            customEndpoint: "http://127.0.0.1:1/unreachable"
+        )
+        XCTAssertEqual(nonCJK, ["————", "Hello & <world>"])
+
+        // 9) Provider & custom endpoint persistence round-trip
+        let qt = QuickTransEngine.shared
+        let prevProv = qt.preferredProvider
+        let prevURL = qt.customEndpointURL
+        defer {
+            qt.preferredProvider = prevProv
+            qt.customEndpointURL = prevURL
+        }
+        qt.preferredProvider = .dichHanViet
+        qt.customEndpointURL = "  https://qt.example.com/api  "
+        XCTAssertEqual(qt.preferredProvider, .dichHanViet)
+        XCTAssertEqual(qt.customEndpointURL, "https://qt.example.com/api")
+    }
 }
 
 

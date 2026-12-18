@@ -3479,6 +3479,14 @@ final class AppModel {
             do {
                 let translated: [String]
                 switch job.engineModeRaw {
+                case "quickTrans":
+                    let mode = QuickTransMode(rawValue: novelReaderDefaults.qtModeRaw) ?? .pure
+                    translated = try await QuickTransEngine.shared.translateWithMode(
+                        segments: input,
+                        context: context(for: job.storyID),
+                        mode: mode,
+                        freedomPercent: novelReaderDefaults.qtAIFreedomPercent
+                    )
                 case "googleWeb":
                     translated = try await NonAITranslator.translateGoogleWeb(input)
                 case "deepLFree":

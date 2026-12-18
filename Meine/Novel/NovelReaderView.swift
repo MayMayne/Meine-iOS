@@ -60,6 +60,8 @@ struct NovelReaderView: View {
     @State private var translateMode: NovelTranslateEngine = .aiGateway
     @State private var qtMode: QuickTransMode = .pure
     @State private var qtFreedomPercent: Int = 50
+    @State private var qtProvider: QuickTransProvider = QuickTransEngine.shared.preferredProvider
+    @State private var qtCustomURL: String = QuickTransEngine.shared.customEndpointURL
     @State private var showQTDictImporter = false
     @State private var qtDictStats = QuickTransEngine.shared.stats()
     @State private var showAppleSheet = false
@@ -1644,54 +1646,6 @@ struct NovelReaderView: View {
 
                 Divider()
 
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Bảng tên & Xưng hô")
-                        .font(.subheadline.weight(.semibold))
-
-                    HStack(spacing: 6) {
-                        TextField("Tên gốc", text: $glossaryOriginal)
-                            .textFieldStyle(.roundedBorder)
-                        TextField("Tên dịch", text: $glossaryTranslated)
-                            .textFieldStyle(.roundedBorder)
-                        TextField("Ngôi xưng", text: $glossaryPronoun)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    Button {
-                        HapticTap.light()
-                        addGlossaryEntry()
-                    } label: {
-                        Label("Thêm nhân vật", systemImage: "plus")
-                    }
-                    .buttonStyle(MeineButtonStyle(.secondary))
-
-                    let entries = app.context(for: item.id).allGlossaryEntries
-                    ForEach(entries) { entry in
-                        HStack {
-                            Text(entry.original).font(.footnote.weight(.semibold))
-                            Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.secondary)
-                            Text(entry.translated).font(.footnote)
-                            if !entry.pronoun.isEmpty {
-                                Text("· \(entry.pronoun)")
-                                    .font(.caption)
-                                    .foregroundStyle(app.theme.filledAccentColor)
-                            }
-                            Spacer()
-                            Button(role: .destructive) {
-                                removeGlossary(entry)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.subheadline)
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Xóa nhân vật \(entry.original)")
-                        }
-                    }
-                }
-
-                Divider()
-
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Từ cần tránh")
                         .font(.subheadline.weight(.semibold))
@@ -1701,6 +1655,11 @@ struct NovelReaderView: View {
                         .onChange(of: negativeDraft) { _, _ in savePrompts() }
                 }
             }
+
+            if translateMode == .aiGateway || translateMode == .quickTrans {
+                Divider()
+                glossarySection
+            }
         }
         .onAppear {
             let ctx = app.context(for: item.id)
@@ -1708,6 +1667,56 @@ struct NovelReaderView: View {
             storySynopsisDraft = ctx.storySynopsis
             customPromptDraft = ctx.customPrompt
             negativeDraft = ctx.negative.joined(separator: ", ")
+            qtProvider = QuickTransEngine.shared.preferredProvider
+            qtCustomURL = QuickTransEngine.shared.customEndpointURL
+        }
+    }
+
+    private var glossarySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Bảng tên & Xưng hô")
+                .font(.subheadline.weight(.semibold))
+
+            HStack(spacing: 6) {
+                TextField("Tên gốc", text: $glossaryOriginal)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Tên dịch", text: $glossaryTranslated)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Ngôi xưng", text: $glossaryPronoun)
+                    .textFieldStyle(.roundedBorder)
+            }
+            Button {
+                HapticTap.light()
+                addGlossaryEntry()
+            } label: {
+                Label("Thêm nhân vật", systemImage: "plus")
+            }
+            .buttonStyle(MeineButtonStyle(.secondary))
+
+            let entries = app.context(for: item.id).allGlossaryEntries
+            ForEach(entries) { entry in
+                HStack {
+                    Text(entry.original).font(.footnote.weight(.semibold))
+                    Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.secondary)
+                    Text(entry.translated).font(.footnote)
+                    if !entry.pronoun.isEmpty {
+                        Text("· \(entry.pronoun)")
+                            .font(.caption)
+                            .foregroundStyle(app.theme.filledAccentColor)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        removeGlossary(entry)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.subheadline)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Xóa nhân vật \(entry.original)")
+                }
+            }
         }
     }
 
@@ -1770,19 +1779,50 @@ struct NovelReaderView: View {
                 }
             }
 
-            // Dictionary stats & .txt / .zip importer
             VStack(alignment: .leading, spacing: 8) {
-                Text("Từ điển: \(qtDictStats.namesCount) Names · \(qtDictStats.vietPhraseCount) VietPhrase · \(qtDictStats.phienAmCount) Hán-Việt")
-                    .font(.caption2)
+                Text("Máy chủ QuickTrans online")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .monospacedDigit()
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(QuickTransProvider.allCases) { p in
+                            MeineChoiceChip(
+                                title: p.shortTitle,
+                                isSelected: qtProvider == p
+                            ) {
+                                qtProvider = p
+                                QuickTransEngine.shared.preferredProvider = p
+                            }
+                        }
+                    }
+                }
+
+                if qtProvider == .custom {
+                    TextField("https://example.com/translate", text: $qtCustomURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: qtCustomURL) { _, newVal in
+                            QuickTransEngine.shared.customEndpointURL = newVal
+                        }
+                }
+
+                Text(
+                    qtDictStats.hasImportedFiles
+                        ? "Online · tự đổi Phồn → Giản · ưu tiên Names riêng đã nạp"
+                        : "Online · tự đổi Phồn → Giản · không lưu từ điển nặng máy"
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
 
                 HStack(spacing: 8) {
                     Button {
                         HapticTap.light()
                         showQTDictImporter = true
                     } label: {
-                        Label("Nạp từ điển QT (.txt / .zip)", systemImage: "folder.badge.plus")
+                        Label("Nạp Names riêng (.txt / .zip)", systemImage: "folder.badge.plus")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
                             .frame(maxWidth: .infinity, minHeight: 38)
@@ -1798,11 +1838,11 @@ struct NovelReaderView: View {
                     .buttonStyle(.plain)
 
                     if qtDictStats.hasImportedFiles {
-                        Button("Mặc định", role: .destructive) {
+                        Button("Xóa file", role: .destructive) {
                             HapticTap.light()
                             QuickTransEngine.shared.resetImportedDictionaries()
                             qtDictStats = QuickTransEngine.shared.stats()
-                            app.showHUD("Đã khôi phục từ điển QT mặc định")
+                            app.showHUD("Đã xóa tệp Names/QT đã nạp")
                         }
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 12)
@@ -1820,7 +1860,7 @@ struct NovelReaderView: View {
                     qtDictStats = QuickTransEngine.shared.stats()
                     app.showHUD(msg)
                 } catch {
-                    app.showError("Không nạp được từ điển QT: \(error.localizedDescription)")
+                    app.showError("Không nạp được tệp QT: \(error.localizedDescription)")
                 }
             }
         }

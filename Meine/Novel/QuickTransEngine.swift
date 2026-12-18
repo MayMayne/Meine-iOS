@@ -19,7 +19,7 @@ enum QuickTransMode: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var badgeLabel: String {
         switch self {
-        case .pure: return "Offline"
+        case .pure: return "Online"
         case .aiRearrange: return "Chế độ 1"
         case .aiFreedom: return "Chế độ 2"
         }
@@ -27,6 +27,24 @@ enum QuickTransMode: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var usesAI: Bool {
         self != .pure
+    }
+}
+
+enum QuickTransProvider: String, CaseIterable, Identifiable, Codable, Sendable {
+    case auto
+    case sangTacViet
+    case dichHanViet
+    case custom
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .auto: return "Tự động"
+        case .sangTacViet: return "SangTacViet"
+        case .dichHanViet: return "DichHanViet"
+        case .custom: return "Tùy chỉnh"
+        }
     }
 }
 
@@ -93,13 +111,40 @@ final class QuickTransEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var loaded = false
     private var namesTrie = QTTrie()
+    private var importedNamesTrie = QTTrie()
     private var phraseTrie = QTTrie()
     private var phienAmMap: [Character: String] = [:]
     private var ignoredPhrases: Set<String> = []
     private var luatNhanRules: [(pattern: String, template: String)] = []
     private var hasImported = false
+    private var importedVietPhraseCount = 0
+
+    private static let providerDefaultsKey = "meine.qt.online.provider.v1"
+    private static let customURLDefaultsKey = "meine.qt.online.customURL.v1"
 
     private init() {}
+
+    var preferredProvider: QuickTransProvider {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: Self.providerDefaultsKey),
+                  let parsed = QuickTransProvider(rawValue: raw) else {
+                return .auto
+            }
+            return parsed
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: Self.providerDefaultsKey)
+        }
+    }
+
+    var customEndpointURL: String {
+        get {
+            UserDefaults.standard.string(forKey: Self.customURLDefaultsKey) ?? ""
+        }
+        set {
+            UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.customURLDefaultsKey)
+        }
+    }
 
     static var storageDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -189,6 +234,7 @@ final class QuickTransEngine: @unchecked Sendable {
         if already { return }
 
         let newNames = QTTrie()
+        let newImportedNames = QTTrie()
         let newPhrases = QTTrie()
         var newPhienAm: [Character: String] = [:]
         var newIgnored: Set<String> = []
@@ -214,6 +260,7 @@ final class QuickTransEngine: @unchecked Sendable {
         let fm = FileManager.default
         let dir = Self.storageDirectory
         var importedAny = false
+        var importedVP = 0
 
         func loadPairs(fileName: String, into handler: (String, String) -> Void) {
             let fileURL = dir.appendingPathComponent(fileName)
@@ -233,6 +280,12 @@ final class QuickTransEngine: @unchecked Sendable {
             }
         }
 
+        func insertName(_ k: String, _ v: String, into trie: QTTrie) {
+            trie.insert(k, value: v)
+            let simp = Self.toSimplifiedChinese(k)
+            if simp != k { trie.insert(simp, value: v) }
+        }
+
         loadPairs(fileName: "ChinesePhienAmWords.txt") { k, v in
             if let ch = k.first, !v.isEmpty { newPhienAm[ch] = v }
         }
@@ -240,13 +293,22 @@ final class QuickTransEngine: @unchecked Sendable {
             if !v.isEmpty { newPhrases.insert(k, value: v) }
         }
         loadPairs(fileName: "VietPhrase.txt") { k, v in
-            if !v.isEmpty { newPhrases.insert(k, value: v) }
+            if !v.isEmpty {
+                newPhrases.insert(k, value: v)
+                importedVP += 1
+            }
         }
         loadPairs(fileName: "Names2.txt") { k, v in
-            if !v.isEmpty { newNames.insert(k, value: v) }
+            if !v.isEmpty {
+                insertName(k, v, into: newNames)
+                insertName(k, v, into: newImportedNames)
+            }
         }
         loadPairs(fileName: "Names.txt") { k, v in
-            if !v.isEmpty { newNames.insert(k, value: v) }
+            if !v.isEmpty {
+                insertName(k, v, into: newNames)
+                insertName(k, v, into: newImportedNames)
+            }
         }
         loadPairs(fileName: "LuatNhan.txt") { k, v in
             if !k.isEmpty, !v.isEmpty { newLuatNhan.append((k, v)) }
@@ -265,11 +327,13 @@ final class QuickTransEngine: @unchecked Sendable {
 
         lock.withLock {
             namesTrie = newNames
+            importedNamesTrie = newImportedNames
             phraseTrie = newPhrases
             phienAmMap = newPhienAm
             ignoredPhrases = newIgnored
             luatNhanRules = newLuatNhan
             hasImported = importedAny
+            importedVietPhraseCount = importedVP
             loaded = true
         }
     }
@@ -284,18 +348,23 @@ final class QuickTransEngine: @unchecked Sendable {
 
     // MARK: - Pure QuickTrans Conversion (Offline, Instant)
 
+    private static func buildStoryTrie(from glossary: [String: String]) -> QTTrie? {
+        guard !glossary.isEmpty else { return nil }
+        let t = QTTrie()
+        for (k, v) in glossary {
+            let ck = k.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cv = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ck.isEmpty && !cv.isEmpty else { continue }
+            t.insert(ck, value: cv)
+            let simp = toSimplifiedChinese(ck)
+            if simp != ck { t.insert(simp, value: cv) }
+        }
+        return t.count > 0 ? t : nil
+    }
+
     func translate(segments: [String], glossary: [String: String] = [:]) -> [String] {
         ensureLoaded()
-        let storyTrie: QTTrie? = {
-            guard !glossary.isEmpty else { return nil }
-            let t = QTTrie()
-            for (k, v) in glossary {
-                let ck = k.trimmingCharacters(in: .whitespacesAndNewlines)
-                let cv = v.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !ck.isEmpty && !cv.isEmpty { t.insert(ck, value: cv) }
-            }
-            return t.count > 0 ? t : nil
-        }()
+        let storyTrie = Self.buildStoryTrie(from: glossary)
         return segments.map { translateParagraph($0, storyTrie: storyTrie) }
     }
 
@@ -311,8 +380,8 @@ final class QuickTransEngine: @unchecked Sendable {
             (namesTrie, phraseTrie, phienAmMap, ignoredPhrases, luatNhanRules)
         }
 
-        // Apply simple LuatNhan pattern rewrites (e.g. "把{0}給" -> "đem {0} cho") before tokenizing
-        var working = trimmed
+        // Convert Traditional to Simplified Chinese first so idioms & phrases match cleanly.
+        var working = Self.toSimplifiedChinese(trimmed)
         for (pat, tmpl) in rules where pat.contains("{0}") && tmpl.contains("{0}") {
             working = applySimpleLuatNhan(working, pattern: pat, template: tmpl)
         }
@@ -468,6 +537,490 @@ final class QuickTransEngine: @unchecked Sendable {
         return false
     }
 
+    // MARK: - Online QuickTrans (SangTacViet + DichHanViet + Custom Endpoint)
+
+    struct GlossaryPlaceholder: Equatable, Sendable {
+        let token: String
+        let value: String
+    }
+
+    struct ProtectedGlossaryResult: Equatable, Sendable {
+        let protectedSegments: [String]
+        let replacements: [GlossaryPlaceholder]
+    }
+
+    private struct DHVPlainOnly: Decodable {
+        let plainVi: String?
+    }
+
+    private struct DHVTokenOnly: Decodable {
+        struct Token: Decodable {
+            let vi: String?
+        }
+        let tokens: [Token]?
+    }
+
+    private static let formAllowedCharacters = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+    private static let sangTacVietEndpoint = URL(string: "https://sangtacviet.com/index.php?ngmar=trans&langhint=chinese")!
+    private static let dichHanVietEndpoint = URL(string: "https://dichhanviet.com/api/translate")!
+
+    /// Converts Traditional Chinese characters to Simplified Chinese using iOS's built-in ICU transform (zero bundle overhead).
+    static func toSimplifiedChinese(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        if let converted = text.applyingTransform(StringTransform(rawValue: "Hant-Hans"), reverse: false) {
+            return converted
+        }
+        if let converted = text.applyingTransform(StringTransform(rawValue: "Traditional-Simplified"), reverse: false) {
+            return converted
+        }
+        return text
+    }
+
+    static func containsCJK(_ text: String) -> Bool {
+        text.contains(where: isCJK)
+    }
+
+    static func countCJK(_ text: String) -> Int {
+        text.reduce(0) { $0 + (isCJK($1) ? 1 : 0) }
+    }
+
+    static func formURLEncode(_ text: String) -> String {
+        text.addingPercentEncoding(withAllowedCharacters: formAllowedCharacters) ?? text
+    }
+
+    static func mergedGlossary(from context: StoryAIContext) -> [String: String] {
+        var merged = context.glossary
+        for entry in context.allGlossaryEntries {
+            let k = entry.original.trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = entry.translated.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !k.isEmpty && !v.isEmpty {
+                merged[k] = v
+            }
+        }
+        return merged
+    }
+
+    static func protectGlossary(segments: [String], glossary: [String: String]) -> ProtectedGlossaryResult {
+        protectGlossary(segments: segments, glossary: glossary, extraNames: nil)
+    }
+
+    private static func protectGlossary(
+        segments: [String],
+        glossary: [String: String],
+        extraNames: QTTrie?
+    ) -> ProtectedGlossaryResult {
+        let storyTrie = buildStoryTrie(from: glossary)
+        let hasExtra = (extraNames?.count ?? 0) > 0
+        guard storyTrie != nil || hasExtra else {
+            return ProtectedGlossaryResult(
+                protectedSegments: segments.map { toSimplifiedChinese($0) },
+                replacements: []
+            )
+        }
+
+        let simplifiedSegments = segments.map { toSimplifiedChinese($0) }
+        let prefix: String = {
+            for candidate in ["ZZQTG", "YYQTG", "XXQTG", "WWQTG", "VVQTG"] {
+                if !simplifiedSegments.contains(where: { $0.localizedCaseInsensitiveContains(candidate) }) {
+                    return candidate
+                }
+            }
+            return "ZZQTM"
+        }()
+
+        var tokenByValue: [String: String] = [:]
+        var replacements: [GlossaryPlaceholder] = []
+        var protectedSegments: [String] = []
+        protectedSegments.reserveCapacity(simplifiedSegments.count)
+
+        func tokenFor(_ value: String) -> String {
+            if let existing = tokenByValue[value] { return existing }
+            let tok = "\(prefix)\(replacements.count)ZZ"
+            tokenByValue[value] = tok
+            replacements.append(GlossaryPlaceholder(token: tok, value: value))
+            return tok
+        }
+
+        for seg in simplifiedSegments {
+            guard containsCJK(seg) else {
+                protectedSegments.append(seg)
+                continue
+            }
+            let chars = Array(seg)
+            let n = chars.count
+            var out = ""
+            out.reserveCapacity(seg.count)
+            var i = 0
+            while i < n {
+                let sMatch = storyTrie?.longestMatch(in: chars, from: i)
+                let nMatch = hasExtra ? extraNames?.longestMatch(in: chars, from: i) : nil
+                if let sm = sMatch, (nMatch == nil || sm.len >= nMatch!.len) {
+                    out.append(tokenFor(sm.value))
+                    i += sm.len
+                } else if let nm = nMatch {
+                    out.append(tokenFor(nm.value))
+                    i += nm.len
+                } else {
+                    out.append(chars[i])
+                    i += 1
+                }
+            }
+            protectedSegments.append(out)
+        }
+
+        return ProtectedGlossaryResult(protectedSegments: protectedSegments, replacements: replacements)
+    }
+
+    static func restoreGlossary(_ text: String, replacements: [GlossaryPlaceholder]) -> String {
+        guard !replacements.isEmpty, !text.isEmpty else { return text }
+        var out = text
+        for item in replacements.sorted(by: { $0.token.count > $1.token.count }) {
+            out = out.replacingOccurrences(of: item.token, with: item.value, options: [.caseInsensitive])
+        }
+        return out
+    }
+
+    static func looksLikeHTMLOrErrorPage(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return true }
+        if lower.hasPrefix("<!doctype") || lower.hasPrefix("<html") || lower.hasPrefix("<head") || lower.hasPrefix("<body") {
+            return true
+        }
+        if lower.contains("cf-browser-verification") || lower.contains("just a moment...") || lower.contains("attention required! | cloudflare") {
+            return true
+        }
+        return false
+    }
+
+    private static func splitAndNormalize(
+        _ raw: String,
+        delimiter: String?,
+        expectedCount: Int,
+        cleanSTV: Bool
+    ) -> [String]? {
+        var cleaned = raw
+        while let first = cleaned.unicodeScalars.first, first.value > 65000 {
+            cleaned.unicodeScalars.removeFirst()
+        }
+        guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !looksLikeHTMLOrErrorPage(cleaned) else {
+            return nil
+        }
+        cleaned = cleaned.replacingOccurrences(of: "\r\n", with: "\n")
+
+        func normalizePiece(_ s: String) -> String {
+            var p = s
+            if cleanSTV {
+                p = p.replacingOccurrences(of: "\t", with: "")
+                p = p.replacingOccurrences(of: " = ", with: " ")
+            }
+            return p.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        }
+
+        if expectedCount <= 1 || delimiter == nil {
+            return [normalizePiece(cleaned)]
+        }
+        let pieces = cleaned.components(separatedBy: delimiter!)
+        guard pieces.count == expectedCount else { return nil }
+        return pieces.map(normalizePiece)
+    }
+
+    static func parseSangTacVietResponse(_ raw: String, delimiter: String?, expectedCount: Int) -> [String]? {
+        splitAndNormalize(raw, delimiter: delimiter, expectedCount: expectedCount, cleanSTV: true)
+    }
+
+    static func parseDichHanVietResponse(_ data: Data, delimiter: String?, expectedCount: Int) -> [String]? {
+        if let plain = (try? JSONDecoder().decode(DHVPlainOnly.self, from: data))?.plainVi,
+           !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return splitAndNormalize(plain, delimiter: delimiter, expectedCount: expectedCount, cleanSTV: false)
+        }
+        if let tokens = (try? JSONDecoder().decode(DHVTokenOnly.self, from: data))?.tokens, !tokens.isEmpty {
+            let combined = tokens.compactMap(\.vi).joined()
+            if !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return splitAndNormalize(combined, delimiter: delimiter, expectedCount: expectedCount, cleanSTV: false)
+            }
+        }
+        return nil
+    }
+
+    static func parseCustomResponse(_ data: Data, delimiter: String?, expectedCount: Int) -> [String]? {
+        if let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
+            for key in ["segments", "translations", "items", "results"] {
+                if case .array(let arr) = json[key], arr.count == expectedCount {
+                    let strings = arr.compactMap {
+                        $0.string?.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+                    }
+                    if strings.count == expectedCount { return strings }
+                }
+            }
+            for key in ["plainVi", "text", "translated", "translation", "result", "data", "output"] {
+                if let s = json[key]?.string {
+                    return splitAndNormalize(s, delimiter: delimiter, expectedCount: expectedCount, cleanSTV: false)
+                }
+            }
+            if let direct = json.string {
+                return splitAndNormalize(direct, delimiter: delimiter, expectedCount: expectedCount, cleanSTV: false)
+            }
+            return nil
+        }
+        guard let raw = String(data: data, encoding: .utf8) else { return nil }
+        return splitAndNormalize(raw, delimiter: delimiter, expectedCount: expectedCount, cleanSTV: false)
+    }
+
+    private static func pickDelimiter(for provider: QuickTransProvider, batch: [String]) -> (joiner: String, splitter: String) {
+        let candidates: [(String, String)] = provider == .sangTacViet
+            ? [("|||", "|||"), ("\n§§§\n", "§§§"), ("\n⟦QT⟧\n", "⟦QT⟧")]
+            : [("\n§§§\n", "§§§"), ("\n⟦QT⟧\n", "⟦QT⟧"), ("|||", "|||")]
+        for pair in candidates {
+            if !batch.contains(where: { $0.contains(pair.1) }) {
+                return pair
+            }
+        }
+        return ("\n⟦QTS⟧\n", "⟦QTS⟧")
+    }
+
+    private static func hasExcessiveUntranslatedCJK(input: [String], output: [String]) -> Bool {
+        let inCJK = input.reduce(0) { $0 + countCJK($1) }
+        guard inCJK >= 12 else { return false }
+        let outCJK = output.reduce(0) { $0 + countCJK($1) }
+        return outCJK * 10 >= inCJK * 7
+    }
+
+    /// Translates segments via online QuickTrans (VietPhrase) servers with automatic Traditional → Simplified conversion,
+    /// per-story glossary & optional imported Names protection, and automatic provider failover.
+    func translateOnline(
+        segments: [String],
+        glossary: [String: String] = [:],
+        provider overrideProvider: QuickTransProvider? = nil,
+        customEndpoint overrideCustomURL: String? = nil
+    ) async throws -> [String] {
+        guard !segments.isEmpty else { return [] }
+
+        let trimmed = segments.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let anyInputCJK = trimmed.contains(where: Self.containsCJK)
+        if !anyInputCJK {
+            return trimmed
+        }
+
+        ensureLoaded()
+        let (extraNames, canOfflineFallback) = lock.withLock {
+            (importedNamesTrie, hasImported && importedVietPhraseCount >= 500)
+        }
+
+        let protected = Self.protectGlossary(segments: trimmed, glossary: glossary, extraNames: extraNames)
+        var result = trimmed
+        var cjkIndices: [Int] = []
+        var cjkTexts: [String] = []
+        cjkIndices.reserveCapacity(trimmed.count)
+        cjkTexts.reserveCapacity(trimmed.count)
+
+        for (idx, text) in protected.protectedSegments.enumerated() {
+            if text.isEmpty {
+                result[idx] = ""
+            } else if Self.containsCJK(text) {
+                cjkIndices.append(idx)
+                cjkTexts.append(text)
+            } else {
+                result[idx] = Self.restoreGlossary(text, replacements: protected.replacements)
+            }
+        }
+
+        if cjkTexts.isEmpty {
+            return result
+        }
+
+        let chosen = overrideProvider ?? preferredProvider
+        let customURL = (overrideCustomURL ?? customEndpointURL).trimmingCharacters(in: .whitespacesAndNewlines)
+        let chain: [QuickTransProvider] = {
+            switch chosen {
+            case .auto: return [.sangTacViet, .dichHanViet]
+            case .sangTacViet: return [.sangTacViet]
+            case .dichHanViet: return [.dichHanViet]
+            case .custom: return [.custom]
+            }
+        }()
+
+        var lastError: Error?
+        var triedNames: [String] = []
+        for candidate in chain {
+            try Task.checkCancellation()
+            triedNames.append(candidate.shortTitle)
+            do {
+                let translatedCJK = try await executeOnlineProvider(candidate, texts: cjkTexts, customURL: customURL)
+                for (pos, origIdx) in cjkIndices.enumerated() {
+                    let piece = translatedCJK[pos]
+                    result[origIdx] = piece.isEmpty
+                        ? trimmed[origIdx]
+                        : Self.restoreGlossary(piece, replacements: protected.replacements)
+                }
+                return result
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+
+        if canOfflineFallback && chosen != .custom {
+            return translate(segments: segments, glossary: glossary)
+        }
+
+        let detail = (lastError as? AIGatewayError)?.hudText ?? lastError?.localizedDescription ?? "Lỗi kết nối."
+        throw AIGatewayError.transport("Không dịch được QuickTrans online (\(triedNames.joined(separator: ", "))): \(detail)")
+    }
+
+    private func executeOnlineProvider(
+        _ provider: QuickTransProvider,
+        texts: [String],
+        customURL: String
+    ) async throws -> [String] {
+        let maxBatchChars: Int = {
+            switch provider {
+            case .auto, .sangTacViet: return 5500
+            case .dichHanViet: return 3000
+            case .custom: return 4000
+            }
+        }()
+
+        var output: [String] = []
+        output.reserveCapacity(texts.count)
+        var batch: [String] = []
+        var batchChars = 0
+
+        for text in texts {
+            let cost = text.count + 6
+            if !batch.isEmpty && batchChars + cost > maxBatchChars {
+                let translated = try await translateBatchRecursive(provider: provider, batch: batch, customURL: customURL)
+                output.append(contentsOf: translated)
+                batch.removeAll(keepingCapacity: true)
+                batchChars = 0
+            }
+            batch.append(text)
+            batchChars += cost
+        }
+        if !batch.isEmpty {
+            let translated = try await translateBatchRecursive(provider: provider, batch: batch, customURL: customURL)
+            output.append(contentsOf: translated)
+        }
+        return output
+    }
+
+    private func translateBatchRecursive(
+        provider: QuickTransProvider,
+        batch: [String],
+        customURL: String
+    ) async throws -> [String] {
+        try Task.checkCancellation()
+        if let parsed = try await requestProvider(provider, batch: batch, customURL: customURL) {
+            if Self.hasExcessiveUntranslatedCJK(input: batch, output: parsed) {
+                throw AIGatewayError.transport("\(provider.shortTitle) trả về nội dung chưa dịch.")
+            }
+            return parsed
+        }
+        if batch.count > 1 {
+            let mid = batch.count / 2
+            let left = try await translateBatchRecursive(provider: provider, batch: Array(batch[..<mid]), customURL: customURL)
+            let right = try await translateBatchRecursive(provider: provider, batch: Array(batch[mid...]), customURL: customURL)
+            return left + right
+        }
+        throw AIGatewayError.transport("\(provider.shortTitle) trả dữ liệu không đúng định dạng.")
+    }
+
+    private func requestProvider(
+        _ provider: QuickTransProvider,
+        batch: [String],
+        customURL: String
+    ) async throws -> [String]? {
+        let single = batch.count <= 1
+        let delim = single ? nil : Self.pickDelimiter(for: provider, batch: batch)
+        let joined = single ? (batch.first ?? "") : batch.joined(separator: delim!.joiner)
+        let splitter = delim?.splitter
+        let expected = batch.count
+
+        switch provider {
+        case .auto, .sangTacViet:
+            return try await requestSangTacViet(joined: joined, splitter: splitter, expectedCount: expected)
+        case .dichHanViet:
+            return try await requestDichHanViet(joined: joined, splitter: splitter, expectedCount: expected)
+        case .custom:
+            return try await requestCustom(urlString: customURL, joined: joined, splitter: splitter, expectedCount: expected)
+        }
+    }
+
+    private func requestSangTacViet(joined: String, splitter: String?, expectedCount: Int) async throws -> [String]? {
+        var req = URLRequest(url: Self.sangTacVietEndpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 14
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/plain, */*", forHTTPHeaderField: "Accept")
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://sangtacviet.com", forHTTPHeaderField: "Origin")
+        req.setValue("https://sangtacviet.com/trans/", forHTTPHeaderField: "Referer")
+        let formBody = "ajax=trans&nonodes=true&content=\(Self.formURLEncode(joined))"
+        req.httpBody = Data(formBody.utf8)
+        _ = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+
+        let (data, response) = try await MeineNetwork.apiSession.data(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
+        guard (200..<300).contains(code) else {
+            throw AIGatewayError.transport("HTTP \(code).")
+        }
+        guard let raw = String(data: data, encoding: .utf8) else { return nil }
+        return Self.parseSangTacVietResponse(raw, delimiter: splitter, expectedCount: expectedCount)
+    }
+
+    private func requestDichHanViet(joined: String, splitter: String?, expectedCount: Int) async throws -> [String]? {
+        var req = URLRequest(url: Self.dichHanVietEndpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 14
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        req.httpBody = try JSONEncoder().encode(["text": joined])
+        _ = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+
+        let (data, response) = try await MeineNetwork.apiSession.data(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
+        guard (200..<300).contains(code) else {
+            throw AIGatewayError.transport("HTTP \(code).")
+        }
+        return Self.parseDichHanVietResponse(data, delimiter: splitter, expectedCount: expectedCount)
+    }
+
+    private func requestCustom(urlString: String, joined: String, splitter: String?, expectedCount: Int) async throws -> [String]? {
+        guard !urlString.isEmpty,
+              let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = url.host, !host.isEmpty else {
+            throw AIGatewayError.transport("Chưa nhập URL máy chủ QuickTrans tùy chỉnh hợp lệ.")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 16
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json, text/plain", forHTTPHeaderField: "Accept")
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        req.httpBody = try JSONEncoder().encode(["text": joined])
+        _ = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+
+        let (data, response) = try await MeineNetwork.apiSession.data(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 429 { throw AIGatewayError.rateLimited(http: 429) }
+        guard (200..<300).contains(code) else {
+            throw AIGatewayError.transport("HTTP \(code).")
+        }
+        return Self.parseCustomResponse(data, delimiter: splitter, expectedCount: expectedCount)
+    }
+
     // MARK: - AI Hybrid Modes (Mode 1: Rearrange Only / Mode 2: Percentage Freedom 0...100%)
 
     static func buildHybridContext(
@@ -528,7 +1081,8 @@ final class QuickTransEngine: @unchecked Sendable {
         freedomPercent: Int,
         previousContext: String? = nil
     ) async throws -> [String] {
-        let qtDraft = translate(segments: segments, glossary: context.glossary)
+        let merged = Self.mergedGlossary(from: context)
+        let qtDraft = try await translateOnline(segments: segments, glossary: merged)
         if mode == .pure || (mode == .aiFreedom && freedomPercent <= 0) {
             return qtDraft
         }
