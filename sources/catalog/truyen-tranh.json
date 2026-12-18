@@ -28,7 +28,8 @@
         "defaultKind": "manga",
         "lang": "vi",
         "sourceName": "KhoTruyện · Truyện Tranh (API VI)",
-        "version": "2"
+        "version": "2",
+        "homepage": "https://khotruyen.site"
       },
       "isNSFW": false
     },
@@ -1012,7 +1013,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/pixibb.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "Cosplay 与写真图集，支持推荐、分类与搜索",
-        "version": "0.0.7",
+        "version": "0.0.10",
         "nsfw": true,
         "defaultKind": "manga",
         "homepage": "https://hub.pixibb.com"
@@ -1122,7 +1123,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/ehentai.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "历史最悠久的画廊站，标签体系完善；登录后可切换里站 ExHentai",
-        "version": "0.0.23",
+        "version": "0.0.26",
         "nsfw": true,
         "defaultKind": "manga",
         "homepage": "https://e-hentai.org"
@@ -1144,7 +1145,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/jm.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "中文本子与韩漫资源丰富，支持连载分话、自动切换线路与图片还原",
-        "version": "0.0.16",
+        "version": "0.0.18",
         "nsfw": true,
         "defaultKind": "manga",
         "homepage": "https://18comic.vip"

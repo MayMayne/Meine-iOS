@@ -14304,6 +14304,61 @@ final class MeineLogicTests: XCTestCase {
         invalidProxy.proxyHost = ""
         XCTAssertNotNil(invalidProxy.proxyValidationMessage)
     }
+
+    func testV666HistoryExclusionTimeoutMangaAndWorkerRelay() async throws {
+        // 1) ProgressSnapshot upstreamID & SourceRuntimeRecord history exclusion backward compatibility
+        var rec = SourceRuntimeRecord(sourceID: "meine.catalog.movie")
+        XCTAssertFalse(rec.excludeFromHistory)
+        XCTAssertTrue(rec.historyExcludedUpstreamIDs.isEmpty)
+        rec.excludeFromHistory = true
+        rec.historyExcludedUpstreamIDs.insert("hp.av123")
+        let recDec = try JSONDecoder().decode(SourceRuntimeRecord.self, from: try JSONEncoder().encode(rec))
+        XCTAssertTrue(recDec.excludeFromHistory)
+        XCTAssertTrue(recDec.historyExcludedUpstreamIDs.contains("hp.av123"))
+
+        let legacyRec = try JSONDecoder().decode(SourceRuntimeRecord.self, from: Data("{\"sourceID\":\"s1\"}".utf8))
+        XCTAssertFalse(legacyRec.excludeFromHistory)
+        XCTAssertTrue(legacyRec.historyExcludedUpstreamIDs.isEmpty)
+
+        // 2) UpstreamRunner.withHardTimeout returns promptly without waiting for a stuck child task
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let timedOutVal = await UpstreamRunner.withHardTimeout(seconds: 0.3, fallback: -1) {
+            await withCheckedContinuation { (cont: CheckedContinuation<Int, Never>) in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) {
+                    cont.resume(returning: 42)
+                }
+            }
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - t0
+        XCTAssertEqual(timedOutVal, -1)
+        XCTAssertLessThan(elapsed, 1.5, "withHardTimeout must not block on a slow non-cancellable child continuation")
+
+        // 3) Horizontal CJK joining without stray spaces & punct noise cleanup & comic font invariant
+        let joined = MangaTranslatorV2.joinLinesDeHyphenated(["你好", "世界"], isVertical: false, isNoSpaceCJK: true)
+        XCTAssertEqual(joined, "你好世界")
+        let cleaned = MangaDialogueDetectorV2.stripTrailingPunctNoise("| Xin chào.... |")
+        XCTAssertFalse(cleaned.contains("|"))
+        XCTAssertTrue(cleaned.contains("Xin chào"))
+        XCTAssertEqual(CustomFontManager.bundledComicSpecs.count, 17)
+
+        // 4) Cloudflare Worker relay percent-encodes literal '+' (e.g. 123AV sadie-shop.site HLS tokens)
+        let mgr = MeineNetworkRoutingManager.shared
+        let prev = mgr.config
+        defer { mgr.update(config: prev, proxyPassword: "", workerToken: "", applyImmediately: true) }
+        var wCfg = MeineNetworkRoutingConfig()
+        wCfg.proxyEnabled = true
+        wCfg.proxyProtocol = .workerRelay
+        wCfg.workerURL = "https://meine-test.workers.dev"
+        wCfg.proxyScope = .blockedOnly
+        mgr.update(config: wCfg, workerToken: "", applyImmediately: false)
+
+        let rawHLS = "https://sadie-shop.site/v/abc_R+eiE4Uy91/video.m3u8"
+        var req = URLRequest(url: URL(string: rawHLS)!)
+        XCTAssertTrue(mgr.applyWorkerRelayIfNeeded(to: &req))
+        let encoded = req.url?.absoluteString ?? ""
+        XCTAssertTrue(encoded.contains("%2B"), "Literal '+' must be percent-encoded to %2B in Worker query: \(encoded)")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-Meine-Target-URL"), rawHLS)
+    }
 }
 
 

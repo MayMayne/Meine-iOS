@@ -1343,7 +1343,17 @@ final class HLSHotSegmentCache: @unchecked Sendable {
     private var keyCache: [String: (data: Data, fetchedAt: Date)] = [:]
     private var inFlightKeys: [String: Task<Data?, Never>] = [:]
 
-    private let session: URLSession = {
+    private var _session: URLSession?
+    private var session: URLSession {
+        lock.withLock {
+            if let existing = _session { return existing }
+            let created = Self.makeSession()
+            _session = created
+            return created
+        }
+    }
+
+    private static func makeSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -1357,12 +1367,23 @@ final class HLSHotSegmentCache: @unchecked Sendable {
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 25
         cfg.waitsForConnectivity = false
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
-    }()
+    }
 
     private static let defaultSafariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
-    private init() {}
+    private init() {
+        MeineNetworkRoutingManager.shared.registerSessionRebuildHandler { [weak self] in
+            guard let self else { return }
+            let old: URLSession? = self.lock.withLock {
+                let prev = self._session
+                self._session = nil
+                return prev
+            }
+            old?.finishTasksAndInvalidate()
+        }
+    }
 
     // MARK: - AES-128 Key Cache
 
@@ -3484,15 +3505,36 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         private static let maxCachedSegments = 5
         private static let maxCachedBytes = 28 * 1024 * 1024
 
-        static let segmentSession: URLSession = {
+        private static let segmentSessionLock = NSLock()
+        nonisolated(unsafe) private static var _segmentSession: URLSession?
+        static var segmentSession: URLSession {
+            segmentSessionLock.withLock {
+                if let existing = _segmentSession { return existing }
+                let created = makeSegmentSession()
+                _segmentSession = created
+                return created
+            }
+        }
+
+        private static func makeSegmentSession() -> URLSession {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
             cfg.timeoutIntervalForRequest = 18
             cfg.timeoutIntervalForResource = 45
             cfg.httpMaximumConnectionsPerHost = 8
             cfg.waitsForConnectivity = false
+            MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
             return URLSession(configuration: cfg)
-        }()
+        }
+
+        static func rebuildSegmentSession() {
+            let old: URLSession? = segmentSessionLock.withLock {
+                let prev = _segmentSession
+                _segmentSession = nil
+                return prev
+            }
+            old?.finishTasksAndInvalidate()
+        }
 
         init(
             id: String,
@@ -3612,6 +3654,9 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     private init() {
         if let saved = UserDefaults.standard.dictionary(forKey: "meine.hls.ad.sigs") as? [String: [String]] {
             for (k, v) in saved { learnedSignaturesByHost[k] = Set(v) }
+        }
+        MeineNetworkRoutingManager.shared.registerSessionRebuildHandler {
+            StreamfreeSession.rebuildSegmentSession()
         }
     }
 
@@ -4649,6 +4694,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         let taskID: Int
         let method: String
         let upstream: URL
+        let relayedViaWorker: Bool
         let rangeHeader: String?
         /// Immutable byte offset of the client's original request (never shifts across mid-stream resumes!).
         let originalRequestedStart: Int64
@@ -4697,6 +4743,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             taskID: Int,
             method: String,
             upstream: URL,
+            relayedViaWorker: Bool = false,
             rangeHeader: String?,
             originalRequestedStart: Int64? = nil,
             filenameHint: String?,
@@ -4720,6 +4767,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             self.taskID = taskID
             self.method = method
             self.upstream = upstream
+            self.relayedViaWorker = relayedViaWorker
             self.rangeHeader = rangeHeader
             let parsed = LocalMediaHeaderProxy.parseByteRange(rangeHeader)
             self.requestedStart = parsed?.start ?? 0
@@ -5423,7 +5471,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 if error == nil,
                    let raw = String(data: hlsData, encoding: .utf8) ?? String(data: hlsData, encoding: .isoLatin1),
                    let owner {
-                    let effectiveBase = httpResp?.url ?? relay.upstream
+                    let effectiveBase = relay.relayedViaWorker ? relay.upstream : (httpResp?.url ?? relay.upstream)
                     let inheritedHeaders = CloudHTTPAuthRegistry.shared.headers(for: relay.upstream)
                     if !inheritedHeaders.isEmpty,
                        let upHost = relay.upstream.host?.lowercased(),
@@ -5503,7 +5551,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                        let owner,
                        let rawText = String(data: pendingSniff, encoding: .utf8) ?? String(data: pendingSniff, encoding: .isoLatin1),
                        rawText.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))).hasPrefix("#EXTM3U") {
-                        let effectiveBase = httpResp.url ?? relay.upstream
+                        let effectiveBase = relay.relayedViaWorker ? relay.upstream : (httpResp.url ?? relay.upstream)
                         let inheritedHeaders = CloudHTTPAuthRegistry.shared.headers(for: relay.upstream)
                         if !inheritedHeaders.isEmpty,
                            let upHost = relay.upstream.host?.lowercased(),
@@ -7450,7 +7498,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         if let rangeHeader, !rangeHeader.isEmpty {
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
         }
-        MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+        let relayedViaWorker = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
 
         let task = relaySession.dataTask(with: req)
         let taskID = task.taskIdentifier
@@ -7458,6 +7506,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             taskID: taskID,
             method: method,
             upstream: cacheKeyURL,
+            relayedViaWorker: relayedViaWorker,
             rangeHeader: rangeHeader,
             originalRequestedStart: originalRequestedStart,
             filenameHint: filenameHint,

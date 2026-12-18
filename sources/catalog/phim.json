@@ -1285,7 +1285,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/missav.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "真人成人视频，支持多清晰度播放与安卓离线下载",
-        "version": "0.0.15",
+        "version": "0.0.16",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://missav.ai"
@@ -1307,7 +1307,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/jable.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "JAV 视频，支持热门、搜索与 HLS 播放",
-        "version": "0.0.10",
+        "version": "0.0.11",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://jable.tv"
@@ -1329,7 +1329,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/av123.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "JAV 视频，支持推荐、热门、搜索与 HLS 播放",
-        "version": "0.0.14",
+        "version": "0.0.15",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://123av.com"
@@ -1351,7 +1351,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/supjav.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "JAV 视频，支持热门、搜索与多线路播放",
-        "version": "0.0.12",
+        "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://supjav.com"
@@ -1373,7 +1373,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/pornhub.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "综合成人视频，支持推荐、搜索和多清晰度播放",
-        "version": "0.0.14",
+        "version": "0.0.16",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://www.pornhub.com"
@@ -1417,7 +1417,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/xhamster.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "综合成人视频，支持推荐、搜索和多清晰度播放",
-        "version": "0.0.3",
+        "version": "0.0.4",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://xhamster.com"
@@ -1439,7 +1439,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/porn91.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "成人视频社区，支持推荐、搜索和原画播放",
-        "version": "0.0.13",
+        "version": "0.0.16",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://91porn.com"
@@ -1461,7 +1461,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/spankbang.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "综合成人视频，支持推荐、搜索与多清晰度MP4；可能需浏览器确认",
-        "version": "0.0.12",
+        "version": "0.0.15",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://spankbang.com"
@@ -1527,7 +1527,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/ixxx.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "综合成人视频搜索，常见来源优先原生播放，其他来源使用网页播放",
-        "version": "0.0.20",
+        "version": "0.0.21",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://www.ixxx.com"
@@ -1593,7 +1593,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/koreanbj_recording.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "韩国主播录播，支持热门、分页、搜索与原生播放",
-        "version": "0.0.8",
+        "version": "0.0.10",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://ww1.koreanbj.club"
@@ -1615,7 +1615,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/soop_recording.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "韩国性感舞蹈与比基尼录播，按原站标签筛选",
-        "version": "0.0.8",
+        "version": "0.0.9",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://vod.sooplive.co.kr"
@@ -1681,7 +1681,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/x.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "登录后浏览推荐、关注博主与查看已关注列表",
-        "version": "0.0.26",
+        "version": "0.0.28",
         "nsfw": true,
         "defaultKind": "cinema",
         "homepage": "https://x.com"

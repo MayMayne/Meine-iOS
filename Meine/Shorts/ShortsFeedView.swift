@@ -3011,6 +3011,7 @@ struct ShortsFeedView: View {
 
     private func persist(_ entryID: String, explicitSeconds: Double? = nil) {
         guard let entry = feedEntries.first(where: { $0.id == entryID }) else { return }
+        guard !app.isHistoryExcluded(sourceID: entry.sourceID, itemID: ItemID(rawValue: entry.item.id), item: entry.item) else { return }
         let total = max(playbackClockState.duration > 0 ? playbackClockState.duration : (entry.item.duration ?? lengthFallback), 0.01)
         let now = explicitSeconds ?? (entry.id == activeEntryID ? playbackClockState.seconds : savedSeconds(entry))
         let completed = ResumePolicy.markCompleted(current: now, duration: total)

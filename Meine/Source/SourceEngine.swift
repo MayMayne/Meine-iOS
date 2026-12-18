@@ -12319,24 +12319,108 @@ enum UpstreamRunner {
         }
     }
 
-    /// Races an async operation against a hard wall-clock deadline and cancels the slower task cleanly so one hung upstream never stalls the source.
+    private final class OnceResumeBox<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Never>?
+        private var resolvedValue: T?
+        private var hasResolved = false
+        private var didResume = false
+        private var cancelled = false
+        private var tasks: [Task<Void, Never>] = []
+
+        func attach(_ task: Task<Void, Never>) {
+            let shouldCancel: Bool = lock.withLock {
+                if cancelled || hasResolved { return true }
+                tasks.append(task)
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+
+        func setContinuation(_ cont: CheckedContinuation<T, Never>) -> Bool {
+            let immediate: T? = lock.withLock {
+                guard !didResume else { return nil }
+                if hasResolved, case .some(let val) = resolvedValue {
+                    resolvedValue = nil
+                    didResume = true
+                    return val
+                }
+                continuation = cont
+                return nil
+            }
+            if case .some(let val) = immediate {
+                cont.resume(returning: val)
+                return false
+            }
+            return true
+        }
+
+        func resume(with value: T) {
+            let (cont, toCancel): (CheckedContinuation<T, Never>?, [Task<Void, Never>]) = lock.withLock {
+                guard !hasResolved else { return (nil, []) }
+                hasResolved = true
+                let list = tasks
+                tasks.removeAll()
+                if let c = continuation, !didResume {
+                    continuation = nil
+                    didResume = true
+                    return (c, list)
+                }
+                resolvedValue = value
+                return (nil, list)
+            }
+            for t in toCancel { t.cancel() }
+            cont?.resume(returning: value)
+        }
+
+        func cancelAndResume(with value: T) {
+            let (cont, toCancel): (CheckedContinuation<T, Never>?, [Task<Void, Never>]) = lock.withLock {
+                cancelled = true
+                let list = tasks
+                tasks.removeAll()
+                guard !hasResolved else { return (nil, list) }
+                hasResolved = true
+                if let c = continuation, !didResume {
+                    continuation = nil
+                    didResume = true
+                    return (c, list)
+                }
+                resolvedValue = value
+                return (nil, list)
+            }
+            for t in toCancel { t.cancel() }
+            cont?.resume(returning: value)
+        }
+    }
+
+    /// Races an async operation against a hard wall-clock deadline and cancels the slower task cleanly without blocking on hung child tasks.
     static func withHardTimeout<T: Sendable>(
         seconds: Double,
         fallback: T,
         operation: @escaping @Sendable () async -> T
     ) async -> T {
+        if Task.isCancelled { return fallback }
         let clampedNs = UInt64(max(0.25, seconds) * 1_000_000_000)
-        return await withTaskGroup(of: T.self) { group in
-            group.addTask {
-                await operation()
+        let box = OnceResumeBox<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<T, Never>) in
+                guard box.setContinuation(cont) else { return }
+                let opTask = Task {
+                    let result = await operation()
+                    box.resume(with: result)
+                }
+                box.attach(opTask)
+                let timerTask = Task {
+                    try? await Task.sleep(nanoseconds: clampedNs)
+                    opTask.cancel()
+                    box.resume(with: fallback)
+                }
+                box.attach(timerTask)
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: clampedNs)
-                return fallback
-            }
-            let first = await group.next() ?? fallback
-            group.cancelAll()
-            return first
+        } onCancel: {
+            box.cancelAndResume(with: fallback)
         }
     }
 
@@ -12995,6 +13079,9 @@ enum UpstreamRunner {
                 }
                 let supportsPaging = tplStr.contains("{page}")
                 if targetPage > 1 && !supportsPaging { return ([], false, nil) }
+                if SharedDeadHostCache.shared.isDeadHost(url.host) {
+                    return ([], false, "Không tải được trang \(targetPage) từ \(sourceName).")
+                }
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 12
                 req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
@@ -13004,21 +13091,32 @@ enum UpstreamRunner {
                 CloudHTTPAuthRegistry.shared.apply(to: &req)
                 var html: String? = nil
                 var resolvedURL = url
-                if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) {
+                var shouldEscalateToWebView = false
+                do {
+                    let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
                     let http = resp as? HTTPURLResponse
                     let code = http?.statusCode ?? 200
                     resolvedURL = http?.url ?? url
+                    SharedDeadHostCache.shared.recordHealthyHost(resolvedURL.host ?? url.host)
                     let decoded = TextEncodingDecoder.decode(data)
                         ?? String(data: data, encoding: .utf8)
                         ?? String(data: data, encoding: .isoLatin1)
+                    let cfMitigated = (http?.value(forHTTPHeaderField: "cf-mitigated") ?? "").lowercased().contains("challenge")
                     if (200..<300).contains(code),
                        let decoded,
-                       !decoded.isEmpty,
-                       !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
-                        html = decoded
+                       !decoded.isEmpty {
+                        if cfMitigated || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
+                            shouldEscalateToWebView = true
+                        } else {
+                            html = decoded
+                        }
+                    } else if code == 403 || code == 503 || cfMitigated {
+                        shouldEscalateToWebView = true
                     }
+                } catch {
+                    SharedDeadHostCache.shared.recordTransportError(error, for: url)
                 }
-                if html == nil {
+                if html == nil && shouldEscalateToWebView {
                     let rendered = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                         url: url,
                         referer: upstream.config["headers"]?["Referer"]?.string,
@@ -13365,15 +13463,39 @@ enum UpstreamRunner {
                 let clean = raw.replacingOccurrences(of: "/api/v2", with: "")
                 return URL(string: clean) ?? URL(string: "https://cuutruyen.net")
             case .vbookJS:
-                if let raw = up.config["sourceURL"]?.string ?? up.config["baseURL"]?.string,
-                   let u = URL(string: raw), !isNonWebManifestURL(u) { return u }
+                let raw = [
+                    up.config["homepage"]?.string,
+                    up.config["webURL"]?.string,
+                    up.config["sourceURL"]?.string,
+                    up.config["baseURL"]?.string
+                ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first(where: { !$0.isEmpty })
+                if let raw, let u = URL(string: raw), !isNonWebManifestURL(u) {
+                    if u.host?.lowercased() == "api.khotruyen.site" {
+                        return URL(string: "https://khotruyen.site")
+                    }
+                    return u
+                }
             case .hentaiPark:
                 if let u = HentaiParkUpstreamEngine.webURL(forUpstream: up), !isNonWebManifestURL(u) { return u }
             case .vaxJS:
                 if let u = VaxUpstreamEngine.webURL(forUpstream: up), !isNonWebManifestURL(u) { return u }
             case .meineMusic:
                 if let raw = up.config["homepage"]?.string, let u = URL(string: raw), !isNonWebManifestURL(u) { return u }
-            case .wpManga, .stremioAddon, .suwayomi, .opds, .iptvM3U, .xtreamCodes, .podcastRSS, .directMedia, .torrServer:
+            case .wpManga:
+                let raw = [
+                    up.config["homepage"]?.string,
+                    up.config["webURL"]?.string,
+                    up.config["sourceURL"]?.string,
+                    up.config["baseURL"]?.string,
+                    up.config["url"]?.string
+                ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first(where: { !$0.isEmpty })
+                if let raw, let u = URL(string: raw), !isNonWebManifestURL(u) {
+                    if u.host?.lowercased() == "api.khotruyen.site" {
+                        return URL(string: "https://khotruyen.site")
+                    }
+                    return u
+                }
+            case .stremioAddon, .suwayomi, .opds, .iptvM3U, .xtreamCodes, .podcastRSS, .directMedia, .torrServer:
                 if let raw = up.config["torrServerURL"]?.string ?? up.config["serverURL"]?.string ?? up.config["baseURL"]?.string ?? up.config["url"]?.string,
                    let u = URL(string: raw), !isNonWebManifestURL(u) { return u }
             case .rest, .graphql:
@@ -15474,6 +15596,7 @@ actor WorkDetailPrefetchCoordinator {
 
     private var activeCount: Int = 0
     private var recentPrefetchedKeys: [String: Date] = [:]
+    private var idleTasksBySource: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private let cooldown: TimeInterval = 5 * 60
 
     nonisolated func preflightOnTouchDown(source: SourceManifest, work: CatalogWork) {
@@ -15487,21 +15610,40 @@ actor WorkDetailPrefetchCoordinator {
         }
     }
 
-    nonisolated func preflightIdleTopWorks(source: SourceManifest, works: [CatalogWork], limit: Int = 4) {
+    nonisolated func preflightIdleTopWorks(source: SourceManifest, works: [CatalogWork], limit: Int = 2) {
         guard ThermalGovernor.currentTier == .nominal else { return }
-        let slice = Array(works.prefix(max(1, min(limit, 4))))
+        let slice = Array(works.prefix(max(1, min(limit, 2))))
         guard !slice.isEmpty else { return }
         Task(priority: .utility) {
-            for w in slice {
-                guard ThermalGovernor.currentTier == .nominal else { break }
+            await self.startIdlePrefetch(source: source, works: slice)
+        }
+    }
+
+    private func startIdlePrefetch(source: SourceManifest, works: [CatalogWork]) {
+        let sourceKey = source.id.rawValue
+        idleTasksBySource[sourceKey]?.task.cancel()
+        let token = UUID()
+        let task = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            for w in works {
+                guard !Task.isCancelled, ThermalGovernor.currentTier == .nominal else { break }
                 let key = UpstreamRunner.workDetailCacheKey(sourceID: source.id, work: w)
                 if WorkDetailCache.shared.peekSync(key) != nil { continue }
                 await self.runPrefetch(source: source, work: w, key: key, maxConcurrency: 2)
             }
+            await self.clearIdleTaskIfMatching(sourceKey: sourceKey, token: token)
+        }
+        idleTasksBySource[sourceKey] = (token, task)
+    }
+
+    private func clearIdleTaskIfMatching(sourceKey: String, token: UUID) {
+        if idleTasksBySource[sourceKey]?.token == token {
+            idleTasksBySource.removeValue(forKey: sourceKey)
         }
     }
 
     private func runPrefetch(source: SourceManifest, work: CatalogWork, key: String, maxConcurrency: Int) async {
+        guard !Task.isCancelled else { return }
         let now = Date()
         if let prev = recentPrefetchedKeys[key], now.timeIntervalSince(prev) < cooldown {
             return
@@ -15526,6 +15668,7 @@ actor MangaChapterPageCache {
     }
 
     private struct InFlightEntry {
+        let token: UUID
         var task: Task<Void, Never>
         var waiters: [Waiter]
     }
@@ -15534,11 +15677,52 @@ actor MangaChapterPageCache {
     private var inFlight: [String: InFlightEntry] = [:]
     private let ttl: TimeInterval = 9 * 60
 
+    private static func reregisterRefererIfNeeded(key: String, pages: [String]) {
+        guard !pages.isEmpty else { return }
+        let refererBase: String? = {
+            if key.hasPrefix("wpmanga://chapter|") {
+                return String(key.dropFirst("wpmanga://chapter|".count))
+            }
+            if key.hasPrefix("vbook://chap|") {
+                let rest = String(key.dropFirst("vbook://chap|".count))
+                let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
+                if parts.count == 2, parts[1].hasPrefix("http") { return parts[1] }
+                return nil
+            }
+            if key.hasPrefix("otruyen://chapter|") {
+                return "https://otruyen.cc/"
+            }
+            if key.hasPrefix("cuutruyen://chapter|") {
+                let rest = String(key.dropFirst("cuutruyen://chapter|".count))
+                let baseAPI = rest.split(separator: "|", maxSplits: 1).first.map(String.init) ?? ""
+                if let u = URL(string: baseAPI), let sch = u.scheme, let h = u.host {
+                    return "\(sch)://\(h)/"
+                }
+                return "https://cuutruyen.net/"
+            }
+            if key.hasPrefix("http://") || key.hasPrefix("https://") {
+                return key
+            }
+            return nil
+        }()
+        guard let refererBase, !refererBase.isEmpty else { return }
+        let httpPages = pages.filter { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
+        guard !httpPages.isEmpty else { return }
+        let refHost = URL(string: refererBase)?.host
+        let ua = WebViewCookieBridge.syncedUserAgent(forHost: refHost) ?? LiveMangaSourceEngine.browserUA
+        CloudHTTPAuthRegistry.shared.registerSafeImageReferer(
+            imageURLs: httpPages,
+            refererBase: refererBase,
+            userAgent: ua
+        )
+    }
+
     func get(_ key: String) -> [String]? {
         guard let hit = entries[key], hit.expiresAt > Date() else {
             entries.removeValue(forKey: key)
             return nil
         }
+        Self.reregisterRefererIfNeeded(key: key, pages: hit.pages)
         return hit.pages
     }
 
@@ -15572,11 +15756,13 @@ actor MangaChapterPageCache {
                     self.inFlight[key] = existing
                     return
                 }
+                let token = UUID()
                 let task = Task<Void, Never> { [weak self] in
                     let pages = await loader()
-                    await self?.finish(key: key, pages: pages)
+                    await self?.finish(key: key, token: token, pages: pages)
                 }
                 self.inFlight[key] = InFlightEntry(
+                    token: token,
                     task: task,
                     waiters: [Waiter(id: waiterID, continuation: cont)]
                 )
@@ -15599,10 +15785,11 @@ actor MangaChapterPageCache {
         }
     }
 
-    private func finish(key: String, pages: [String]) {
+    private func finish(key: String, token: UUID, pages: [String]) {
         if !pages.isEmpty { set(key, pages: pages) }
-        guard let entry = inFlight.removeValue(forKey: key) else { return }
-        for w in entry.waiters {
+        guard let existing = inFlight[key], existing.token == token else { return }
+        inFlight.removeValue(forKey: key)
+        for w in existing.waiters {
             w.continuation.resume(returning: pages)
         }
     }
@@ -17913,11 +18100,16 @@ enum LiveMangaSourceEngine {
         sort: SourceBrowseSort,
         page: Int,
         genre: SourceGenre?,
-        allowWebViewEscalation: Bool = false
+        allowWebViewEscalation: Bool = false,
+        skipDirectHTTP: Bool = false
     ) async -> CatalogPageResult? {
         let safePage = max(1, page)
         let origin = cuuTruyenOrigin(for: base)
         let referer = "\(origin)/"
+        if let baseHost = URL(string: base)?.host,
+           SharedDeadHostCache.shared.isDeadHost(baseHost) {
+            return nil
+        }
         let endpoint: String
         if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
@@ -17932,8 +18124,21 @@ enum LiveMangaSourceEngine {
         }
 
         @Sendable
+        func fetchJSONViaWV(_ urlStr: String) async -> JSONValue? {
+            guard let url = URL(string: urlStr),
+                  let originURL = URL(string: origin),
+                  !SharedDeadHostCache.shared.isDeadHost(url.host),
+                  let wvData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: url, origin: originURL) else {
+                return nil
+            }
+            SharedDeadHostCache.shared.recordHealthyHost(url.host)
+            return JSONValue.decodeFast(from: wvData)
+        }
+
+        @Sendable
         func fetchJSON(_ urlStr: String, allowWebViewFallback: Bool = false) async -> JSONValue? {
-            guard let url = URL(string: urlStr) else { return nil }
+            guard let url = URL(string: urlStr),
+                  !SharedDeadHostCache.shared.isDeadHost(url.host) else { return nil }
             var req = URLRequest(url: url)
             req.timeoutInterval = 8.5
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
@@ -17941,19 +18146,30 @@ enum LiveMangaSourceEngine {
             req.setValue(referer, forHTTPHeaderField: "Referer")
             req.setValue(origin, forHTTPHeaderField: "Origin")
             CloudHTTPAuthRegistry.shared.apply(to: &req)
-            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-               let http = resp as? HTTPURLResponse {
-                if (200..<300).contains(http.statusCode), let parsed = JSONValue.decodeFast(from: data) {
-                    return parsed
+            do {
+                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                if let http = resp as? HTTPURLResponse {
+                    SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? url.host)
+                    if (200..<300).contains(http.statusCode), let parsed = JSONValue.decodeFast(from: data) {
+                        return parsed
+                    }
+                    if allowWebViewFallback,
+                       (http.statusCode == 403 || http.statusCode == 503) {
+                        return await fetchJSONViaWV(urlStr)
+                    }
                 }
-                if allowWebViewFallback,
-                   (http.statusCode == 403 || http.statusCode == 503),
-                   let originURL = URL(string: origin),
-                   let wvData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: url, origin: originURL) {
-                    return JSONValue.decodeFast(from: wvData)
-                }
+            } catch {
+                SharedDeadHostCache.shared.recordTransportError(error, for: url)
             }
             return nil
+        }
+
+        if skipDirectHTTP {
+            guard allowWebViewEscalation, let wvJSON = await fetchJSONViaWV(endpoint) else { return nil }
+            let rows = wvJSON["data"]?["mangas"]?.array ?? wvJSON["data"]?.array ?? []
+            let items = mapCuuTruyenRows(rows, base: base, upstreamID: upstreamID)
+            guard !items.isEmpty else { return nil }
+            return CatalogPageResult(items: items, hasNextPage: items.count >= 18, nextPage: safePage + 1, error: nil)
         }
 
         // On page 1 without query/genre, race primary endpoint and `/home_a` concurrently
@@ -17996,7 +18212,7 @@ enum LiveMangaSourceEngine {
                 return nil
             }
             if let directHit { return directHit }
-            if allowWebViewEscalation, let wvJSON = await fetchJSON(endpoint, allowWebViewFallback: true) {
+            if allowWebViewEscalation, let wvJSON = await fetchJSONViaWV(endpoint) {
                 let rows = wvJSON["data"]?["mangas"]?.array ?? wvJSON["data"]?.array ?? []
                 let items = mapCuuTruyenRows(rows, base: base, upstreamID: upstreamID)
                 if !items.isEmpty {
@@ -18025,15 +18241,18 @@ enum LiveMangaSourceEngine {
         genre: SourceGenre?
     ) async -> CatalogPageResult {
         let bases = cuuTruyenBaseCandidates(from: config)
+        var triedWinner: String? = nil
         if let winner = await CuuTruyenMirrorCache.shared.winner(for: bases) {
+            triedWinner = winner
             if let hit = await fetchCuuTruyenSingleBase(base: winner, upstreamID: upstreamID, query: query, sort: sort, page: page, genre: genre, allowWebViewEscalation: false) {
                 return hit
             }
             await CuuTruyenMirrorCache.shared.invalidate(winner)
         }
-        // Pass 1: Direct HTTP across all mirrors concurrently (zero WKWebView spawns!)
-        let raced: (base: String, result: CatalogPageResult)? = await withTaskGroup(of: (String, CatalogPageResult?).self) { group in
-            for base in bases {
+        // Pass 1: Direct HTTP across remaining mirrors concurrently (zero WKWebView spawns!)
+        let remainingBases = bases.filter { $0 != triedWinner }
+        let raced: (base: String, result: CatalogPageResult)? = remainingBases.isEmpty ? nil : await withTaskGroup(of: (String, CatalogPageResult?).self) { group in
+            for base in remainingBases {
                 group.addTask {
                     let res = await fetchCuuTruyenSingleBase(base: base, upstreamID: upstreamID, query: query, sort: sort, page: page, genre: genre, allowWebViewEscalation: false)
                     return (base, res)
@@ -18051,9 +18270,20 @@ enum LiveMangaSourceEngine {
             await CuuTruyenMirrorCache.shared.recordWinner(raced.base)
             return raced.result
         }
-        // Pass 2: Sequential WebView escalation ONLY if every direct HTTP mirror failed/blocked
+        // Pass 2: Sequential WebView escalation ONLY if every direct HTTP mirror failed/blocked — skip re-running direct HTTP!
         for base in bases {
-            if let hit = await fetchCuuTruyenSingleBase(base: base, upstreamID: upstreamID, query: query, sort: sort, page: page, genre: genre, allowWebViewEscalation: true) {
+            guard let host = URL(string: base)?.host,
+                  !SharedDeadHostCache.shared.isDeadHost(host) else { continue }
+            if let hit = await fetchCuuTruyenSingleBase(
+                base: base,
+                upstreamID: upstreamID,
+                query: query,
+                sort: sort,
+                page: page,
+                genre: genre,
+                allowWebViewEscalation: true,
+                skipDirectHTTP: true
+            ) {
                 await CuuTruyenMirrorCache.shared.recordWinner(base)
                 return hit
             }
@@ -19827,6 +20057,25 @@ enum LiveMangaSourceEngine {
         return nil
     }
 
+    /// Collects validated backup CDN URLs (`data-sv1`, `data-sv2`, `data-original`, `data-cdn`, `data-src`, `src`)
+    /// distinct from `primaryURL` so `MangaPageDownloadCoordinator` can instantly retry alternate servers on 403/404/timeout.
+    static func extractBackupImageURLs(from imgNode: HTMLNode, excluding primaryURL: String, relativeTo baseURL: URL) -> [String] {
+        let backupAttrs = ["data-sv1", "data-sv2", "data-original", "data-cdn", "data-src", "src"]
+        var out: [String] = []
+        var seen: Set<String> = [primaryURL]
+        for attr in backupAttrs {
+            let raw = imgNode.attr(attr).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty,
+                  let valid = resolveAndValidateExtractedImage(raw, relativeTo: baseURL) else { continue }
+            let upgraded = MangaImageURLUpgrader.upgrade(valid).primaryURL
+            if seen.insert(upgraded).inserted {
+                out.append(upgraded)
+            }
+            if out.count >= 4 { break }
+        }
+        return out
+    }
+
     /// Extracts cover URLs embedded in CSS `background-image: url(...)` / `data-bg` / `data-background-image`
     /// (HTML-entity unescaped `&quot;`/`&#39;`, scanning past `linear-gradient(...)` and `/hidden.webp` decoys).
     static func extractBackgroundImageURL(from node: HTMLNode, relativeTo baseURL: URL) -> String? {
@@ -20766,6 +21015,10 @@ enum LiveMangaSourceEngine {
 
         @Sendable
         func fetchOne(targetURL: URL, rawBase: String) async -> WPMangaFetchOutcome {
+            if SharedDeadHostCache.shared.isDeadHost(targetURL.host)
+                || SharedDeadHostCache.shared.isTimeoutCoolingDown(targetURL.host) {
+                return .networkFailed
+            }
             var req = URLRequest(url: targetURL)
             req.timeoutInterval = 5.5
             req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
@@ -20776,6 +21029,7 @@ enum LiveMangaSourceEngine {
             do {
                 let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
                 guard let http = resp as? HTTPURLResponse else { return .networkFailed }
+                SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? targetURL.host)
                 let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
                 let cfHeader = (http.value(forHTTPHeaderField: "cf-mitigated") ?? "").lowercased()
                 if http.statusCode == 403 || http.statusCode == 503 || cfHeader.contains("challenge")
@@ -20822,13 +21076,14 @@ enum LiveMangaSourceEngine {
                     || lowerSample.contains("id=\"app\"")
                     || lowerSample.contains("id=\"root\"")
                     || lowerSample.contains("window.location.reload")
-                    || lowerSample.contains("please wait")
-                    || (html.count < 25_000 && lowerSample.contains("<script"))
+                    || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: html, title: "")
+                    || (html.count < 4_500 && !lowerSample.contains("<img"))
                 if looksLikeSPAOrJSGate {
                     return .cloudflareOrSPA(effectiveBase)
                 }
                 return .empty
             } catch {
+                SharedDeadHostCache.shared.recordTransportError(error, for: targetURL)
                 return .networkFailed
             }
         }
@@ -21527,6 +21782,7 @@ enum LiveMangaSourceEngine {
 
     private static func fetchWPMangaDetail(work: CatalogWork, pageURLString: String, isAnime: Bool = false) async -> CatalogWork? {
         guard let url = URL(string: pageURLString) else { return nil }
+        if SharedDeadHostCache.shared.isDeadHost(url.host) { return nil }
         let originBase: String? = (url.scheme != nil && url.host != nil) ? "\(url.scheme!)://\(url.host!)" : nil
         let originReferer = originBase.map { "\($0)/" } ?? pageURLString
 
@@ -21553,22 +21809,28 @@ enum LiveMangaSourceEngine {
         var needsWebViewFallback = false
         var lastHTTPStatus = 0
 
-        if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) {
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        do {
+            let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+            let http = resp as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
             lastHTTPStatus = status
+            if http != nil {
+                SharedDeadHostCache.shared.recordHealthyHost(resp.url?.host ?? url.host)
+            }
+            let cfMitigated = (http?.value(forHTTPHeaderField: "cf-mitigated") ?? "").lowercased().contains("challenge")
             if (200..<300).contains(status),
                let decoded = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
-                if HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
+                if cfMitigated || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
                     needsWebViewFallback = true
                 } else {
                     html = decoded
                     effectiveURL = resp.url ?? url
                 }
-            } else if status == 403 || status == 503 || status == 520 || status == 521 || status == 429 {
+            } else if status == 403 || status == 503 || cfMitigated {
                 needsWebViewFallback = true
             }
-        } else {
-            needsWebViewFallback = true
+        } catch {
+            SharedDeadHostCache.shared.recordTransportError(error, for: url)
         }
 
         // NhatTruyenQQ sidebar/ranking links occasionally append legacy numeric IDs (`/truyen-tranh/slug-3926`) that 404 while `/truyen-tranh/slug` returns 200.
@@ -21586,6 +21848,7 @@ enum LiveMangaSourceEngine {
                !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
                 html = decoded
                 effectiveURL = rResp.url ?? retryURL
+                lastHTTPStatus = rHTTP.statusCode
             }
         }
 
@@ -21612,13 +21875,13 @@ enum LiveMangaSourceEngine {
         var doc = HTMLParser.parse(html, baseURL: effectiveURL)
         var chapters = parseWPMangaChapters(from: html, baseURL: effectiveURL, work: work, isAnime: isAnime, allowWholePageFallback: false, parsedDoc: doc)
 
-        // WPComics (NetTruyen / NhatTruyen) AJAX full chapter-list APIs when SSR is truncated (<= 80 chapters — NetTruyen/NhatTruyen SSR often shows ~43 chapters!)
+        // WPComics (NetTruyen / NhatTruyen) AJAX full chapter-list APIs when SSR is empty or very short (<= 20 chapters).
         let effectiveHost = effectiveURL.host?.lowercased() ?? ""
         let isWPComicsHost = effectiveHost.contains("nettruyen")
             || effectiveHost.contains("nhattruyen")
             || html.contains("ComicService.asmx")
             || html.contains("gOpts.comicId")
-        if !isAnime && chapters.count <= 80 && isWPComicsHost, let ajaxOrigin = effectiveOriginBase {
+        if !isAnime && chapters.count <= 20 && isWPComicsHost, let ajaxOrigin = effectiveOriginBase {
             let ns = html as NSString
             let comicIDPatterns = [
                 #"gOpts\.comicId\s*=\s*["']?(\d+)"#,
@@ -21634,46 +21897,51 @@ enum LiveMangaSourceEngine {
                     break
                 }
             }
-            var primaryAjaxSucceeded = false
+            var ajaxURLs: [URL] = []
             if let comicID, !comicID.isEmpty,
                let procURL = URL(string: "\(ajaxOrigin)/Comic/Services/ComicService.asmx/ProcessChapterList?comicId=\(comicID)") {
-                var pReq = URLRequest(url: procURL)
-                pReq.timeoutInterval = 8
-                pReq.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-                pReq.setValue(effectiveURL.absoluteString, forHTTPHeaderField: "Referer")
-                pReq.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
-                pReq.setValue("application/json, text/javascript, */*; q=0.01", forHTTPHeaderField: "Accept")
-                CloudHTTPAuthRegistry.shared.apply(to: &pReq)
-                if let (pData, pResp) = try? await MeineNetwork.apiSession.data(for: pReq),
-                   (200..<300).contains((pResp as? HTTPURLResponse)?.statusCode ?? 0) {
-                    let ajaxList = parseWPComicsChapterListJSON(pData, mangaURL: effectiveURL, work: work)
-                    if !ajaxList.isEmpty {
-                        primaryAjaxSucceeded = true
-                        if ajaxList.count > chapters.count { chapters = ajaxList }
-                    }
-                }
+                ajaxURLs.append(procURL)
             }
-
-            if !primaryAjaxSucceeded && chapters.count <= 80,
-               (effectiveHost.contains("nettruyen") || effectiveHost.contains("nhattruyen") || html.contains("ComicService.asmx")) {
+            if effectiveHost.contains("nettruyen") || effectiveHost.contains("nhattruyen") || html.contains("ComicService.asmx") {
                 let rawSlug = effectiveURL.lastPathComponent
                     .replacingOccurrences(of: ".html", with: "")
                     .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                 if !rawSlug.isEmpty,
                    let encSlug = rawSlug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
                    let slugURL = URL(string: "\(ajaxOrigin)/Comic/Services/ComicService.asmx/ChapterList?slug=\(encSlug)") {
-                    var sReq = URLRequest(url: slugURL)
-                    sReq.timeoutInterval = 8
-                    sReq.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-                    sReq.setValue(effectiveURL.absoluteString, forHTTPHeaderField: "Referer")
-                    sReq.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
-                    sReq.setValue("application/json, text/javascript, */*; q=0.01", forHTTPHeaderField: "Accept")
-                    CloudHTTPAuthRegistry.shared.apply(to: &sReq)
-                    if let (sData, sResp) = try? await MeineNetwork.apiSession.data(for: sReq),
-                       (200..<300).contains((sResp as? HTTPURLResponse)?.statusCode ?? 0) {
-                        let ajaxList = parseWPComicsChapterListJSON(sData, mangaURL: effectiveURL, work: work)
-                        if ajaxList.count > chapters.count { chapters = ajaxList }
+                    ajaxURLs.append(slugURL)
+                }
+            }
+            if !ajaxURLs.isEmpty {
+                let reqEffectiveURL = effectiveURL
+                let racedList: [CatalogItem]? = await withTaskGroup(of: [CatalogItem]?.self) { group in
+                    for ajaxURL in ajaxURLs {
+                        group.addTask {
+                            var aReq = URLRequest(url: ajaxURL)
+                            aReq.timeoutInterval = 6
+                            aReq.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+                            aReq.setValue(reqEffectiveURL.absoluteString, forHTTPHeaderField: "Referer")
+                            aReq.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+                            aReq.setValue("application/json, text/javascript, */*; q=0.01", forHTTPHeaderField: "Accept")
+                            CloudHTTPAuthRegistry.shared.apply(to: &aReq)
+                            guard let (aData, aResp) = try? await MeineNetwork.apiSession.data(for: aReq),
+                                  (200..<300).contains((aResp as? HTTPURLResponse)?.statusCode ?? 0) else {
+                                return nil
+                            }
+                            let ajaxList = parseWPComicsChapterListJSON(aData, mangaURL: reqEffectiveURL, work: work)
+                            return ajaxList.isEmpty ? nil : ajaxList
+                        }
                     }
+                    for await candidate in group {
+                        if let candidate, !candidate.isEmpty {
+                            group.cancelAll()
+                            return candidate
+                        }
+                    }
+                    return nil
+                }
+                if let racedList, racedList.count > chapters.count {
+                    chapters = racedList
                 }
             }
         }
@@ -21771,7 +22039,7 @@ enum LiveMangaSourceEngine {
             chapters = parseWPMangaChapters(from: html, baseURL: effectiveURL, work: work, isAnime: isAnime, allowWholePageFallback: true, parsedDoc: doc)
         }
         // SPA / JS-rendered detail page fallback: if HTTP HTML yielded 0 chapters and we haven't tried WebKit yet, render once!
-        if chapters.isEmpty && !needsWebViewFallback {
+        if chapters.isEmpty && !needsWebViewFallback && (200..<300).contains(lastHTTPStatus) {
             if case .html(let rendered, let finalURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: effectiveURL, referer: effectiveReferer, timeout: 9.5) {
                 html = rendered
                 effectiveURL = finalURL
@@ -22648,13 +22916,15 @@ enum MangaChapterPageResolver {
         if forceRefresh {
             await MangaChapterPageCache.shared.invalidate(detail)
         }
-        let scraperConfig = source?.upstreams.first(where: { $0.kind == .scraper })?.config
-        let mangaDexBaseURL = source?.upstreams.first(where: { $0.kind == .mangadex })?.config["baseURL"]?.string
+        let upstreams = source?.upstreams ?? []
+        let scraperConfig = upstreams.first(where: { $0.kind == .scraper })?.config
+        let mangaDexBaseURL = upstreams.first(where: { $0.kind == .mangadex })?.config["baseURL"]?.string
         return await MangaChapterPageCache.shared.resolveOrJoin(detail) {
             await resolvePagesUncached(
                 detail: detail,
                 scraperConfig: scraperConfig,
                 mangaDexBaseURL: mangaDexBaseURL,
+                upstreams: upstreams,
                 preferFullQuality: true
             )
         }
@@ -22664,6 +22934,7 @@ enum MangaChapterPageResolver {
         detail: String,
         scraperConfig: JSONValue? = nil,
         mangaDexBaseURL: String? = nil,
+        upstreams: [UpstreamDescriptor] = [],
         preferFullQuality: Bool = true
     ) async -> [String] {
         // 0) vBook JS Extension chapter (`vbook://chap|<zipURL>|<chapURL>`)
@@ -22937,7 +23208,7 @@ enum MangaChapterPageResolver {
             if !primaryPages.isEmpty {
                 return primaryPages
             }
-            for altURL in LiveMangaSourceEngine.alternateMirrorURLs(for: pageURLStr, scraperConfig: scraperConfig).prefix(2) {
+            for altURL in LiveMangaSourceEngine.alternateMirrorURLs(for: pageURLStr, upstreams: upstreams, scraperConfig: scraperConfig).prefix(2) {
                 let mirrorPages = await resolveHTMLChapterPages(from: altURL)
                 if !mirrorPages.isEmpty {
                     clearDiagnostic()
@@ -23073,6 +23344,10 @@ enum MangaChapterPageResolver {
             recordDiagnostic("URL chương không hợp lệ.")
             return []
         }
+        if SharedDeadHostCache.shared.isDeadHost(rawURL.host) {
+            recordDiagnostic("Máy chủ tạm thời không phản hồi.")
+            return []
+        }
         let referer = fullChapterReferer(for: rawURL)
         if let host = rawURL.host {
             CloudHTTPAuthRegistry.shared.register(
@@ -23130,13 +23405,26 @@ enum MangaChapterPageResolver {
                     let merged = existing.isEmpty ? extraCookie : "\(existing); \(extraCookie)"
                     req.setValue(merged, forHTTPHeaderField: "Cookie")
                 }
-                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req) else {
+                let data: Data
+                let resp: URLResponse
+                do {
+                    (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                } catch {
+                    SharedDeadHostCache.shared.recordTransportError(error, for: candidateURL)
                     return nil
                 }
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                if status > 0 { lastHTTPStatus = status }
-                if status == 403 || status == 503 || status == 520 || status == 521 || status == 429 {
+                let http = resp as? HTTPURLResponse
+                let status = http?.statusCode ?? 0
+                if status > 0 {
+                    lastHTTPStatus = status
+                    SharedDeadHostCache.shared.recordHealthyHost(http?.url?.host ?? candidateURL.host)
+                }
+                let cfMitigated = (http?.value(forHTTPHeaderField: "cf-mitigated") ?? "").lowercased().contains("challenge")
+                if status == 403 || status == 503 || cfMitigated {
                     sawCloudflare = true
+                    return nil
+                }
+                if status == 520 || status == 521 || status == 429 {
                     return nil
                 }
                 guard (200..<300).contains(status),
@@ -23212,16 +23500,22 @@ enum MangaChapterPageResolver {
         // Escalate to offscreen WKWebView canvas/DOM extractor (`dualeo_hook.js` + `dualeo_pages.js` pattern)
         // whenever HTML scraping hits Cloudflare, canvas/SPA obfuscation, incoherent fallback URLs, or returns <= 2 pages!
         let coherent = looksLikeCoherentChapterSeries(bestPages)
+        let canEscalateStatus: Bool = {
+            guard let st = lastHTTPStatus else { return false }
+            return (200..<300).contains(st) || st == 403 || st == 503
+        }()
         var triedWebView = false
-        if bestPages.count <= 2
+        if (canEscalateStatus || sawCloudflare),
+           !SharedDeadHostCache.shared.isDeadHost(effectivePageURL.host),
+           (bestPages.count <= 2
             || sawCloudflare
-            || (!bestMatchedContainer && !coherent)
-            || (sawCanvasOrObfuscated && (!bestMatchedContainer || bestPages.count <= 3)) {
+            || (sawCanvasOrObfuscated && (!bestMatchedContainer || bestPages.count <= 3))) {
             triedWebView = true
             let effectiveRef = fullChapterReferer(for: effectivePageURL)
             let wvPages = await HeadlessWebViewFetcher.shared.extractChapterImagesViaWebView(
                 url: effectivePageURL,
-                referer: effectiveRef
+                referer: effectiveRef,
+                timeout: 10.0
             )
             if (!bestMatchedContainer && wvPages.count >= 2)
                 || (wvPages.count >= 3 && !coherent)
@@ -23234,6 +23528,8 @@ enum MangaChapterPageResolver {
             var parts: [String] = []
             if let st = lastHTTPStatus, !(200..<300).contains(st) {
                 parts.append("HTTP \(st)")
+            } else if lastHTTPStatus == nil {
+                parts.append("Không thể kết nối máy chủ")
             }
             if sawCloudflare {
                 parts.append("Cloudflare / Yêu cầu xác minh")
@@ -23505,6 +23801,13 @@ enum MangaChapterPageResolver {
                 // H1.3: NEVER reject chapter images by `alt` attribute inside a reader container!
                 if isSuspiciousNonPageImg(img, rawURL: abs.absoluteString, checkAlt: false) { continue }
                 registerHostOnce(abs)
+                let backups = LiveMangaSourceEngine.extractBackupImageURLs(from: img, excluding: abs.absoluteString, relativeTo: pageURL)
+                if !backups.isEmpty {
+                    for fb in backups {
+                        if let fbURL = URL(string: fb) { registerHostOnce(fbURL) }
+                    }
+                    MangaImageFallbackRegistry.shared.register(primary: abs.absoluteString, fallbacks: backups)
+                }
                 if seen.insert(abs.absoluteString).inserted {
                     scopedPages.append(abs.absoluteString)
                 }
@@ -23540,6 +23843,13 @@ enum MangaChapterPageResolver {
                 continue
             }
             registerHostOnce(cand.abs)
+            let backups = LiveMangaSourceEngine.extractBackupImageURLs(from: cand.node, excluding: cand.abs.absoluteString, relativeTo: pageURL)
+            if !backups.isEmpty {
+                for fb in backups {
+                    if let fbURL = URL(string: fb) { registerHostOnce(fbURL) }
+                }
+                MangaImageFallbackRegistry.shared.register(primary: cand.abs.absoluteString, fallbacks: backups)
+            }
             pages.append(cand.abs.absoluteString)
         }
 

@@ -1704,9 +1704,16 @@ actor AudioStreamCache {
                 if http.expectedContentLength > maxCacheableBytes {
                     return nil
                 }
-                if let fSize = (try? tmpURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-                   Int64(fSize) > maxCacheableBytes || fSize == 0 {
+                let downloadedSize = Int64((try? tmpURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                if downloadedSize > maxCacheableBytes || downloadedSize == 0 {
                     return nil
+                }
+                let contentEncoding = http.value(forHTTPHeaderField: "Content-Encoding")?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let isIdentityEncoding = (contentEncoding == nil || contentEncoding?.isEmpty == true || contentEncoding == "identity")
+                if http.expectedContentLength > 0 && isIdentityEncoding && downloadedSize < http.expectedContentLength {
+                    continue
                 }
                 if let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
                    (ct.contains("text/html") || ct.contains("mpegurl") || ct.contains("x-mpegurl")) {

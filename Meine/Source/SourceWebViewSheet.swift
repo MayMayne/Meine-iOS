@@ -260,6 +260,7 @@ enum WebViewCookieBridge {
         VaxJSRuntime.shared.clearHTTPAndContextCaches()
         VaxUpstreamEngine.clearDeadHosts()
         VBookJSRuntime.clearFastFetchCache()
+        HentaiParkUpstreamEngine.clearTransientCaches()
         SharedDeadHostCache.shared.clearAll()
         Task {
             await EpisodeStreamPrewarmCache.shared.clearAll()
@@ -313,23 +314,28 @@ enum WebViewCookieBridge {
         }
     }
 
-    /// Removes stale Cloudflare clearance cookies for `host` from both `HTTPCookieStorage.shared` and
-    /// `WKWebsiteDataStore.default().httpCookieStore` before a fresh headless WebView CF retry.
+    /// Removes stale Cloudflare clearance cookies for `host` from `HTTPCookieStorage.shared`,
+    /// `CloudHTTPAuthRegistry`, `ParkJSRuntimeHost`, and `WKWebsiteDataStore.default().httpCookieStore`
+    /// before a fresh headless WebView CF retry.
     nonisolated static func purgeClearanceCookies(forHost rawHost: String?) {
         guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !host.isEmpty else { return }
         purgeSharedClearanceCookies(forNormalizedHost: host)
+        CloudHTTPAuthRegistry.shared.clearCookieHeader(forHost: host)
         Task { @MainActor in
+            ParkJSRuntimeHost.shared.purgeClearanceCookiesInMemory(forHost: host)
             await purgeWebKitClearanceCookies(forNormalizedHost: host)
         }
     }
 
-    /// Async variant awaiting both `HTTPCookieStorage.shared` and `WKWebsiteDataStore.default().httpCookieStore` purges
-    /// before launching a headless WebView challenge retry.
+    /// Async variant awaiting `HTTPCookieStorage.shared`, `CloudHTTPAuthRegistry`, `ParkJSRuntimeHost`,
+    /// and `WKWebsiteDataStore.default().httpCookieStore` purges before launching a headless WebView challenge retry.
     static func purgeClearanceCookiesAsync(forHost rawHost: String?) async {
         guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !host.isEmpty else { return }
         purgeSharedClearanceCookies(forNormalizedHost: host)
+        CloudHTTPAuthRegistry.shared.clearCookieHeader(forHost: host)
+        ParkJSRuntimeHost.shared.purgeClearanceCookiesInMemory(forHost: host)
         await purgeWebKitClearanceCookies(forNormalizedHost: host)
     }
 
@@ -509,6 +515,42 @@ enum HeadlessHTMLResult: Sendable {
     case failed(String)
 }
 
+private final class FetcherOnceBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+    private var pendingValue: T?
+    private var finished = false
+
+    func install(_ cont: CheckedContinuation<T, Never>) {
+        let immediate: T? = lock.withLock {
+            if finished {
+                let val = pendingValue
+                pendingValue = nil
+                return val
+            }
+            continuation = cont
+            return nil
+        }
+        if let immediate {
+            cont.resume(returning: immediate)
+        }
+    }
+
+    func finish(_ value: T) {
+        let cont: CheckedContinuation<T, Never>? = lock.withLock {
+            guard !finished else { return nil }
+            finished = true
+            let c = continuation
+            continuation = nil
+            if c == nil {
+                pendingValue = value
+            }
+            return c
+        }
+        cont?.resume(returning: value)
+    }
+}
+
 /// Reusable offscreen `WKWebView` engine with serialized execution so JS-rendered manga sites,
 /// WebKit-gated JSON APIs, and `<canvas>`/obfuscated chapters (e.g. Dưa Leo Truyện) load seamlessly
 /// while cleanly surfacing interactive CAPTCHA challenges to `SourceWebViewSheet` without ever bypassing them.
@@ -530,6 +572,7 @@ final class HeadlessWebViewFetcher: NSObject {
         var webView: WKWebView?
         var isBusy: Bool = false
         var leaseSessionID: String? = nil
+        var leaseAcquiredAt: Date? = nil
         var lastUsedAt: Date = .distantPast
         private var navContinuation: CheckedContinuation<Bool, Never>?
         private var activeNavigation: WKNavigation?
@@ -539,6 +582,13 @@ final class HeadlessWebViewFetcher: NSObject {
             self.index = index
             self.isCanvasSlot = isCanvasSlot
             super.init()
+        }
+
+        func cancelPendingNavigation() {
+            navGeneration &+= 1
+            activeNavigation = nil
+            navContinuation?.resume(returning: false)
+            navContinuation = nil
         }
 
         func loadAndAwaitFinish(_ wv: WKWebView, request: URLRequest, timeoutSeconds: Double) async -> Bool {
@@ -615,16 +665,20 @@ final class HeadlessWebViewFetcher: NSObject {
         let continuation: CheckedContinuation<WebViewSlot?, Never>
     }
 
+    private static let maxSlotLeaseAge: TimeInterval = 35.0
     private let maxGeneralSlots = 3
     private var generalSlots: [WebViewSlot] = []
     private lazy var canvasSlot = WebViewSlot(index: 99, isCanvasSlot: true)
     private var waiters: [SlotWaiter] = []
+    private var waiterTimeoutTasks: [UUID: Task<Void, Never>] = [:]
     private var inFlightHTMLByKey: [String: Task<HeadlessHTMLResult, Never>] = [:]
     private var inFlightJSONByKey: [String: Task<Data?, Never>] = [:]
     private var mediaAdBlockRuleList: WKContentRuleList?
     private var didCompileBlockRules = false
     private var scrapeBlockRuleList: WKContentRuleList?
     private var didCompileScrapeBlockRules = false
+    private var browserAdBlockRuleList: WKContentRuleList?
+    private var didCompileBrowserAdBlockRules = false
     private var memoryObserver: NSObjectProtocol?
 
     private override init() {
@@ -668,43 +722,68 @@ final class HeadlessWebViewFetcher: NSObject {
         }
     }
 
+    private func reclaimStaleSlots(now: Date = Date()) {
+        let allSlots = generalSlots + [canvasSlot]
+        for slot in allSlots where slot.isBusy {
+            let acquired = slot.leaseAcquiredAt ?? slot.lastUsedAt
+            guard now.timeIntervalSince(acquired) > Self.maxSlotLeaseAge else { continue }
+            slot.leaseSessionID = nil
+            slot.leaseAcquiredAt = nil
+            slot.cancelPendingNavigation()
+            slot.webView?.stopLoading()
+            slot.webView?.customUserAgent = LiveMangaSourceEngine.browserUA
+            slot.webView?.loadHTMLString("", baseURL: nil)
+            slot.isBusy = false
+        }
+    }
+
     private func cancelWaiter(id: UUID) {
+        waiterTimeoutTasks.removeValue(forKey: id)?.cancel()
         if let idx = waiters.firstIndex(where: { $0.id == id }) {
             let waiter = waiters.remove(at: idx)
             waiter.continuation.resume(returning: nil)
         }
     }
 
-    private func acquireSlot(wantCanvas: Bool = false, highPriority: Bool = false) async -> WebViewSlot? {
+    private func acquireSlot(wantCanvas: Bool = false, highPriority: Bool = false, timeout: Double = 6.0) async -> WebViewSlot? {
         if Task.isCancelled { return nil }
+        let now = Date()
+        reclaimStaleSlots(now: now)
         if wantCanvas {
             if !canvasSlot.isBusy {
                 canvasSlot.isBusy = true
-                canvasSlot.lastUsedAt = Date()
+                canvasSlot.lastUsedAt = now
+                canvasSlot.leaseAcquiredAt = now
                 return canvasSlot
             }
         } else {
             if let free = generalSlots.first(where: { !$0.isBusy }) {
                 free.isBusy = true
-                free.lastUsedAt = Date()
+                free.lastUsedAt = now
+                free.leaseAcquiredAt = now
                 return free
             }
         }
         let waiterID = UUID()
+        let queueTimeout = max(0.5, min(timeout, 6.0))
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 if Task.isCancelled {
                     cont.resume(returning: nil)
                     return
                 }
+                let checkNow = Date()
+                reclaimStaleSlots(now: checkNow)
                 if wantCanvas, !canvasSlot.isBusy {
                     canvasSlot.isBusy = true
-                    canvasSlot.lastUsedAt = Date()
+                    canvasSlot.lastUsedAt = checkNow
+                    canvasSlot.leaseAcquiredAt = checkNow
                     cont.resume(returning: canvasSlot)
                     return
                 } else if !wantCanvas, let free = generalSlots.first(where: { !$0.isBusy }) {
                     free.isBusy = true
-                    free.lastUsedAt = Date()
+                    free.lastUsedAt = checkNow
+                    free.leaseAcquiredAt = checkNow
                     cont.resume(returning: free)
                     return
                 }
@@ -713,6 +792,10 @@ final class HeadlessWebViewFetcher: NSObject {
                     waiters.insert(w, at: firstLow)
                 } else {
                     waiters.append(w)
+                }
+                waiterTimeoutTasks[waiterID] = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(queueTimeout * 1_000_000_000))
+                    self?.cancelWaiter(id: waiterID)
                 }
             }
         } onCancel: {
@@ -723,16 +806,21 @@ final class HeadlessWebViewFetcher: NSObject {
     }
 
     private func releaseSlot(_ slot: WebViewSlot) {
+        let now = Date()
         slot.leaseSessionID = nil
         slot.webView?.stopLoading()
         slot.webView?.customUserAgent = LiveMangaSourceEngine.browserUA
-        slot.lastUsedAt = Date()
+        slot.lastUsedAt = now
         if let idx = waiters.firstIndex(where: { $0.wantCanvas == slot.isCanvasSlot }) {
             let next = waiters.remove(at: idx)
+            waiterTimeoutTasks.removeValue(forKey: next.id)?.cancel()
+            slot.isBusy = true
+            slot.leaseAcquiredAt = now
             next.continuation.resume(returning: slot)
         } else {
             // Immediately scrub loaded DOM so pirate/18+ ad timers, RAF loops, and background beacons stop executing!
             slot.webView?.loadHTMLString("", baseURL: nil)
+            slot.leaseAcquiredAt = nil
             slot.isBusy = false
             let isCanvas = slot.isCanvasSlot
             let targetIdx = slot.index
@@ -756,6 +844,53 @@ final class HeadlessWebViewFetcher: NSObject {
                 s.webView?.navigationDelegate = nil
                 s.webView = nil
             }
+        }
+    }
+
+    private func callAsyncJSWithTimeout<T: Sendable>(
+        _ wv: WKWebView,
+        functionBody: String,
+        arguments: [String: Any],
+        timeoutSeconds: Double,
+        as type: T.Type = T.self
+    ) async -> T? {
+        if Task.isCancelled { return nil }
+        let clamped = max(0.4, timeoutSeconds)
+        let box = FetcherOnceBox<T?>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                box.install(cont)
+                let timer = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+                    box.finish(nil)
+                }
+                wv.callAsyncJavaScript(functionBody, arguments: arguments, in: nil, contentWorld: .page) { result in
+                    timer.cancel()
+                    if case .success(let val) = result {
+                        box.finish(val as? T)
+                    } else {
+                        box.finish(nil)
+                    }
+                }
+            }
+        } onCancel: {
+            box.finish(nil)
+        }
+    }
+
+    private func awaitSharedTask<T: Sendable>(_ task: Task<T, Never>, onCancelValue: T) async -> T {
+        if Task.isCancelled { return onCancelValue }
+        let box = FetcherOnceBox<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                box.install(cont)
+                Task { @MainActor in
+                    let value = await task.value
+                    box.finish(value)
+                }
+            }
+        } onCancel: {
+            box.finish(onCancelValue)
         }
     }
 
@@ -799,6 +934,27 @@ final class HeadlessWebViewFetcher: NSObject {
             }
         }
         return scrapeBlockRuleList
+    }
+
+    /// Ad- and tracker-only content rule list for the interactive `SourceWebViewSheet` browser.
+    /// Unlike `ensureScrapeBlockRuleList`, keeps images, stylesheets, fonts, and media intact for normal browsing and playback.
+    func sharedBrowserAdBlockRuleList() async -> WKContentRuleList? {
+        if didCompileBrowserAdBlockRules { return browserAdBlockRuleList }
+        didCompileBrowserAdBlockRules = true
+        let rulesJSON = """
+        [
+          {"trigger":{"url-filter":"^https?://([^/]*\\\\.)?(googlesyndication|doubleclick|google-analytics|googletagmanager|facebook\\\\.net|connect\\\\.facebook|adsrvr|adnxs|popads|popcash|exoclick|juicyads|trafficjunky|mgid|taboola|outbrain|yandex\\\\.ru|mc\\\\.yandex|disqus\\\\.com|disquscdn\\\\.com|histats|onesignal|clarity\\\\.ms)/"},"action":{"type":"block"}}
+        ]
+        """
+        browserAdBlockRuleList = await withCheckedContinuation { cont in
+            WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: "meine.browser.adblock.v1",
+                encodedContentRuleList: rulesJSON
+            ) { list, _ in
+                cont.resume(returning: list)
+            }
+        }
+        return browserAdBlockRuleList
     }
 
     private func ensureWebView(for slot: WebViewSlot, attachBlockRules: Bool = false) async -> WKWebView {
@@ -961,7 +1117,7 @@ final class HeadlessWebViewFetcher: NSObject {
 
     nonisolated static func looksLikeInteractiveChallenge(html: String, title: String) -> Bool {
         let lowerTitle = title.lowercased()
-        let lowerHTML = html.prefix(16_000).lowercased()
+        let lowerHTML = html.prefix(16_000).lowercased().replacingOccurrences(of: "/challenge-platform/scripts/jsd/", with: "")
         if lowerTitle.contains("just a moment")
             || lowerTitle.contains("one moment, please")
             || lowerTitle.contains("attention required")
@@ -995,26 +1151,34 @@ final class HeadlessWebViewFetcher: NSObject {
     /// Coalesces identical concurrent offscreen HTML loads and executes across up to 3 isolated `WKWebView` slots.
     func fetchRenderedHTML(url: URL, referer: String? = nil, timeout: Double = 8.0) async -> HeadlessHTMLResult {
         let coalesceKey = "\(url.absoluteString)|\(referer ?? "")"
+        let task: Task<HeadlessHTMLResult, Never>
         if let existing = inFlightHTMLByKey[coalesceKey] {
-            return await existing.value
+            task = existing
+        } else {
+            let created = Task<HeadlessHTMLResult, Never> { @MainActor [weak self] in
+                guard let self else { return .failed("Đã huỷ yêu cầu tải trang.") }
+                defer { self.inFlightHTMLByKey.removeValue(forKey: coalesceKey) }
+                return await self.performFetchRenderedHTML(url: url, referer: referer, timeout: timeout)
+            }
+            inFlightHTMLByKey[coalesceKey] = created
+            task = created
         }
-        let task = Task<HeadlessHTMLResult, Never> { @MainActor in
-            await self.performFetchRenderedHTML(url: url, referer: referer, timeout: timeout)
-        }
-        inFlightHTMLByKey[coalesceKey] = task
-        let result = await task.value
-        inFlightHTMLByKey.removeValue(forKey: coalesceKey)
-        return result
+        return await awaitSharedTask(task, onCancelValue: .failed("Đã huỷ yêu cầu tải trang."))
     }
 
     private func performFetchRenderedHTML(url: URL, referer: String?, timeout: Double) async -> HeadlessHTMLResult {
-        guard let slot = await acquireSlot(wantCanvas: false, highPriority: false) else {
+        guard let slot = await acquireSlot(wantCanvas: false, highPriority: false, timeout: timeout) else {
             return .failed("Đã huỷ yêu cầu tải trang.")
         }
         defer { releaseSlot(slot) }
 
         let overallDeadline = Date().addingTimeInterval(max(3.5, timeout))
         let wv = await ensureWebView(for: slot, attachBlockRules: true)
+        if let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: url.host), !syncedUA.isEmpty {
+            wv.customUserAgent = syncedUA
+        } else {
+            wv.customUserAgent = LiveMangaSourceEngine.browserUA
+        }
         defer { wv.stopLoading() }
         await WebViewCookieBridge.seedWebView(for: url)
         if Task.isCancelled { return .failed("Đã huỷ yêu cầu tải trang.") }
@@ -1063,7 +1227,21 @@ final class HeadlessWebViewFetcher: NSObject {
           var linkCount = body ? body.querySelectorAll('a[href]').length : 0;
           var elemCount = document.getElementsByTagName('*').length;
           var hasMedia = !!document.querySelector('iframe, video');
-          var hasChallengeDOM = !!document.querySelector('.cf-turnstile, .g-recaptcha, .h-captcha, #cf-wrapper, #challenge-running, #challenge-stage, script[src*="challenges.cloudflare.com"], script[src*="challenge-platform"], iframe[src*="challenges.cloudflare.com"], script[src*="ddos-guard"]');
+          var hasChallengeEl = !!document.querySelector('#challenge-running, #challenge-form, #cf-please-wait, #turnstile-wrapper, #cf-wrapper, #challenge-stage');
+          var hasCaptchaWidget = !!document.querySelector('.cf-turnstile, .g-recaptcha, .h-captcha, iframe[src*="challenges.cloudflare.com"]');
+          var hasChallengeScript = false;
+          var cScripts = document.querySelectorAll('script[src*="challenges.cloudflare.com"], script[src*="challenge-platform"], script[src*="ddos-guard"]');
+          for (var ci = 0; ci < cScripts.length; ci++) {
+            var src = String(cScripts[ci].getAttribute('src') || '').toLowerCase();
+            if (src && !src.includes('/challenge-platform/scripts/jsd/')) {
+              hasChallengeScript = true;
+              break;
+            }
+          }
+          var lowTitle = String(document.title || '').toLowerCase();
+          var hasChallengeTitle = lowTitle.includes('just a moment') || lowTitle.includes('attention required') || lowTitle.includes('checking your browser') || lowTitle.includes('one more step');
+          var isPopulated = textLen > 200 && linkCount >= 3 && elemCount >= 24;
+          var hasChallengeDOM = hasChallengeEl || hasChallengeTitle || ((hasCaptchaWidget || hasChallengeScript) && !isPopulated);
           var hasInlineStream = false;
           if (!hasMedia && document.readyState === 'complete' && textLen <= 80) {
             try {
@@ -1183,7 +1361,7 @@ final class HeadlessWebViewFetcher: NSObject {
             )
         }
 
-        guard let slot = await acquireSlot(wantCanvas: false, highPriority: false) else { return nil }
+        guard let slot = await acquireSlot(wantCanvas: false, highPriority: false, timeout: timeout) else { return nil }
         slot.leaseSessionID = sessionID
         let overallDeadline = Date().addingTimeInterval(max(2.5, timeout))
         let wv = await ensureWebView(for: slot, attachBlockRules: true)
@@ -1197,7 +1375,7 @@ final class HeadlessWebViewFetcher: NSObject {
         await WebViewCookieBridge.seedWebView(for: url)
         if Task.isCancelled {
             wv.stopLoading()
-            releaseSlot(slot)
+            if slot.leaseSessionID == sessionID { releaseSlot(slot) }
             return nil
         }
 
@@ -1208,7 +1386,17 @@ final class HeadlessWebViewFetcher: NSObject {
             req.setValue(referer, forHTTPHeaderField: "Referer")
         }
         _ = await slot.loadAndAwaitFinish(wv, request: req, timeoutSeconds: navBudget)
+        if Task.isCancelled {
+            wv.stopLoading()
+            if slot.leaseSessionID == sessionID { releaseSlot(slot) }
+            return nil
+        }
         let snap = await collectPageSnapshot(from: wv, fallbackURL: url, overallDeadline: overallDeadline)
+        if Task.isCancelled {
+            wv.stopLoading()
+            if slot.leaseSessionID == sessionID { releaseSlot(slot) }
+            return nil
+        }
         if let host = URL(string: snap.finalURL)?.host {
             await WebViewCookieBridge.syncFromWebView(for: [host, url.host].compactMap { $0 }, activeUserAgent: wv.customUserAgent)
         }
@@ -1222,7 +1410,7 @@ final class HeadlessWebViewFetcher: NSObject {
         userAgent: String?,
         timeout: Double
     ) async -> BrowserSnapshot? {
-        guard let slot = await acquireSlot(wantCanvas: false, highPriority: false) else { return nil }
+        guard let slot = await acquireSlot(wantCanvas: false, highPriority: false, timeout: timeout) else { return nil }
         slot.leaseSessionID = sessionID
         let validBase: URL = {
             if let baseURL, let scheme = baseURL.scheme?.lowercased(), (scheme == "https" || scheme == "http"), baseURL.host != nil {
@@ -1242,19 +1430,29 @@ final class HeadlessWebViewFetcher: NSObject {
         await WebViewCookieBridge.seedWebView(for: validBase)
         if Task.isCancelled {
             wv.stopLoading()
-            releaseSlot(slot)
+            if slot.leaseSessionID == sessionID { releaseSlot(slot) }
             return nil
         }
 
         _ = wv.loadHTMLString(html, baseURL: validBase)
         let navBudget = max(0.35, min(overallDeadline.timeIntervalSinceNow - 0.2, min(timeout * 0.65, 3.5)))
         await slot.awaitAnyPendingNavigation(timeoutSeconds: navBudget)
+        if Task.isCancelled {
+            wv.stopLoading()
+            if slot.leaseSessionID == sessionID { releaseSlot(slot) }
+            return nil
+        }
         let snap = await collectPageSnapshot(
             from: wv,
             fallbackURL: validBase,
             overallDeadline: overallDeadline,
             allowMinimalDocument: true
         )
+        if Task.isCancelled {
+            wv.stopLoading()
+            if slot.leaseSessionID == sessionID { releaseSlot(slot) }
+            return nil
+        }
         if let host = validBase.host, host != "example.com" {
             await WebViewCookieBridge.syncFromWebView(for: [host], activeUserAgent: wv.customUserAgent)
         }
@@ -1338,62 +1536,91 @@ final class HeadlessWebViewFetcher: NSObject {
     /// Coalesces identical concurrent JSON fetches through WebKit (`fetch(url, { credentials: 'include' })`) from their same-origin context.
     func fetchJSONViaWebView(url: URL, origin: URL, timeout: Double = 8.0) async -> Data? {
         let coalesceKey = "\(url.absoluteString)|\(origin.absoluteString)"
+        let task: Task<Data?, Never>
         if let existing = inFlightJSONByKey[coalesceKey] {
-            return await existing.value
+            task = existing
+        } else {
+            let created = Task<Data?, Never> { @MainActor [weak self] in
+                guard let self else { return nil }
+                defer { self.inFlightJSONByKey.removeValue(forKey: coalesceKey) }
+                return await self.performFetchJSONViaWebView(url: url, origin: origin, timeout: timeout)
+            }
+            inFlightJSONByKey[coalesceKey] = created
+            task = created
         }
-        let task = Task<Data?, Never> { @MainActor in
-            await self.performFetchJSONViaWebView(url: url, origin: origin, timeout: timeout)
-        }
-        inFlightJSONByKey[coalesceKey] = task
-        let result = await task.value
-        inFlightJSONByKey.removeValue(forKey: coalesceKey)
-        return result
+        return await awaitSharedTask(task, onCancelValue: nil)
     }
 
     private func performFetchJSONViaWebView(url: URL, origin: URL, timeout: Double) async -> Data? {
-        guard let slot = await acquireSlot(wantCanvas: false, highPriority: false) else { return nil }
+        let totalBudget = max(2.0, timeout)
+        let overallDeadline = Date().addingTimeInterval(totalBudget)
+        guard let slot = await acquireSlot(wantCanvas: false, highPriority: false, timeout: totalBudget) else { return nil }
         defer { releaseSlot(slot) }
 
         let wv = await ensureWebView(for: slot, attachBlockRules: true)
+        if let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: origin.host ?? url.host), !syncedUA.isEmpty {
+            wv.customUserAgent = syncedUA
+        } else {
+            wv.customUserAgent = LiveMangaSourceEngine.browserUA
+        }
         defer { wv.stopLoading() }
         await WebViewCookieBridge.seedWebView(for: origin)
         if Task.isCancelled { return nil }
 
         if wv.url?.host?.lowercased() != origin.host?.lowercased() {
+            let originRemaining = overallDeadline.timeIntervalSinceNow - 1.0
+            guard originRemaining > 0.6 else { return nil }
+            let originLoadBudget = min(originRemaining, min(totalBudget * 0.55, 4.5))
             var originReq = URLRequest(url: origin)
-            originReq.timeoutInterval = min(timeout, 6.0)
-            _ = await slot.loadAndAwaitFinish(wv, request: originReq, timeoutSeconds: min(timeout, 6.0))
-            let deadline = Date().addingTimeInterval(3.5)
-            let singlePollJS = "[document.title || '', document.documentElement ? document.documentElement.outerHTML.slice(0, 8000) : '']"
-            while Date() < deadline {
-                if Task.isCancelled { return nil }
-                if let pair = try? await wv.evaluateJavaScript(singlePollJS) as? [Any], pair.count >= 2 {
-                    let title = (pair[0] as? String) ?? ""
-                    let html = (pair[1] as? String) ?? ""
-                    if !Self.looksLikeInteractiveChallenge(html: html, title: title) && !html.isEmpty {
-                        break
+            originReq.timeoutInterval = originLoadBudget
+            _ = await slot.loadAndAwaitFinish(wv, request: originReq, timeoutSeconds: originLoadBudget)
+            if Task.isCancelled { return nil }
+            let pollBudget = min(2.5, max(0.0, overallDeadline.timeIntervalSinceNow - 1.0))
+            if pollBudget > 0.15 {
+                let deadline = Date().addingTimeInterval(pollBudget)
+                let singlePollJS = "[document.title || '', document.documentElement ? document.documentElement.outerHTML.slice(0, 8000) : '']"
+                while Date() < deadline {
+                    if Task.isCancelled { return nil }
+                    if let pair = try? await wv.evaluateJavaScript(singlePollJS) as? [Any], pair.count >= 2 {
+                        let title = (pair[0] as? String) ?? ""
+                        let html = (pair[1] as? String) ?? ""
+                        if !Self.looksLikeInteractiveChallenge(html: html, title: title) && !html.isEmpty {
+                            break
+                        }
                     }
+                    let remaining = deadline.timeIntervalSinceNow
+                    if remaining <= 0.08 { break }
+                    try? await Task.sleep(nanoseconds: UInt64(min(0.28, remaining) * 1_000_000_000))
                 }
-                let remaining = deadline.timeIntervalSinceNow
-                if remaining <= 0.08 { break }
-                try? await Task.sleep(nanoseconds: UInt64(min(0.28, remaining) * 1_000_000_000))
             }
             if let host = origin.host {
                 await WebViewCookieBridge.syncFromWebView(for: host, activeUserAgent: wv.customUserAgent)
             }
         }
 
+        let fetchBudget = min(min(totalBudget, 8.0), max(0.0, overallDeadline.timeIntervalSinceNow))
+        guard fetchBudget >= 0.6, !Task.isCancelled else { return nil }
+        let timeoutMs = Int(fetchBudget * 1000.0)
         let jsBody = """
-        const resp = await fetch(targetURL, { credentials: 'include', headers: { 'Accept': 'application/json' } });
-        if (!resp.ok) return null;
-        return await resp.text();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const resp = await fetch(targetURL, { credentials: 'include', headers: { 'Accept': 'application/json' }, signal: controller.signal });
+          if (!resp.ok) return null;
+          return await resp.text();
+        } catch (e) {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
         """
-        guard let rawText = try? await wv.callAsyncJavaScript(
-            jsBody,
-            arguments: ["targetURL": url.absoluteString],
-            in: nil,
-            contentWorld: .page
-        ) as? String,
+        guard let rawText = await callAsyncJSWithTimeout(
+            wv,
+            functionBody: jsBody,
+            arguments: ["targetURL": url.absoluteString, "timeoutMs": timeoutMs],
+            timeoutSeconds: min(min(totalBudget, 8.0), fetchBudget + 0.2),
+            as: String.self
+        ),
               !rawText.isEmpty,
               !Self.looksLikeInteractiveChallenge(html: rawText, title: ""),
               let data = rawText.data(using: .utf8) else {
@@ -1404,7 +1631,9 @@ final class HeadlessWebViewFetcher: NSObject {
 
     /// Renders a chapter page in a persistent reusable offscreen `WKWebView` with `Image.src` + `CanvasRenderingContext2D.drawImage`
     func extractChapterImagesViaWebView(url: URL, referer: String? = nil, timeout: Double = 14.0) async -> [String] {
-        guard let slot = await acquireSlot(wantCanvas: true, highPriority: true) else { return [] }
+        let totalBudget = max(3.5, timeout)
+        let overallDeadline = Date().addingTimeInterval(totalBudget)
+        guard let slot = await acquireSlot(wantCanvas: true, highPriority: true, timeout: totalBudget) else { return [] }
         defer { releaseSlot(slot) }
 
         let wv = await ensureWebView(for: slot, attachBlockRules: true)
@@ -1415,24 +1644,31 @@ final class HeadlessWebViewFetcher: NSObject {
         await WebViewCookieBridge.seedWebView(for: url)
         if Task.isCancelled { return [] }
 
+        let navBudget = max(1.5, min(overallDeadline.timeIntervalSinceNow - 1.5, min(totalBudget * 0.5, 6.5)))
         var req = URLRequest(url: url)
-        req.timeoutInterval = min(timeout, 7.0)
+        req.timeoutInterval = navBudget
         if let referer, !referer.isEmpty {
             req.setValue(referer, forHTTPHeaderField: "Referer")
         }
-        _ = await slot.loadAndAwaitFinish(wv, request: req, timeoutSeconds: min(timeout, 6.5))
+        _ = await slot.loadAndAwaitFinish(wv, request: req, timeoutSeconds: navBudget)
+        if Task.isCancelled { return [] }
 
         // If the site served a tiny inline JS cookie challenge (`document.cookie = ...; location.reload()`),
         // give WebKit a brief window to complete the reload before walking chapter image slots.
         let initialLen = (try? await wv.evaluateJavaScript("document.documentElement ? document.documentElement.innerHTML.length : 0")) as? Int ?? 0
-        if initialLen > 0 && initialLen < 5_000 {
-            let deadline = Date().addingTimeInterval(2.6)
+        let challengeWindow = min(2.6, max(0.0, overallDeadline.timeIntervalSinceNow - 1.5))
+        if initialLen > 0 && initialLen < 5_000 && challengeWindow > 0.3 {
+            let deadline = Date().addingTimeInterval(challengeWindow)
             while Date() < deadline && !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 let curLen = (try? await wv.evaluateJavaScript("document.documentElement ? document.documentElement.innerHTML.length : 0")) as? Int ?? 0
                 if curLen >= 6_000 { break }
             }
         }
+        if Task.isCancelled { return [] }
+        let remainingScrollSec = overallDeadline.timeIntervalSinceNow
+        guard remainingScrollSec > 0.5 else { return [] }
+        let maxScrollMs = Int(max(500.0, min(9500.0, remainingScrollSec * 1000.0)))
 
         // Walk reader slots in exact DOM order with adaptive quiescence (exits in <1.5s once all slots resolve, 9s hard cap)
         let scrollAndCollectJS = """
@@ -1624,8 +1860,10 @@ final class HeadlessWebViewFetcher: NSObject {
           };
           const run = async () => {
             const startedAt = Date.now();
+            const budgetMs = (typeof maxScrollMs === 'number' && maxScrollMs > 0) ? maxScrollMs : 9500;
+            const containerWaitMs = Math.min(3500, Math.floor(budgetMs * 0.4));
             let container = findContainer();
-            while ((!container || container.querySelectorAll('img, canvas, .lazy[data-src]').length < 2) && Date.now() - startedAt < 3500) {
+            while ((!container || container.querySelectorAll('img, canvas, .lazy[data-src]').length < 2) && Date.now() - startedAt < containerWaitMs) {
               await sleep(160);
               container = findContainer();
             }
@@ -1655,7 +1893,7 @@ final class HeadlessWebViewFetcher: NSObject {
               const quiescenceLimit = hasCanvasSlots ? 3000 : 1200;
               if (unresolved.length > 0 && !(slots.length >= 2 && out.length >= slots.length)) {
                 for (let k = 0; k < unresolved.length; k++) {
-                  if (Date.now() - startedAt > 9500) break;
+                  if (Date.now() - startedAt > budgetMs) break;
                   if (out.length >= 4 && Date.now() - lastGainAt > quiescenceLimit) break;
                   const i = unresolved[k];
                   const el = slots[i];
@@ -1663,7 +1901,7 @@ final class HeadlessWebViewFetcher: NSObject {
                   if (!found) {
                     const slotStart = Date.now();
                     const slotCap = (el && el.tagName === 'CANVAS') ? 1100 : 550;
-                    while (el.isConnected && Date.now() - slotStart < slotCap && Date.now() - startedAt < 9500) {
+                    while (el.isConnected && Date.now() - slotStart < slotCap && Date.now() - startedAt < budgetMs) {
                       try { el.scrollIntoView({ block: 'center' }); } catch(e) {}
                       await sleep(90);
                       found = slotUrl(el);
@@ -1692,12 +1930,13 @@ final class HeadlessWebViewFetcher: NSObject {
           });
         });
         """
-        let collected = (try? await wv.callAsyncJavaScript(
-            scrollAndCollectJS,
-            arguments: [:],
-            in: nil,
-            contentWorld: .page
-        ) as? [String]) ?? []
+        let collected = await callAsyncJSWithTimeout(
+            wv,
+            functionBody: scrollAndCollectJS,
+            arguments: ["maxScrollMs": maxScrollMs],
+            timeoutSeconds: max(0.8, remainingScrollSec),
+            as: [String].self
+        ) ?? []
 
         if let host = (wv.url ?? url).host {
             await WebViewCookieBridge.syncFromWebView(for: [host, url.host].compactMap { $0 }, activeUserAgent: wv.customUserAgent)
@@ -1778,6 +2017,32 @@ struct SourceWebViewSheet: View {
                         Text("Đã đồng bộ phiên, cookie & bộ nhớ trang về Meine")
                             .font(.caption.weight(.semibold))
                         Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial)
+                }
+
+                if let errMsg = controller.loadErrorMessage, !errMsg.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(errMsg)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(2)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button {
+                            HapticTap.light()
+                            controller.retry(fallbackURL: url)
+                        } label: {
+                            Text("Thử lại")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
@@ -2153,6 +2418,7 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
     @Published var canGoBack = false
     @Published var canGoForward = false
     @Published var isLoading = false
+    @Published var loadErrorMessage: String? = nil
     @Published var estimatedProgress: Double = 0
     @Published var pageTitle: String = ""
     @Published var currentURL: URL?
@@ -2251,11 +2517,22 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
         ]
     }
 
+    static func makeAuthorizedRequest(for url: URL) -> URLRequest {
+        var req = URLRequest(url: url)
+        for (k, v) in CloudHTTPAuthRegistry.shared.headers(for: url) where !v.isEmpty {
+            let lk = k.lowercased()
+            if lk == "user-agent" || lk == "cookie" { continue }
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        return req
+    }
+
     func load(_ url: URL) {
+        loadErrorMessage = nil
         detectedStreamURL = nil
         detectedStreamScore = 0
         detectedExtraHeaders.removeAll()
-        webView?.load(URLRequest(url: url))
+        webView?.load(Self.makeAuthorizedRequest(for: url))
     }
 
     func buildPromotedStreamHeaders(for streamURL: URL) -> [String: String] {
@@ -2379,7 +2656,20 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
 
     func goBack() { webView?.goBack() }
     func goForward() { webView?.goForward() }
-    func reload() { webView?.reload() }
+    func reload() {
+        loadErrorMessage = nil
+        webView?.reload()
+    }
+    func retry(fallbackURL: URL) {
+        loadErrorMessage = nil
+        if let existing = webView?.url,
+           let scheme = existing.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https") {
+            webView?.reload()
+        } else {
+            load(fallbackURL)
+        }
+    }
     func stopLoading() { webView?.stopLoading() }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -2425,9 +2715,40 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
         return .allow
     }
 
+    private static func isIgnorableNavigationError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            return true
+        }
+        // WebKitErrorFrameLoadInterruptedByPolicyChange (102)
+        if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 {
+            return true
+        }
+        return false
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if webView === self.webView {
+            self.loadErrorMessage = nil
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView, !Self.isIgnorableNavigationError(error) else { return }
+        self.isLoading = false
+        self.loadErrorMessage = error.localizedDescription
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView, !Self.isIgnorableNavigationError(error) else { return }
+        self.isLoading = false
+        self.loadErrorMessage = error.localizedDescription
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let host = webView.url?.host
         if webView === self.webView {
+            self.loadErrorMessage = nil
             self.currentURL = webView.url
         }
         Task { @MainActor [weak self] in
@@ -2697,7 +3018,7 @@ private struct SourceWKWebViewRepresentable: UIViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
         cfg.allowsInlineMediaPlayback = true
-        cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
+        cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
         let ucc = WKUserContentController()
         ucc.add(WeakSourceWebMessageProxy(target: controller), name: SourceWebViewController.streamHandlerName)
         ucc.addUserScript(WKUserScript(
@@ -2711,8 +3032,11 @@ private struct SourceWKWebViewRepresentable: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         controller.attach(webView)
         Task { @MainActor in
+            if let adRules = await HeadlessWebViewFetcher.shared.sharedBrowserAdBlockRuleList() {
+                webView.configuration.userContentController.add(adRules)
+            }
             await WebViewCookieBridge.seedWebView(for: initialURL)
-            webView.load(URLRequest(url: initialURL))
+            webView.load(SourceWebViewController.makeAuthorizedRequest(for: initialURL))
         }
         return webView
     }

@@ -9,6 +9,7 @@ enum SettingsRoute: Hashable {
     case sources
     case sourceDetail(SourceID)
     case network
+    case history
     case appearance
     case playerReader
     case ai
@@ -41,6 +42,13 @@ struct SettingsRootView: View {
                         symbol: "network.badge.shield.half.filled",
                         title: "Mạng (DNS & VPN)",
                         detail: networkSummary
+                    )
+
+                    settingsRow(
+                        route: .history,
+                        symbol: "clock.arrow.circlepath",
+                        title: "Lịch sử & Tiến trình",
+                        detail: app.progressByKey.isEmpty ? "Trống" : "\(app.progressByKey.count) mục"
                     )
 
                     settingsRow(
@@ -147,6 +155,9 @@ struct SettingsRootView: View {
                     SourceDetailManagementView(sourceID: sourceID)
                 case .network:
                     NetworkRoutingSettingsView()
+                        .hidesMeineTabBar()
+                case .history:
+                    HistoryPrivacySettingsView()
                         .hidesMeineTabBar()
                 case .appearance:
                     AppearanceMaterialSettingsView()
@@ -826,6 +837,8 @@ struct SourceDetailManagementView: View {
     @State private var passwordModeUnlock = false
     @State private var passwordDraft = ""
     @State private var confirmDelete = false
+    @State private var confirmClearSourceHistory = false
+    @State private var showExcludeSourceHistoryDialog = false
     @State private var showAdvancedDeveloper = false
     @State private var swapUpstreamID: String? = nil
     @State private var swapURLDraft: String = ""
@@ -975,6 +988,25 @@ struct SourceDetailManagementView: View {
                 dismiss()
             }
             Button("Hủy", role: .cancel) {}
+        }
+        .confirmationDialog("Xoá toàn bộ lịch sử của nguồn này?", isPresented: $confirmClearSourceHistory, titleVisibility: .visible) {
+            Button("Xoá lịch sử", role: .destructive) {
+                app.clearProgressCompletely(forSource: sourceID)
+                app.showHUD("Đã xoá lịch sử nguồn này")
+            }
+            Button("Huỷ", role: .cancel) {}
+        }
+        .confirmationDialog("Xoá luôn lịch sử cũ của nguồn này?", isPresented: $showExcludeSourceHistoryDialog, titleVisibility: .visible) {
+            let count = app.progressCount(forSource: sourceID)
+            Button("Xoá luôn (\(count))", role: .destructive) {
+                app.setSourceExcludeFromHistory(sourceID, excluded: true, clearExisting: true)
+                app.showHUD("Đã chặn lưu và xoá lịch sử cũ")
+            }
+            Button("Chỉ chặn lưu mới") {
+                app.setSourceExcludeFromHistory(sourceID, excluded: true, clearExisting: false)
+                app.showHUD("Đã chặn lưu lịch sử mới")
+            }
+            Button("Huỷ", role: .cancel) {}
         }
     }
 
@@ -1153,6 +1185,37 @@ struct SourceDetailManagementView: View {
                 )
                 .tint(app.theme.filledAccentColor)
 
+                Toggle(
+                    "Không lưu lịch sử xem",
+                    isOn: Binding(
+                        get: { app.isSourceExcludedFromHistory(source.id) },
+                        set: { excluded in
+                            if excluded && app.progressCount(forSource: source.id) > 0 {
+                                showExcludeSourceHistoryDialog = true
+                            } else {
+                                app.setSourceExcludeFromHistory(source.id, excluded: excluded)
+                            }
+                        }
+                    )
+                )
+                .tint(app.theme.filledAccentColor)
+
+                Button(role: .destructive) {
+                    HapticTap.light()
+                    confirmClearSourceHistory = true
+                } label: {
+                    HStack {
+                        Label("Xoá lịch sử nguồn này", systemImage: "clock.badge.xmark")
+                        Spacer()
+                        let count = app.progressCount(forSource: source.id)
+                        if count > 0 {
+                            Text("\(count)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 Button {
                     HapticTap.light()
                     app.clearCacheForSource(source.id)
@@ -1279,6 +1342,27 @@ struct SourceDetailManagementView: View {
                                 }
                                 .buttonStyle(.borderless)
                             }
+
+                            let siteExcluded = app.isSourceExcludedFromHistory(source.id)
+                                || app.isUpstreamExcludedFromHistory(sourceID: source.id, upstreamID: up.id)
+                            Button {
+                                HapticTap.light()
+                                if app.isSourceExcludedFromHistory(source.id) {
+                                    app.showHUD("Nguồn đang bật không lưu lịch sử")
+                                    return
+                                }
+                                let next = !app.isUpstreamExcludedFromHistory(sourceID: source.id, upstreamID: up.id)
+                                app.setUpstreamExcludeFromHistory(sourceID: source.id, upstreamID: up.id, excluded: next)
+                                app.showHUD(next ? "Đã tắt lưu lịch sử: \(up.displayTitle)" : "Đã bật lưu lịch sử: \(up.displayTitle)")
+                            } label: {
+                                Image(systemName: siteExcluded ? "clock.badge.xmark" : "clock")
+                                    .font(.subheadline)
+                                    .foregroundStyle(siteExcluded ? Color.orange : Color.secondary)
+                                    .frame(width: 38, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(siteExcluded ? "Bật lưu lịch sử \(up.displayTitle)" : "Tắt lưu lịch sử \(up.displayTitle)")
 
                             Button(role: .destructive) {
                                 HapticTap.light()
@@ -3817,4 +3901,432 @@ private struct AddOrEditAPISheetView: View {
         }
     }
 }
+
+// MARK: - History & Per-Source/Site Exclusion Settings
+
+struct HistoryPrivacySettingsView: View {
+    private struct HistoryClearTarget: Identifiable {
+        let id = UUID()
+        let sourceID: SourceID
+        let upstreamID: String?
+        let title: String
+        let count: Int
+    }
+
+    private struct HistoryExcludePrompt: Identifiable {
+        let id = UUID()
+        let sourceID: SourceID
+        let upstreamID: String?
+        let title: String
+        let existingCount: Int
+    }
+
+    @Environment(AppModel.self) private var app
+    @State private var searchQuery: String = ""
+    @State private var confirmClearAll = false
+    @State private var pendingClearTarget: HistoryClearTarget? = nil
+    @State private var pendingExcludePrompt: HistoryExcludePrompt? = nil
+    @State private var expandedSourceIDs: Set<String> = []
+
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var sourcesWithHistory: [(source: SourceManifest, count: Int)] {
+        app.sources.compactMap { src in
+            let count = app.progressCount(forSource: src.id)
+            return count > 0 ? (src, count) : nil
+        }
+    }
+
+    private var filteredSources: [SourceManifest] {
+        let q = trimmedQuery
+        guard !q.isEmpty else { return app.sources }
+        return app.sources.filter { src in
+            src.name.localizedCaseInsensitiveContains(q)
+                || src.upstreams.contains { $0.enabled && $0.displayTitle.localizedCaseInsensitiveContains(q) }
+        }
+    }
+
+    private var excludedSummary: String {
+        var sourceCount = 0
+        var siteCount = 0
+        for src in app.sources {
+            if app.isSourceExcludedFromHistory(src.id) {
+                sourceCount += 1
+            } else {
+                let excluded = app.sourceRuntimeByID[src.id.rawValue]?.historyExcludedUpstreamIDs ?? []
+                siteCount += src.upstreams.filter { excluded.contains($0.id) }.count
+            }
+        }
+        var parts: [String] = ["\(app.progressByKey.count) mục đã lưu"]
+        if sourceCount > 0 { parts.append("\(sourceCount) nguồn tắt lưu") }
+        if siteCount > 0 { parts.append("\(siteCount) trang tắt lưu") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        List {
+            clearHistorySection
+            exclusionSection
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(Color.clear)
+        .meineTransparentNavigation()
+        .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 48, for: .scrollContent)
+        .navigationTitle("Lịch sử & Tiến trình")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "Xoá sạch toàn bộ lịch sử xem/đọc?",
+            isPresented: $confirmClearAll,
+            titleVisibility: .visible
+        ) {
+            Button("Xoá sạch tất cả", role: .destructive) {
+                app.clearAllProgressCompletely()
+                app.showHUD("Đã xoá sạch lịch sử")
+            }
+            Button("Huỷ", role: .cancel) {}
+        }
+        .confirmationDialog(
+            pendingClearTarget.map { "Xoá toàn bộ lịch sử của \($0.title)?" } ?? "",
+            isPresented: Binding(
+                get: { pendingClearTarget != nil },
+                set: { if !$0 { pendingClearTarget = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingClearTarget
+        ) { target in
+            Button(target.count > 0 ? "Xoá (\(target.count))" : "Xoá lịch sử", role: .destructive) {
+                app.clearProgressCompletely(forSource: target.sourceID, upstreamID: target.upstreamID)
+                app.showHUD("Đã xoá lịch sử \(target.title)")
+                pendingClearTarget = nil
+            }
+            Button("Huỷ", role: .cancel) {
+                pendingClearTarget = nil
+            }
+        }
+        .confirmationDialog(
+            pendingExcludePrompt.map {
+                $0.upstreamID == nil
+                    ? "Xoá luôn lịch sử cũ của nguồn này?"
+                    : "Xoá luôn lịch sử cũ của \($0.title)?"
+            } ?? "",
+            isPresented: Binding(
+                get: { pendingExcludePrompt != nil },
+                set: { if !$0 { pendingExcludePrompt = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingExcludePrompt
+        ) { prompt in
+            Button("Xoá luôn (\(prompt.existingCount))", role: .destructive) {
+                applyExclude(prompt, clearExisting: true)
+                pendingExcludePrompt = nil
+            }
+            Button("Chỉ chặn lưu mới") {
+                applyExclude(prompt, clearExisting: false)
+                pendingExcludePrompt = nil
+            }
+            Button("Huỷ", role: .cancel) {
+                pendingExcludePrompt = nil
+            }
+        }
+    }
+
+    private var clearHistorySection: some View {
+        let withHistory = sourcesWithHistory
+        return Section("Xoá lịch sử") {
+            HStack(spacing: 12) {
+                MeineIconBadge(
+                    systemName: "clock.arrow.circlepath",
+                    tint: app.theme.filledAccentColor,
+                    size: 36,
+                    cornerRadius: app.theme.controlCornerRadius
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Tiến trình xem & đọc")
+                        .font(.subheadline.weight(.semibold))
+                    Text(excludedSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 2)
+
+            Button(role: .destructive) {
+                HapticTap.light()
+                confirmClearAll = true
+            } label: {
+                Label("Xoá sạch toàn bộ lịch sử", systemImage: "trash.fill")
+                    .font(.subheadline.weight(.semibold))
+            }
+
+            if !withHistory.isEmpty {
+                Menu {
+                    ForEach(withHistory, id: \.source.id) { entry in
+                        Button(role: .destructive) {
+                            HapticTap.light()
+                            pendingClearTarget = HistoryClearTarget(
+                                sourceID: entry.source.id,
+                                upstreamID: nil,
+                                title: entry.source.name,
+                                count: entry.count
+                            )
+                        } label: {
+                            Text("\(entry.source.name) (\(entry.count))")
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Label("Xoá nhanh theo nguồn", systemImage: "line.3.horizontal.decrease.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text("\(withHistory.count) nguồn")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .meineGlassListRow()
+    }
+
+    private var exclusionSection: some View {
+        let list = filteredSources
+        let q = trimmedQuery
+        return Section {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Tìm nguồn hoặc trang web", text: $searchQuery)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !searchQuery.isEmpty {
+                    Button {
+                        searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Xoá từ khoá")
+                }
+            }
+
+            if list.isEmpty {
+                Text(q.isEmpty ? "Chưa có nguồn nào." : "Không tìm thấy nguồn phù hợp.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(list) { source in
+                    sourceExclusionBlock(for: source, query: q)
+                }
+            }
+        } header: {
+            Text("Không lưu lịch sử theo nguồn")
+        } footer: {
+            Text("Khi bật, tiến trình xem/đọc mới và widget của nguồn hoặc trang đó sẽ không được lưu lại.")
+        }
+        .meineGlassListRow()
+    }
+
+    @ViewBuilder
+    private func sourceExclusionBlock(for source: SourceManifest, query: String) -> some View {
+        let sourceExcluded = app.isSourceExcludedFromHistory(source.id)
+        let sourceCount = app.progressCount(forSource: source.id)
+        let enabledUpstreams = source.upstreams.filter(\.enabled)
+        let matchingUpstreams: [UpstreamDescriptor] = {
+            guard !query.isEmpty else { return enabledUpstreams }
+            if source.name.localizedCaseInsensitiveContains(query) {
+                return enabledUpstreams
+            }
+            return enabledUpstreams.filter { $0.displayTitle.localizedCaseInsensitiveContains(query) }
+        }()
+        let forceExpand = !query.isEmpty && !source.name.localizedCaseInsensitiveContains(query) && !matchingUpstreams.isEmpty
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Toggle(
+                    isOn: Binding(
+                        get: { app.isSourceExcludedFromHistory(source.id) },
+                        set: { excluded in
+                            handleSourceToggle(source: source, excluded: excluded)
+                        }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Không lưu: \(source.name)")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if sourceCount > 0 {
+                            Text("\(sourceCount) mục đang lưu")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .tint(app.theme.filledAccentColor)
+
+                if sourceCount > 0 {
+                    Button(role: .destructive) {
+                        HapticTap.light()
+                        pendingClearTarget = HistoryClearTarget(
+                            sourceID: source.id,
+                            upstreamID: nil,
+                            title: source.name,
+                            count: sourceCount
+                        )
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Xoá lịch sử \(source.name)")
+                }
+            }
+
+            if source.upstreams.count > 1 && !matchingUpstreams.isEmpty {
+                DisclosureGroup(
+                    isExpanded: disclosureBinding(for: source.id.rawValue, forceExpanded: forceExpand)
+                ) {
+                    VStack(spacing: 6) {
+                        ForEach(matchingUpstreams, id: \.id) { up in
+                            upstreamExclusionRow(source: source, upstream: up, sourceExcluded: sourceExcluded)
+                        }
+                    }
+                    .padding(.top, 4)
+                } label: {
+                    let mutedSites = enabledUpstreams.filter {
+                        sourceExcluded || app.isUpstreamExcludedFromHistory(sourceID: source.id, upstreamID: $0.id)
+                    }.count
+                    Text(mutedSites > 0 ? "Tuỳ chỉnh từng trang (\(mutedSites)/\(enabledUpstreams.count) tắt lưu)" : "Tuỳ chỉnh từng trang (\(enabledUpstreams.count))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func upstreamExclusionRow(
+        source: SourceManifest,
+        upstream: UpstreamDescriptor,
+        sourceExcluded: Bool
+    ) -> some View {
+        let upCount = app.progressCount(forSource: source.id, upstreamID: upstream.id)
+        let isExcluded = sourceExcluded || app.isUpstreamExcludedFromHistory(sourceID: source.id, upstreamID: upstream.id)
+        return HStack(spacing: 8) {
+            Toggle(
+                isOn: Binding(
+                    get: { isExcluded },
+                    set: { excluded in
+                        guard !sourceExcluded else { return }
+                        handleUpstreamToggle(source: source, upstream: upstream, excluded: excluded)
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(upstream.displayTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(sourceExcluded ? .secondary : .primary)
+                        .lineLimit(1)
+                    if sourceExcluded {
+                        Text("Đang chặn toàn bộ nguồn")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if upCount > 0 {
+                        Text("\(upCount) mục · Không lưu lịch sử")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Không lưu lịch sử")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(sourceExcluded)
+            .tint(app.theme.filledAccentColor)
+
+            Button(role: .destructive) {
+                HapticTap.light()
+                pendingClearTarget = HistoryClearTarget(
+                    sourceID: source.id,
+                    upstreamID: upstream.id,
+                    title: upstream.displayTitle,
+                    count: upCount
+                )
+            } label: {
+                Image(systemName: "trash")
+                    .font(.caption)
+                    .foregroundStyle(upCount > 0 ? Color.red : Color.secondary.opacity(0.6))
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Xoá lịch sử \(upstream.displayTitle)")
+        }
+        .padding(.leading, 4)
+    }
+
+    private func disclosureBinding(for sourceIDRaw: String, forceExpanded: Bool) -> Binding<Bool> {
+        Binding(
+            get: { forceExpanded || expandedSourceIDs.contains(sourceIDRaw) },
+            set: { isOpen in
+                if isOpen {
+                    expandedSourceIDs.insert(sourceIDRaw)
+                } else {
+                    expandedSourceIDs.remove(sourceIDRaw)
+                }
+            }
+        )
+    }
+
+    private func handleSourceToggle(source: SourceManifest, excluded: Bool) {
+        if excluded {
+            let count = app.progressCount(forSource: source.id)
+            if count > 0 {
+                pendingExcludePrompt = HistoryExcludePrompt(
+                    sourceID: source.id,
+                    upstreamID: nil,
+                    title: source.name,
+                    existingCount: count
+                )
+                return
+            }
+        }
+        app.setSourceExcludeFromHistory(source.id, excluded: excluded)
+    }
+
+    private func handleUpstreamToggle(source: SourceManifest, upstream: UpstreamDescriptor, excluded: Bool) {
+        if excluded {
+            let count = app.progressCount(forSource: source.id, upstreamID: upstream.id)
+            if count > 0 {
+                pendingExcludePrompt = HistoryExcludePrompt(
+                    sourceID: source.id,
+                    upstreamID: upstream.id,
+                    title: upstream.displayTitle,
+                    existingCount: count
+                )
+                return
+            }
+        }
+        app.setUpstreamExcludeFromHistory(sourceID: source.id, upstreamID: upstream.id, excluded: excluded)
+    }
+
+    private func applyExclude(_ prompt: HistoryExcludePrompt, clearExisting: Bool) {
+        if let upstreamID = prompt.upstreamID {
+            app.setUpstreamExcludeFromHistory(sourceID: prompt.sourceID, upstreamID: upstreamID, excluded: true, clearExisting: clearExisting)
+        } else {
+            app.setSourceExcludeFromHistory(prompt.sourceID, excluded: true, clearExisting: clearExisting)
+        }
+        app.showHUD(clearExisting ? "Đã chặn lưu và xoá lịch sử cũ" : "Đã chặn lưu lịch sử mới")
+    }
+}
+
 

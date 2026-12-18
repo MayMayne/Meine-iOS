@@ -635,7 +635,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/tikporn.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "竖屏短视频推荐，支持连续播放和搜索",
-        "version": "0.0.11",
+        "version": "0.0.12",
         "nsfw": true,
         "defaultKind": "shorts",
         "homepage": "https://tik.porn"
@@ -679,7 +679,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/soop_shortvideo.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "韩国性感舞蹈与比基尼短视频，按原站标签筛选",
-        "version": "0.0.8",
+        "version": "0.0.9",
         "nsfw": true,
         "defaultKind": "shorts",
         "homepage": "https://vod.sooplive.co.kr"
@@ -723,7 +723,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/swag_shortvideo.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "台湾与日本成人短视频，支持原生播放",
-        "version": "0.0.7",
+        "version": "0.0.8",
         "nsfw": true,
         "defaultKind": "shorts",
         "homepage": "https://swag.live"
@@ -767,7 +767,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/redgifs.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "短视频热门、搜索与 MP4 播放",
-        "version": "0.0.6",
+        "version": "0.0.7",
         "nsfw": true,
         "defaultKind": "shorts",
         "homepage": "https://www.redgifs.com"
@@ -789,7 +789,7 @@
         "scriptURL": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/fansly.js",
         "repoRawBase": "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources",
         "description": "匿名可看公开短视频；敏感内容需登录",
-        "version": "0.0.14",
+        "version": "0.0.16",
         "nsfw": true,
         "defaultKind": "shorts",
         "homepage": "https://fansly.com/explore/foryou"

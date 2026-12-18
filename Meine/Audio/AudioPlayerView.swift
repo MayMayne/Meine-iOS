@@ -11030,6 +11030,12 @@ private final class PhotoAlbumSaveBridge: NSObject {
 
 // MARK: - Unified Studio-Grade 64-Bit CoreAudio DSP Engine (Lookahead Limiter, DJ Automix, Zero Audio-Thread Deinit!)
 
+struct PlaybackSpeedSnapshot: Sendable {
+    let speedPreset: AudioSpeedPreset
+    let customVarispeedRate: Float?
+    let spokenWordRate: Float
+}
+
 @MainActor
 @Observable
 final class AudioPlaybackEngine {
@@ -11598,6 +11604,34 @@ final class AudioPlaybackEngine {
 
     func clearCustomVarispeedOverride() {
         customVarispeedRate = nil
+        syncActiveSpeedUnits()
+    }
+
+    func snapshotPlaybackSpeed() -> PlaybackSpeedSnapshot {
+        PlaybackSpeedSnapshot(
+            speedPreset: speedPreset,
+            customVarispeedRate: customVarispeedRate,
+            spokenWordRate: spokenWordRate
+        )
+    }
+
+    func forceOriginalPlaybackSpeed() {
+        guard speedPreset != .normal
+            || customVarispeedRate != nil
+            || abs(spokenWordRate - 1.0) >= 0.005
+            || abs(effectiveVarispeedRate - 1.0) >= 0.005 else { return }
+        speedPreset = .normal
+        customVarispeedRate = nil
+        spokenWordRate = 1.0
+        syncDSPParameters()
+        syncActiveSpeedUnits()
+    }
+
+    func restorePlaybackSpeed(_ snapshot: PlaybackSpeedSnapshot) {
+        speedPreset = snapshot.speedPreset
+        customVarispeedRate = snapshot.customVarispeedRate
+        spokenWordRate = min(max(snapshot.spokenWordRate, 0.75), 3.0)
+        syncDSPParameters()
         syncActiveSpeedUnits()
     }
 

@@ -143,6 +143,7 @@ struct LyricsVideoStudioView: View {
     @State private var exportedFileSize: Int64 = 0
     @State private var exportElapsedSeconds: Double = 0
     @State private var exportError: String? = nil
+    @State private var exportErrorIsVideoCodec = false
     @State private var photoSaveError: String? = nil
     @State private var showExportSheet = false
     @State private var showShareSheet = false
@@ -150,6 +151,7 @@ struct LyricsVideoStudioView: View {
     @State private var isSavingToPhotos = false
     @State private var thumbnailStatus: String? = nil
     @State private var exportTask: Task<Void, Never>? = nil
+    @State private var savedPlaybackSpeed: PlaybackSpeedSnapshot? = nil
 
     private let tealFill = Color(red: 23.0 / 255.0, green: 122.0 / 255.0, blue: 148.0 / 255.0)
     private let studioBG = Color(red: 11.0 / 255.0, green: 14.0 / 255.0, blue: 18.0 / 255.0)
@@ -186,6 +188,10 @@ struct LyricsVideoStudioView: View {
         .onDisappear {
             exportTask?.cancel()
             blurRebuildTask?.cancel()
+            if let snap = savedPlaybackSpeed {
+                engine.restorePlaybackSpeed(snap)
+                savedPlaybackSpeed = nil
+            }
             previewCache.clear()
             cleanupSessionTempFiles()
         }
@@ -1487,142 +1493,155 @@ struct LyricsVideoStudioView: View {
 
     private var exportProgressSheet: some View {
         NavigationStack {
-            VStack(spacing: 18) {
-                Spacer(minLength: 4)
-                if let url = exportedURL, !isExporting {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 52))
-                        .foregroundStyle(.green)
-                    Text("Xuất video thành công")
-                        .font(.title3.weight(.bold))
-                    let clipR = project.effectiveClipRange(trackDuration: trackDuration)
-                    let sizeMB = Double(exportedFileSize) / (1024.0 * 1024.0)
-                    let sizeTag = exportedFileSize > 0 ? String(format: " · %.1f MB", sizeMB) : ""
-                    let timeTag = exportElapsedSeconds >= 0.2 ? String(format: " · %.1fs", exportElapsedSeconds) : ""
-                    let trimTag = project.useTrim ? " · \(formatTime(clipR.start))–\(formatTime(clipR.end))" : ""
-                    Text("\(project.aspect.title) · \(project.resolution == .hd720 ? "720p" : "1080p") \(project.fps)fps\(trimTag)\(sizeTag)\(timeTag)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .monospacedDigit()
-                    if let pErr = photoSaveError {
-                        Text(pErr)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 18) {
+                    Spacer(minLength: 4)
+                    if let url = exportedURL, !isExporting {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 52))
+                            .foregroundStyle(.green)
+                        Text("Xuất video thành công")
+                            .font(.title3.weight(.bold))
+                        let clipR = project.effectiveClipRange(trackDuration: trackDuration)
+                        let sizeMB = Double(exportedFileSize) / (1024.0 * 1024.0)
+                        let sizeTag = exportedFileSize > 0 ? String(format: " · %.1f MB", sizeMB) : ""
+                        let timeTag = exportElapsedSeconds >= 0.2 ? String(format: " · %.1fs", exportElapsedSeconds) : ""
+                        let trimTag = project.useTrim ? " · \(formatTime(clipR.start))–\(formatTime(clipR.end))" : ""
+                        Text("\(project.aspect.title) · \(project.resolution == .hd720 ? "720p" : "1080p") \(project.fps)fps\(trimTag)\(sizeTag)\(timeTag)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                    }
-                    VStack(spacing: 10) {
-                        Button {
-                            saveExportedVideoToPhotos(url)
-                        } label: {
-                            let labelText = isSavingToPhotos ? "Đang lưu vào Ảnh…" : (savedToPhotos ? "Đã lưu vào Ảnh" : "Lưu vào Ảnh")
-                            let iconName = savedToPhotos ? "checkmark" : "square.and.arrow.down"
-                            Label(labelText, systemImage: iconName)
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                                .background(savedToPhotos ? Color.green.opacity(0.85) : tealFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                            .monospacedDigit()
+                        if let pErr = photoSaveError {
+                            Text(pErr)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(nil)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(savedToPhotos || isSavingToPhotos)
-
-                        HStack(spacing: 10) {
+                        VStack(spacing: 10) {
                             Button {
-                                showShareSheet = true
+                                saveExportedVideoToPhotos(url)
                             } label: {
-                                Label("Chia sẻ", systemImage: "square.and.arrow.up")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                let labelText = isSavingToPhotos ? "Đang lưu vào Ảnh…" : (savedToPhotos ? "Đã lưu vào Ảnh" : "Lưu vào Ảnh")
+                                let iconName = savedToPhotos ? "checkmark" : "square.and.arrow.down"
+                                Label(labelText, systemImage: iconName)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity, minHeight: 48)
+                                    .background(savedToPhotos ? Color.green.opacity(0.85) : tealFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .disabled(savedToPhotos || isSavingToPhotos)
 
-                            Button {
-                                HapticTap.light()
-                                exportedURL = nil
-                                exportError = nil
-                                photoSaveError = nil
-                                savedToPhotos = false
-                            } label: {
-                                Label("Xuất lại", systemImage: "arrow.clockwise")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            HStack(spacing: 10) {
+                                Button {
+                                    showShareSheet = true
+                                } label: {
+                                    Label("Chia sẻ", systemImage: "square.and.arrow.up")
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    HapticTap.light()
+                                    exportedURL = nil
+                                    exportError = nil
+                                    exportErrorIsVideoCodec = false
+                                    photoSaveError = nil
+                                    savedToPhotos = false
+                                } label: {
+                                    Label("Xuất lại", systemImage: "arrow.clockwise")
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
-                    }
-                    .padding(.top, 6)
-                } else if let err = exportError, !isExporting {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 46))
-                        .foregroundStyle(.orange)
-                    Text("Không thể xuất video")
-                        .font(.title3.weight(.bold))
-                    Text(err)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    VStack(spacing: 10) {
-                        Button {
-                            HapticTap.medium()
-                            startExport()
-                        } label: {
-                            Label("Thử lại", systemImage: "arrow.clockwise")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                                .background(tealFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-
-                        if project.codec == .hevc {
+                        .padding(.top, 6)
+                    } else if let err = exportError, !isExporting {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 46))
+                            .foregroundStyle(.orange)
+                        Text("Không thể xuất video")
+                            .font(.title3.weight(.bold))
+                        Text(err)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        VStack(spacing: 10) {
                             Button {
                                 HapticTap.medium()
-                                project.codec = .h264
-                                startExport(forceH264: true)
+                                startExport()
                             } label: {
-                                Text("Thử lại với H.264")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                Label("Thử lại", systemImage: "arrow.clockwise")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity, minHeight: 48)
+                                    .background(tealFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
                             }
                             .buttonStyle(.plain)
+
+                            if project.codec == .hevc && exportErrorIsVideoCodec {
+                                Button {
+                                    HapticTap.medium()
+                                    project.codec = .h264
+                                    startExport(forceH264: true)
+                                } label: {
+                                    Text("Thử lại với H.264")
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                    }
-                    .padding(.top, 6)
-                } else if isExporting {
-                    ProgressView(value: exportProgress, total: 1.0)
-                        .progressViewStyle(.linear)
-                        .tint(tealFill)
-                        .padding(.horizontal, 12)
-                    Text("\(Int(exportProgress * 100))%")
-                        .font(.title2.weight(.bold))
-                        .monospacedDigit()
-                    if project.useTrim {
-                        let clipR = project.effectiveClipRange(trackDuration: trackDuration)
-                        Text("Đoạn \(formatTime(clipR.start))–\(formatTime(clipR.end)) (\(formatTime(clipR.end - clipR.start)))")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        .padding(.top, 6)
+                    } else if isExporting {
+                        ProgressView(value: exportProgress, total: 1.0)
+                            .progressViewStyle(.linear)
+                            .tint(tealFill)
+                            .padding(.horizontal, 12)
+                        Text("\(Int(exportProgress * 100))%")
+                            .font(.title2.weight(.bold))
                             .monospacedDigit()
+                        if project.useTrim {
+                            let clipR = project.effectiveClipRange(trackDuration: trackDuration)
+                            Text("Đoạn \(formatTime(clipR.start))–\(formatTime(clipR.end)) (\(formatTime(clipR.end - clipR.start)))")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Text(exportStatus)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .monospacedDigit()
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        Button("Huỷ xuất", role: .destructive) {
+                            exportTask?.cancel()
+                            isExporting = false
+                            showExportSheet = false
+                        }
+                        .padding(.top, 8)
+                    } else {
+                        quickExportConfigContent
                     }
-                    Text(exportStatus)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .monospacedDigit()
-                    Button("Huỷ xuất", role: .destructive) {
-                        exportTask?.cancel()
-                        isExporting = false
-                        showExportSheet = false
-                    }
-                    .padding(.top, 8)
-                } else {
-                    quickExportConfigContent
+                    Spacer(minLength: 4)
                 }
-                Spacer(minLength: 4)
+                .frame(maxWidth: .infinity)
+                .padding(22)
             }
-            .padding(22)
             .navigationTitle("Xuất Lyrics Video")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1639,7 +1658,7 @@ struct LyricsVideoStudioView: View {
             }
         }
         .interactiveDismissDisabled(isExporting)
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
 
@@ -1852,6 +1871,10 @@ struct LyricsVideoStudioView: View {
     // MARK: - State, Media Loading & Rendering
 
     private func setupInitialState() {
+        if savedPlaybackSpeed == nil {
+            savedPlaybackSpeed = engine.snapshotPlaybackSpeed()
+        }
+        engine.forceOriginalPlaybackSpeed()
         CustomFontManager.registerBundledLyricFonts()
         if let res = LyricsVideoResolution(rawValue: savedResolutionRaw) {
             project.resolution = res
@@ -2119,6 +2142,7 @@ struct LyricsVideoStudioView: View {
         if !isExporting {
             exportedURL = nil
             exportError = nil
+            exportErrorIsVideoCodec = false
             photoSaveError = nil
             savedToPhotos = false
             isSavingToPhotos = false
@@ -2161,6 +2185,7 @@ struct LyricsVideoStudioView: View {
         exportedFileSize = 0
         exportElapsedSeconds = 0
         exportError = nil
+        exportErrorIsVideoCodec = false
         photoSaveError = nil
         savedToPhotos = false
         isSavingToPhotos = false
@@ -2210,39 +2235,82 @@ struct LyricsVideoStudioView: View {
                 Task { @MainActor in endBGTask() }
             }
             do {
-                let resolved = try await LyricsVideoExporter.resolveLocalAudioURL(
-                    track: trackSnapshot,
-                    sourceID: sidSnapshot,
-                    downloads: downloads,
-                    engine: engine,
-                    preferredQuality: prefQ,
-                    installedUpstreams: musicUpstreams,
-                    onStatus: { status in
-                        Task { @MainActor in
-                            self.exportStatus = status
+                var failedCandidateKeys = Set<String>()
+                var lastAudioError: LyricsVideoExportError? = nil
+                var outputURL: URL? = nil
+
+                for attempt in 0..<6 {
+                    if Task.isCancelled { throw LyricsVideoExportError.cancelled }
+                    if let oldTemp = tempAudioToDelete {
+                        try? FileManager.default.removeItem(at: oldTemp)
+                        tempAudioToDelete = nil
+                    }
+                    let resolved: (url: URL, isTemporary: Bool, candidateKey: String)
+                    do {
+                        resolved = try await LyricsVideoExporter.resolveNextAudioCandidate(
+                            track: trackSnapshot,
+                            sourceID: sidSnapshot,
+                            downloads: downloads,
+                            engine: engine,
+                            preferredQuality: prefQ,
+                            installedUpstreams: musicUpstreams,
+                            excludingKeys: failedCandidateKeys,
+                            onStatus: { status in
+                                Task { @MainActor in
+                                    self.exportStatus = status
+                                }
+                            }
+                        )
+                    } catch let err as LyricsVideoExportError {
+                        if let lastAudioError, case .noAudioSource = err {
+                            throw lastAudioError
+                        }
+                        throw err
+                    }
+                    if resolved.isTemporary { tempAudioToDelete = resolved.url }
+                    let audioFileURL = resolved.url
+                    do {
+                        outputURL = try await Task.detached(priority: .userInitiated) {
+                            try await LyricsVideoExporter.export(
+                                audioURL: audioFileURL,
+                                project: projSnapshot,
+                                lines: linesSnapshot,
+                                syncMode: syncSnapshot,
+                                translations: transSnapshot,
+                                title: titleSnapshot,
+                                artist: artistSnapshot,
+                                artworkCG: artCG,
+                                fallbackBackdropCG: fbCG,
+                                onProgress: { p, status in
+                                    Task { @MainActor in
+                                        self.exportProgress = p
+                                        self.exportStatus = status
+                                    }
+                                }
+                            )
+                        }.value
+                        break
+                    } catch let err as LyricsVideoExportError {
+                        switch err {
+                        case .audioUnreadable, .unsupportedAudioFormat:
+                            failedCandidateKeys.insert(resolved.candidateKey)
+                            lastAudioError = err
+                            if attempt < 5 {
+                                await MainActor.run {
+                                    self.exportProgress = 0.01
+                                    self.exportStatus = "Đang thử nguồn âm thanh khác…"
+                                }
+                                continue
+                            }
+                            throw err
+                        default:
+                            throw err
                         }
                     }
-                )
-                if resolved.isTemporary { tempAudioToDelete = resolved.url }
-                let output = try await Task.detached(priority: .userInitiated) {
-                    try await LyricsVideoExporter.export(
-                        audioURL: resolved.url,
-                        project: projSnapshot,
-                        lines: linesSnapshot,
-                        syncMode: syncSnapshot,
-                        translations: transSnapshot,
-                        title: titleSnapshot,
-                        artist: artistSnapshot,
-                        artworkCG: artCG,
-                        fallbackBackdropCG: fbCG,
-                        onProgress: { p, status in
-                            Task { @MainActor in
-                                self.exportProgress = p
-                                self.exportStatus = status
-                            }
-                        }
-                    )
-                }.value
+                }
+                guard let output = outputURL else {
+                    throw lastAudioError ?? LyricsVideoExportError.noAudioSource
+                }
                 let elapsed = max(0.1, CACurrentMediaTime() - startedAt)
                 let fSize = ((try? FileManager.default.attributesOfItem(atPath: output.path))?[.size] as? Int64) ?? 0
                 await MainActor.run {
@@ -2256,8 +2324,17 @@ struct LyricsVideoStudioView: View {
                     }
                 }
             } catch {
+                let isCodecErr: Bool = {
+                    guard let lvErr = error as? LyricsVideoExportError else { return false }
+                    if case .writerSetupFailed(let detail) = lvErr {
+                        let low = detail.lowercased()
+                        return !low.contains("âm thanh") && !low.contains("aac") && !low.contains("pcm")
+                    }
+                    return false
+                }()
                 await MainActor.run {
                     if !Task.isCancelled {
+                        self.exportErrorIsVideoCodec = isCodecErr
                         self.exportError = error.localizedDescription
                     }
                     self.isExporting = false

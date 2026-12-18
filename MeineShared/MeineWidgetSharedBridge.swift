@@ -440,6 +440,28 @@ enum MeineWidgetAppGroup {
         }
     }
 
+    static func clearSnapshot() {
+        var dirs = sharedContainerDirectories()
+        let fallbackBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let fallback = fallbackBase.appendingPathComponent("MeineWidgetSharedFallback", isDirectory: true)
+        if !dirs.contains(fallback) {
+            dirs.append(fallback)
+        }
+        for dir in dirs {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(snapshotFilename))
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(artworkFilename))
+        }
+        for gid in cachedAccessibleGroupIDs {
+            if let defaults = UserDefaults(suiteName: gid) {
+                defaults.removeObject(forKey: snapshotFilename)
+                defaults.removeObject(forKey: artworkFilename)
+                defaults.synchronize()
+            }
+        }
+        reloadAllMeineWidgets()
+    }
+
     static func loadSnapshot() -> MeineWidgetPlaybackSnapshot? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

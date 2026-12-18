@@ -456,12 +456,52 @@ private final class WeakScriptMessageHandlerProxy: NSObject, WKScriptMessageHand
 
 // MARK: - Park JS Runtime Host (Full apiVersion: 2 WKWebView Sandbox)
 
+private final class ParkOnceBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+    private var pendingValue: T?
+    private var finished = false
+
+    func install(_ cont: CheckedContinuation<T, Never>) {
+        let immediate: T? = lock.withLock {
+            if finished {
+                let val = pendingValue
+                pendingValue = nil
+                return val
+            }
+            continuation = cont
+            return nil
+        }
+        if let immediate {
+            cont.resume(returning: immediate)
+        }
+    }
+
+    func finish(_ value: T) {
+        let cont: CheckedContinuation<T, Never>? = lock.withLock {
+            guard !finished else { return nil }
+            finished = true
+            let c = continuation
+            continuation = nil
+            if c == nil {
+                pendingValue = value
+            }
+            return c
+        }
+        cont?.resume(returning: value)
+    }
+}
+
+private struct ParkAnyBox: @unchecked Sendable {
+    let value: Any?
+}
+
 @MainActor
 final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     static let shared = ParkJSRuntimeHost()
 
     private static let baseOriginURL = URL(string: "https://park.meine.local/")!
-    private static let invokeTimeoutSeconds: TimeInterval = 25.0
+    private static let invokeTimeoutSeconds: TimeInterval = 15.0
 
     private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
         func urlSession(
@@ -492,7 +532,9 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     private var webView: WKWebView?
     private var isBooted = false
+    private var bootNavContinuation: CheckedContinuation<Bool, Never>?
     private var bootContinuations: [CheckedContinuation<Bool, Never>] = []
+    private var bootWatchdogTask: Task<Void, Never>?
     private var isBooting = false
     private var loadedSourceKeys: Set<String> = []
     private var manifestCache: [String: [String: Any]] = [:]
@@ -500,6 +542,8 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var cookieJarBySource: [String: [String: [String: String]]] = [:] // sourceKey -> host -> name:value
     private var pendingInvocations: [String: CheckedContinuation<[String: Any]?, Never>] = [:]
     private var pendingTimeoutTasks: [String: Task<Void, Never>] = [:]
+    private var activeNativeTasksByInvocation: [String: [UUID: Task<Void, Never>]] = [:]
+    private var cancelledInvocations: Set<String> = []
     private var getResponseCache: [String: (value: [String: Any], expiresAt: Date, byteCost: Int)] = [:]
     private var getResponseCacheBytes: Int = 0
     private static let getResponseCacheTTL: TimeInterval = 30.0
@@ -554,6 +598,96 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         getResponseCacheBytes = 0
     }
 
+    func isPluginLoaded(_ key: String) -> Bool {
+        loadedSourceKeys.contains(key)
+    }
+
+    func purgeClearanceCookiesInMemory(forHost rawHost: String?) {
+        guard let host = rawHost?.trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines)).lowercased(),
+              !host.isEmpty else { return }
+        for srcKey in Array(cookieJarBySource.keys) {
+            guard var srcJar = cookieJarBySource[srcKey] else { continue }
+            var changed = false
+            for jarHost in Array(srcJar.keys) {
+                let cleanJar = jarHost.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                guard !cleanJar.isEmpty,
+                      host == cleanJar || host.hasSuffix(".\(cleanJar)") || cleanJar.hasSuffix(".\(host)") else { continue }
+                guard var hostCookies = srcJar[jarHost] else { continue }
+                let before = hostCookies.count
+                for name in Array(hostCookies.keys) {
+                    let low = name.lowercased()
+                    if low == "cf_clearance" || low == "__cf_bm" || low.hasPrefix("cf_chl_") {
+                        hostCookies.removeValue(forKey: name)
+                    }
+                }
+                if hostCookies.count != before {
+                    changed = true
+                    if hostCookies.isEmpty {
+                        srcJar.removeValue(forKey: jarHost)
+                    } else {
+                        srcJar[jarHost] = hostCookies
+                    }
+                }
+            }
+            if changed {
+                if srcJar.isEmpty {
+                    cookieJarBySource.removeValue(forKey: srcKey)
+                } else {
+                    cookieJarBySource[srcKey] = srcJar
+                }
+            }
+        }
+    }
+
+    private func cancelNativeTasks(forInvocation invID: String) {
+        guard let tasks = activeNativeTasksByInvocation.removeValue(forKey: invID) else { return }
+        for (_, task) in tasks {
+            task.cancel()
+        }
+    }
+
+    private func finishBoot(success: Bool) {
+        bootWatchdogTask?.cancel()
+        bootWatchdogTask = nil
+        if let navCont = bootNavContinuation {
+            bootNavContinuation = nil
+            navCont.resume(returning: success)
+        }
+        isBooting = false
+        isBooted = success
+        let waiting = bootContinuations
+        bootContinuations.removeAll()
+        for cont in waiting {
+            cont.resume(returning: success)
+        }
+    }
+
+    private func evaluateJSWithTimeout(_ wv: WKWebView, _ js: String, timeoutSeconds: Double) async throws -> Any? {
+        if Task.isCancelled { throw CancellationError() }
+        let clamped = max(0.2, timeoutSeconds)
+        let box = ParkOnceBox<Result<ParkAnyBox, Error>>()
+        let result: Result<ParkAnyBox, Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                box.install(cont)
+                let timer = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+                    box.finish(.failure(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
+                }
+                wv.evaluateJavaScript(js) { value, error in
+                    timer.cancel()
+                    if let error {
+                        box.finish(.failure(error))
+                    } else {
+                        box.finish(.success(ParkAnyBox(value: value)))
+                    }
+                }
+            }
+        } onCancel: {
+            box.finish(.failure(CancellationError()))
+        }
+        return try result.get().value
+    }
+
     private func armIdleWebViewTeardown() {
         lastActivityAt = Date()
         idleRecycleTask?.cancel()
@@ -580,17 +714,19 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             task.cancel()
         }
         pendingTimeoutTasks.removeAll()
+        for (_, tasksByID) in activeNativeTasksByInvocation {
+            for (_, task) in tasksByID {
+                task.cancel()
+            }
+        }
+        activeNativeTasksByInvocation.removeAll()
+        cancelledInvocations.removeAll()
         let pending = pendingInvocations
         pendingInvocations.removeAll()
         for (_, cont) in pending {
             cont.resume(returning: nil)
         }
-        let boots = bootContinuations
-        bootContinuations.removeAll()
-        isBooting = false
-        for cont in boots {
-            cont.resume(returning: false)
-        }
+        finishBoot(success: false)
         if let wv = webView {
             wv.configuration.userContentController.removeScriptMessageHandler(forName: "parkNative")
             wv.configuration.userContentController.removeScriptMessageHandler(forName: "parkResult")
@@ -607,18 +743,22 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     private func isJSThreadResponsive(timeoutSeconds: Double = 1.5) async -> Bool {
         guard let wv = webView else { return false }
-        return await withTaskGroup(of: Bool.self) { group in
-            group.addTask { @MainActor in
-                let probe = try? await wv.evaluateJavaScript("1 + 1") as? Int
-                return probe == 2
+        let clamped = max(0.2, timeoutSeconds)
+        let box = ParkOnceBox<Bool>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                box.install(cont)
+                let timer = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+                    box.finish(false)
+                }
+                wv.evaluateJavaScript("1 + 1") { value, _ in
+                    timer.cancel()
+                    box.finish((value as? Int) == 2 || (value as? NSNumber)?.intValue == 2)
+                }
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                return false
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
+        } onCancel: {
+            box.finish(false)
         }
     }
 
@@ -646,6 +786,13 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         wv.customUserAgent = LiveMangaSourceEngine.browserUA
         self.webView = wv
 
+        bootWatchdogTask?.cancel()
+        bootWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard let self, self.isBooting, self.webView === wv else { return }
+            self.recycleWebView()
+        }
+
         let bridgeJS = """
         window.__parkCallbacks = Object.create(null);
         window.__parkCallSeq = 1;
@@ -662,7 +809,14 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             if (!cb) return;
             delete window.__parkCallbacks[id];
             if (ok) cb.resolve(value);
-            else cb.reject(new Error(typeof value === 'string' ? value : JSON.stringify(value)));
+            else if (value && typeof value === 'object' && typeof value.message === 'string') {
+                var e = new Error(value.message);
+                if (value.code) e.code = value.code;
+                if (value.diagnostics) e.diagnostics = value.diagnostics;
+                cb.reject(e);
+            } else {
+                cb.reject(new Error(typeof value === 'string' ? value : JSON.stringify(value)));
+            }
         };
         window.Park = window.Park || {};
         window.Park.__native = {
@@ -676,46 +830,58 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         """
 
         let html = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>"
-        let ok: Bool = await withCheckedContinuation { cont in
-            bootContinuations.append(cont)
+        let navOK: Bool = await withCheckedContinuation { cont in
+            bootNavContinuation?.resume(returning: false)
+            bootNavContinuation = cont
             // Always load against a real HTTPS baseURL — NEVER `about:blank` (preserves DOM/URL/Storage semantics!)
             wv.loadHTMLString(html, baseURL: Self.baseOriginURL)
         }
-        guard ok, let activeWV = webView else {
-            recycleWebView()
+        guard navOK, let activeWV = webView, activeWV === wv, isBooting else {
+            if self.webView === wv {
+                recycleWebView()
+            }
             return false
         }
 
         do {
-            _ = try await activeWV.evaluateJavaScript(bridgeJS)
-            _ = try await activeWV.evaluateJavaScript(ParkRuntimeBundle.runtimeScript)
-            isBooted = true
+            _ = try await evaluateJSWithTimeout(activeWV, bridgeJS, timeoutSeconds: 4.0)
+            _ = try await evaluateJSWithTimeout(activeWV, ParkRuntimeBundle.runtimeScript, timeoutSeconds: 5.0)
+            guard self.webView === wv, self.isBooting else {
+                if self.webView === wv {
+                    recycleWebView()
+                }
+                return false
+            }
+            finishBoot(success: true)
             armIdleWebViewTeardown()
             return true
         } catch {
-            recycleWebView()
+            if self.webView === wv {
+                recycleWebView()
+            }
             return false
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard isBooting else { return }
-        isBooting = false
-        let waiting = bootContinuations
-        bootContinuations.removeAll()
-        for cont in waiting {
-            cont.resume(returning: true)
+        guard webView === self.webView, isBooting else { return }
+        if let navCont = bootNavContinuation {
+            bootNavContinuation = nil
+            navCont.resume(returning: true)
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        guard isBooting else { return }
-        isBooting = false
-        let waiting = bootContinuations
-        bootContinuations.removeAll()
-        for cont in waiting {
-            cont.resume(returning: false)
+        guard webView === self.webView, isBooting else { return }
+        if let navCont = bootNavContinuation {
+            bootNavContinuation = nil
+            navCont.resume(returning: false)
         }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView, isBooting else { return }
+        finishBoot(success: false)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -725,11 +891,13 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     // MARK: - Plugin Script Loading & 0ms Disk SWR Cache
 
     func ensurePluginLoaded(key: String, scriptURL: String) async -> Bool {
-        guard await ensureBooted(), let wv = webView else { return false }
+        guard await ensureBooted(), webView != nil else { return false }
         if loadedSourceKeys.contains(key) { return true }
 
         let scriptCode: String? = await loadPluginScript(key: key, scriptURL: scriptURL)
         guard let scriptCode, !scriptCode.isEmpty else { return false }
+        guard let activeWV = webView, isBooted else { return false }
+        if loadedSourceKeys.contains(key) { return true }
 
         // Restore any previously persisted settings for this source
         let storedJSON = loadPersistedStoreJSON(for: key) ?? "{}"
@@ -748,7 +916,8 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         """
 
         do {
-            _ = try await wv.evaluateJavaScript(wrappedJS)
+            _ = try await evaluateJSWithTimeout(activeWV, wrappedJS, timeoutSeconds: 6.0)
+            guard self.webView === activeWV, isBooted else { return false }
             loadedSourceKeys.insert(key)
             return true
         } catch {
@@ -800,19 +969,20 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         return text
     }
 
-    // MARK: - Method Invocation (25s Timeout + Heartbeat-Guarded Auto-Recycle)
+    // MARK: - Method Invocation (15s Timeout + Heartbeat-Guarded Auto-Recycle)
 
     func manifest(key: String, scriptURL: String) async -> [String: Any]? {
         if let cached = manifestCache[key] {
             return cached
         }
-        guard await ensurePluginLoaded(key: key, scriptURL: scriptURL), let wv = webView else { return nil }
+        guard await ensurePluginLoaded(key: key, scriptURL: scriptURL) else { return nil }
+        guard let activeWV = webView, isBooted else { return nil }
         if let cached = manifestCache[key] {
             return cached
         }
         let safeKeyJSON = (try? String(data: JSONSerialization.data(withJSONObject: [key]), encoding: .utf8)) ?? "[\"\(key)\"]"
         let js = "JSON.stringify(Park.manifest(\(safeKeyJSON)[0]) || null)"
-        guard let raw = try? await wv.evaluateJavaScript(js) as? String,
+        guard let raw = try? await evaluateJSWithTimeout(activeWV, js, timeoutSeconds: 6.0) as? String,
               let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
@@ -841,13 +1011,16 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         workID: String,
         chapterID: String,
         index: Int,
-        token: String
+        token: String,
+        timeoutSeconds: TimeInterval = 8.0
     ) async -> (url: String, headers: [String: String]?)? {
-        guard let rResp = await invoke(
+        guard !Task.isCancelled,
+              let rResp = await invoke(
             key: key,
             scriptURL: scriptURL,
             path: "resolveImage",
-            args: [["id": workID, "chapterId": chapterID, "index": index, "token": token, "retry": 0]]
+            args: [["id": workID, "chapterId": chapterID, "index": index, "token": token, "retry": 0]],
+            timeoutSeconds: timeoutSeconds
         ),
               (rResp["ok"] as? Bool) == true,
               let rVal = rResp["value"] as? [String: Any],
@@ -857,8 +1030,12 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         return (resolvedURL, rVal["headers"] as? [String: String])
     }
 
-    func invoke(key: String, scriptURL: String, path: String, args: [Any] = []) async -> [String: Any]? {
-        guard await ensurePluginLoaded(key: key, scriptURL: scriptURL), let wv = webView else { return nil }
+    func invoke(key: String, scriptURL: String, path: String, args: [Any] = [], timeoutSeconds: TimeInterval? = nil) async -> [String: Any]? {
+        if Task.isCancelled { return nil }
+        guard await ensurePluginLoaded(key: key, scriptURL: scriptURL),
+              let wv = webView,
+              isBooted else { return nil }
+        if Task.isCancelled { return nil }
         armIdleWebViewTeardown()
         invocationGeneration &+= 1
         let invID = "inv_\(invocationGeneration)_\(UUID().uuidString.prefix(8))"
@@ -880,30 +1057,56 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         })();
         """
 
-        return await withCheckedContinuation { cont in
-            pendingInvocations[invID] = cont
-            let timeoutTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(Self.invokeTimeoutSeconds * 1_000_000_000))
-                guard let self, let timedOut = self.pendingInvocations.removeValue(forKey: invID) else { return }
-                self.pendingTimeoutTasks.removeValue(forKey: invID)
-                timedOut.resume(returning: nil)
-                let responsive = await self.isJSThreadResponsive(timeoutSeconds: 1.5)
-                if !responsive {
-                    self.recycleWebView()
-                } else {
-                    self.armIdleWebViewTeardown()
+        let effectiveTimeout = max(1.0, timeoutSeconds ?? Self.invokeTimeoutSeconds)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled || cancelledInvocations.remove(invID) != nil {
+                    cancelNativeTasks(forInvocation: invID)
+                    cont.resume(returning: nil)
+                    return
+                }
+                pendingInvocations[invID] = cont
+                let timeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(effectiveTimeout * 1_000_000_000))
+                    guard let self, let timedOut = self.pendingInvocations.removeValue(forKey: invID) else { return }
+                    self.pendingTimeoutTasks.removeValue(forKey: invID)
+                    self.cancelNativeTasks(forInvocation: invID)
+                    timedOut.resume(returning: nil)
+                    let responsive = await self.isJSThreadResponsive(timeoutSeconds: 1.5)
+                    if !responsive {
+                        self.recycleWebView()
+                    } else {
+                        self.armIdleWebViewTeardown()
+                    }
+                }
+                pendingTimeoutTasks[invID] = timeoutTask
+                wv.evaluateJavaScript(js) { [weak self] _, err in
+                    if err != nil {
+                        timeoutTask.cancel()
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.pendingTimeoutTasks.removeValue(forKey: invID)
+                            self.cancelNativeTasks(forInvocation: invID)
+                            if let c = self.pendingInvocations.removeValue(forKey: invID) {
+                                c.resume(returning: nil)
+                            }
+                            self.armIdleWebViewTeardown()
+                        }
+                    }
                 }
             }
-            pendingTimeoutTasks[invID] = timeoutTask
-            wv.evaluateJavaScript(js) { [weak self] _, err in
-                if err != nil {
-                    timeoutTask.cancel()
-                    Task { @MainActor [weak self] in
-                        self?.pendingTimeoutTasks.removeValue(forKey: invID)
-                        if let c = self?.pendingInvocations.removeValue(forKey: invID) {
-                            c.resume(returning: nil)
-                        }
-                        self?.armIdleWebViewTeardown()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.pendingTimeoutTasks.removeValue(forKey: invID)?.cancel()
+                self.cancelNativeTasks(forInvocation: invID)
+                if let c = self.pendingInvocations.removeValue(forKey: invID) {
+                    c.resume(returning: nil)
+                    self.armIdleWebViewTeardown()
+                } else {
+                    self.cancelledInvocations.insert(invID)
+                    if self.cancelledInvocations.count > 128 {
+                        self.cancelledInvocations.removeAll(keepingCapacity: true)
                     }
                 }
             }
@@ -918,6 +1121,8 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             guard let invID = dict["invID"] as? String,
                   let cont = pendingInvocations.removeValue(forKey: invID) else { return }
             pendingTimeoutTasks.removeValue(forKey: invID)?.cancel()
+            cancelNativeTasks(forInvocation: invID)
+            cancelledInvocations.remove(invID)
             armIdleWebViewTeardown()
             if let jsonStr = dict["json"] as? String,
                let data = jsonStr.data(using: .utf8),
@@ -933,10 +1138,25 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             guard let callID = dict["id"] as? String,
                   let kind = dict["kind"] as? String else { return }
             let payload = (dict["payload"] as? [String: Any]) ?? [:]
-            Task { @MainActor [weak self] in
+            let invKey = (payload["invocation"] as? String) ?? "global"
+            let taskID = UUID()
+            let nativeTask = Task { @MainActor [weak self] in
+                defer {
+                    if let self {
+                        self.activeNativeTasksByInvocation[invKey]?.removeValue(forKey: taskID)
+                        if self.activeNativeTasksByInvocation[invKey]?.isEmpty == true {
+                            self.activeNativeTasksByInvocation.removeValue(forKey: invKey)
+                        }
+                    }
+                }
                 guard let self else { return }
+                if Task.isCancelled {
+                    self.resolveBridge(callID: callID, ok: false, value: "Request cancelled")
+                    return
+                }
                 await self.handleNativeCall(callID: callID, kind: kind, payload: payload)
             }
+            activeNativeTasksByInvocation[invKey, default: [:]][taskID] = nativeTask
         }
     }
 
@@ -979,10 +1199,20 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     private func resolveBridge(callID: String, ok: Bool, value: Any) {
         guard let wv = webView else { return }
+        let safeIDJSON = (try? String(data: JSONSerialization.data(withJSONObject: [callID]), encoding: .utf8)) ?? "[\"\(callID)\"]"
+        let fallbackJS = "(function(a){ if (window.__parkResolveNative) window.__parkResolveNative(a[0], false, \"Serialization error\"); })(\(safeIDJSON));"
         let wrapper: [String: Any] = ["id": callID, "ok": ok, "value": value]
-        guard let data = try? JSONSerialization.data(withJSONObject: wrapper),
-              let json = String(data: data, encoding: .utf8) else { return }
-        wv.evaluateJavaScript("(function(m){ window.__parkResolveNative(m.id, m.ok, m.value); })(\(json));")
+        guard JSONSerialization.isValidJSONObject(wrapper),
+              let data = try? JSONSerialization.data(withJSONObject: wrapper),
+              let json = String(data: data, encoding: .utf8) else {
+            wv.evaluateJavaScript(fallbackJS) { _, _ in }
+            return
+        }
+        wv.evaluateJavaScript("(function(m){ if (window.__parkResolveNative) window.__parkResolveNative(m.id, m.ok, m.value); })(\(json));") { [weak wv] _, err in
+            if err != nil {
+                wv?.evaluateJavaScript(fallbackJS) { _, _ in }
+            }
+        }
     }
 
     private func handleCookies(op: String, args: [String: Any]) -> Any {
@@ -1083,13 +1313,26 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         let method = ((payload["method"] as? String) ?? "GET").uppercased()
         let mode = ((payload["mode"] as? String) ?? "auto").lowercased()
         let sourceKey = (payload["source"] as? String) ?? ""
-        let headers = (payload["headers"] as? [String: String]) ?? [:]
+        var headers: [String: String] = [:]
+        if let rawHeaders = payload["headers"] as? [String: Any] {
+            for (k, v) in rawHeaders {
+                if let s = v as? String {
+                    headers[k] = s
+                } else if v is NSNull {
+                    continue
+                } else if let n = v as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
+                    headers[k] = n.boolValue ? "true" : "false"
+                } else {
+                    headers[k] = String(describing: v)
+                }
+            }
+        }
         let bodyStr = payload["body"] as? String
         let bodyBase64 = payload["bodyBase64"] as? String
         let followRedirects = (payload["followRedirects"] as? Bool) ?? true
         let wantsBase64 = ((payload["responseType"] as? String) ?? "").lowercased() == "base64"
         let payloadTimeoutMs = (payload["timeout"] as? Double) ?? (payload["timeout"] as? Int).map(Double.init)
-        let timeoutSec = min(24.0, max(18.0, (payloadTimeoutMs ?? 18_000.0) / 1000.0))
+        let timeoutSec = min(16.0, max(6.0, (payloadTimeoutMs ?? 10_000.0) / 1000.0))
         let referer = headers["Referer"] ?? headers["referer"] ?? (url.scheme.map { "\($0)://\(url.host ?? "")/" })
 
         let hasSensitiveHeader = headers.keys.contains { k in
@@ -1137,21 +1380,54 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         } else if let syncedUA, !syncedUA.isEmpty {
             req.setValue(syncedUA, forHTTPHeaderField: "User-Agent")
         }
-        // Attach domain-scoped cookies from CloudHTTPAuthRegistry, HTTPCookieStorage.shared, and per-source jar
+        // Attach domain-scoped cookies deduplicated by name (later/live entries win), matching parent-domain keys in cookieJarBySource
         if let host = url.host?.lowercased() {
-            var cookiePairs: [String] = []
+            var cookieOrder: [String] = []
+            var cookieValues: [String: String] = [:]
+            func setCookie(_ rawName: String, _ rawVal: String) {
+                let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return }
+                if cookieValues[name] == nil {
+                    cookieOrder.append(name)
+                }
+                cookieValues[name] = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            func parseCookieHeader(_ header: String) {
+                for part in header.split(separator: ";") {
+                    if let eq = part.firstIndex(of: "=") {
+                        setCookie(String(part[..<eq]), String(part[part.index(after: eq)...]))
+                    }
+                }
+            }
             if let existing = req.value(forHTTPHeaderField: "Cookie"), !existing.isEmpty {
-                cookiePairs.append(existing)
+                parseCookieHeader(existing)
             }
-            if let sharedCookies = HTTPCookieStorage.shared.cookies(for: url), !sharedCookies.isEmpty,
-               let sharedHeader = HTTPCookie.requestHeaderFields(with: sharedCookies)["Cookie"], !sharedHeader.isEmpty {
-                cookiePairs.append(sharedHeader)
+            if let sharedCookies = HTTPCookieStorage.shared.cookies(for: url), !sharedCookies.isEmpty {
+                for c in sharedCookies {
+                    setCookie(c.name, c.value)
+                }
             }
-            if let srcCookies = cookieJarBySource[sourceKey]?[host], !srcCookies.isEmpty {
-                cookiePairs.append(srcCookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
+            if let srcJar = cookieJarBySource[sourceKey], !srcJar.isEmpty {
+                let matchingHosts = srcJar.keys.compactMap { rawKey -> (key: String, clean: String)? in
+                    let clean = rawKey.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                    guard !clean.isEmpty, host == clean || host.hasSuffix(".\(clean)") else { return nil }
+                    return (rawKey, clean)
+                }.sorted { $0.clean.count < $1.clean.count }
+                for match in matchingHosts {
+                    if let hostCookies = srcJar[match.key] {
+                        for name in hostCookies.keys.sorted() {
+                            if let val = hostCookies[name] {
+                                setCookie(name, val)
+                            }
+                        }
+                    }
+                }
             }
-            if !cookiePairs.isEmpty {
-                req.setValue(cookiePairs.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+            if !cookieOrder.isEmpty {
+                let merged = cookieOrder.compactMap { k in cookieValues[k].map { "\(k)=\($0)" } }.joined(separator: "; ")
+                if !merged.isEmpty {
+                    req.setValue(merged, forHTTPHeaderField: "Cookie")
+                }
             }
         }
         if method != "GET" && method != "HEAD" {
@@ -1163,6 +1439,9 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         }
 
         let relayedViaWorker = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+        if relayedViaWorker && !followRedirects {
+            req.setValue("manual", forHTTPHeaderField: "X-Meine-Redirect")
+        }
         let targetSession = followRedirects ? MeineNetwork.apiSession : currentNoRedirectSession()
 
         do {
@@ -1194,10 +1473,20 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             let looksChallenge = !wantsBase64 && HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: responseBody, title: "")
 
             // Strictly honor `mode == "native"` and `followRedirects == false`;
-            // escalate GET 403/429/503/CF challenges at most once when `mode != "native"`.
-            if mode != "native", followRedirects, !wantsBase64, method == "GET",
-               (status == 403 || status == 429 || status == 503 || looksChallenge) {
+            // escalate GET 403/503/CF challenges (never 429 rate-limit!) within a bounded budget.
+            let shouldEscalate = status != 429 && (
+                status == 403
+                || status == 503
+                || (status == 200 && responseBody.count < 10_000 && looksChallenge)
+                || (status != 200 && looksChallenge)
+            )
+            if mode != "native", followRedirects, !wantsBase64, method == "GET", shouldEscalate {
+                let escalationDeadline = Date().addingTimeInterval(min(max(timeoutSec, 7.0), 10.5))
+                purgeClearanceCookiesInMemory(forHost: url.host)
                 await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: url.host)
+                if Task.isCancelled {
+                    return (false, "Request cancelled")
+                }
                 let acceptVal = (req.value(forHTTPHeaderField: "Accept") ?? "").lowercased()
                 let lowPath = url.path.lowercased()
                 let lowHost = (url.host ?? "").lowercased()
@@ -1207,38 +1496,43 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                     || lowHost.hasPrefix("api.")
 
                 if wantsJSON,
-                   let originURL = URL(string: "\(scheme)://\(url.host ?? "")/"),
-                   let jsonData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: url, origin: originURL, timeout: 9.5),
-                   let jsonText = String(data: jsonData, encoding: .utf8),
-                   !jsonText.isEmpty {
-                    SharedDeadHostCache.shared.recordHealthyHost(url.host)
-                    let resDict: [String: Any] = [
-                        "status": 200,
-                        "headers": ["content-type": "application/json; charset=utf-8"],
-                        "body": jsonText,
-                        "url": url.absoluteString
-                    ]
-                    if cacheableGET {
-                        storeGETResponse(resDict, for: cacheKey, byteCost: jsonData.count)
+                   let originURL = URL(string: "\(scheme)://\(url.host ?? "")/") {
+                    let jsonBudget = min(7.0, max(1.5, escalationDeadline.timeIntervalSinceNow))
+                    if let jsonData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(url: url, origin: originURL, timeout: jsonBudget),
+                       let jsonText = String(data: jsonData, encoding: .utf8),
+                       !jsonText.isEmpty {
+                        SharedDeadHostCache.shared.recordHealthyHost(url.host)
+                        let resDict: [String: Any] = [
+                            "status": 200,
+                            "headers": ["content-type": "application/json; charset=utf-8"],
+                            "body": jsonText,
+                            "url": url.absoluteString
+                        ]
+                        if cacheableGET {
+                            storeGETResponse(resDict, for: cacheKey, byteCost: jsonData.count)
+                        }
+                        return (true, resDict)
                     }
-                    return (true, resDict)
                 }
 
-                let wvRes = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: 9.0)
-                if case .html(let rendered, let wvFinal) = wvRes, !rendered.isEmpty {
-                    SharedDeadHostCache.shared.recordHealthyHost(wvFinal.host ?? url.host)
-                    let unwrapped = Self.unwrapPreformattedJSONIfPresent(rendered)
-                    let ct = unwrapped.isJSON ? "application/json; charset=utf-8" : "text/html; charset=utf-8"
-                    let resDict: [String: Any] = [
-                        "status": 200,
-                        "headers": ["content-type": ct],
-                        "body": unwrapped.body,
-                        "url": wvFinal.absoluteString
-                    ]
-                    if cacheableGET && !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: unwrapped.body, title: "") {
-                        storeGETResponse(resDict, for: cacheKey, byteCost: unwrapped.body.utf8.count)
+                let htmlRemaining = escalationDeadline.timeIntervalSinceNow
+                if !Task.isCancelled && htmlRemaining >= 2.0 {
+                    let wvRes = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: min(6.5, htmlRemaining))
+                    if case .html(let rendered, let wvFinal) = wvRes, !rendered.isEmpty {
+                        SharedDeadHostCache.shared.recordHealthyHost(wvFinal.host ?? url.host)
+                        let unwrapped = Self.unwrapPreformattedJSONIfPresent(rendered)
+                        let ct = unwrapped.isJSON ? "application/json; charset=utf-8" : "text/html; charset=utf-8"
+                        let resDict: [String: Any] = [
+                            "status": 200,
+                            "headers": ["content-type": ct],
+                            "body": unwrapped.body,
+                            "url": wvFinal.absoluteString
+                        ]
+                        if cacheableGET && !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: unwrapped.body, title: "") {
+                            storeGETResponse(resDict, for: cacheKey, byteCost: unwrapped.body.utf8.count)
+                        }
+                        return (true, resDict)
                     }
-                    return (true, resDict)
                 }
             }
 
@@ -1259,19 +1553,50 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             }
             return (true, resultDict)
         } catch {
-            SharedDeadHostCache.shared.recordTransportError(error, for: url)
             let code = (error as NSError).code
+            if code != NSURLErrorCancelled && !(error is CancellationError) {
+                SharedDeadHostCache.shared.recordTransportError(error, for: url)
+            }
+            let reason: String
+            switch code {
+            case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+                reason = "DNS"
+            case NSURLErrorTimedOut:
+                reason = "CONNECT_TIMEOUT"
+            case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost:
+                reason = "CONNECTION"
+            case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateHasBadDate,
+                 NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
+                 NSURLErrorServerCertificateNotYetValid:
+                reason = "TLS_HANDSHAKE"
+            default:
+                reason = "NETWORK"
+            }
             let isLikelyBlockedCode = code == NSURLErrorCannotConnectToHost
                 || code == NSURLErrorCannotFindHost
                 || code == NSURLErrorDNSLookupFailed
                 || code == NSURLErrorTimedOut
                 || code == NSURLErrorNetworkConnectionLost
                 || code == NSURLErrorSecureConnectionFailed
+            let msg: String
             if isLikelyBlockedCode,
                (vpnHintSourceKeys.contains(sourceKey) || MeineNetworkRoutingManager.shared.isKnownBlockedHost(url.host)) {
-                return (false, "\(error.localizedDescription) (Có thể bị nhà mạng chặn — bật DNS/Proxy trong Cài đặt → Mạng hoặc 1.1.1.1/VPN.)")
+                msg = "\(error.localizedDescription) (Có thể bị nhà mạng chặn — bật DNS/Proxy trong Cài đặt → Mạng hoặc 1.1.1.1/VPN.)"
+            } else {
+                msg = error.localizedDescription
             }
-            return (false, error.localizedDescription)
+            var diagnostics: [String: Any] = [
+                "transport": mode == "browser" ? "browser" : "native",
+                "reason": reason
+            ]
+            if let host = url.host, !host.isEmpty {
+                diagnostics["host"] = host.lowercased()
+            }
+            return (false, [
+                "code": "NETWORK",
+                "message": msg,
+                "diagnostics": diagnostics
+            ])
         }
     }
 }
@@ -1506,6 +1831,9 @@ enum HentaiParkUpstreamEngine {
         // 2) Universal ParkJS apiVersion: 2 Execution for ALL 85 Hentai-Park plugins!
         let host = await MainActor.run { ParkJSRuntimeHost.shared }
         let manifest = await host.manifest(key: key, scriptURL: scriptURL)
+        if manifest == nil, await !host.isPluginLoaded(key) {
+            return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không tải được nguồn \(siteName)")
+        }
         registerImageHeaders(from: manifest, sourceKey: key)
 
         let clampedPage = max(1, page)
@@ -1546,7 +1874,12 @@ enum HentaiParkUpstreamEngine {
         guard (resp["ok"] as? Bool) == true,
               let value = resp["value"] as? [String: Any] else {
             let errObj = resp["error"] as? [String: Any]
-            let errMsg = (errObj?["message"] as? String) ?? "Nguồn \(siteName) tạm không phản hồi"
+            var errMsg = (errObj?["message"] as? String) ?? "Nguồn \(siteName) tạm không phản hồi"
+            if let params = errObj?["params"] as? [String: Any] {
+                for (pk, pv) in params {
+                    errMsg = errMsg.replacingOccurrences(of: "{\(pk)}", with: String(describing: pv))
+                }
+            }
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: errMsg)
         }
 
@@ -2006,7 +2339,7 @@ enum HentaiParkUpstreamEngine {
                 let maxConcurrent = 6
                 var nextPos = 0
                 func enqueueNext() {
-                    guard nextPos < tokenDescriptors.count else { return }
+                    guard !Task.isCancelled, nextPos < tokenDescriptors.count else { return }
                     let desc = tokenDescriptors[nextPos]
                     nextPos += 1
                     guard let tok = desc.token else { return }
@@ -2018,7 +2351,8 @@ enum HentaiParkUpstreamEngine {
                             workID: workID,
                             chapterID: chapterID,
                             index: desc.index,
-                            token: tok
+                            token: tok,
+                            timeoutSeconds: 8.0
                         ) {
                             return (desc.index, resolved.url, resolved.headers ?? desc.headers, desc.jmSegments)
                         }
@@ -2026,16 +2360,22 @@ enum HentaiParkUpstreamEngine {
                     }
                 }
                 for _ in 0..<min(maxConcurrent, tokenDescriptors.count) {
+                    if Task.isCancelled { break }
                     enqueueNext()
                 }
                 var collected: [(Int, String, [String: String]?, Int)] = []
                 collected.reserveCapacity(tokenDescriptors.count)
                 for await item in group {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
                     if let item { collected.append(item) }
                     enqueueNext()
                 }
                 return collected
             }
+            if Task.isCancelled { return [] }
 
             for (idx, resolvedURL, hdrs, jmSegments) in resolvedTokens where orderedSlots.indices.contains(idx) {
                 registerHeadersIfPresent(hdrs ?? defaultHeaders, forURL: resolvedURL)
@@ -2058,17 +2398,29 @@ enum HentaiParkUpstreamEngine {
             let cleanID = workID.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard !cleanID.isEmpty,
                   let pageURL = URL(string: "https://xhamster.com/videos/\(cleanID)") else { return nil }
-            var req = URLRequest(url: pageURL, timeoutInterval: 14.0)
-            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            req.setValue("https://xhamster.com/", forHTTPHeaderField: "Referer")
             var html: String = ""
             var finalPageURL = pageURL.absoluteString
-            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200..<300).contains(http.statusCode),
-               let text = String(data: data, encoding: .utf8), !text.isEmpty {
-                html = text
-                finalPageURL = http.url?.absoluteString ?? finalPageURL
+            if !SharedDeadHostCache.shared.isDeadHost(pageURL.host) {
+                var req = URLRequest(url: pageURL, timeoutInterval: 14.0)
+                req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                req.setValue("https://xhamster.com/", forHTTPHeaderField: "Referer")
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+                let relayed = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+                do {
+                    let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                    if let http = resp as? HTTPURLResponse {
+                        SharedDeadHostCache.shared.recordHealthyHost(relayed ? pageURL.host : (http.url?.host ?? pageURL.host))
+                        if (200..<300).contains(http.statusCode),
+                           let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                            html = text
+                            finalPageURL = relayed ? pageURL.absoluteString : (http.url?.absoluteString ?? finalPageURL)
+                        }
+                    }
+                } catch {
+                    if (error as NSError).code != NSURLErrorCancelled && !(error is CancellationError) {
+                        SharedDeadHostCache.shared.recordTransportError(error, for: pageURL)
+                    }
+                }
             }
             if html.isEmpty || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: html, title: "") {
                 let wv = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: pageURL, referer: "https://xhamster.com/", timeout: 9.0)
@@ -2131,17 +2483,30 @@ enum HentaiParkUpstreamEngine {
                 "https://www.xvideos.com/video\(cleanID)/_"
             ]
             for pageStr in candidatePages {
-                guard let pageURL = URL(string: pageStr) else { continue }
+                guard let pageURL = URL(string: pageStr),
+                      !SharedDeadHostCache.shared.isDeadHost(pageURL.host) else { continue }
                 var req = URLRequest(url: pageURL, timeoutInterval: 14.0)
                 req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
                 req.setValue("https://www.xvideos.com/", forHTTPHeaderField: "Referer")
-                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                      let http = resp as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode),
+                CloudHTTPAuthRegistry.shared.apply(to: &req)
+                let relayed = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+                let data: Data
+                let resp: URLResponse
+                do {
+                    (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                } catch {
+                    if (error as NSError).code != NSURLErrorCancelled && !(error is CancellationError) {
+                        SharedDeadHostCache.shared.recordTransportError(error, for: pageURL)
+                    }
+                    continue
+                }
+                guard let http = resp as? HTTPURLResponse else { continue }
+                SharedDeadHostCache.shared.recordHealthyHost(relayed ? pageURL.host : (http.url?.host ?? pageURL.host))
+                guard (200..<300).contains(http.statusCode),
                       let html = String(data: data, encoding: .utf8), !html.isEmpty else {
                     continue
                 }
-                let finalPageURL = http.url?.absoluteString ?? pageStr
+                let finalPageURL = relayed ? pageStr : (http.url?.absoluteString ?? pageStr)
                 func extractSetter(_ fn: String) -> String? {
                     let pat = fn + #"\(\s*['"](https?://[^'"]+)['"]\s*\)"#
                     guard let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return nil }
@@ -2193,20 +2558,40 @@ enum HentaiParkUpstreamEngine {
             }
         }
 
+        func parseQuality(_ raw: Any?) -> Int {
+            if let i = raw as? Int { return i }
+            if let d = raw as? Double { return Int(d) }
+            if let n = raw as? NSNumber { return n.intValue }
+            guard let s = raw as? String else { return 0 }
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if low.contains("4k") || low.contains("uhd") { return 2160 }
+            if low.contains("2k") || low.contains("qhd") { return 1440 }
+            if low.contains("fhd") { return 1080 }
+            if low == "hd" { return 720 }
+            if let rx = try? NSRegularExpression(pattern: #"\d{3,4}"#),
+               let m = rx.firstMatch(in: low, range: NSRange(location: 0, length: (low as NSString).length)) {
+                return Int((low as NSString).substring(with: m.range)) ?? 0
+            }
+            return Int(low) ?? 0
+        }
+
         let sorted = entries.sorted { a, b in
             let pA = (a["preferred"] as? Bool) == true ? 1 : 0
             let pB = (b["preferred"] as? Bool) == true ? 1 : 0
             if pA != pB { return pA > pB }
-            let qA = (a["quality"] as? Int) ?? 0
-            let qB = (b["quality"] as? Int) ?? 0
+            let qA = parseQuality(a["quality"])
+            let qB = parseQuality(b["quality"])
             return qA > qB
         }
 
         func mergeEntryHeaders(_ entry: [String: Any]) -> [String: String] {
             var merged = defaultHeaders
-            if let entryHdrs = entry["headers"] as? [String: String] {
-                for (hk, hv) in entryHdrs where !hv.isEmpty {
-                    merged[hk] = hv
+            if let entryHdrs = entry["headers"] as? [String: Any] {
+                for (hk, rawV) in entryHdrs {
+                    let hv = (rawV as? String) ?? String(describing: rawV)
+                    if !hv.isEmpty && !(rawV is NSNull) {
+                        merged[hk] = hv
+                    }
                 }
             }
             return merged
@@ -2249,22 +2634,42 @@ enum HentaiParkUpstreamEngine {
             }
         }
 
-        let candidates: [(url: String, headers: [String: String])] = sorted.compactMap { entry in
+        typealias VideoCandidate = (url: String, type: String, headers: [String: String])
+        let candidates: [VideoCandidate] = sorted.compactMap { entry in
             guard let u = (entry["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty else {
                 return nil
             }
-            return (u, mergeEntryHeaders(entry))
+            let t = ((entry["type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return (u, t, mergeEntryHeaders(entry))
         }
 
-        if let firstCand = candidates.first {
-            let validURLs = candidates.map(\.url)
+        func registerCandidateHeaders(primaryURL: String, primaryHeaders: [String: String], otherCandidates: [VideoCandidate]) {
+            let primaryHost = URL(string: primaryURL)?.host?.lowercased()
+            for other in otherCandidates {
+                let otherHost = URL(string: other.url)?.host?.lowercased()
+                if let primaryHost, let otherHost, otherHost == primaryHost {
+                    continue
+                }
+                registerHeadersIfPresent(other.headers, forURL: other.url)
+            }
+            registerHeadersIfPresent(primaryHeaders, forURL: primaryURL)
+        }
+
+        if !candidates.isEmpty {
             for cand in candidates.prefix(5) {
-                let otherMirrors = validURLs.filter { $0 != cand.url }
-                let lowCand = cand.url.lowercased()
-                let isAlreadyDirect = lowCand.contains(".m3u8") || lowCand.contains(".mp4") || lowCand.contains("mime=video")
+                let otherCands = candidates.filter { $0.url != cand.url }
+                let otherMirrors = otherCands.map(\.url)
+                let isWebOrIframe = (cand.type == "web" || cand.type == "iframe")
+                let candPath = URL(string: cand.url)?.path.lowercased() ?? ""
+                let isAlreadyDirect = !isWebOrIframe && (
+                    candPath.contains(".m3u8")
+                    || candPath.contains(".mp4")
+                    || cand.type == "hls"
+                    || cand.type == "mp4"
+                    || cand.url.lowercased().contains("mime=video")
+                )
                 if isAlreadyDirect && !LiveMangaSourceEngine.isBlockedSentinelStreamURL(cand.url) {
-                    registerHeadersIfPresent(cand.headers, forURL: cand.url)
-                    for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
+                    registerCandidateHeaders(primaryURL: cand.url, primaryHeaders: cand.headers, otherCandidates: otherCands)
                     return ResolvedHentaiParkVideo(
                         streamURL: cand.url,
                         mirrors: otherMirrors,
@@ -2281,8 +2686,7 @@ enum HentaiParkUpstreamEngine {
                    !LiveMangaSourceEngine.isBlockedSentinelStreamURL(known.streamURL) {
                     var mergedHdrs = cand.headers
                     for (k, v) in known.headers where !v.isEmpty { mergedHdrs[k] = v }
-                    registerHeadersIfPresent(mergedHdrs, forURL: known.streamURL)
-                    for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
+                    registerCandidateHeaders(primaryURL: known.streamURL, primaryHeaders: mergedHdrs, otherCandidates: otherCands)
                     return ResolvedHentaiParkVideo(
                         streamURL: known.streamURL,
                         mirrors: otherMirrors,
@@ -2299,8 +2703,7 @@ enum HentaiParkUpstreamEngine {
                    !LiveMangaSourceEngine.isBlockedSentinelStreamURL(unwrapped.streamURL) {
                     var mergedHdrs = cand.headers
                     for (k, v) in unwrapped.headers where !v.isEmpty { mergedHdrs[k] = v }
-                    registerHeadersIfPresent(mergedHdrs, forURL: unwrapped.streamURL)
-                    for m in otherMirrors { registerHeadersIfPresent(defaultHeaders, forURL: m) }
+                    registerCandidateHeaders(primaryURL: unwrapped.streamURL, primaryHeaders: mergedHdrs, otherCandidates: otherCands)
                     return ResolvedHentaiParkVideo(
                         streamURL: unwrapped.streamURL,
                         mirrors: otherMirrors,
@@ -2310,18 +2713,6 @@ enum HentaiParkUpstreamEngine {
                     )
                 }
             }
-
-            registerHeadersIfPresent(firstCand.headers, forURL: firstCand.url)
-            for m in validURLs.dropFirst() {
-                registerHeadersIfPresent(defaultHeaders, forURL: m)
-            }
-            return ResolvedHentaiParkVideo(
-                streamURL: firstCand.url,
-                mirrors: Array(validURLs.dropFirst()),
-                headers: firstCand.headers,
-                webCandidates: [],
-                prefersWebView: false
-            )
         }
 
         // 3) Native HTML Fallback Extractor (xHamster signed `<link rel="preload" href="...m3u8">` + XVideos `setVideoHLS`)
@@ -2343,11 +2734,24 @@ enum HentaiParkUpstreamEngine {
            let webVal = webResp["value"] as? [String: Any],
            let webURL = (webVal["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !webURL.isEmpty {
+            let webHeaders = mergeEntryHeaders(webVal)
             return ResolvedHentaiParkVideo(
                 streamURL: nil,
                 mirrors: [],
-                headers: defaultHeaders,
+                headers: webHeaders,
                 webCandidates: [webURL],
+                prefersWebView: true
+            )
+        }
+
+        let webFallbackURLs = candidates.prefix(5).map(\.url).filter { !LiveMangaSourceEngine.isBlockedSentinelStreamURL($0) }
+        if let firstCand = candidates.first, !webFallbackURLs.isEmpty {
+            registerCandidateHeaders(primaryURL: firstCand.url, primaryHeaders: firstCand.headers, otherCandidates: Array(candidates.dropFirst().prefix(4)))
+            return ResolvedHentaiParkVideo(
+                streamURL: nil,
+                mirrors: [],
+                headers: firstCand.headers,
+                webCandidates: webFallbackURLs,
                 prefersWebView: true
             )
         }
@@ -2687,15 +3091,22 @@ enum HentaiParkUpstreamEngine {
         guard let manifest else { return "latest" }
         let feeds = (manifest["feeds"] as? [[String: Any]]) ?? []
         let keys = feeds.compactMap { $0["key"] as? String }
-        if sort == .latest {
+        switch sort {
+        case .latest:
             if let latest = keys.first(where: { ["latest", "recent", "new", "newest"].contains($0.lowercased()) }) {
                 return latest
             }
-        } else {
+        case .popular:
+            let preferredPopular = ["popular", "hot", "trending", "ranking", "top", "most_viewed", "most-viewed"]
+            for candidate in preferredPopular {
+                if let match = keys.first(where: { $0.lowercased() == candidate }) {
+                    return match
+                }
+            }
             if let anon = manifest["anonymousDefaultFeed"] as? String, !anon.isEmpty { return anon }
             if let def = manifest["defaultFeed"] as? String, !def.isEmpty { return def }
-            if let pop = keys.first(where: { ["popular", "hot", "trending", "ranking", "recommend"].contains($0.lowercased()) }) {
-                return pop
+            if let rec = keys.first(where: { ["recommend", "recommended"].contains($0.lowercased()) }) {
+                return rec
             }
         }
         return keys.first ?? "latest"
@@ -2758,19 +3169,78 @@ enum HentaiParkUpstreamEngine {
         )
     }
 
+    private static let sharedThirdPartyCDNs: [String] = [
+        "xhcdn.com", "phncdn.com", "cloudfront.net", "googleapis.com"
+    ]
+
+    private static func isSharedThirdPartyCDN(_ rawHost: String) -> Bool {
+        let clean = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines)).lowercased()
+        guard !clean.isEmpty else { return true }
+        if CloudHTTPAuthRegistry.isPublicMultiTenantImageHost(clean) { return true }
+        return sharedThirdPartyCDNs.contains { clean == $0 || clean.hasSuffix(".\($0)") }
+    }
+
     @discardableResult
     private static func registerImageHeaders(from manifest: [String: Any]?, sourceKey: String) -> [String: String] {
-        let headers = extractDefaultHeaders(from: manifest)
-        guard !headers.isEmpty else { return [:] }
-        if let domains = manifest?["domains"] as? [String] {
-            for d in domains where !d.isEmpty {
-                CloudHTTPAuthRegistry.shared.register(host: d, headers: headers)
+        let mediaOriginRaw = (manifest?["media"] as? [String: Any])?["origin"] as? String
+        let mediaOriginTrimmed = mediaOriginRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let mediaOriginHost = !mediaOriginTrimmed.isEmpty ? URL(string: mediaOriginTrimmed)?.host?.lowercased() : nil
+
+        // 1) Register explicit `imageHeaders` only on homepage + non-shared image CDN/source hosts (never tainted by `media.origin`).
+        var imageHeaders = (manifest?["imageHeaders"] as? [String: String]) ?? [:]
+        if !imageHeaders.isEmpty && imageHeaders["User-Agent"] == nil && imageHeaders["user-agent"] == nil {
+            imageHeaders["User-Agent"] = LiveMangaSourceEngine.browserUA
+        }
+        if !imageHeaders.isEmpty {
+            var targetHosts: [String] = []
+            var homepageHost: String? = nil
+            func appendHost(_ raw: String) {
+                let candidate = URL(string: raw)?.host ?? raw
+                let clean = candidate.trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines)).lowercased()
+                guard !clean.isEmpty,
+                      !isSharedThirdPartyCDN(clean),
+                      clean != mediaOriginHost || clean == homepageHost,
+                      !targetHosts.contains(clean) else { return }
+                targetHosts.append(clean)
+            }
+            if let homepage = manifest?["homepage"] as? String,
+               let host = URL(string: homepage)?.host?.lowercased() {
+                homepageHost = host
+                appendHost(host)
+            }
+            if let image = manifest?["image"] as? [String: Any] {
+                if let origin = image["origin"] as? String { appendHost(origin) }
+                if let domains = image["domains"] as? [String] {
+                    for d in domains { appendHost(d) }
+                }
+                if let hosts = image["hosts"] as? [String] {
+                    for h in hosts { appendHost(h) }
+                }
+            }
+            if let domains = manifest?["domains"] as? [String] {
+                for d in domains where !d.isEmpty {
+                    appendHost(d)
+                }
+            }
+            for host in targetHosts {
+                CloudHTTPAuthRegistry.shared.register(host: host, headers: imageHeaders)
             }
         }
-        if let homepage = manifest?["homepage"] as? String, let host = URL(string: homepage)?.host {
-            CloudHTTPAuthRegistry.shared.register(host: host, headers: headers)
+
+        // 2) Register `media.origin` as `Origin` only on the `media.origin` host itself (never on homepage/API hosts).
+        if !mediaOriginTrimmed.isEmpty,
+           let originHost = mediaOriginHost,
+           !isSharedThirdPartyCDN(originHost) {
+            let cleanOrigin = mediaOriginTrimmed.hasSuffix("/") ? String(mediaOriginTrimmed.dropLast()) : mediaOriginTrimmed
+            let mediaHeaders: [String: String] = [
+                "Origin": cleanOrigin,
+                "Referer": cleanOrigin + "/",
+                "User-Agent": imageHeaders["User-Agent"] ?? imageHeaders["user-agent"] ?? LiveMangaSourceEngine.browserUA
+            ]
+            CloudHTTPAuthRegistry.shared.register(host: originHost, headers: mediaHeaders)
         }
-        return headers
+
+        return extractDefaultHeaders(from: manifest)
     }
 
     private static func extractDefaultHeaders(from manifest: [String: Any]?) -> [String: String] {

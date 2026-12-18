@@ -597,6 +597,14 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
         items.removeAll { $0.name == "url" }
         items.append(URLQueryItem(name: "url", value: originalURL.absoluteString))
         comps.queryItems = items
+        if let encodedQuery = comps.percentEncodedQuery {
+            comps.percentEncodedQuery = encodedQuery
+                .split(separator: "&", omittingEmptySubsequences: false)
+                .map { part in
+                    part.hasPrefix("url=") ? part.replacingOccurrences(of: "+", with: "%2B") : String(part)
+                }
+                .joined(separator: "&")
+        }
         guard let relayedURL = comps.url else { return false }
         request.url = relayedURL
         request.setValue(originalURL.absoluteString, forHTTPHeaderField: "X-Meine-Target-URL")
@@ -851,7 +859,7 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
           return new Response("Unauthorized", { status: 401 });
         }
         const inUrl = new URL(request.url);
-        const target = inUrl.searchParams.get("url") || request.headers.get("X-Meine-Target-URL");
+        const target = request.headers.get("X-Meine-Target-URL") || inUrl.searchParams.get("url");
         if (!target) return new Response("Missing url", { status: 400 });
         let dst;
         try { dst = new URL(target); } catch { return new Response("Invalid url", { status: 400 }); }
@@ -859,17 +867,18 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
           return new Response("Blocked protocol", { status: 403 });
         }
         const headers = new Headers();
-        for (const k of ["user-agent", "accept", "accept-language", "range", "cookie", "content-type", "authorization"]) {
+        for (const k of ["user-agent", "accept", "accept-language", "range", "cookie", "content-type", "authorization", "origin", "x-requested-with", "x-version", "x-signature", "x-csrf-token", "x-api-key"]) {
           const v = request.headers.get(k);
           if (v) headers.set(k, v);
         }
         const ref = request.headers.get("X-Meine-Target-Referer") || request.headers.get("referer");
         if (ref) headers.set("referer", ref);
+        const redirectMode = (request.headers.get("X-Meine-Redirect") || "").toLowerCase() === "manual" ? "manual" : "follow";
         const upstream = await fetch(dst.toString(), {
           method: request.method,
           headers,
           body: (request.method === "GET" || request.method === "HEAD") ? undefined : request.body,
-          redirect: "follow"
+          redirect: redirectMode
         });
         const outHeaders = new Headers(upstream.headers);
         outHeaders.delete("content-security-policy");

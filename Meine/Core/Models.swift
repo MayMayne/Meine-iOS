@@ -1093,6 +1093,7 @@ struct ProgressSnapshot: Equatable, Codable, Sendable {
     var ref: MediaRef
     var updatedAt: Date
     var payload: ProgressPayload
+    var upstreamID: String? = nil
 
     var completionFraction: Double? {
         switch payload {
@@ -1902,6 +1903,8 @@ struct SourceRuntimeRecord: Codable, Equatable, Sendable {
     var lastHTTPStatus: Int? = nil
     var lastError: String? = nil
     var consecutiveFailures: Int = 0
+    var excludeFromHistory: Bool = false
+    var historyExcludedUpstreamIDs: Set<String> = []
 
     init(
         sourceID: String,
@@ -1917,7 +1920,9 @@ struct SourceRuntimeRecord: Codable, Equatable, Sendable {
         lastUpdatedAt: Date? = nil,
         lastHTTPStatus: Int? = nil,
         lastError: String? = nil,
-        consecutiveFailures: Int = 0
+        consecutiveFailures: Int = 0,
+        excludeFromHistory: Bool = false,
+        historyExcludedUpstreamIDs: Set<String> = []
     ) {
         self.sourceID = sourceID
         self.updatePolicy = updatePolicy
@@ -1933,11 +1938,14 @@ struct SourceRuntimeRecord: Codable, Equatable, Sendable {
         self.lastHTTPStatus = lastHTTPStatus
         self.lastError = lastError
         self.consecutiveFailures = consecutiveFailures
+        self.excludeFromHistory = excludeFromHistory
+        self.historyExcludedUpstreamIDs = historyExcludedUpstreamIDs
     }
 
     enum CodingKeys: String, CodingKey {
         case sourceID, updatePolicy, isPaused, showNSFWOverride, preferredLanguage, userAgentOverride
         case repoURL, externalSourceID, health, lastCheckedAt, lastUpdatedAt, lastHTTPStatus, lastError, consecutiveFailures
+        case excludeFromHistory, historyExcludedUpstreamIDs
     }
 
     init(from decoder: Decoder) throws {
@@ -1956,6 +1964,8 @@ struct SourceRuntimeRecord: Codable, Equatable, Sendable {
         lastHTTPStatus = try c.decodeIfPresent(Int.self, forKey: .lastHTTPStatus)
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         consecutiveFailures = try c.decodeIfPresent(Int.self, forKey: .consecutiveFailures) ?? 0
+        excludeFromHistory = try c.decodeIfPresent(Bool.self, forKey: .excludeFromHistory) ?? false
+        historyExcludedUpstreamIDs = try c.decodeIfPresent(Set<String>.self, forKey: .historyExcludedUpstreamIDs) ?? []
     }
 }
 

@@ -26,7 +26,8 @@
         "baseURL": "https://api.khotruyen.site",
         "defaultKind": "manga",
         "lang": "vi",
-        "sourceName": "KhoTruyện · Truyện Tranh (API VI)"
+        "sourceName": "KhoTruyện · Truyện Tranh (API VI)",
+        "homepage": "https://khotruyen.site"
       }
     },
     {

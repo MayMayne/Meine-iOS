@@ -469,6 +469,16 @@ final class AppModel {
         let key = sourceID.rawValue
         let previous = Set((activeUpstreamIDsBySource[key] ?? [activeUps[0].id]).filter { validSet.contains($0) })
         activeUpstreamIDsBySource[key] = ordered
+        let newBrowseKey = browseStateKey(sourceID: sourceID, upstreamIDs: clamped)
+        let sourcePrefix = "\(key)::"
+        for (bKey, task) in activeBrowseTasks where (bKey == key || bKey.hasPrefix(sourcePrefix)) && bKey != newBrowseKey {
+            task.cancel()
+            activeBrowseTasks.removeValue(forKey: bKey)
+            if var st = browseStates[bKey], st.isLoading {
+                st.isLoading = false
+                browseStates[bKey] = st
+            }
+        }
         persistSoon()
 
         guard autoHydrate, src.hasDynamicUpstream else { return }
@@ -2055,6 +2065,11 @@ final class AppModel {
     /// time-synced lyric cues into the shared App Group container so iOS Home Screen & Lock Screen widgets stay live.
     func syncHomeScreenWidgets(forceImmediate: Bool = false) {
         let track = activeAudioItem
+        if let track, let sid = activeAudioSourceID,
+           isHistoryExcluded(sourceID: sid, itemID: ItemID(rawValue: track.id), item: track) {
+            clearWidgetSnapshot()
+            return
+        }
         // Never overwrite a valid previously-synced track snapshot with an empty idle placeholder at cold launch
         // before any track has been played or explicitly dismissed.
         if track == nil && lastWidgetTrackID.isEmpty && !forceImmediate {
@@ -2186,7 +2201,9 @@ final class AppModel {
             }
             // Serialize writes so an older artwork downsample can never overwrite a newer track snapshot
             await previousWrite?.value
+            guard !Task.isCancelled else { return }
             let jpegData: Data? = capturedArtwork.flatMap { Self.downsampleWidgetArtworkJPEG($0, maxPixelDimension: 240) }
+            guard !Task.isCancelled else { return }
             MeineWidgetAppGroup.saveSnapshot(snapshot, artworkJPEG: jpegData, removeArtwork: shouldRemoveArtwork)
 
             await MainActor.run { [weak self] in
@@ -2852,7 +2869,150 @@ final class AppModel {
         progressByKey[progressKey(ref)]
     }
 
+    func isSourceExcludedFromHistory(_ sourceID: SourceID) -> Bool {
+        sourceRuntimeByID[sourceID.rawValue]?.excludeFromHistory == true
+    }
+
+    func isUpstreamExcludedFromHistory(sourceID: SourceID, upstreamID: String) -> Bool {
+        guard !upstreamID.isEmpty else { return false }
+        return sourceRuntimeByID[sourceID.rawValue]?.historyExcludedUpstreamIDs.contains(upstreamID) == true
+    }
+
+    func resolvedUpstreamID(for sourceID: SourceID, itemID: ItemID, item: CatalogItem? = nil) -> String? {
+        let resolved = item ?? self.item(sourceID: sourceID, itemID: itemID.rawValue)
+        if let resolved {
+            for tag in resolved.tags where tag.hasPrefix("up:") {
+                let candidate = String(tag.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    return candidate
+                }
+            }
+        }
+        if let src = source(byID: sourceID) {
+            let orderedUpstreams = src.upstreams.sorted { $0.id.count > $1.id.count }
+            if let resolved,
+               let matched = orderedUpstreams.first(where: { Self.itemMatchesUpstream(resolved, upstreamID: $0.id) }) {
+                return matched.id
+            }
+            let rawID = itemID.rawValue
+            if let matched = orderedUpstreams.first(where: { rawID.hasPrefix("\($0.id)-") || rawID.hasPrefix("\($0.id):") }) {
+                return matched.id
+            }
+            if src.upstreams.count == 1 {
+                return src.upstreams[0].id
+            }
+        }
+        return nil
+    }
+
+    func isHistoryExcluded(
+        sourceID: SourceID,
+        itemID: ItemID? = nil,
+        item: CatalogItem? = nil,
+        upstreamID: String? = nil
+    ) -> Bool {
+        if isSourceExcludedFromHistory(sourceID) {
+            return true
+        }
+        guard let excludedSet = sourceRuntimeByID[sourceID.rawValue]?.historyExcludedUpstreamIDs,
+              !excludedSet.isEmpty else {
+            return false
+        }
+        if let upstreamID = upstreamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !upstreamID.isEmpty,
+           excludedSet.contains(upstreamID) {
+            return true
+        }
+        let effectiveItemID = itemID ?? item.map { ItemID(rawValue: $0.id) }
+        if let effectiveItemID,
+           let resolvedUp = resolvedUpstreamID(for: sourceID, itemID: effectiveItemID, item: item),
+           excludedSet.contains(resolvedUp) {
+            return true
+        }
+        if let item {
+            for upID in excludedSet where Self.itemMatchesUpstream(item, upstreamID: upID) {
+                return true
+            }
+        }
+        if let rawID = effectiveItemID?.rawValue {
+            for upID in excludedSet where rawID.hasPrefix("\(upID)-") || rawID.hasPrefix("\(upID):") {
+                return true
+            }
+        }
+        return false
+    }
+
+    func snapshotMatchesUpstream(_ snap: ProgressSnapshot, upstreamID: String) -> Bool {
+        guard !upstreamID.isEmpty else { return false }
+        if snap.upstreamID == upstreamID {
+            return true
+        }
+        if let resolved = item(sourceID: snap.ref.sourceID, itemID: snap.ref.itemID.rawValue),
+           Self.itemMatchesUpstream(resolved, upstreamID: upstreamID) {
+            return true
+        }
+        let rawID = snap.ref.itemID.rawValue
+        return rawID.hasPrefix("\(upstreamID)-") || rawID.hasPrefix("\(upstreamID):")
+    }
+
+    func progressCount(forSource sourceID: SourceID, upstreamID: String? = nil) -> Int {
+        progressByKey.values.reduce(into: 0) { count, snap in
+            guard snap.ref.sourceID == sourceID else { return }
+            if let upstreamID {
+                if snapshotMatchesUpstream(snap, upstreamID: upstreamID) {
+                    count += 1
+                }
+            } else {
+                count += 1
+            }
+        }
+    }
+
+    func setSourceExcludeFromHistory(_ sourceID: SourceID, excluded: Bool, clearExisting: Bool = false) {
+        var rec = runtimeRecord(for: sourceID)
+        rec.excludeFromHistory = excluded
+        sourceRuntimeByID[sourceID.rawValue] = rec
+        if excluded,
+           let sid = activeAudioSourceID,
+           sid == sourceID,
+           isHistoryExcluded(sourceID: sid, item: activeAudioItem) {
+            clearWidgetSnapshot()
+        }
+        if clearExisting {
+            clearProgressCompletely(forSource: sourceID)
+        } else {
+            persistSoon(immediate: true)
+        }
+    }
+
+    func setUpstreamExcludeFromHistory(sourceID: SourceID, upstreamID: String, excluded: Bool, clearExisting: Bool = false) {
+        guard !upstreamID.isEmpty else { return }
+        var rec = runtimeRecord(for: sourceID)
+        if excluded {
+            rec.historyExcludedUpstreamIDs.insert(upstreamID)
+        } else {
+            rec.historyExcludedUpstreamIDs.remove(upstreamID)
+        }
+        sourceRuntimeByID[sourceID.rawValue] = rec
+        if excluded,
+           let sid = activeAudioSourceID,
+           sid == sourceID,
+           isHistoryExcluded(sourceID: sid, item: activeAudioItem) {
+            clearWidgetSnapshot()
+        }
+        if clearExisting {
+            clearProgressCompletely(forSource: sourceID, upstreamID: upstreamID)
+        } else {
+            persistSoon(immediate: true)
+        }
+    }
+
     func saveProgress(_ snapshot: ProgressSnapshot) {
+        let resolvedItem = item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID.rawValue)
+        let upID = snapshot.upstreamID ?? resolvedUpstreamID(for: snapshot.ref.sourceID, itemID: snapshot.ref.itemID, item: resolvedItem)
+        if isHistoryExcluded(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID, item: resolvedItem, upstreamID: upID) {
+            return
+        }
         let key = progressKey(snapshot.ref)
         let existing = progressByKey[key]
         if case let .cinema(pos, dur, completed) = snapshot.payload, !completed {
@@ -2880,18 +3040,325 @@ final class AppModel {
                 break
             }
         }
-        progressByKey[key] = snapshot
+        var stamped = snapshot
+        if stamped.upstreamID == nil {
+            stamped.upstreamID = upID
+        }
+        progressByKey[key] = stamped
         recentSnapshotsCache = nil
-        if let resolvedItem = item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID.rawValue) {
+        if let resolvedItem {
             recordPinnedItemSnapshot(sourceID: snapshot.ref.sourceID, item: resolvedItem)
         }
         persistSoon(immediate: false, debounceMs: 2_000)
     }
 
+    private func clearWidgetSnapshot() {
+        widgetWriteTask?.cancel()
+        widgetWriteTask = nil
+        widgetReloadTask?.cancel()
+        widgetReloadTask = nil
+        lastWidgetTrackID = ""
+        lastWidgetArtworkSignature = ""
+        lastWidgetWasPlaying = false
+        MeineWidgetAppGroup.clearSnapshot()
+    }
+
+    private func protectedPinnedItemKeys() -> Set<String> {
+        var keep = Set<String>()
+        func addSeriesIfKnown(sourceIDRaw: String, itemIDRaw: String) {
+            let scoped = "\(sourceIDRaw)::\(itemIDRaw)"
+            if let pinned = pinnedItemSnapshots[scoped] ?? transientSearchItems[scoped],
+               let series = pinned.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !series.isEmpty {
+                keep.insert("\(sourceIDRaw)::\(series)")
+            }
+        }
+        for rec in vault {
+            let sidRaw = rec.sourceID.rawValue
+            keep.insert("\(sidRaw)::\(rec.itemID)")
+            addSeriesIfKnown(sourceIDRaw: sidRaw, itemIDRaw: rec.itemID)
+        }
+        for snap in progressByKey.values {
+            let sidRaw = snap.ref.sourceID.rawValue
+            let iid = snap.ref.itemID.rawValue
+            keep.insert("\(sidRaw)::\(iid)")
+            addSeriesIfKnown(sourceIDRaw: sidRaw, itemIDRaw: iid)
+        }
+        for col in publicCollections + privateCollections {
+            for ref in col.items {
+                let sidRaw = ref.sourceID.rawValue
+                let iid = ref.itemID.rawValue
+                keep.insert("\(sidRaw)::\(iid)")
+                addSeriesIfKnown(sourceIDRaw: sidRaw, itemIDRaw: iid)
+            }
+        }
+        return keep
+    }
+
+    private func collectProgressKeysToRemove(for ref: MediaRef, includeSiblingEpisodes: Bool) -> (progressKeys: Set<String>, seriesKeys: Set<String>) {
+        let targetKey = progressKey(ref)
+        var keysToRemove: Set<String> = progressByKey[targetKey] != nil ? [targetKey] : []
+        var seriesKeys = Set<String>()
+        let sidRaw = ref.sourceID.rawValue
+        let iid = ref.itemID.rawValue
+        let resolved = item(sourceID: ref.sourceID, itemID: iid)
+        let resolvedSeries = resolved?.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let resolvedSeries, !resolvedSeries.isEmpty {
+            seriesKeys.insert("\(sidRaw)::\(resolvedSeries)")
+        }
+        guard includeSiblingEpisodes else {
+            return (keysToRemove, seriesKeys)
+        }
+        var workItemIDs: Set<String> = [iid]
+        if let resolvedSeries, !resolvedSeries.isEmpty {
+            workItemIDs.insert(resolvedSeries)
+        }
+        if let src = source(byID: ref.sourceID) {
+            let primaryLookupID = (resolvedSeries?.isEmpty == false) ? resolvedSeries! : iid
+            if let matchedWork = work(forWorkID: primaryLookupID, in: src) ?? work(forWorkID: iid, in: src) {
+                let wid = matchedWork.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !wid.isEmpty {
+                    workItemIDs.insert(wid)
+                    seriesKeys.insert("\(sidRaw)::\(wid)")
+                }
+                for ep in matchedWork.episodes {
+                    workItemIDs.insert(ep.id)
+                }
+            }
+        }
+        for (k, snap) in progressByKey where snap.ref.sourceID == ref.sourceID {
+            let snapIID = snap.ref.itemID.rawValue
+            if workItemIDs.contains(snapIID) {
+                keysToRemove.insert(k)
+                continue
+            }
+            if let snapSeries = item(sourceID: snap.ref.sourceID, itemID: snapIID)?.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !snapSeries.isEmpty,
+               workItemIDs.contains(snapSeries) {
+                keysToRemove.insert(k)
+            }
+        }
+        return (keysToRemove, seriesKeys)
+    }
+
+    private func purgeArtifactsForRemovedRefs(_ removedRefs: [MediaRef], precomputedSeriesKeys: Set<String> = []) {
+        guard !removedRefs.isEmpty || !precomputedSeriesKeys.isEmpty else { return }
+        var removedKeys = precomputedSeriesKeys
+        for ref in removedRefs {
+            let sidRaw = ref.sourceID.rawValue
+            let iid = ref.itemID.rawValue
+            let primaryKey = "\(sidRaw)::\(iid)"
+            removedKeys.insert(primaryKey)
+            let candidate = pinnedItemSnapshots[primaryKey]
+                ?? transientSearchItems[primaryKey]
+                ?? source(byID: ref.sourceID).flatMap { itemByID(for: $0)[iid] }
+                ?? item(sourceID: ref.sourceID, itemID: iid)
+            if let series = candidate?.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !series.isEmpty {
+                removedKeys.insert("\(sidRaw)::\(series)")
+            }
+        }
+
+        let protected = protectedPinnedItemKeys()
+        var removedAnyPinned = false
+        for key in removedKeys where !protected.contains(key) {
+            if pinnedItemSnapshots.removeValue(forKey: key) != nil {
+                removedAnyPinned = true
+            }
+        }
+        if removedAnyPinned {
+            pinnedSnapshotsDirty = true
+        }
+
+        var removedAnyTransient = false
+        for key in removedKeys where !protected.contains(key) {
+            if transientSearchItems.removeValue(forKey: key) != nil {
+                removedAnyTransient = true
+            }
+            transientWorksByKey.removeValue(forKey: key)
+        }
+        if removedAnyTransient {
+            transientSearchOrder.removeAll { removedKeys.contains($0) && !protected.contains($0) }
+        }
+
+        let defaults = UserDefaults.standard
+        for ref in removedRefs {
+            defaults.removeObject(forKey: "meine.spoken.bookmarks.v1.\(ref.sourceID.rawValue)::\(ref.itemID.rawValue)")
+        }
+
+        if let audioSID = activeAudioSourceID, let audioItem = activeAudioItem {
+            let audioKey = "\(audioSID.rawValue)::\(audioItem.id)"
+            let audioSeriesKey = audioItem.seriesID.flatMap { raw -> String? in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : "\(audioSID.rawValue)::\(trimmed)"
+            }
+            if removedKeys.contains(audioKey) || (audioSeriesKey.map { removedKeys.contains($0) } ?? false) {
+                clearWidgetSnapshot()
+                lastBackgroundAudioProgressSaveAt = .distantPast
+                if !audioEngine.playing {
+                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                    activeLyrics.reset()
+                    activeAudioItem = nil
+                    activeAudioArtwork = nil
+                    presentMiniPlayer = false
+                }
+            }
+        }
+
+        if let cinemaSID = cinemaSession.activeSourceID, let cinemaItem = cinemaSession.activeItem {
+            let cinemaKey = "\(cinemaSID.rawValue)::\(cinemaItem.id)"
+            let cinemaSeriesKey = cinemaItem.seriesID.flatMap { raw -> String? in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : "\(cinemaSID.rawValue)::\(trimmed)"
+            }
+            if (removedKeys.contains(cinemaKey) || (cinemaSeriesKey.map { removedKeys.contains($0) } ?? false))
+                && !cinemaSession.host.isPlaying {
+                cinemaSession.pendingSeekTarget = nil
+                cinemaSession.pendingSeekDeadline = nil
+            }
+        }
+    }
+
     func removeProgress(for ref: MediaRef) {
-        progressByKey.removeValue(forKey: progressKey(ref))
+        removeProgressCompletely(for: ref, includeSiblingEpisodes: false)
+    }
+
+    func removeProgressCompletely(for ref: MediaRef, includeSiblingEpisodes: Bool = true) {
+        removeProgressBatch(refs: [ref], includeSiblingEpisodes: includeSiblingEpisodes)
+    }
+
+    func removeProgressBatch(refs: [MediaRef], includeSiblingEpisodes: Bool = false) {
+        guard !refs.isEmpty else { return }
+        var keysToRemove = Set<String>()
+        var seriesKeys = Set<String>()
+        for ref in refs {
+            let collected = collectProgressKeysToRemove(for: ref, includeSiblingEpisodes: includeSiblingEpisodes)
+            keysToRemove.formUnion(collected.progressKeys)
+            seriesKeys.formUnion(collected.seriesKeys)
+        }
+        var removedRefs: [MediaRef] = []
+        removedRefs.reserveCapacity(keysToRemove.count)
+        for k in keysToRemove {
+            if let snap = progressByKey.removeValue(forKey: k) {
+                removedRefs.append(snap.ref)
+            }
+        }
+        if removedRefs.isEmpty {
+            removedRefs = refs
+        }
         recentSnapshotsCache = nil
-        persistSoon()
+        purgeArtifactsForRemovedRefs(removedRefs, precomputedSeriesKeys: seriesKeys)
+        persistSoon(immediate: true)
+    }
+
+    func clearProgressCompletely(forSource sourceID: SourceID, upstreamID: String? = nil) {
+        let sidRaw = sourceID.rawValue
+        var keysToRemove: [String] = []
+        var removedRefs: [MediaRef] = []
+        var seriesKeys = Set<String>()
+        for (k, snap) in progressByKey where snap.ref.sourceID == sourceID {
+            if let upstreamID, !snapshotMatchesUpstream(snap, upstreamID: upstreamID) {
+                continue
+            }
+            keysToRemove.append(k)
+            removedRefs.append(snap.ref)
+            if let series = item(sourceID: sourceID, itemID: snap.ref.itemID.rawValue)?.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !series.isEmpty {
+                seriesKeys.insert("\(sidRaw)::\(series)")
+            }
+        }
+        for k in keysToRemove {
+            progressByKey.removeValue(forKey: k)
+        }
+        recentSnapshotsCache = nil
+        purgeArtifactsForRemovedRefs(removedRefs, precomputedSeriesKeys: seriesKeys)
+
+        let prefix = "\(sidRaw)::"
+        let protected = protectedPinnedItemKeys()
+        var removedAnyPinned = false
+        for (k, pinnedItem) in Array(pinnedItemSnapshots) where k.hasPrefix(prefix) && !protected.contains(k) {
+            if let upstreamID, !Self.itemMatchesUpstream(pinnedItem, upstreamID: upstreamID) {
+                continue
+            }
+            pinnedItemSnapshots.removeValue(forKey: k)
+            removedAnyPinned = true
+        }
+        if removedAnyPinned {
+            pinnedSnapshotsDirty = true
+        }
+
+        var removedAnyTransient = false
+        for (k, tItem) in Array(transientSearchItems) where k.hasPrefix(prefix) && !protected.contains(k) {
+            if let upstreamID, !Self.itemMatchesUpstream(tItem, upstreamID: upstreamID) {
+                continue
+            }
+            transientSearchItems.removeValue(forKey: k)
+            transientWorksByKey.removeValue(forKey: k)
+            removedAnyTransient = true
+        }
+        if removedAnyTransient {
+            transientSearchOrder.removeAll { transientSearchItems[$0] == nil }
+        }
+
+        if upstreamID == nil {
+            let defaults = UserDefaults.standard
+            let bookmarkPrefix = "meine.spoken.bookmarks.v1.\(sidRaw)::"
+            for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(bookmarkPrefix) {
+                defaults.removeObject(forKey: key)
+            }
+        }
+
+        if let audioSID = activeAudioSourceID, audioSID == sourceID, let audioItem = activeAudioItem {
+            let matchesAudio = upstreamID.map { Self.itemMatchesUpstream(audioItem, upstreamID: $0) } ?? true
+            if matchesAudio {
+                clearWidgetSnapshot()
+                lastBackgroundAudioProgressSaveAt = .distantPast
+                if !audioEngine.playing {
+                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                    activeLyrics.reset()
+                    activeAudioItem = nil
+                    activeAudioArtwork = nil
+                    presentMiniPlayer = false
+                }
+            }
+        }
+
+        persistSoon(immediate: true)
+    }
+
+    func clearAllProgressCompletely() {
+        progressByKey.removeAll()
+        recentSnapshotsCache = nil
+
+        let protected = protectedPinnedItemKeys()
+        let beforePinned = pinnedItemSnapshots.count
+        pinnedItemSnapshots = pinnedItemSnapshots.filter { protected.contains($0.key) }
+        if pinnedItemSnapshots.count != beforePinned {
+            pinnedSnapshotsDirty = true
+        }
+
+        transientSearchItems.removeAll()
+        transientSearchOrder.removeAll()
+        transientWorksByKey.removeAll()
+
+        let defaults = UserDefaults.standard
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("meine.spoken.bookmarks.v1.") {
+            defaults.removeObject(forKey: key)
+        }
+
+        clearWidgetSnapshot()
+        lastBackgroundAudioProgressSaveAt = .distantPast
+        if !audioEngine.playing {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            activeLyrics.reset()
+            activeAudioItem = nil
+            activeAudioArtwork = nil
+            presentMiniPlayer = false
+        }
+        if !cinemaSession.host.isPlaying {
+            cinemaSession.pendingSeekTarget = nil
+            cinemaSession.pendingSeekDeadline = nil
+        }
+        persistSoon(immediate: true)
     }
 
     func showHUD(_ message: String, duration: TimeInterval = 2.5) {
@@ -6264,6 +6731,8 @@ final class AppModel {
         guard let sIdx = sources.firstIndex(where: { $0.id == sourceID }),
               let uIdx = sources[sIdx].upstreams.firstIndex(where: { $0.id == upstreamID }) else { return }
         let removedTitle = sources[sIdx].upstreams[uIdx].displayTitle
+        clearProgressCompletely(forSource: sourceID, upstreamID: upstreamID)
+        sourceRuntimeByID[sourceID.rawValue]?.historyExcludedUpstreamIDs.remove(upstreamID)
         sources[sIdx].upstreams.remove(at: uIdx)
         sources[sIdx].catalog.removeAll { Self.itemMatchesUpstream($0, upstreamID: upstreamID) }
         Self.removePersistedDomainOverrides(forSourceID: sourceID, upstreamID: upstreamID)
@@ -6885,6 +7354,7 @@ final class AppModel {
         dirtySourceIDs.remove(id.rawValue)
         removedSourceIDs.insert(id.rawValue)
         Self.removePersistedDomainOverrides(forSourceID: id)
+        clearProgressCompletely(forSource: id)
         sources.removeAll { $0.id == id }
         rebuildSourceIndex()
         unlocked.remove(id.rawValue)
@@ -7493,6 +7963,11 @@ final class AppModel {
         return browseStateKey(sourceID: sourceID, upstreamIDs: ids)
     }
 
+    func hasActiveBrowseTask(forSource sourceID: SourceID, upstreamIDs: Set<String> = []) -> Bool {
+        let key = browseStateKey(sourceID: sourceID, upstreamIDs: upstreamIDs)
+        return activeBrowseTasks[key] != nil
+    }
+
     func clearBrowseStates(for sourceID: SourceID) {
         let base = sourceID.rawValue
         let prefix = "\(base)::"
@@ -7592,9 +8067,30 @@ final class AppModel {
     /// Clears transient negative caches, dead-host circuit breakers, and fast-fetch HTTP caches so user-triggered
     /// `"Thử lại"` or pull-to-refresh recovers immediately from transient network blips.
     func resetTransientUpstreamCaches(for sourceID: SourceID? = nil) {
-        SharedDeadHostCache.shared.clearAll()
-        VaxUpstreamEngine.clearDeadHosts()
+        if let sid = sourceID, let src = source(byID: sid) {
+            var clearedAnyHost = false
+            for up in src.upstreams {
+                if let url = up.primaryEndpointURL, !url.isEmpty {
+                    SharedDeadHostCache.shared.clearHost(url)
+                    VaxUpstreamEngine.clearDeadHost(url)
+                    clearedAnyHost = true
+                }
+                if let override = up.config["userOverrideURL"]?.string, !override.isEmpty {
+                    SharedDeadHostCache.shared.clearHost(override)
+                    VaxUpstreamEngine.clearDeadHost(override)
+                    clearedAnyHost = true
+                }
+            }
+            if !clearedAnyHost {
+                SharedDeadHostCache.shared.clearAll()
+                VaxUpstreamEngine.clearDeadHosts()
+            }
+        } else {
+            SharedDeadHostCache.shared.clearAll()
+            VaxUpstreamEngine.clearDeadHosts()
+        }
         HentaiParkUpstreamEngine.clearTransientCaches()
+        ParkJSRuntimeHost.shared.clearTransientResponseCache()
         VBookJSRuntime.clearFastFetchCache()
         VaxJSRuntime.shared.clearHTTPAndContextCaches()
         CoverImagePipeline.clearNegativeCache()
@@ -7768,7 +8264,20 @@ final class AppModel {
         )
         let key = browseStateKey(sourceID: sourceID, upstreamIDs: upstreamIDs)
         if let t = activeBrowseTasks[key] {
-            await t.value
+            await withTaskCancellationHandler {
+                await t.value
+            } onCancel: {
+                t.cancel()
+                Task { @MainActor [weak self] in
+                    if self?.activeBrowseTasks[key] == t {
+                        self?.activeBrowseTasks.removeValue(forKey: key)
+                    }
+                    if var st = self?.browseStates[key], st.isLoading {
+                        st.isLoading = false
+                        self?.browseStates[key] = st
+                    }
+                }
+            }
         }
     }
 

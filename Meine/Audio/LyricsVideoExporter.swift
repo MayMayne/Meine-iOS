@@ -2479,18 +2479,21 @@ enum LyricsVideoExporter {
     /// Inspects leading bytes to detect the true audio container (prevents AVError -11828 when an MP3/FLAC/HTML/M3U8 is saved as `.m4a`).
     static func sniffAudioExtension(dataPrefix data: Data) -> String? {
         guard data.count >= 4 else { return nil }
-        let b = [UInt8](data.prefix(64))
-        // Text payloads (HTML error pages, JSON API errors, XML, HLS playlists)
-        if let headStr = String(data: data.prefix(64), encoding: .utf8)?
+        let b = [UInt8](data.prefix(256))
+        // Strip optional UTF-8 BOM before checking text payloads (HTML error pages, JSON API errors, XML, HLS playlists)
+        let textSlice: ArraySlice<UInt8> = (b.count >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF)
+            ? b.dropFirst(3)
+            : b[...]
+        if let headStr = String(bytes: textSlice.prefix(128), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) {
             let low = headStr.lowercased()
             if low.hasPrefix("#extm3u") { return "m3u8" }
             if low.hasPrefix("<!doctype") || low.hasPrefix("<html") || low.hasPrefix("<?xml")
-                || low.hasPrefix("{") || low.hasPrefix("[") || low.hasPrefix("error") {
+                || low.hasPrefix("<error") || low.hasPrefix("{") || low.hasPrefix("[") || low.hasPrefix("error") {
                 return "invalid"
             }
         }
-        // ID3 tag (MP3)
+        // ID3 tag (MP3, or occasionally FLAC/AAC/AIFF with ID3v2 prefix)
         if b[0] == 0x49 && b[1] == 0x44 && b[2] == 0x33 { return "mp3" }
         // ISO BMFF (MP4 / M4A / M4B)
         if b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return "m4a" }
@@ -2508,20 +2511,69 @@ enum LyricsVideoExporter {
         if b[0] == 0x4F && b[1] == 0x67 && b[2] == 0x67 && b[3] == 0x53 { return "ogg" }
         // EBML (WebM / Matroska)
         if b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3 { return "webm" }
-        // ADTS AAC frame sync (0xFFF1 / 0xFFF9)
-        if b[0] == 0xFF && (b[1] == 0xF1 || b[1] == 0xF9) { return "aac" }
-        // Raw MPEG-1/2 Layer III sync (0xFF 0xFB / 0xF3 / 0xF2 / 0xFA)
-        if b[0] == 0xFF && (b[1] & 0xE0) == 0xE0 && (b[1] & 0x06) != 0x00 { return "mp3" }
+        // Skip leading zero padding before checking raw ADTS AAC or MPEG Layer III frame sync
+        if let syncIdx = b.firstIndex(where: { $0 != 0 }), syncIdx + 2 <= b.count {
+            let s0 = b[syncIdx]
+            let s1 = b[syncIdx + 1]
+            // ADTS AAC frame sync (0xFFF0 / 0xFFF1 / 0xFFF8 / 0xFFF9)
+            if s0 == 0xFF && (s1 & 0xF6) == 0xF0 { return "aac" }
+            // Raw MPEG-1/2 Layer III sync (0xFF 0xFB / 0xF3 / 0xF2 / 0xFA)
+            if s0 == 0xFF && (s1 & 0xE0) == 0xE0 && (s1 & 0x06) != 0x00 { return "mp3" }
+        }
         return nil
+    }
+
+    private static func formatFourCC(_ code: Int) -> String? {
+        guard code != 0, code >= Int(Int32.min), code <= Int(UInt32.max) else { return nil }
+        let u = UInt32(bitPattern: Int32(truncatingIfNeeded: code))
+        let bytes: [UInt8] = [
+            UInt8((u >> 24) & 0xFF),
+            UInt8((u >> 16) & 0xFF),
+            UInt8((u >> 8) & 0xFF),
+            UInt8(u & 0xFF)
+        ]
+        guard bytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }),
+              bytes.contains(where: { ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) }),
+              let ascii = String(bytes: bytes, encoding: .ascii) else {
+            return nil
+        }
+        return "'\(ascii)'"
+    }
+
+    private static func formatOSStatus(_ status: OSStatus) -> String {
+        if let fcc = formatFourCC(Int(status)) {
+            return "\(status) \(fcc)"
+        }
+        return "\(status)"
     }
 
     private static func formatAVError(_ error: Error, stage: String, extHint: String? = nil) -> String {
         let ns = error as NSError
         let extTag = (extHint?.isEmpty == false) ? ".\(extHint!.lowercased()) · " : ""
-        if ns.domain == AVFoundationErrorDomain && ns.code == AVError.fileFormatNotRecognized.rawValue {
-            return "\(stage) (\(extTag)định dạng không tương thích · mã \(ns.code))."
+        let codeTag = formatFourCC(ns.code).map { "\(ns.code) \($0)" } ?? "\(ns.code)"
+        var underlyingTag = ""
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+            let uCode = formatFourCC(underlying.code).map { "\(underlying.code) \($0)" } ?? "\(underlying.code)"
+            underlyingTag = " · \(underlying.domain) \(uCode)"
         }
-        return "\(stage) (\(extTag)\(ns.localizedDescription) · \(ns.code))."
+        if ns.domain == AVFoundationErrorDomain && ns.code == AVError.fileFormatNotRecognized.rawValue {
+            return "\(stage) (\(extTag)định dạng không tương thích · mã \(codeTag)\(underlyingTag))."
+        }
+        return "\(stage) (\(extTag)\(ns.localizedDescription) · \(ns.domain) \(codeTag)\(underlyingTag))."
+    }
+
+    private static func unwrapProxyURL(_ url: URL) -> URL {
+        var current = url
+        for _ in 0..<3 {
+            if let upstream = LocalHLSProxyServer.decodeUpstreamURL(from: current) {
+                current = upstream
+            } else if let upstream = LocalMediaHeaderProxy.decodeUpstreamURL(from: current) {
+                current = upstream
+            } else {
+                break
+            }
+        }
+        return current
     }
 
     /// Validates a local audio file via magic bytes and `AVURLAsset` track probe, copying/re-extensioning when misnamed.
@@ -2534,20 +2586,22 @@ enum LyricsVideoExporter {
         badgeHint: String? = nil,
         upstreamURL: URL? = nil
     ) async -> Result<(url: URL, isTemporary: Bool), LyricsVideoExportError> {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let resolvedURL = LocalFileAccessBroker.relocateSandboxPathIfNeeded(url)
+        let scoped = resolvedURL.startAccessingSecurityScopedResource()
+        defer { if scoped { resolvedURL.stopAccessingSecurityScopedResource() } }
 
+        let ready = await LocalFileAccessHelper.ensureLocalReady(resolvedURL, timeoutSeconds: 15)
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else {
-            return .failure(.audioUnreadable("Tệp nhạc không còn tồn tại."))
+        guard ready, fm.fileExists(atPath: resolvedURL.path) else {
+            return .failure(.audioUnreadable("Tệp nhạc không còn tồn tại hoặc chưa tải xong."))
         }
-        let fileSize = ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int64) ?? 0
+        let fileSize = ((try? fm.attributesOfItem(atPath: resolvedURL.path))?[.size] as? Int64) ?? 0
         if fileSize < 44 {
             return .failure(.audioUnreadable("Tệp nhạc bị trống hoặc chưa tải xong."))
         }
 
         var head = Data()
-        if let fh = try? FileHandle(forReadingFrom: url) {
+        if let fh = try? FileHandle(forReadingFrom: resolvedURL) {
             head = (try? fh.read(upToCount: 384)) ?? Data()
             try? fh.close()
         }
@@ -2558,27 +2612,34 @@ enum LyricsVideoExporter {
         if magicExt == "invalid" {
             return .failure(.downloadFailed("Máy chủ trả về dữ liệu lỗi thay vì tệp âm thanh."))
         }
-        if let ct = contentType?.lowercased(), (ct.contains("mpegurl") || ct.contains("x-mpegurl")) {
-            return .failure(.hlsAudioUnsupported)
-        }
-        if let ct = contentType?.lowercased(), (ct.contains("text/html") || ct.contains("application/json")) {
-            return .failure(.downloadFailed("Máy chủ trả về trang lỗi (\(ct))."))
+        if let ct = contentType?.lowercased() {
+            if ct.contains("mpegurl") || ct.contains("x-mpegurl") {
+                return .failure(.hlsAudioUnsupported)
+            }
+            if ct.contains("text/html") || ct.contains("text/plain") || ct.contains("application/json")
+                || ct.contains("application/xml") || ct.contains("text/xml") {
+                return .failure(.downloadFailed("Máy chủ trả về trang lỗi (\(ct))."))
+            }
         }
 
-        let currentExt = url.pathExtension.lowercased()
-        let sniffedExt = magicExt
-            ?? CloudMediaTypeSniffer.infer(
-                dataPrefix: head,
-                serverContentType: contentType,
-                contentDisposition: contentDisposition,
-                filenameHint: filenameHint,
-                badgeHint: badgeHint,
-                upstreamURL: upstreamURL
-            )?.fileExtension.lowercased()
+        // Prefer CloudMediaTypeSniffer before naive ID3->mp3 / ftyp->m4a so ID3-tagged FLAC/AAC and MP4 brands stay accurate
+        let cloudExt = CloudMediaTypeSniffer.infer(
+            dataPrefix: head,
+            serverContentType: contentType,
+            contentDisposition: contentDisposition,
+            filenameHint: filenameHint,
+            badgeHint: badgeHint,
+            upstreamURL: upstreamURL
+        )?.fileExtension.lowercased()
+        if cloudExt == "m3u8" {
+            return .failure(.hlsAudioUnsupported)
+        }
+        let currentExt = resolvedURL.pathExtension.lowercased()
+        let sniffedExt = cloudExt ?? magicExt
         let validCurrentExt = LocalFolderScanner.audioExts.contains(currentExt) || currentExt == "mp4" || currentExt == "mov"
         let effectiveExt = sniffedExt ?? (validCurrentExt ? currentExt : "m4a")
 
-        var workingURL = url
+        var workingURL = resolvedURL
         var workingTemp = isTemporary
 
         let needsRelink = (effectiveExt != currentExt) || !validCurrentExt || scoped
@@ -2586,22 +2647,34 @@ enum LyricsVideoExporter {
             let dest = fm.temporaryDirectory.appendingPathComponent("meine_lvs_audio_\(UUID().uuidString).\(effectiveExt)")
             try? fm.removeItem(at: dest)
             let linkedOrCopied: Bool = {
-                if !scoped, (try? fm.linkItem(at: url, to: dest)) != nil { return true }
-                return (try? fm.copyItem(at: url, to: dest)) != nil
+                if !scoped, (try? fm.linkItem(at: resolvedURL, to: dest)) != nil { return true }
+                return (try? fm.copyItem(at: resolvedURL, to: dest)) != nil
             }()
             if linkedOrCopied {
-                if isTemporary { try? fm.removeItem(at: url) }
+                if isTemporary { try? fm.removeItem(at: resolvedURL) }
                 workingURL = dest
                 workingTemp = true
+            } else {
+                try? fm.removeItem(at: dest)
+                if isTemporary { try? fm.removeItem(at: resolvedURL) }
+                return .failure(.audioUnreadable("Không sao chép được tệp nhạc sang định dạng .\(effectiveExt)."))
             }
         }
 
-        let probeOpts: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: false]
+        let probeOpts: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: true]
         let probe = AVURLAsset(url: workingURL, options: probeOpts)
         do {
             _ = try await probe.load(.duration)
             let tracks = try await probe.loadTracks(withMediaType: .audio)
-            if !tracks.isEmpty {
+            if let firstTrack = tracks.first {
+                let isDecodable = (try? await firstTrack.load(.isDecodable)) ?? true
+                if !isDecodable {
+                    if workingTemp { try? fm.removeItem(at: workingURL) }
+                    if extendedAudioExts.contains(effectiveExt) {
+                        return .failure(.unsupportedAudioFormat(effectiveExt))
+                    }
+                    return .failure(.audioUnreadable("Rãnh âm thanh (.\(effectiveExt)) không thể giải mã trên thiết bị."))
+                }
                 return .success((workingURL, workingTemp))
             }
             if workingTemp { try? fm.removeItem(at: workingURL) }
@@ -2622,7 +2695,7 @@ enum LyricsVideoExporter {
         track: CatalogItem,
         mimeHint: String? = nil
     ) async -> Result<(url: URL, isTemporary: Bool), LyricsVideoExportError> {
-        var candidate = rawURL
+        var candidate = unwrapProxyURL(rawURL)
         if CloudDriveResolver.isDeferredCloudURL(candidate) {
             let deferred = await CloudDriveResolver.resolveDeferredPlayableURLIfNeeded(candidate, sourceIDKey: sourceIDKey)
             if let err = deferred.errorMessage {
@@ -2681,6 +2754,16 @@ enum LyricsVideoExporter {
                 try? fm.removeItem(at: tmp)
                 return .failure(.downloadFailed("HTTP \(http.statusCode)"))
             }
+            let expectedLen = http?.expectedContentLength ?? resp.expectedContentLength
+            let actualSize = ((try? fm.attributesOfItem(atPath: tmp.path))?[.size] as? Int64) ?? 0
+            let contentEncoding = http?.value(forHTTPHeaderField: "Content-Encoding")?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let isIdentityEncoding = (contentEncoding == nil || contentEncoding?.isEmpty == true || contentEncoding == "identity")
+            if actualSize == 0 || (expectedLen > 0 && isIdentityEncoding && actualSize < expectedLen) {
+                try? fm.removeItem(at: tmp)
+                return .failure(.downloadFailed("Tệp nhạc tải chưa đủ dung lượng (\(actualSize)/\(expectedLen) byte)."))
+            }
             let staging = fm.temporaryDirectory.appendingPathComponent("meine_lvs_dl_\(UUID().uuidString).tmp")
             try? fm.removeItem(at: staging)
             try fm.moveItem(at: tmp, to: staging)
@@ -2707,20 +2790,46 @@ enum LyricsVideoExporter {
         installedUpstreams: [UpstreamDescriptor] = [],
         onStatus: (@Sendable (String) -> Void)? = nil
     ) async throws -> (url: URL, isTemporary: Bool) {
+        let hit = try await resolveNextAudioCandidate(
+            track: track,
+            sourceID: sourceID,
+            downloads: downloads,
+            engine: engine,
+            preferredQuality: preferredQuality,
+            installedUpstreams: installedUpstreams,
+            excludingKeys: [],
+            onStatus: onStatus
+        )
+        return (hit.url, hit.isTemporary)
+    }
+
+    @MainActor
+    static func resolveNextAudioCandidate(
+        track: CatalogItem,
+        sourceID: SourceID,
+        downloads: OfflineDownloadManager,
+        engine: AudioPlaybackEngine,
+        preferredQuality: MeineMusicQuality,
+        installedUpstreams: [UpstreamDescriptor] = [],
+        excludingKeys: Set<String>,
+        onStatus: (@Sendable (String) -> Void)? = nil
+    ) async throws -> (url: URL, isTemporary: Bool, candidateKey: String) {
         var lastError: LyricsVideoExportError = .noAudioSource
+        let isSameLoadedTrack = (engine.loadedItemID == track.id)
+        let baseHeaders = track.httpHeaders ?? [:]
 
         // 1) Local verified candidates (offline download -> active DSP engine file -> disk cache)
         var localCandidates: [URL] = []
         if let localDL = downloads.localMediaURL(sourceID: sourceID, itemID: track.id) {
             localCandidates.append(localDL)
         }
-        if let localEng = engine.resolvedLocalEngineURL {
+        if isSameLoadedTrack, let localEng = engine.resolvedLocalEngineURL {
             localCandidates.append(localEng)
         }
         if let cached = await AudioStreamCache.shared.cachedURL(for: track, qualityTag: preferredQuality.rawValue) {
             localCandidates.append(cached)
         }
-        if let activeFile = engine.activeURLAsset?.url, activeFile.isFileURL {
+        if isSameLoadedTrack, let activeFile = engine.activeURLAsset?.url, activeFile.isFileURL {
             localCandidates.append(activeFile)
         }
         if let trackFile = track.streamURL.flatMap(MediaLocator.url), trackFile.isFileURL {
@@ -2728,32 +2837,49 @@ enum LyricsVideoExporter {
         }
 
         var seenPaths = Set<String>()
-        for candidate in localCandidates where seenPaths.insert(candidate.path).inserted {
+        for candidate in localCandidates {
+            let relocated = LocalFileAccessBroker.relocateSandboxPathIfNeeded(candidate)
+            guard seenPaths.insert(relocated.path).inserted else { continue }
+            let key = "local:\(relocated.path)"
+            guard !excludingKeys.contains(key) else { continue }
             let res = await prepareOpenableAudioFile(
-                from: candidate, isTemporary: false,
-                filenameHint: track.title, badgeHint: track.badge, upstreamURL: candidate
+                from: relocated, isTemporary: false,
+                filenameHint: track.title, badgeHint: track.badge, upstreamURL: relocated
             )
             switch res {
-            case .success(let ok): return ok
+            case .success(let ok): return (ok.url, ok.isTemporary, key)
             case .failure(let err): lastError = err
             }
         }
 
-        // 2) Active direct http(s) URLs (skip virtual/proxy custom schemes)
-        var remoteCandidates: [URL] = []
-        for raw in [engine.resolvedActiveStreamURL, engine.activeURLAsset?.url, track.streamURL.flatMap(MediaLocator.url)] {
-            guard let u = raw, let sch = u.scheme?.lowercased(), (sch == "http" || sch == "https") else { continue }
-            if !remoteCandidates.contains(u) { remoteCandidates.append(u) }
+        // 2) Active direct http(s) URLs (unwrap loopback proxies; skip virtual custom schemes)
+        var remoteCandidates: [(url: URL, key: String)] = []
+        var seenRemotes = Set<String>()
+        let rawRemotes: [URL?] = [
+            isSameLoadedTrack ? engine.resolvedActiveStreamURL : nil,
+            isSameLoadedTrack ? engine.resolvedOriginalStreamURL : nil,
+            isSameLoadedTrack ? engine.activeURLAsset?.url : nil,
+            track.streamURL.flatMap(MediaLocator.url)
+        ]
+        for raw in rawRemotes {
+            guard let u = raw else { continue }
+            let unwrapped = unwrapProxyURL(u)
+            guard let sch = unwrapped.scheme?.lowercased(), (sch == "http" || sch == "https") else { continue }
+            let absStr = unwrapped.absoluteString
+            guard seenRemotes.insert(absStr).inserted else { continue }
+            let key = "remote:\(absStr)"
+            guard !excludingKeys.contains(key) else { continue }
+            remoteCandidates.append((unwrapped, key))
         }
         if !remoteCandidates.isEmpty {
             onStatus?("Đang tải tệp nhạc…")
         }
         for remote in remoteCandidates {
             let res = await downloadRemoteAudioCandidate(
-                remote, extraHeaders: [:], sourceIDKey: sourceID.rawValue, track: track
+                remote.url, extraHeaders: baseHeaders, sourceIDKey: sourceID.rawValue, track: track
             )
             switch res {
-            case .success(let ok): return ok
+            case .success(let ok): return (ok.url, ok.isTemporary, remote.key)
             case .failure(let err): lastError = err
             }
         }
@@ -2765,24 +2891,32 @@ enum LyricsVideoExporter {
             return nil
         }()
         if let virtualRaw {
-            onStatus?("Đang lấy lại link nhạc…")
             var qualities: [MeineMusicQuality] = [preferredQuality]
             for q: MeineMusicQuality in [.high320, .standard128] where !qualities.contains(q) {
                 qualities.append(q)
             }
-            for q in qualities {
+            let remainingQualities = qualities.filter { !excludingKeys.contains("mm:\($0.rawValue)") }
+            if !remainingQualities.isEmpty {
+                onStatus?("Đang lấy lại link nhạc…")
+            }
+            for q in remainingQualities {
+                let key = "mm:\(q.rawValue)"
                 guard let resolved = await MeineMusicUpstreamEngine.resolveTrackStream(
                     trackURL: virtualRaw,
                     preferredQuality: q,
                     installedUpstreams: installedUpstreams,
                     forceRefresh: true
                 ), let u = MediaLocator.url(for: resolved.streamURL) else { continue }
+                var mergedHeaders = baseHeaders
+                for (hk, hv) in resolved.headers where !hv.isEmpty {
+                    mergedHeaders[hk] = hv
+                }
                 let res = await downloadRemoteAudioCandidate(
-                    u, extraHeaders: resolved.headers, sourceIDKey: sourceID.rawValue,
+                    u, extraHeaders: mergedHeaders, sourceIDKey: sourceID.rawValue,
                     track: track, mimeHint: resolved.mimeHint
                 )
                 switch res {
-                case .success(let ok): return ok
+                case .success(let ok): return (ok.url, ok.isTemporary, key)
                 case .failure(let err): lastError = err
                 }
             }
@@ -2790,14 +2924,19 @@ enum LyricsVideoExporter {
 
         let hpRaw = [track.streamURL, track.detailURL].compactMap { $0 }.first { $0.hasPrefix("hentaipark://") }
         if let hpRaw,
+           !excludingKeys.contains("hp:\(hpRaw)"),
            let resolvedHP = await HentaiParkUpstreamEngine.resolveAudioStream(audioSchemeURL: hpRaw),
            let u = MediaLocator.url(for: resolvedHP.streamURL) {
             onStatus?("Đang tải tệp âm thanh…")
+            var mergedHeaders = baseHeaders
+            for (hk, hv) in resolvedHP.headers where !hv.isEmpty {
+                mergedHeaders[hk] = hv
+            }
             let res = await downloadRemoteAudioCandidate(
-                u, extraHeaders: resolvedHP.headers, sourceIDKey: sourceID.rawValue, track: track
+                u, extraHeaders: mergedHeaders, sourceIDKey: sourceID.rawValue, track: track
             )
             switch res {
-            case .success(let ok): return ok
+            case .success(let ok): return (ok.url, ok.isTemporary, "hp:\(hpRaw)")
             case .failure(let err): lastError = err
             }
         }
@@ -2822,21 +2961,8 @@ enum LyricsVideoExporter {
 
         let throttle = ExportProgressThrottle()
         let extHint = audioURL.pathExtension
-        let asset = AVURLAsset(url: audioURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-        let rawDur: Double
-        do {
-            rawDur = try await asset.load(.duration).seconds
-        } catch {
-            throw LyricsVideoExportError.audioUnreadable(formatAVError(error, stage: "Không đọc được thời lượng", extHint: extHint))
-        }
-        let trackDuration = rawDur.isFinite && rawDur > 0.5 ? rawDur : max(10.0, (lines.last?.time ?? 0) + 6.0)
-        let range = project.effectiveClipRange(trackDuration: trackDuration)
-        let exportDuration = max(1.0, range.end - range.start)
-        let fps = max(24, min(60, project.fps))
-        let totalFrames = max(1, Int(ceil(exportDuration * Double(fps))))
-        let size = project.aspect.pixelSize(for: project.resolution)
-        let width = Int(size.width)
-        let height = Int(size.height)
+        let asset = AVURLAsset(url: audioURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let rawAssetDur: Double = (try? await asset.load(.duration).seconds) ?? 0
 
         throttle.report(progress: 0.02, status: "Đang chuẩn bị âm thanh…", force: true, handler: onProgress)
 
@@ -2850,13 +2976,59 @@ enum LyricsVideoExporter {
             throw LyricsVideoExportError.noAudioSource
         }
 
+        let trackTimeRange = (try? await audioTrack.load(.timeRange)) ?? CMTimeRange(start: .zero, duration: .invalid)
+        let rawTrackDur = trackTimeRange.duration.isNumeric ? trackTimeRange.duration.seconds : 0
+        var realDur: Double = 0
+        if rawAssetDur.isFinite && rawAssetDur > 0.5 && rawTrackDur.isFinite && rawTrackDur > 0.5 {
+            realDur = min(rawAssetDur, rawTrackDur)
+        } else if rawTrackDur.isFinite && rawTrackDur > 0.5 {
+            realDur = rawTrackDur
+        } else if rawAssetDur.isFinite && rawAssetDur > 0.5 {
+            realDur = rawAssetDur
+        } else if let af = try? AVAudioFile(forReading: audioURL), af.processingFormat.sampleRate > 0, af.length > 0 {
+            let afDur = Double(af.length) / af.processingFormat.sampleRate
+            if afDur.isFinite && afDur > 0.5 { realDur = afDur }
+        }
+
+        let trackDuration = realDur > 0.5 ? realDur : max(10.0, (lines.last?.time ?? 0) + 6.0)
+        let rawRange = project.effectiveClipRange(trackDuration: trackDuration)
+        let clampedEnd = realDur > 0.5 ? min(realDur, rawRange.end) : rawRange.end
+        let clampedStart = min(max(0, rawRange.start), max(0, clampedEnd - 0.5))
+        let range = (start: clampedStart, end: max(clampedStart + 0.5, clampedEnd))
+        let exportDuration = max(0.5, range.end - range.start)
+        let fps = max(24, min(60, project.fps))
+        let totalFrames = max(1, Int(ceil(exportDuration * Double(fps))))
+        let size = project.aspect.pixelSize(for: project.resolution)
+        let width = Int(size.width)
+        let height = Int(size.height)
+
         let srcFormatDescs = (try? await audioTrack.load(.formatDescriptions)) ?? []
         let srcFormatDesc = srcFormatDescs.first
+        let srcSampleRate: Double = srcFormatDesc
+            .flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mSampleRate } ?? 0
+        let roundedSrcRate = Int(srcSampleRate.rounded())
+        let outputSampleRate: Double = (roundedSrcRate == 48_000 || roundedSrcRate == 96_000 || roundedSrcRate == 192_000)
+            ? 48_000
+            : 44_100
+        let audioTimescale = CMTimeScale(outputSampleRate)
+
         let isSourceAAC: Bool = {
             guard let fmt = srcFormatDesc else { return false }
             return CMFormatDescriptionGetMediaSubType(fmt) == kAudioFormatMPEG4AAC
         }()
-        let needsAudioProcessing = project.vocalRemovalEnabled || project.audioMuffleEnabled || project.useTrim || !isSourceAAC
+        let isRawADTS = extHint.lowercased() == "aac"
+        let trackSegments = (try? await audioTrack.load(.segments)) ?? []
+        let hasNonUnityRateSegment = trackSegments.contains { segment in
+            !segment.isEmpty && segment.timeMapping.source.duration != segment.timeMapping.target.duration
+        }
+        let hasLeadingTrackOffset = trackTimeRange.start.isNumeric && trackTimeRange.start.seconds > 0.01
+        let needsAudioProcessing = project.vocalRemovalEnabled
+            || project.audioMuffleEnabled
+            || project.useTrim
+            || !isSourceAAC
+            || isRawADTS
+            || hasNonUnityRateSegment
+            || hasLeadingTrackOffset
         let needsEnergy = project.showVisualizer
             || project.backgroundMotion == .beatPulse
             || project.beatZoomBurst > 0.01
@@ -2866,18 +3038,20 @@ enum LyricsVideoExporter {
             .appendingPathComponent("meine_lvs_pcm_\(UUID().uuidString).m4a")
         defer { try? FileManager.default.removeItem(at: processedAudioURL) }
 
-        let energyEnvelope: [Double]
-        let audioSourceAsset: AVURLAsset
-        let audioSourceTrack: AVAssetTrack?
-        let isDirectPassthrough: Bool
+        var energyEnvelopeStorage: [Double] = []
+        var audioSourceAsset: AVURLAsset = asset
+        var audioSourceTrack: AVAssetTrack = audioTrack
+        var isDirectPassthrough = !needsAudioProcessing
 
-        if needsAudioProcessing {
+        func runProcessedAudioPipeline() async throws {
             let statusLabel = project.vocalRemovalEnabled ? "Đang tách giọng ca sĩ…" : "Đang xử lý âm thanh…"
-            energyEnvelope = try await renderProcessedAudioAndEnergy(
+            energyEnvelopeStorage = try await renderProcessedAudioAndEnergy(
                 asset: asset,
                 audioTrack: audioTrack,
+                trackStart: trackTimeRange.start,
                 start: range.start,
                 duration: exportDuration,
+                outputSampleRate: outputSampleRate,
                 totalFrames: totalFrames,
                 needsEnergy: needsEnergy,
                 project: project,
@@ -2886,29 +3060,35 @@ enum LyricsVideoExporter {
                     throttle.report(progress: 0.02 + p * 0.20, status: statusLabel, force: p >= 1.0, handler: onProgress)
                 }
             )
-            let procAsset = AVURLAsset(url: processedAudioURL)
+            let procAsset = AVURLAsset(url: processedAudioURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
             audioSourceAsset = procAsset
             do {
-                audioSourceTrack = try await procAsset.loadTracks(withMediaType: .audio).first
+                guard let procTrack = try await procAsset.loadTracks(withMediaType: .audio).first else {
+                    throw LyricsVideoExportError.audioUnreadable("Không tìm thấy rãnh âm thanh trong tệp tạm đã xử lý.")
+                }
+                audioSourceTrack = procTrack
+            } catch let err as LyricsVideoExportError {
+                throw err
             } catch {
                 throw LyricsVideoExportError.audioUnreadable(formatAVError(error, stage: "Không mở được âm thanh đã xử lý", extHint: "m4a"))
             }
             isDirectPassthrough = false
+        }
+
+        if needsAudioProcessing {
+            try await runProcessedAudioPipeline()
         } else {
             if needsEnergy {
-                energyEnvelope = try scanAudioEnergyOnly(
+                energyEnvelopeStorage = scanAudioEnergyOnly(
                     asset: asset,
                     audioTrack: audioTrack,
+                    trackStart: trackTimeRange.start,
                     start: 0,
                     duration: exportDuration,
+                    sampleRate: outputSampleRate,
                     totalFrames: totalFrames
                 )
-            } else {
-                energyEnvelope = []
             }
-            audioSourceAsset = asset
-            audioSourceTrack = audioTrack
-            isDirectPassthrough = true
         }
 
         if Task.isCancelled { throw LyricsVideoExportError.cancelled }
@@ -2999,32 +3179,14 @@ enum LyricsVideoExporter {
         #endif
         let codecAttempts: [Bool] = preferredHEVC ? [true, false] : [false]
 
-        // Start audio reader BEFORE attaching audioInput so writer never waits on an unstarted input
-        var audioReader: AVAssetReader? = nil
-        var audioOutput: AVAssetReaderTrackOutput? = nil
-        var audioFormatHint: CMFormatDescription? = nil
-        if let srcTrack = audioSourceTrack {
-            audioFormatHint = try? await srcTrack.load(.formatDescriptions).first
-            do {
-                let r = try AVAssetReader(asset: audioSourceAsset)
-                if isDirectPassthrough {
-                    r.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: exportDuration, preferredTimescale: 44_100))
-                }
-                let o = AVAssetReaderTrackOutput(track: srcTrack, outputSettings: nil)
-                o.alwaysCopiesSampleData = false
-                if r.canAdd(o) {
-                    r.add(o)
-                    if r.startReading() {
-                        audioReader = r
-                        audioOutput = o
-                    }
-                }
-            } catch {
-                throw LyricsVideoExportError.audioUnreadable(formatAVError(error, stage: "Không mở được đầu đọc âm thanh", extHint: audioSourceAsset.url.pathExtension))
-            }
-        }
+        struct PassthroughAudioFallbackNeeded: Error {}
 
-        func buildWriter(useHEVC: Bool) throws -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput?) {
+        func buildWriter(
+            useHEVC: Bool,
+            audioFormatHint: CMFormatDescription?,
+            allowPassthroughFallback: Bool,
+            audioExt: String
+        ) throws -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput) {
             try? FileManager.default.removeItem(at: outURL)
             let w: AVAssetWriter
             do {
@@ -3061,37 +3223,126 @@ enum LyricsVideoExporter {
                 throw LyricsVideoExportError.writerSetupFailed("Không thêm được luồng video (\(useHEVC ? "HEVC" : "H.264")).")
             }
             w.add(vIn)
-            var aIn: AVAssetWriterInput? = nil
-            if audioOutput != nil {
-                let candidateIn = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: audioFormatHint)
-                candidateIn.expectsMediaDataInRealTime = false
-                if w.canAdd(candidateIn) {
-                    w.add(candidateIn)
-                    aIn = candidateIn
+            let candidateIn = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: audioFormatHint)
+            candidateIn.expectsMediaDataInRealTime = false
+            guard w.canAdd(candidateIn) else {
+                if allowPassthroughFallback {
+                    throw PassthroughAudioFallbackNeeded()
                 }
+                throw LyricsVideoExportError.audioUnreadable("Trình xuất MP4 không chấp nhận luồng âm thanh (.\(audioExt.lowercased())).")
             }
+            w.add(candidateIn)
             guard w.startWriting() else {
                 let msg = w.error.map { formatAVError($0, stage: "Không khởi chạy bộ mã hoá \(useHEVC ? "HEVC" : "H.264")") }
                     ?? "Không khởi chạy bộ mã hoá."
                 throw LyricsVideoExportError.writerSetupFailed(msg)
             }
-            return (w, vIn, adp, aIn)
+            return (w, vIn, adp, candidateIn)
         }
 
-        var builtWriter: (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput?)? = nil
+        // Start audio reader BEFORE attaching audioInput so writer never waits on an unstarted input.
+        // If direct passthrough cannot start or be added to the MP4 writer, transcode once via renderProcessedAudioAndEnergy.
+        var setupReader: AVAssetReader? = nil
+        var setupOutput: AVAssetReaderTrackOutput? = nil
+        var builtWriter: (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput)? = nil
         var lastWriterError: Error? = nil
-        for attemptHEVC in codecAttempts {
+        var didHandoffReader = false
+        defer { if !didHandoffReader { setupReader?.cancelReading() } }
+
+        for fallbackPass in 0..<2 {
+            let canFallback = isDirectPassthrough && fallbackPass == 0
+            let srcExt = audioSourceAsset.url.pathExtension
+            let audioFormatHint = try? await audioSourceTrack.load(.formatDescriptions).first
+
+            let readerCandidate: AVAssetReader
             do {
-                builtWriter = try buildWriter(useHEVC: attemptHEVC)
-                break
+                readerCandidate = try AVAssetReader(asset: audioSourceAsset)
             } catch {
-                lastWriterError = error
+                if canFallback {
+                    try await runProcessedAudioPipeline()
+                    continue
+                }
+                throw LyricsVideoExportError.audioUnreadable(formatAVError(error, stage: "Không mở được đầu đọc âm thanh", extHint: srcExt))
             }
+            if isDirectPassthrough {
+                readerCandidate.timeRange = CMTimeRange(
+                    start: .zero,
+                    duration: CMTime(seconds: exportDuration, preferredTimescale: audioTimescale)
+                )
+            }
+            let outputCandidate = AVAssetReaderTrackOutput(track: audioSourceTrack, outputSettings: nil)
+            outputCandidate.alwaysCopiesSampleData = false
+            guard readerCandidate.canAdd(outputCandidate) else {
+                readerCandidate.cancelReading()
+                if canFallback {
+                    try await runProcessedAudioPipeline()
+                    continue
+                }
+                throw LyricsVideoExportError.audioUnreadable("Không gắn được rãnh âm thanh vào đầu đọc (.\(srcExt.lowercased())).")
+            }
+            readerCandidate.add(outputCandidate)
+            guard readerCandidate.startReading() else {
+                let rErr = readerCandidate.error
+                readerCandidate.cancelReading()
+                if canFallback {
+                    try await runProcessedAudioPipeline()
+                    continue
+                }
+                let msg = rErr.map { formatAVError($0, stage: "Không khởi chạy được đầu đọc âm thanh", extHint: srcExt) }
+                    ?? "Không khởi chạy được đầu đọc âm thanh."
+                throw LyricsVideoExportError.audioUnreadable(msg)
+            }
+
+            setupReader = readerCandidate
+            setupOutput = outputCandidate
+            builtWriter = nil
+            lastWriterError = nil
+            var needsPassthroughFallback = false
+
+            for attemptHEVC in codecAttempts {
+                do {
+                    builtWriter = try buildWriter(
+                        useHEVC: attemptHEVC,
+                        audioFormatHint: audioFormatHint,
+                        allowPassthroughFallback: canFallback,
+                        audioExt: srcExt
+                    )
+                    break
+                } catch is PassthroughAudioFallbackNeeded {
+                    needsPassthroughFallback = true
+                    break
+                } catch {
+                    lastWriterError = error
+                }
+            }
+
+            if needsPassthroughFallback {
+                readerCandidate.cancelReading()
+                setupReader = nil
+                setupOutput = nil
+                try? FileManager.default.removeItem(at: outURL)
+                try await runProcessedAudioPipeline()
+                continue
+            }
+            if builtWriter != nil {
+                break
+            }
+            readerCandidate.cancelReading()
+            setupReader = nil
+            setupOutput = nil
+            break
         }
-        guard let (writer, videoInput, adaptor, audioInput) = builtWriter else {
-            audioReader?.cancelReading()
+
+        guard let (writer, videoInput, adaptor, requiredAudioInput) = builtWriter,
+              let resolvedAudioReader = setupReader,
+              let resolvedAudioOutput = setupOutput else {
             throw lastWriterError ?? LyricsVideoExportError.writerSetupFailed("Không khởi tạo được trình xuất video.")
         }
+        didHandoffReader = true
+        let audioReader: AVAssetReader? = resolvedAudioReader
+        let audioOutput: AVAssetReaderTrackOutput? = resolvedAudioOutput
+        let audioInput: AVAssetWriterInput? = requiredAudioInput
+        let energyEnvelope = energyEnvelopeStorage
         writer.startSession(atSourceTime: .zero)
 
         let poolAttrs: [String: Any] = [
@@ -3235,6 +3486,7 @@ enum LyricsVideoExporter {
         }
 
         // Concurrent audio passthrough pump
+        let audioSourceExt = audioSourceAsset.url.pathExtension
         if let aIn = audioInput, hasAudioPump {
             muxGroup.enter()
             aIn.requestMediaDataWhenReady(on: audioQueue) {
@@ -3249,6 +3501,11 @@ enum LyricsVideoExporter {
                         return
                     }
                     guard let sample = aOut.copyNextSampleBuffer() else {
+                        if let r = audioReaderBox.value, r.status == .failed {
+                            let msg = r.error.map { formatAVError($0, stage: "Lỗi đọc luồng âm thanh", extHint: audioSourceExt) }
+                                ?? "Đầu đọc âm thanh gặp lỗi khi ghép MP4."
+                            state.abort(LyricsVideoExportError.audioUnreadable(msg))
+                        }
                         finishAudioOnAudioQueue()
                         return
                     }
@@ -3257,9 +3514,9 @@ enum LyricsVideoExporter {
                         continue
                     }
                     if !aIn.append(sample) {
-                        if let err = writerBox.value.error {
-                            state.abort(LyricsVideoExportError.writerSetupFailed(err.localizedDescription))
-                        }
+                        let msg = writerBox.value.error.map { formatAVError($0, stage: "Không ghi được luồng âm thanh vào MP4") }
+                            ?? "Không ghi được mẫu âm thanh vào tệp MP4."
+                        state.abort(LyricsVideoExportError.writerSetupFailed(msg))
                         finishAudioOnAudioQueue()
                         return
                     }
@@ -3450,14 +3707,36 @@ enum LyricsVideoExporter {
         }
         if writer.status != .completed {
             try? FileManager.default.removeItem(at: outURL)
-            throw LyricsVideoExportError.writerSetupFailed(writer.error?.localizedDescription ?? "Kết xuất không hoàn tất")
+            let msg = writer.error.map { formatAVError($0, stage: "Kết xuất MP4 không hoàn tất") }
+                ?? "Kết xuất không hoàn tất (trạng thái \(writer.status.rawValue))."
+            throw LyricsVideoExportError.writerSetupFailed(msg)
         }
         throttle.report(progress: 1.0, status: "Hoàn tất!", force: true, handler: onProgress)
         return outURL
     }
 
+    private static func makeStereoChannelLayoutData() -> Data {
+        var layout = AudioChannelLayout()
+        layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
+        return withUnsafeBytes(of: &layout) { Data($0) }
+    }
+
+    private static func makeStereoPCMReadSettings(sampleRate: Double) -> [String: Any] {
+        [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 2,
+            AVChannelLayoutKey: makeStereoChannelLayoutData(),
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+    }
+
     private static func accumulateEnergy(
         samples: UnsafePointer<Float>,
+        stride: vDSP_Stride = 1,
         count: Int,
         startSample: Int64,
         samplesPerFrame: Double,
@@ -3465,7 +3744,8 @@ enum LyricsVideoExporter {
         cnt: inout [Int]
     ) {
         let totalFrames = sum.count
-        guard totalFrames > 0, count > 0, samplesPerFrame > 0 else { return }
+        guard totalFrames > 0, count > 0, samplesPerFrame > 0, stride > 0 else { return }
+        let step = Int(stride)
         var offset = 0
         while offset < count {
             let globalPos = startSample + Int64(offset)
@@ -3473,7 +3753,7 @@ enum LyricsVideoExporter {
             let nextFrameStart = Int64(ceil(Double(fIdx + 1) * samplesPerFrame))
             let chunk = min(count - offset, max(1, Int(nextFrameStart - globalPos)))
             var sq: Float = 0
-            vDSP_svesq(samples.advanced(by: offset), 1, &sq, vDSP_Length(chunk))
+            vDSP_svesq(samples.advanced(by: offset * step), stride, &sq, vDSP_Length(chunk))
             sum[fIdx] += Double(sq)
             cnt[fIdx] += chunk
             offset += chunk
@@ -3483,50 +3763,74 @@ enum LyricsVideoExporter {
     private static func scanAudioEnergyOnly(
         asset: AVURLAsset,
         audioTrack: AVAssetTrack,
+        trackStart: CMTime,
         start: Double,
         duration: Double,
+        sampleRate: Double,
         totalFrames: Int
-    ) throws -> [Double] {
-        let sampleRate: Double = 22_050
+    ) -> [Double] {
+        guard totalFrames > 0, duration > 0, sampleRate > 0 else { return [] }
         let reader: AVAssetReader
         do {
             reader = try AVAssetReader(asset: asset)
         } catch {
-            throw LyricsVideoExportError.audioUnreadable(formatAVError(error, stage: "Không quét được âm lượng", extHint: asset.url.pathExtension))
+            return []
         }
+        defer {
+            if reader.status == .reading {
+                reader.cancelReading()
+            }
+        }
+        let timescale = CMTimeScale(sampleRate)
+        let baseStart = (trackStart.isNumeric && CMTimeCompare(trackStart, .zero) > 0) ? trackStart : .zero
         reader.timeRange = CMTimeRange(
-            start: CMTime(seconds: start, preferredTimescale: 44_100),
-            duration: CMTime(seconds: duration, preferredTimescale: 44_100)
+            start: CMTimeAdd(baseStart, CMTime(seconds: start, preferredTimescale: timescale)),
+            duration: CMTime(seconds: duration, preferredTimescale: timescale)
         )
-        let readSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: false
-        ]
-        let rOut = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: readSettings)
+        let rOut = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: makeStereoPCMReadSettings(sampleRate: sampleRate))
         rOut.alwaysCopiesSampleData = false
+        guard reader.canAdd(rOut) else { return [] }
         reader.add(rOut)
         guard reader.startReading() else { return [] }
 
-        let totalSamples = max(1, Int64(duration * sampleRate))
+        let totalSamples = max(1, Int64(round(duration * sampleRate)))
         let samplesPerFrame = Double(totalSamples) / Double(max(1, totalFrames))
         var energySum = [Double](repeating: 0, count: totalFrames)
         var energyCnt = [Int](repeating: 0, count: totalFrames)
         var readSamples: Int64 = 0
 
-        var ablCapacity = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size
+        var ablCapacity = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size * 2
         var rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablCapacity, alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { rawABL.deallocate() }
 
         while let sb = rOut.copyNextSampleBuffer() {
+            if Task.isCancelled { return [] }
             let n = CMSampleBufferGetNumSamples(sb)
             guard n > 0 else { continue }
+            var isNonInterleaved = false
+            var channels = 2
+            var isFloat = true
+            if let fmt = CMSampleBufferGetFormatDescription(sb),
+               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmt) {
+                let inASBD = asbdPtr.pointee
+                isFloat = (inASBD.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+                isNonInterleaved = (inASBD.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+                channels = max(1, Int(inASBD.mChannelsPerFrame))
+            }
+            guard isFloat else { continue }
+
             var ablNeeded = 0
-            CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, bufferListSizeNeededOut: &ablNeeded, bufferListOut: nil, bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil)
+            let probeSt = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                sb,
+                bufferListSizeNeededOut: &ablNeeded,
+                bufferListOut: nil,
+                bufferListSize: 0,
+                blockBufferAllocator: nil,
+                blockBufferMemoryAllocator: nil,
+                flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+                blockBufferOut: nil
+            )
+            if probeSt != noErr && ablNeeded == 0 { continue }
             if ablNeeded > ablCapacity {
                 rawABL.deallocate()
                 ablCapacity = ablNeeded
@@ -3534,15 +3838,46 @@ enum LyricsVideoExporter {
             }
             var blockBuf: CMBlockBuffer?
             let ablPtr = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
-            let st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: ablCapacity, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: &blockBuf)
+            let st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                sb,
+                bufferListSizeNeededOut: nil,
+                bufferListOut: ablPtr,
+                bufferListSize: ablCapacity,
+                blockBufferAllocator: nil,
+                blockBufferMemoryAllocator: nil,
+                flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+                blockBufferOut: &blockBuf
+            )
             guard st == noErr else { continue }
-            let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
-            if let ptr = abl.first?.mData?.assumingMemoryBound(to: Float.self) {
-                accumulateEnergy(samples: ptr, count: n, startSample: readSamples, samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt)
+            withExtendedLifetime(blockBuf) {
+                let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+                if isNonInterleaved {
+                    guard abl.count >= 1, let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return }
+                    let validN = min(n, Int(abl[0].mDataByteSize) / MemoryLayout<Float>.size)
+                    guard validN > 0 else { return }
+                    accumulateEnergy(samples: lPtr, count: validN, startSample: readSamples, samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt)
+                    if abl.count >= 2, let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) {
+                        let validR = min(validN, Int(abl[1].mDataByteSize) / MemoryLayout<Float>.size)
+                        if validR > 0 {
+                            accumulateEnergy(samples: rPtr, count: validR, startSample: readSamples, samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt)
+                        }
+                    }
+                    readSamples += Int64(validN)
+                } else {
+                    guard abl.count >= 1, let base = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return }
+                    let ch = max(1, Int(abl[0].mNumberChannels) > 0 ? Int(abl[0].mNumberChannels) : channels)
+                    let validN = min(n, Int(abl[0].mDataByteSize) / (ch * MemoryLayout<Float>.size))
+                    guard validN > 0 else { return }
+                    let stride = vDSP_Stride(ch)
+                    accumulateEnergy(samples: base, stride: stride, count: validN, startSample: readSamples, samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt)
+                    if ch >= 2 {
+                        accumulateEnergy(samples: base.advanced(by: 1), stride: stride, count: validN, startSample: readSamples, samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt)
+                    }
+                    readSamples += Int64(validN)
+                }
             }
-            readSamples += Int64(n)
-            _ = blockBuf
         }
+        guard readSamples > 0 else { return [] }
 
         return (0..<totalFrames).map { i in
             guard energyCnt[i] > 0 else { return 0.2 }
@@ -3550,155 +3885,246 @@ enum LyricsVideoExporter {
         }
     }
 
-    private static func renderProcessedAudioAndEnergy(
-        asset: AVURLAsset,
-        audioTrack: AVAssetTrack,
-        start: Double,
-        duration: Double,
-        totalFrames: Int,
-        needsEnergy: Bool,
-        project: LyricsVideoProject,
-        outputURL: URL,
-        onProgress: @Sendable (Double) -> Void
-    ) async throws -> [Double] {
-        let sampleRate: Double = 44_100
-        let reader: AVAssetReader
-        do {
-            reader = try AVAssetReader(asset: asset)
-        } catch {
-            throw LyricsVideoExportError.audioUnreadable(formatAVError(error, stage: "Không mở được đầu đọc âm thanh", extHint: asset.url.pathExtension))
-        }
-        reader.timeRange = CMTimeRange(
-            start: CMTime(seconds: start, preferredTimescale: 44_100),
-            duration: CMTime(seconds: duration, preferredTimescale: 44_100)
-        )
-        let readSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: 2,
-            AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: true
-        ]
-        let rOut = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: readSettings)
-        rOut.alwaysCopiesSampleData = false
-        reader.add(rOut)
-        guard reader.startReading() else {
-            let msg = reader.error.map { formatAVError($0, stage: "Không đọc được âm thanh", extHint: asset.url.pathExtension) }
-                ?? "Không đọc được âm thanh."
-            throw LyricsVideoExportError.audioUnreadable(msg)
-        }
+    private enum SampleBufferStageResult {
+        case staged(count: Int, isMono: Bool)
+        case empty
+        case statusError(OSStatus)
+        case sampleRateMismatch(Double)
+        case unsupportedPCMFormat(AudioStreamBasicDescription)
+    }
 
-        try? FileManager.default.removeItem(at: outputURL)
-        let aWriter: AVAssetWriter
-        do {
-            aWriter = try AVAssetWriter(outputURL: outputURL, fileType: .m4a)
-        } catch {
-            reader.cancelReading()
-            throw LyricsVideoExportError.writerSetupFailed(formatAVError(error, stage: "Không tạo được tệp âm thanh tạm"))
-        }
-        let writeSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: 192_000
-        ]
-        let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: writeSettings)
-        aIn.expectsMediaDataInRealTime = false
-        aWriter.add(aIn)
-        guard aWriter.startWriting() else {
-            throw LyricsVideoExportError.writerSetupFailed("Không tạo được tệp âm thanh tạm")
-        }
-        aWriter.startSession(atSourceTime: .zero)
+    private final class ProcessedAudioSink {
+        private let sampleRate: Double
+        private let timescale: CMTimeScale
+        private let writer: AVAssetWriter
+        private let audioInput: AVAssetWriterInput
+        private let formatDesc: CMAudioFormatDescription
+        private let outputURL: URL
+        private let project: LyricsVideoProject
+        private let remover: SpectralVocalRemover?
+        private let totalSamples: Int64
+        private let fadeSamples: Int64
+        private let muffleAlpha: Float
+        private let muffleStartSample: Int64
+        private let needsEnergy: Bool
+        private let totalFrames: Int
+        private let samplesPerFrame: Double
+        private let skipFrames: Int64
+        private let maxOutputFrames: Int64
 
-        let remover = project.vocalRemovalEnabled ? SpectralVocalRemover() : nil
-        let totalSamples = max(1, Int64(duration * sampleRate))
-        let fadeSamples = project.useTrim ? Int64(0.30 * sampleRate) : 0
-        var writtenSamples: Int64 = 0
-        var lpStateL: Float = 0
-        var lpStateR: Float = 0
-        let muffleCutoff = max(250.0, min(6000.0, project.audioMuffleCutoffHz))
-        let muffleAlpha = Float(1.0 - exp(-2.0 * .pi * muffleCutoff / sampleRate))
-        let muffleStartSample = Int64(Double(totalSamples) * min(0.95, max(0.0, project.audioMuffleStartFraction)))
-        var energySum = needsEnergy ? [Double](repeating: 0, count: totalFrames) : []
-        var energyCnt = needsEnergy ? [Int](repeating: 0, count: totalFrames) : []
-        let samplesPerFrame = Double(totalSamples) / Double(max(1, totalFrames))
+        private var energySum: [Double]
+        private var energyCnt: [Int]
+        private var lpStateL: Float = 0
+        private var lpStateR: Float = 0
+        private var leftBuf: [Float] = []
+        private var rightBuf: [Float] = []
+        private var interleavedBuf: [Float] = []
+        private var seenFrames: Int64 = 0
+        private(set) var writtenSamples: Int64 = 0
+        private var isFinished = false
 
-        var asbd = AudioStreamBasicDescription(
-            mSampleRate: sampleRate,
-            mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
-            mBytesPerPacket: 4,
-            mFramesPerPacket: 1,
-            mBytesPerFrame: 4,
-            mChannelsPerFrame: 2,
-            mBitsPerChannel: 32,
-            mReserved: 0
-        )
-        var formatDescOpt: CMAudioFormatDescription?
-        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &formatDescOpt)
-        guard let formatDesc = formatDescOpt else {
-            throw LyricsVideoExportError.writerSetupFailed("Lỗi định dạng PCM")
+        var isDone: Bool {
+            maxOutputFrames > 0 && writtenSamples >= maxOutputFrames
         }
 
-        var ablCapacity = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size * 2
-        var rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablCapacity, alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { rawABL.deallocate() }
-        var leftBuf: [Float] = []
-        var rightBuf: [Float] = []
+        init(
+            sampleRate: Double,
+            duration: Double,
+            totalFrames: Int,
+            needsEnergy: Bool,
+            project: LyricsVideoProject,
+            outputURL: URL,
+            skipFrames: Int64,
+            maxOutputFrames: Int64
+        ) throws {
+            self.sampleRate = sampleRate
+            self.timescale = CMTimeScale(sampleRate)
+            self.outputURL = outputURL
+            self.project = project
+            self.needsEnergy = needsEnergy
+            self.totalFrames = totalFrames
+            self.skipFrames = max(0, skipFrames)
+            self.maxOutputFrames = max(0, maxOutputFrames)
 
-        while let sb = rOut.copyNextSampleBuffer() {
-            let n = CMSampleBufferGetNumSamples(sb)
-            guard n > 0 else { continue }
-            var blockBuf: CMBlockBuffer?
-            var ablSizeNeeded = 0
-            CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, bufferListSizeNeededOut: &ablSizeNeeded, bufferListOut: nil, bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil)
-            if ablSizeNeeded > ablCapacity {
-                rawABL.deallocate()
-                ablCapacity = ablSizeNeeded
-                rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablCapacity, alignment: MemoryLayout<AudioBufferList>.alignment)
-            }
-            let ablPtr = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
-            let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: ablCapacity, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: &blockBuf)
-            guard status == noErr else { continue }
-
-            let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
-            guard abl.count >= 1, let lSrc = abl[0].mData?.assumingMemoryBound(to: Float.self) else { continue }
-            let rSrc = (abl.count >= 2 ? abl[1].mData?.assumingMemoryBound(to: Float.self) : nil) ?? lSrc
-
-            if needsEnergy {
-                accumulateEnergy(samples: lSrc, count: n, startSample: writtenSamples, samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt)
-                accumulateEnergy(samples: rSrc, count: n, startSample: writtenSamples, samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt)
+            try? FileManager.default.removeItem(at: outputURL)
+            do {
+                self.writer = try AVAssetWriter(outputURL: outputURL, fileType: .m4a)
+            } catch {
+                throw LyricsVideoExportError.writerSetupFailed(
+                    LyricsVideoExporter.formatAVError(error, stage: "Không tạo được tệp âm thanh tạm", extHint: "m4a")
+                )
             }
 
+            var layout = AudioChannelLayout()
+            layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
+            let layoutData = withUnsafeBytes(of: &layout) { Data($0) }
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: sampleRate,
+                mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: 8,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: 8,
+                mChannelsPerFrame: 2,
+                mBitsPerChannel: 32,
+                mReserved: 0
+            )
+            var formatDescOpt: CMAudioFormatDescription?
+            let fdStatus = CMAudioFormatDescriptionCreate(
+                allocator: nil,
+                asbd: &asbd,
+                layoutSize: MemoryLayout<AudioChannelLayout>.size,
+                layout: &layout,
+                magicCookieSize: 0,
+                magicCookie: nil,
+                extensions: nil,
+                formatDescriptionOut: &formatDescOpt
+            )
+            guard fdStatus == noErr, let formatDesc = formatDescOpt else {
+                throw LyricsVideoExportError.writerSetupFailed(
+                    "Lỗi định dạng PCM tạm (mã \(LyricsVideoExporter.formatOSStatus(fdStatus)))."
+                )
+            }
+            self.formatDesc = formatDesc
+
+            let writeSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: 2,
+                AVChannelLayoutKey: layoutData,
+                AVEncoderBitRateKey: 192_000
+            ]
+            let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: writeSettings, sourceFormatHint: formatDesc)
+            aIn.expectsMediaDataInRealTime = false
+            guard self.writer.canAdd(aIn) else {
+                throw LyricsVideoExportError.writerSetupFailed("Không gắn được đầu vào mã hoá AAC cho tệp âm thanh tạm.")
+            }
+            self.writer.add(aIn)
+            guard self.writer.startWriting() else {
+                let msg = self.writer.error.map {
+                    LyricsVideoExporter.formatAVError($0, stage: "Không khởi chạy bộ mã hoá AAC tạm", extHint: "m4a")
+                } ?? "Không khởi chạy được tệp âm thanh tạm."
+                throw LyricsVideoExportError.writerSetupFailed(msg)
+            }
+            self.writer.startSession(atSourceTime: .zero)
+            self.audioInput = aIn
+
+            self.remover = project.vocalRemovalEnabled ? SpectralVocalRemover() : nil
+            let totalSamples = max(1, Int64(round(duration * sampleRate)))
+            self.totalSamples = totalSamples
+            self.fadeSamples = project.useTrim ? min(totalSamples / 4, Int64(0.30 * sampleRate)) : 0
+            let muffleCutoff = max(250.0, min(6000.0, project.audioMuffleCutoffHz))
+            self.muffleAlpha = Float(1.0 - exp(-2.0 * .pi * muffleCutoff / sampleRate))
+            self.muffleStartSample = Int64(Double(totalSamples) * min(0.95, max(0.0, project.audioMuffleStartFraction)))
+            self.energySum = needsEnergy ? [Double](repeating: 0, count: totalFrames) : []
+            self.energyCnt = needsEnergy ? [Int](repeating: 0, count: totalFrames) : []
+            self.samplesPerFrame = Double(totalSamples) / Double(max(1, totalFrames))
+        }
+
+        private func sliceRange(count: Int) -> (offset: Int, take: Int) {
+            guard count > 0, !isDone else { return (0, 0) }
+            var srcOffset = 0
+            var take = count
+            if seenFrames < skipFrames {
+                let toSkip = Int(min(Int64(take), skipFrames - seenFrames))
+                seenFrames += Int64(toSkip)
+                srcOffset += toSkip
+                take -= toSkip
+            }
+            guard take > 0 else { return (0, 0) }
+            seenFrames += Int64(take)
+            if maxOutputFrames > 0 {
+                let remaining = maxOutputFrames - writtenSamples
+                if remaining <= 0 { return (0, 0) }
+                take = Int(min(Int64(take), remaining))
+            }
+            return (srcOffset, take)
+        }
+
+        private func ensureBufferCapacity(_ n: Int) {
             if leftBuf.count < n {
                 leftBuf = [Float](repeating: 0, count: n)
                 rightBuf = [Float](repeating: 0, count: n)
             }
-            let byteCount = n * MemoryLayout<Float>.size
-            leftBuf.withUnsafeMutableBytes { memcpy($0.baseAddress!, lSrc, byteCount) }
-            rightBuf.withUnsafeMutableBytes { memcpy($0.baseAddress!, rSrc, byteCount) }
-            _ = blockBuf
+            if interleavedBuf.count < n * 2 {
+                interleavedBuf = [Float](repeating: 0, count: n * 2)
+            }
+        }
 
-            if let remover {
-                leftBuf.withUnsafeMutableBufferPointer { lb in
-                    rightBuf.withUnsafeMutableBufferPointer { rb in
-                        remover.processInPlace(
-                            left: lb.baseAddress!,
-                            right: rb.baseAddress!,
-                            frameCount: n,
-                            sampleRate: sampleRate,
-                            strength: project.vocalRemovalStrength,
-                            preserveBass: project.vocalRemovalPreserveBass
+        func stagePlanar(left: UnsafePointer<Float>, right: UnsafePointer<Float>, count: Int) -> Int {
+            let (offset, take) = sliceRange(count: count)
+            guard take > 0 else { return 0 }
+            ensureBufferCapacity(take)
+            let byteCount = take * MemoryLayout<Float>.size
+            leftBuf.withUnsafeMutableBytes { lb in
+                guard let dst = lb.baseAddress else { return }
+                memcpy(dst, left.advanced(by: offset), byteCount)
+            }
+            rightBuf.withUnsafeMutableBytes { rb in
+                guard let dst = rb.baseAddress else { return }
+                memcpy(dst, right.advanced(by: offset), byteCount)
+            }
+            return take
+        }
+
+        func stageInterleaved(samples: UnsafePointer<Float>, count: Int, channels: Int) -> Int {
+            let (offset, take) = sliceRange(count: count)
+            guard take > 0 else { return 0 }
+            ensureBufferCapacity(take)
+            if channels <= 1 {
+                for i in 0..<take {
+                    let v = samples[offset + i]
+                    leftBuf[i] = v
+                    rightBuf[i] = v
+                }
+            } else {
+                for i in 0..<take {
+                    let base = (offset + i) * channels
+                    leftBuf[i] = samples[base]
+                    rightBuf[i] = samples[base + 1]
+                }
+            }
+            return take
+        }
+
+        func flushStaged(count: Int, isMono: Bool, onProgress: @Sendable (Double) -> Void) async throws {
+            guard count > 0 else { return }
+            if needsEnergy {
+                leftBuf.withUnsafeBufferPointer { lb in
+                    rightBuf.withUnsafeBufferPointer { rb in
+                        guard let lPtr = lb.baseAddress, let rPtr = rb.baseAddress else { return }
+                        LyricsVideoExporter.accumulateEnergy(
+                            samples: lPtr, count: count, startSample: writtenSamples,
+                            samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt
+                        )
+                        LyricsVideoExporter.accumulateEnergy(
+                            samples: rPtr, count: count, startSample: writtenSamples,
+                            samplesPerFrame: samplesPerFrame, sum: &energySum, cnt: &energyCnt
                         )
                     }
                 }
             }
 
-            if project.audioMuffleEnabled && writtenSamples + Int64(n) > muffleStartSample {
+            if let remover {
+                leftBuf.withUnsafeMutableBufferPointer { lb in
+                    rightBuf.withUnsafeMutableBufferPointer { rb in
+                        guard let lPtr = lb.baseAddress, let rPtr = rb.baseAddress else { return }
+                        remover.processInPlace(
+                            left: lPtr,
+                            right: rPtr,
+                            frameCount: count,
+                            sampleRate: sampleRate,
+                            strength: project.vocalRemovalStrength,
+                            preserveBass: project.vocalRemovalPreserveBass,
+                            isMonoInput: isMono
+                        )
+                    }
+                }
+            }
+
+            if project.audioMuffleEnabled && writtenSamples + Int64(count) > muffleStartSample {
                 let ramp = max(1.0, Float(0.6 * sampleRate))
-                for i in 0..<n {
+                for i in 0..<count {
                     let pos = writtenSamples + Int64(i)
                     lpStateL += muffleAlpha * (leftBuf[i] - lpStateL)
                     lpStateR += muffleAlpha * (rightBuf[i] - lpStateR)
@@ -3711,7 +4137,7 @@ enum LyricsVideoExporter {
             }
 
             if fadeSamples > 0 {
-                for i in 0..<n {
+                for i in 0..<count {
                     let pos = writtenSamples + Int64(i)
                     var g: Float = 1.0
                     if pos < fadeSamples { g = min(g, Float(pos) / Float(fadeSamples)) }
@@ -3721,62 +4147,642 @@ enum LyricsVideoExporter {
                 }
             }
 
-            if let pcmBuf = makeNonInterleavedStereoSampleBuffer(left: leftBuf, right: rightBuf, count: n, pts: CMTime(value: writtenSamples, timescale: 44_100), format: formatDesc) {
-                while !aIn.isReadyForMoreMediaData {
+            for i in 0..<count {
+                interleavedBuf[i * 2] = leftBuf[i]
+                interleavedBuf[i * 2 + 1] = rightBuf[i]
+            }
+
+            let maxChunk = 16_384
+            var offset = 0
+            while offset < count {
+                let chunk = min(maxChunk, count - offset)
+                let (pcmBufOpt, bufStatus) = LyricsVideoExporter.makeInterleavedStereoSampleBuffer(
+                    interleaved: interleavedBuf,
+                    frameOffset: offset,
+                    count: chunk,
+                    pts: CMTime(value: writtenSamples, timescale: timescale),
+                    format: formatDesc
+                )
+                guard bufStatus == noErr, let pcmBuf = pcmBufOpt else {
+                    throw LyricsVideoExportError.writerSetupFailed(
+                        "Không tạo được bộ đệm PCM tạm (mã \(LyricsVideoExporter.formatOSStatus(bufStatus)))."
+                    )
+                }
+                while !audioInput.isReadyForMoreMediaData {
                     if Task.isCancelled {
-                        reader.cancelReading()
-                        aWriter.cancelWriting()
                         throw LyricsVideoExportError.cancelled
+                    }
+                    if writer.status == .failed || writer.status == .cancelled {
+                        let msg = writer.error.map {
+                            LyricsVideoExporter.formatAVError($0, stage: "Lỗi ghi tệp âm thanh tạm", extHint: "m4a")
+                        } ?? "Bộ mã hoá AAC tạm dừng đột ngột."
+                        throw LyricsVideoExportError.writerSetupFailed(msg)
                     }
                     try await Task.sleep(nanoseconds: 2_000_000)
                 }
-                aIn.append(pcmBuf)
+                guard audioInput.append(pcmBuf) else {
+                    let msg = writer.error.map {
+                        LyricsVideoExporter.formatAVError($0, stage: "Không ghi được mẫu PCM tạm", extHint: "m4a")
+                    } ?? "AVAssetWriterInput.append thất bại cho tệp âm thanh tạm (trạng thái \(writer.status.rawValue))."
+                    throw LyricsVideoExportError.writerSetupFailed(msg)
+                }
+                writtenSamples += Int64(chunk)
+                offset += chunk
             }
-            writtenSamples += Int64(n)
             onProgress(min(1.0, Double(writtenSamples) / Double(totalSamples)))
         }
 
-        aIn.markAsFinished()
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            aWriter.finishWriting { cont.resume() }
-        }
-        guard aWriter.status == .completed else {
-            throw LyricsVideoExportError.writerSetupFailed(aWriter.error?.localizedDescription ?? "Lỗi mã hoá AAC")
-        }
-        guard writtenSamples > 0 else {
-            let rMsg = reader.error.map { formatAVError($0, stage: "Không giải mã được âm thanh", extHint: asset.url.pathExtension) }
-                ?? "Không giải mã được mẫu âm thanh nào từ tệp nhạc."
-            throw LyricsVideoExportError.audioUnreadable(rMsg)
+        func finish() async throws -> [Double] {
+            guard !isFinished else { return [] }
+            isFinished = true
+            if writer.status == .writing {
+                audioInput.markAsFinished()
+                let writerRef = writer
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    writerRef.finishWriting { cont.resume() }
+                }
+            }
+            guard writer.status == .completed else {
+                let msg = writer.error.map {
+                    LyricsVideoExporter.formatAVError($0, stage: "Lỗi mã hoá AAC tạm", extHint: "m4a")
+                } ?? "Lỗi mã hoá AAC (trạng thái \(writer.status.rawValue))."
+                throw LyricsVideoExportError.writerSetupFailed(msg)
+            }
+            guard needsEnergy else { return [] }
+            return (0..<totalFrames).map { i in
+                guard energyCnt[i] > 0 else { return 0.2 }
+                return min(1.0, sqrt(energySum[i] / Double(energyCnt[i])) * 3.2)
+            }
         }
 
-        guard needsEnergy else { return [] }
-        return (0..<totalFrames).map { i in
-            guard energyCnt[i] > 0 else { return 0.2 }
-            return min(1.0, sqrt(energySum[i] / Double(energyCnt[i])) * 3.2)
+        func cancel() {
+            guard !isFinished else { return }
+            isFinished = true
+            if writer.status == .writing {
+                writer.cancelWriting()
+            }
+            try? FileManager.default.removeItem(at: outputURL)
         }
     }
 
-    private static func makeNonInterleavedStereoSampleBuffer(
-        left: [Float],
-        right: [Float],
+    private static func stageSampleBuffer(
+        _ sb: CMSampleBuffer,
+        expectedSampleRate: Double,
+        rawABL: inout UnsafeMutableRawPointer,
+        ablCapacity: inout Int,
+        sink: ProcessedAudioSink
+    ) -> SampleBufferStageResult {
+        let n = CMSampleBufferGetNumSamples(sb)
+        guard n > 0 else { return .empty }
+
+        var isNonInterleaved = false
+        var channels = 2
+        if let fmt = CMSampleBufferGetFormatDescription(sb),
+           let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmt) {
+            let inASBD = asbdPtr.pointee
+            if inASBD.mSampleRate > 0, abs(inASBD.mSampleRate - expectedSampleRate) > 1.0 {
+                return .sampleRateMismatch(inASBD.mSampleRate)
+            }
+            let isFloat = (inASBD.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            guard isFloat, inASBD.mBitsPerChannel == 32 || inASBD.mBitsPerChannel == 0 else {
+                return .unsupportedPCMFormat(inASBD)
+            }
+            isNonInterleaved = (inASBD.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+            channels = max(1, Int(inASBD.mChannelsPerFrame))
+        }
+
+        var ablSizeNeeded = 0
+        let probeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sb,
+            bufferListSizeNeededOut: &ablSizeNeeded,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: nil
+        )
+        if probeStatus != noErr && ablSizeNeeded == 0 {
+            return .statusError(probeStatus)
+        }
+        if ablSizeNeeded > ablCapacity {
+            rawABL.deallocate()
+            ablCapacity = ablSizeNeeded
+            rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablCapacity, alignment: MemoryLayout<AudioBufferList>.alignment)
+        }
+        var blockBuf: CMBlockBuffer?
+        let ablPtr = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sb,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: ablCapacity,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuf
+        )
+        guard status == noErr else { return .statusError(status) }
+
+        return withExtendedLifetime(blockBuf) {
+            let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+            if isNonInterleaved {
+                guard abl.count >= 1, let lSrc = abl[0].mData?.assumingMemoryBound(to: Float.self) else {
+                    return .empty
+                }
+                let rSrc = (abl.count >= 2 ? abl[1].mData?.assumingMemoryBound(to: Float.self) : nil) ?? lSrc
+                let validL = Int(abl[0].mDataByteSize) / MemoryLayout<Float>.size
+                let validR = (abl.count >= 2) ? (Int(abl[1].mDataByteSize) / MemoryLayout<Float>.size) : validL
+                let validN = min(n, min(validL, validR))
+                guard validN > 0 else { return .empty }
+                let taken = sink.stagePlanar(left: lSrc, right: rSrc, count: validN)
+                return .staged(count: taken, isMono: channels == 1 || abl.count == 1)
+            } else {
+                guard abl.count >= 1, let base = abl[0].mData?.assumingMemoryBound(to: Float.self) else {
+                    return .empty
+                }
+                let ch = max(1, Int(abl[0].mNumberChannels) > 0 ? Int(abl[0].mNumberChannels) : channels)
+                let validN = min(n, Int(abl[0].mDataByteSize) / (ch * MemoryLayout<Float>.size))
+                guard validN > 0 else { return .empty }
+                let taken = sink.stageInterleaved(samples: base, count: validN, channels: ch)
+                return .staged(count: taken, isMono: ch == 1)
+            }
+        }
+    }
+
+    private static func drainAssetReader(
+        reader: AVAssetReader,
+        output: AVAssetReaderOutput,
+        expectedSampleRate: Double,
+        sink: ProcessedAudioSink,
+        onProgress: @Sendable (Double) -> Void
+    ) async throws -> (lastStatus: OSStatus, readerError: Error?) {
+        defer {
+            if reader.status == .reading {
+                reader.cancelReading()
+            }
+        }
+        var ablCapacity = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size * 2
+        var rawABL = UnsafeMutableRawPointer.allocate(byteCount: ablCapacity, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawABL.deallocate() }
+        var lastCMSampleStatus: OSStatus = noErr
+
+        while !sink.isDone, let sb = output.copyNextSampleBuffer() {
+            if Task.isCancelled { throw LyricsVideoExportError.cancelled }
+            let staged = stageSampleBuffer(
+                sb,
+                expectedSampleRate: expectedSampleRate,
+                rawABL: &rawABL,
+                ablCapacity: &ablCapacity,
+                sink: sink
+            )
+            switch staged {
+            case .staged(let count, let isMono):
+                if count > 0 {
+                    try await sink.flushStaged(count: count, isMono: isMono, onProgress: onProgress)
+                }
+            case .empty:
+                break
+            case .statusError(let st):
+                lastCMSampleStatus = st
+            case .sampleRateMismatch(let actualRate):
+                throw LyricsVideoExportError.audioUnreadable(
+                    "Tần số mẫu giải mã không khớp (\(Int(actualRate))Hz ≠ \(Int(expectedSampleRate))Hz)."
+                )
+            case .unsupportedPCMFormat(let asbd):
+                throw LyricsVideoExportError.audioUnreadable(
+                    "Định dạng PCM giải mã không hỗ trợ (\(asbd.mBitsPerChannel)-bit, flags=\(asbd.mFormatFlags))."
+                )
+            }
+        }
+        let readerErr: Error? = (reader.status == .failed)
+            ? (reader.error ?? NSError(domain: AVFoundationErrorDomain, code: AVError.unknown.rawValue, userInfo: [NSLocalizedDescriptionKey: "AVAssetReader failed"]))
+            : nil
+        return (lastCMSampleStatus, readerErr)
+    }
+
+    private static func decodeWithAVAudioFile(
+        url: URL,
+        outputSampleRate: Double,
+        sink: ProcessedAudioSink,
+        onProgress: @Sendable (Double) -> Void
+    ) async throws {
+        let audioFile = try AVAudioFile(forReading: url)
+        let inFormat = audioFile.processingFormat
+        let inRate = inFormat.sampleRate
+        let inChannels = Int(inFormat.channelCount)
+        guard inRate > 0, inChannels > 0 else {
+            throw LyricsVideoExportError.audioUnreadable("AVAudioFile không có định dạng PCM hợp lệ.")
+        }
+
+        let chunkCap: AVAudioFrameCount = 8192
+        let needsResample = abs(inRate - outputSampleRate) >= 1.0
+        if !needsResample && !inFormat.isInterleaved && inFormat.commonFormat == .pcmFormatFloat32 {
+            guard let inBuf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: chunkCap) else {
+                throw LyricsVideoExportError.audioUnreadable("Không cấp phát được bộ đệm AVAudioPCMBuffer.")
+            }
+            while !sink.isDone {
+                if Task.isCancelled { throw LyricsVideoExportError.cancelled }
+                inBuf.frameLength = 0
+                do {
+                    try audioFile.read(into: inBuf, frameCount: chunkCap)
+                } catch {
+                    if sink.writtenSamples > 0 { break }
+                    throw error
+                }
+                let n = Int(inBuf.frameLength)
+                guard n > 0, let ch = inBuf.floatChannelData else { break }
+                let lPtr = ch[0]
+                let rPtr = inChannels >= 2 ? ch[1] : lPtr
+                let take = withExtendedLifetime(inBuf) {
+                    sink.stagePlanar(left: lPtr, right: rPtr, count: n)
+                }
+                if take > 0 {
+                    try await sink.flushStaged(count: take, isMono: inChannels == 1, onProgress: onProgress)
+                }
+            }
+            return
+        }
+
+        guard let outFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: outputSampleRate,
+            channels: 2,
+            interleaved: true
+        ), let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
+            throw LyricsVideoExportError.audioUnreadable(
+                "Không khởi tạo được AVAudioConverter (\(Int(inRate))Hz → \(Int(outputSampleRate))Hz)."
+            )
+        }
+        if inChannels == 1 {
+            converter.channelMap = [NSNumber(value: 0), NSNumber(value: 0)]
+        } else if inChannels > 2 && inFormat.channelLayout == nil {
+            converter.channelMap = [NSNumber(value: 0), NSNumber(value: 1)]
+        }
+
+        guard let inBuf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: chunkCap),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: chunkCap) else {
+            throw LyricsVideoExportError.audioUnreadable("Không cấp phát được bộ đệm chuyển đổi AVAudioConverter.")
+        }
+
+        var reachedEOF = false
+        var readError: Error? = nil
+        var consecutiveEmpty = 0
+
+        while !sink.isDone {
+            if Task.isCancelled { throw LyricsVideoExportError.cancelled }
+            outBuf.frameLength = chunkCap
+            var convError: NSError? = nil
+            let status = converter.convert(to: outBuf, error: &convError) { inNumPackets, outStatus in
+                if reachedEOF {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                let toRead = min(chunkCap, max(AVAudioFrameCount(1), inNumPackets))
+                inBuf.frameLength = 0
+                do {
+                    try audioFile.read(into: inBuf, frameCount: toRead)
+                } catch {
+                    readError = error
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                if inBuf.frameLength == 0 {
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                outStatus.pointee = .haveData
+                return inBuf
+            }
+
+            let outFrames = (status != .error) ? Int(outBuf.frameLength) : 0
+            if outFrames > 0, let ch = outBuf.floatChannelData {
+                consecutiveEmpty = 0
+                let take = withExtendedLifetime(outBuf) {
+                    sink.stageInterleaved(samples: ch[0], count: outFrames, channels: 2)
+                }
+                if take > 0 {
+                    try await sink.flushStaged(count: take, isMono: inChannels == 1, onProgress: onProgress)
+                }
+            } else {
+                consecutiveEmpty += 1
+            }
+
+            if status == .error {
+                if sink.writtenSamples > 0 { break }
+                if let convError { throw convError }
+                if let readError { throw readError }
+                throw LyricsVideoExportError.audioUnreadable("AVAudioConverter trả về lỗi không xác định.")
+            }
+            if status == .endOfStream {
+                if sink.writtenSamples == 0, let readError { throw readError }
+                break
+            }
+            if reachedEOF && outFrames == 0 {
+                if sink.writtenSamples == 0, let readError { throw readError }
+                break
+            }
+            if consecutiveEmpty >= 4 {
+                break
+            }
+        }
+    }
+
+    private static func renderProcessedAudioAndEnergy(
+        asset: AVURLAsset,
+        audioTrack: AVAssetTrack,
+        trackStart: CMTime,
+        start: Double,
+        duration: Double,
+        outputSampleRate: Double,
+        totalFrames: Int,
+        needsEnergy: Bool,
+        project: LyricsVideoProject,
+        outputURL: URL,
+        onProgress: @Sendable (Double) -> Void
+    ) async throws -> [Double] {
+        let readSettings = makeStereoPCMReadSettings(sampleRate: outputSampleRate)
+        let timescale = CMTimeScale(outputSampleRate)
+        var tierErrors: [String] = []
+
+        func runReaderTier(
+            label: String,
+            targetAsset: AVURLAsset,
+            targetTrack: AVAssetTrack,
+            targetTrackStart: CMTime,
+            tierStart: Double,
+            tierDuration: Double,
+            useAudioMix: Bool
+        ) async throws -> [Double]? {
+            let base = (targetTrackStart.isNumeric && CMTimeCompare(targetTrackStart, .zero) > 0) ? targetTrackStart : .zero
+            let hasOffset = tierStart > 0.001 || CMTimeCompare(base, .zero) > 0
+            let useTimeRangeAttempts: [Bool] = (hasOffset || project.useTrim) ? [true, false] : [false]
+
+            for useTimeRange in useTimeRangeAttempts {
+                if Task.isCancelled { throw LyricsVideoExportError.cancelled }
+                let skipFrames = useTimeRange ? Int64(0) : max(0, Int64(round(tierStart * outputSampleRate)))
+                let capFrames = max(1, Int64(ceil(tierDuration * outputSampleRate)))
+                let sink = try ProcessedAudioSink(
+                    sampleRate: outputSampleRate,
+                    duration: tierDuration,
+                    totalFrames: totalFrames,
+                    needsEnergy: needsEnergy,
+                    project: project,
+                    outputURL: outputURL,
+                    skipFrames: skipFrames,
+                    maxOutputFrames: capFrames
+                )
+                var succeeded = false
+                defer { if !succeeded { sink.cancel() } }
+
+                let reader: AVAssetReader
+                do {
+                    reader = try AVAssetReader(asset: targetAsset)
+                } catch {
+                    tierErrors.append("\(label): \(formatAVError(error, stage: "mở reader", extHint: targetAsset.url.pathExtension))")
+                    return nil
+                }
+                if useTimeRange {
+                    let rangeStart = CMTimeAdd(base, CMTime(seconds: tierStart, preferredTimescale: timescale))
+                    let rangeDur = CMTime(seconds: tierDuration, preferredTimescale: timescale)
+                    reader.timeRange = CMTimeRange(start: rangeStart, duration: rangeDur)
+                }
+                let output: AVAssetReaderOutput = useAudioMix
+                    ? AVAssetReaderAudioMixOutput(audioTracks: [targetTrack], audioSettings: readSettings)
+                    : AVAssetReaderTrackOutput(track: targetTrack, outputSettings: readSettings)
+                output.alwaysCopiesSampleData = false
+                guard reader.canAdd(output) else {
+                    reader.cancelReading()
+                    tierErrors.append("\(label): không gắn được đầu ra PCM.")
+                    return nil
+                }
+                reader.add(output)
+                let attemptTag = useTimeRange ? label : "\(label)-full"
+                guard reader.startReading() else {
+                    let rErr = reader.error
+                    reader.cancelReading()
+                    let msg = rErr.map { formatAVError($0, stage: "startReading", extHint: targetAsset.url.pathExtension) }
+                        ?? "startReading thất bại"
+                    tierErrors.append("\(attemptTag): \(msg)")
+                    continue
+                }
+
+                do {
+                    let result = try await drainAssetReader(
+                        reader: reader,
+                        output: output,
+                        expectedSampleRate: outputSampleRate,
+                        sink: sink,
+                        onProgress: onProgress
+                    )
+                    if sink.writtenSamples > 0, (result.readerError == nil || sink.isDone) {
+                        let envelope = try await sink.finish()
+                        succeeded = true
+                        return envelope
+                    }
+                    if let rErr = result.readerError {
+                        tierErrors.append("\(attemptTag): \(formatAVError(rErr, stage: "đọc", extHint: targetAsset.url.pathExtension))")
+                    } else if result.lastStatus != noErr {
+                        tierErrors.append("\(attemptTag): CMSampleBuffer mã \(formatOSStatus(result.lastStatus))")
+                    } else {
+                        tierErrors.append("\(attemptTag): 0 mẫu PCM")
+                    }
+                } catch let err as LyricsVideoExportError {
+                    if case .cancelled = err { throw err }
+                    if case .writerSetupFailed = err { throw err }
+                    tierErrors.append("\(attemptTag): \(err.localizedDescription)")
+                    if !useTimeRange || !hasOffset { return nil }
+                }
+            }
+            return nil
+        }
+
+        func runAVAudioFileTier(
+            label: String,
+            fileURL: URL,
+            tierStart: Double,
+            tierDuration: Double
+        ) async throws -> [Double]? {
+            if Task.isCancelled { throw LyricsVideoExportError.cancelled }
+            let skipFrames = max(0, Int64(round(tierStart * outputSampleRate)))
+            let capFrames = max(1, Int64(ceil(tierDuration * outputSampleRate)))
+            let sink = try ProcessedAudioSink(
+                sampleRate: outputSampleRate,
+                duration: tierDuration,
+                totalFrames: totalFrames,
+                needsEnergy: needsEnergy,
+                project: project,
+                outputURL: outputURL,
+                skipFrames: skipFrames,
+                maxOutputFrames: capFrames
+            )
+            var succeeded = false
+            defer { if !succeeded { sink.cancel() } }
+
+            do {
+                try await decodeWithAVAudioFile(
+                    url: fileURL,
+                    outputSampleRate: outputSampleRate,
+                    sink: sink,
+                    onProgress: onProgress
+                )
+                guard sink.writtenSamples > 0 else {
+                    tierErrors.append("\(label): 0 mẫu PCM")
+                    return nil
+                }
+                let envelope = try await sink.finish()
+                succeeded = true
+                return envelope
+            } catch let err as LyricsVideoExportError {
+                if case .cancelled = err { throw err }
+                if case .writerSetupFailed = err { throw err }
+                tierErrors.append("\(label): \(err.localizedDescription)")
+                return nil
+            } catch {
+                tierErrors.append("\(label): \(formatAVError(error, stage: "AVAudioFile", extHint: fileURL.pathExtension))")
+                return nil
+            }
+        }
+
+        // Tier 1: AVAssetReaderTrackOutput (interleaved stereo Float32 + stereo layout + trackStart offset)
+        if let env = try await runReaderTier(
+            label: "T1",
+            targetAsset: asset,
+            targetTrack: audioTrack,
+            targetTrackStart: trackStart,
+            tierStart: start,
+            tierDuration: duration,
+            useAudioMix: false
+        ) {
+            return env
+        }
+
+        // Tier 2: AVAssetReaderAudioMixOutput (same interleaved stereo Float32 settings)
+        if let env = try await runReaderTier(
+            label: "T2",
+            targetAsset: asset,
+            targetTrack: audioTrack,
+            targetTrackStart: trackStart,
+            tierStart: start,
+            tierDuration: duration,
+            useAudioMix: true
+        ) {
+            return env
+        }
+
+        // Tier 3: AVAudioFile + AVAudioConverter (handles VBR MP3, FLAC, ALAC, WAV, AIFF, CAF cleanly)
+        if let env = try await runAVAudioFileTier(
+            label: "T3",
+            fileURL: asset.url,
+            tierStart: start,
+            tierDuration: duration
+        ) {
+            return env
+        }
+
+        // Tier 4: AVAssetExportSession AppleM4A transcode -> decode via Tier 1 / Tier 3
+        let transcodeURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meine_lvs_t4_\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: transcodeURL) }
+        let trimAttempts: [Bool] = (project.useTrim || start > 0.001) ? [true, false] : [false]
+        let baseStart = (trackStart.isNumeric && CMTimeCompare(trackStart, .zero) > 0) ? trackStart : .zero
+
+        for applyTrim in trimAttempts {
+            if Task.isCancelled { throw LyricsVideoExportError.cancelled }
+            try? FileManager.default.removeItem(at: transcodeURL)
+            guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+                tierErrors.append("T4: không tạo được AVAssetExportSession AppleM4A")
+                break
+            }
+            if applyTrim {
+                exporter.timeRange = CMTimeRange(
+                    start: CMTimeAdd(baseStart, CMTime(seconds: start, preferredTimescale: timescale)),
+                    duration: CMTime(seconds: duration, preferredTimescale: timescale)
+                )
+            }
+            do {
+                try await exporter.export(to: transcodeURL, as: .m4a)
+            } catch {
+                if Task.isCancelled { throw LyricsVideoExportError.cancelled }
+                tierErrors.append("T4\(applyTrim ? "-trim" : ""): \(formatAVError(error, stage: "AppleM4A", extHint: asset.url.pathExtension))")
+                continue
+            }
+            let t4Asset = AVURLAsset(url: transcodeURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            let t4Start = applyTrim ? 0.0 : start
+            if let t4Track = (try? await t4Asset.loadTracks(withMediaType: .audio))?.first {
+                let t4TrackStart = (try? await t4Track.load(.timeRange).start) ?? .zero
+                if let env = try await runReaderTier(
+                    label: "T4-T1",
+                    targetAsset: t4Asset,
+                    targetTrack: t4Track,
+                    targetTrackStart: t4TrackStart,
+                    tierStart: t4Start,
+                    tierDuration: duration,
+                    useAudioMix: false
+                ) {
+                    return env
+                }
+            }
+            if let env = try await runAVAudioFileTier(
+                label: "T4-T3",
+                fileURL: transcodeURL,
+                tierStart: t4Start,
+                tierDuration: duration
+            ) {
+                return env
+            }
+        }
+
+        try? FileManager.default.removeItem(at: outputURL)
+        let detail = tierErrors.isEmpty
+            ? "Không giải mã được mẫu âm thanh nào từ tệp nhạc."
+            : tierErrors.suffix(4).joined(separator: " | ")
+        throw LyricsVideoExportError.audioUnreadable(detail)
+    }
+
+    private static func makeInterleavedStereoSampleBuffer(
+        interleaved: [Float],
+        frameOffset: Int,
         count: Int,
         pts: CMTime,
         format: CMAudioFormatDescription
-    ) -> CMSampleBuffer? {
-        guard count > 0 else { return nil }
-        let planeBytes = count * MemoryLayout<Float>.size
-        let totalBytes = planeBytes * 2
-        var blockOpt: CMBlockBuffer?
-        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: totalBytes, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: totalBytes, flags: 0, blockBufferOut: &blockOpt) == kCMBlockBufferNoErr,
-              let block = blockOpt else { return nil }
-        _ = left.withUnsafeBytes { lb in
-            CMBlockBufferReplaceDataBytes(with: lb.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: planeBytes)
+    ) -> (buffer: CMSampleBuffer?, status: OSStatus) {
+        guard count > 0, frameOffset >= 0, (frameOffset + count) * 2 <= interleaved.count else {
+            return (nil, -50)
         }
-        _ = right.withUnsafeBytes { rb in
-            CMBlockBufferReplaceDataBytes(with: rb.baseAddress!, blockBuffer: block, offsetIntoDestination: planeBytes, dataLength: planeBytes)
+        let totalBytes = count * 2 * MemoryLayout<Float>.size
+        var blockOpt: CMBlockBuffer?
+        let allocStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: nil,
+            memoryBlock: nil,
+            blockLength: totalBytes,
+            blockAllocator: nil,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: totalBytes,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockOpt
+        )
+        guard allocStatus == kCMBlockBufferNoErr, let block = blockOpt else {
+            return (nil, allocStatus)
+        }
+        let byteOffset = frameOffset * 2 * MemoryLayout<Float>.size
+        let copyStatus = interleaved.withUnsafeBytes { buf -> OSStatus in
+            guard let base = buf.baseAddress else { return -50 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base.advanced(by: byteOffset),
+                blockBuffer: block,
+                offsetIntoDestination: 0,
+                dataLength: totalBytes
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else {
+            return (nil, copyStatus)
         }
         var sampleOpt: CMSampleBuffer?
-        let status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+        let sampleStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
             allocator: nil,
             dataBuffer: block,
             formatDescription: format,
@@ -3785,7 +4791,7 @@ enum LyricsVideoExporter {
             packetDescriptions: nil,
             sampleBufferOut: &sampleOpt
         )
-        return status == noErr ? sampleOpt : nil
+        return (sampleStatus == noErr ? sampleOpt : nil, sampleStatus)
     }
 
     static func saveVideoToPhotos(_ url: URL) async throws {

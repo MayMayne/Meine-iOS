@@ -567,13 +567,32 @@ struct MangaReaderView: View {
                         let allSelectable = CustomFontManager.allMangaSelectableFonts(userFonts: app.customFonts)
                         let activeMappedPS = app.mangaTranslationSettings.assignedFontPSName(forSourceSignature: detectedSig.rawValue)
                         let activeFontName: String = {
-                            if let ps = activeMappedPS, let f = allSelectable.first(where: { $0.postScriptName == ps }) {
+                            if !app.mangaTranslationSettings.autoSelectRoleFonts {
+                                if let ps = app.mangaTranslationSettings.singleOverrideFontPSName, !ps.isEmpty,
+                                   let f = allSelectable.first(where: { $0.postScriptName == ps }) {
+                                    return f.displayName
+                                }
+                                return CustomFontManager.defaultBundledComicFont(for: .dialogue)?.displayName ?? "Mặc định"
+                            }
+                            if let ps = activeMappedPS, !ps.isEmpty,
+                               let f = allSelectable.first(where: { $0.postScriptName == ps }) {
+                                return f.displayName
+                            }
+                            if let cid = bubble.customFontID, !cid.isEmpty,
+                               let f = allSelectable.first(where: { $0.postScriptName == cid || $0.displayName.caseInsensitiveCompare(cid) == .orderedSame }) {
+                                return f.displayName
+                            }
+                            if let rolePS = app.mangaTranslationSettings.assignedFontPSName(for: bubble.role), !rolePS.isEmpty,
+                               let f = allSelectable.first(where: { $0.postScriptName == rolePS }) {
                                 return f.displayName
                             }
                             if let def = CustomFontManager.defaultFont(forSourceSignature: detectedSig) {
                                 return def.displayName
                             }
-                            return "Mặc định"
+                            if let uf = app.customFonts.first(where: { $0.supportsVietnamese && $0.suggestedRole == bubble.role }) {
+                                return uf.displayName
+                            }
+                            return CustomFontManager.defaultBundledComicFont(for: bubble.role)?.displayName ?? "Mặc định"
                         }()
 
                         HStack(spacing: 8) {
@@ -2824,15 +2843,9 @@ struct MangaReaderView: View {
         initialVisiblePageReady = false
         let crop = autoCrop
         initialVisiblePageGateTask = Task { @MainActor in
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    _ = await chapter.cache.decodedPage(at: targetPage, autoCrop: crop)
-                }
-                group.addTask {
-                    try? await Task.sleep(for: .milliseconds(2500))
-                }
-                _ = await group.next()
-                group.cancelAll()
+            _ = await UpstreamRunner.withHardTimeout(seconds: 2.5, fallback: false) {
+                _ = await chapter.cache.decodedPage(at: targetPage, autoCrop: crop)
+                return true
             }
             guard !Task.isCancelled, chapterStreamGeneration == gen else { return }
             initialVisiblePageReady = true
@@ -2954,11 +2967,16 @@ struct MangaReaderView: View {
                 target.pageURLs = []
             }
             MangaChapterPageResolver.clearDiagnostic()
-            let resolvedPages = await MangaChapterPageResolver.resolvePages(
-                for: target,
-                source: app.source(byID: sourceID),
-                forceRefresh: forceRefresh
-            )
+            let chapSnapshot = target
+            let srcSnapshot = app.source(byID: sourceID)
+            let doRefresh = forceRefresh
+            let resolvedPages = await UpstreamRunner.withHardTimeout(seconds: 18.0, fallback: []) {
+                await MangaChapterPageResolver.resolvePages(
+                    for: chapSnapshot,
+                    source: srcSnapshot,
+                    forceRefresh: doRefresh
+                )
+            }
             if !resolvedPages.isEmpty {
                 target.pageURLs = resolvedPages
                 if seriesChapters.indices.contains(index) {
@@ -3303,7 +3321,11 @@ struct MangaReaderView: View {
 
         appendingNextChapter = true
         let gen = chapterStreamGeneration
-        defer { appendingNextChapter = false }
+        defer {
+            if chapterStreamGeneration == gen {
+                appendingNextChapter = false
+            }
+        }
 
         let nextChap = await loadChapterModel(at: nextIdx)
         guard chapterStreamGeneration == gen,
@@ -3325,7 +3347,11 @@ struct MangaReaderView: View {
         let gen = chapterStreamGeneration
         suppressWebtoonAppearUntil = Date().addingTimeInterval(0.45)
         isLoadingChapter = true
-        defer { isLoadingChapter = false }
+        defer {
+            if chapterStreamGeneration == gen {
+                isLoadingChapter = false
+            }
+        }
 
         for chap in loadedChapters {
             await chap.cache.clearDecodedImages()

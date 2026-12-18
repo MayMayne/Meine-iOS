@@ -278,8 +278,71 @@ enum MangaPDFRenderer {
     }
 }
 
+/// Bounded thread-safe registry mapping primary manga page image URLs to backup CDN/mirror URLs
+/// (e.g. `data-sv1` / `data-sv2` / `data-original` / `data-cdn` or vBook `fallback` entries).
+final class MangaImageFallbackRegistry: @unchecked Sendable {
+    static let shared = MangaImageFallbackRegistry()
+
+    private let lock = NSLock()
+    private let maxEntries = 2048
+    private var entries: [String: [String]] = [:]
+    private var insertionOrder: [String] = []
+
+    func register(primary: String, fallbacks: [String]) {
+        let cleanPrimary = CuuTruyenDRMDescrambler.splitURLAndDRM(primary)
+            .cleanURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPrimary.isEmpty, !fallbacks.isEmpty else { return }
+
+        var cleaned: [String] = []
+        var seen: Set<String> = [cleanPrimary]
+        for raw in fallbacks {
+            let candidate = CuuTruyenDRMDescrambler.splitURLAndDRM(raw)
+                .cleanURL
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty,
+                  (candidate.hasPrefix("http://") || candidate.hasPrefix("https://")),
+                  seen.insert(candidate).inserted else { continue }
+            cleaned.append(candidate)
+            if cleaned.count >= 4 { break }
+        }
+        guard !cleaned.isEmpty else { return }
+
+        lock.lock()
+        if var existing = entries[cleanPrimary] {
+            var existingSet = Set(existing)
+            for item in cleaned where existingSet.insert(item).inserted {
+                existing.append(item)
+                if existing.count >= 4 { break }
+            }
+            entries[cleanPrimary] = existing
+        } else {
+            if insertionOrder.count >= maxEntries {
+                let dropCount = min(256, insertionOrder.count)
+                for key in insertionOrder.prefix(dropCount) {
+                    entries.removeValue(forKey: key)
+                }
+                insertionOrder.removeFirst(dropCount)
+            }
+            entries[cleanPrimary] = cleaned
+            insertionOrder.append(cleanPrimary)
+        }
+        lock.unlock()
+    }
+
+    func fallbacks(for primary: String) -> [String] {
+        let cleanPrimary = CuuTruyenDRMDescrambler.splitURLAndDRM(primary)
+            .cleanURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPrimary.isEmpty else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[cleanPrimary] ?? []
+    }
+}
+
 /// Refcounted in-flight manga page download deduplicator with live `URLSessionTask.priority` promotion,
-/// tight `8s` request timeout, inferred CDN `Referer`, and automatic MangaDex `uploads.mangadex.org` fallback.
+/// tight `8s` request timeout, inferred CDN `Referer`, backup CDN fallback, and automatic MangaDex `uploads.mangadex.org` fallback.
 actor MangaPageDownloadCoordinator {
     static let shared = MangaPageDownloadCoordinator()
 
@@ -289,6 +352,7 @@ actor MangaPageDownloadCoordinator {
     }
 
     private final class ActiveDownload {
+        let token = UUID()
         var task: URLSessionDataTask?
         var priority: Float
         var waiters: [Waiter] = []
@@ -322,16 +386,25 @@ actor MangaPageDownloadCoordinator {
                 }
 
                 let entry = ActiveDownload(priority: targetPriority)
+                let token = entry.token
                 entry.waiters.append(Waiter(id: waiterID, continuation: cont))
                 active[urlString] = entry
 
                 entry.workTask = Task.detached(priority: highPriority ? .userInitiated : .utility) { [weak self] in
-                    let data = await self?.performDownload(urlString: urlString, url: url)
-                    await self?.finish(urlString: urlString, data: data)
+                    let data = await self?.performDownload(urlString: urlString, url: url, token: token)
+                    await self?.finish(urlString: urlString, token: token, data: data)
                 }
             }
         } onCancel: {
             Task { await self.cancelWaiter(urlString: urlString, waiterID: waiterID) }
+        }
+    }
+
+    func promotePriority(for urlString: String) {
+        guard let existing = active[urlString] else { return }
+        if URLSessionTask.highPriority > existing.priority {
+            existing.priority = URLSessionTask.highPriority
+            existing.task?.priority = URLSessionTask.highPriority
         }
     }
 
@@ -347,17 +420,18 @@ actor MangaPageDownloadCoordinator {
         }
     }
 
-    private func finish(urlString: String, data: Data?) {
-        guard let entry = active.removeValue(forKey: urlString) else { return }
-        let waiters = entry.waiters
-        entry.waiters.removeAll()
+    private func finish(urlString: String, token: UUID, data: Data?) {
+        guard let existing = active[urlString], existing.token == token else { return }
+        active.removeValue(forKey: urlString)
+        let waiters = existing.waiters
+        existing.waiters.removeAll()
         for w in waiters {
             w.continuation.resume(returning: data)
         }
     }
 
-    private func setActiveTask(_ task: URLSessionDataTask?, for urlString: String) {
-        guard let entry = active[urlString] else {
+    private func setActiveTask(_ task: URLSessionDataTask?, for urlString: String, token: UUID) {
+        guard let entry = active[urlString], entry.token == token else {
             task?.cancel()
             return
         }
@@ -386,20 +460,38 @@ actor MangaPageDownloadCoordinator {
         let data: Data?
         let statusCode: Int?
         let transportFailed: Bool
+        let isTimeoutOrReset: Bool
     }
 
-    private func performSingleRequest(urlString: String, url: URL, refererOverride: String? = nil) async -> SingleRequestOutcome {
-        guard let entry = active[urlString] else {
-            return SingleRequestOutcome(data: nil, statusCode: nil, transportFailed: false)
+    private func performSingleRequest(
+        urlString: String,
+        url: URL,
+        token: UUID,
+        refererOverride: String? = nil,
+        forceReferer: Bool = false,
+        stripReferer: Bool = false,
+        timeout: TimeInterval = 8
+    ) async -> SingleRequestOutcome {
+        guard let entry = active[urlString], entry.token == token else {
+            return SingleRequestOutcome(data: nil, statusCode: nil, transportFailed: false, isTimeoutOrReset: false)
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 8
+        req.timeoutInterval = timeout
         MeineFastCDN.applyFastTransport(to: &req)
         CloudHTTPAuthRegistry.shared.apply(to: &req)
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue(LiveMangaSourceEngine.userAgent(for: url), forHTTPHeaderField: "User-Agent")
         }
-        if req.value(forHTTPHeaderField: "Referer") == nil {
+        if stripReferer {
+            req.setValue(nil, forHTTPHeaderField: "Referer")
+            req.setValue(nil, forHTTPHeaderField: "Origin")
+        } else if forceReferer {
+            if let refererOverride, !refererOverride.isEmpty {
+                req.setValue(refererOverride, forHTTPHeaderField: "Referer")
+            } else {
+                req.setValue(nil, forHTTPHeaderField: "Referer")
+            }
+        } else if req.value(forHTTPHeaderField: "Referer") == nil {
             if let refererOverride, !refererOverride.isEmpty {
                 req.setValue(refererOverride, forHTTPHeaderField: "Referer")
             } else if let ref = LiveMangaSourceEngine.inferredCDNReferer(for: url) {
@@ -409,73 +501,166 @@ actor MangaPageDownloadCoordinator {
         if req.value(forHTTPHeaderField: "Accept") == nil {
             req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
         }
+        MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
 
         let initialPriority = entry.priority
-        let result: (Data?, URLResponse?, Bool) = await withCheckedContinuation { cont in
-            let task = MeineNetwork.mangaPageSession.dataTask(with: req) { data, resp, err in
-                if let err {
-                    _ = err
-                    cont.resume(returning: (nil, resp, true))
-                } else {
-                    cont.resume(returning: (data, resp, false))
-                }
+        let finalReq = req
+        let result: (Data?, URLResponse?, Error?) = await withCheckedContinuation { cont in
+            let task = MeineNetwork.mangaPageSession.dataTask(with: finalReq) { data, resp, err in
+                cont.resume(returning: (data, resp, err))
             }
             task.priority = initialPriority
-            Task { await self.setActiveTask(task, for: urlString) }
+            Task { await self.setActiveTask(task, for: urlString, token: token) }
             task.resume()
         }
-        setActiveTask(nil, for: urlString)
+        setActiveTask(nil, for: urlString, token: token)
 
+        if let err = result.2 {
+            SharedDeadHostCache.shared.recordTransportError(err, for: url)
+            let nsErr = err as NSError
+            let timeoutOrReset = nsErr.domain == NSURLErrorDomain
+                && (nsErr.code == NSURLErrorTimedOut || nsErr.code == NSURLErrorNetworkConnectionLost)
+            let code = (result.1 as? HTTPURLResponse)?.statusCode
+            return SingleRequestOutcome(data: nil, statusCode: code, transportFailed: true, isTimeoutOrReset: timeoutOrReset)
+        }
         guard let data = result.0,
               let resp = result.1,
               let http = resp as? HTTPURLResponse else {
             let code = (result.1 as? HTTPURLResponse)?.statusCode
-            return SingleRequestOutcome(data: nil, statusCode: code, transportFailed: result.2)
+            return SingleRequestOutcome(data: nil, statusCode: code, transportFailed: false, isTimeoutOrReset: false)
         }
+        SharedDeadHostCache.shared.recordHealthyHost(url.host)
         guard (200..<300).contains(http.statusCode),
               MangaPageDiskCache.isValidImageData(data, contentType: http.value(forHTTPHeaderField: "Content-Type")) else {
-            return SingleRequestOutcome(data: nil, statusCode: http.statusCode, transportFailed: false)
+            return SingleRequestOutcome(data: nil, statusCode: http.statusCode, transportFailed: false, isTimeoutOrReset: false)
         }
-        return SingleRequestOutcome(data: data, statusCode: http.statusCode, transportFailed: false)
+        return SingleRequestOutcome(data: data, statusCode: http.statusCode, transportFailed: false, isTimeoutOrReset: false)
     }
 
-    private func performDownload(urlString: String, url: URL) async -> Data? {
+    private func performDownload(urlString: String, url: URL, token: UUID) async -> Data? {
         let inferredReferer = LiveMangaSourceEngine.inferredCDNReferer(for: url)
         let upgraded = MangaImageURLUpgrader.upgrade(url.absoluteString, referer: inferredReferer)
         let primaryTargetURL = URL(string: upgraded.primaryURL) ?? url
 
-        let firstTry = await performSingleRequest(
+        var lastOutcome = await performSingleRequest(
             urlString: urlString,
             url: primaryTargetURL,
+            token: token,
             refererOverride: inferredReferer
         )
-        if let primaryData = firstTry.data {
+        if let primaryData = lastOutcome.data {
             return primaryData
         }
         guard !Task.isCancelled else { return nil }
 
+        var activeURL = primaryTargetURL
+        var triedURLs: Set<String> = [primaryTargetURL.absoluteString]
+
         if let fallbackStr = upgraded.fallbackOriginalURL,
-           let fallbackURL = URL(string: fallbackStr) {
+           let fallbackURL = URL(string: fallbackStr),
+           triedURLs.insert(fallbackURL.absoluteString).inserted {
             let shouldRetryOriginal: Bool = {
-                if firstTry.transportFailed { return true }
-                guard let code = firstTry.statusCode else { return true }
+                if lastOutcome.transportFailed { return true }
+                guard let code = lastOutcome.statusCode else { return true }
                 return code == 403 || code == 404 || code == 410 || code >= 400
             }()
             if shouldRetryOriginal {
                 let fallbackTry = await performSingleRequest(
                     urlString: urlString,
                     url: fallbackURL,
+                    token: token,
                     refererOverride: inferredReferer
                 )
                 if let fallbackData = fallbackTry.data {
                     return fallbackData
                 }
+                lastOutcome = fallbackTry
+                activeURL = fallbackURL
             }
         }
         guard !Task.isCancelled else { return nil }
 
+        let isRetryableHTTP: (Int?) -> Bool = { code in
+            guard let code else { return false }
+            return code == 403 || code == 404 || (500..<600).contains(code)
+        }
+
+        // 1) On HTTP 403, retry once with alternate Referer (origin `scheme://host/` or stripped Referer).
+        if lastOutcome.statusCode == 403 {
+            let storedHeaders = CloudHTTPAuthRegistry.shared.headers(for: activeURL)
+            let currentRef = storedHeaders.first(where: { $0.key.caseInsensitiveCompare("Referer") == .orderedSame })?.value
+                ?? inferredReferer
+            let originRef: String? = {
+                if let currentRef,
+                   let refURL = URL(string: currentRef),
+                   let scheme = refURL.scheme,
+                   let host = refURL.host {
+                    let origin = refURL.port.map { "\(scheme)://\(host):\($0)/" } ?? "\(scheme)://\(host)/"
+                    if origin.caseInsensitiveCompare(currentRef) != .orderedSame {
+                        return origin
+                    }
+                }
+                return nil
+            }()
+            let refTry = await performSingleRequest(
+                urlString: urlString,
+                url: activeURL,
+                token: token,
+                refererOverride: originRef,
+                forceReferer: originRef != nil,
+                stripReferer: originRef == nil,
+                timeout: 7.0
+            )
+            if let refData = refTry.data {
+                return refData
+            }
+            lastOutcome = refTry
+            guard !Task.isCancelled else { return nil }
+        }
+
+        // 2) Try registered backup CDN URLs (e.g. `data-sv1` / `data-sv2` / `data-original` / `data-cdn` / vBook `fallback`).
+        if isRetryableHTTP(lastOutcome.statusCode) || lastOutcome.transportFailed {
+            let backupStrings = MangaImageFallbackRegistry.shared.fallbacks(for: urlString)
+            for fbStr in backupStrings {
+                guard !Task.isCancelled else { return nil }
+                guard let fbURL = URL(string: fbStr),
+                      triedURLs.insert(fbURL.absoluteString).inserted else { continue }
+                let fbRef = LiveMangaSourceEngine.inferredCDNReferer(for: fbURL) ?? inferredReferer
+                let fbTry = await performSingleRequest(
+                    urlString: urlString,
+                    url: fbURL,
+                    token: token,
+                    refererOverride: fbRef,
+                    timeout: 7.0
+                )
+                if let fbData = fbTry.data {
+                    return fbData
+                }
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+
+        // 3) Retry transient timeout/reset or 5xx once after a short 250ms backoff.
+        let isTransientFailure = lastOutcome.isTimeoutOrReset
+            || (lastOutcome.statusCode.map { (500..<600).contains($0) } ?? false)
+        if isTransientFailure {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return nil }
+            let retryTry = await performSingleRequest(
+                urlString: urlString,
+                url: activeURL,
+                token: token,
+                refererOverride: inferredReferer,
+                timeout: 8.0
+            )
+            if let retryData = retryTry.data {
+                return retryData
+            }
+            guard !Task.isCancelled else { return nil }
+        }
+
         if let mdFallback = Self.mangaDexUploadsFallbackURL(for: url) {
-            return await performSingleRequest(urlString: urlString, url: mdFallback).data
+            return await performSingleRequest(urlString: urlString, url: mdFallback, token: token, timeout: 7.0).data
         }
         return nil
     }
@@ -787,7 +972,13 @@ actor MangaRingBufferCache {
 
     /// Maximum pages ahead to download raw compressed bytes into `MangaPageDiskCache` (decoupled from bitmap cap!).
     private var effectiveRawPrefetchAhead: Int {
-        isMegaStripChapter ? max(configuredPrefetchAhead, 4) : configuredPrefetchAhead
+        if isMegaStripChapter {
+            return max(configuredPrefetchAhead, 4)
+        }
+        if ThermalGovernor.currentTier >= .throttled {
+            return effectivePrefetchAhead
+        }
+        return max(effectivePrefetchAhead, min(8, effectivePrefetchAhead + 3))
     }
 
     private var effectiveRetainBehind: Int {
@@ -880,7 +1071,7 @@ actor MangaRingBufferCache {
               !LazyZIPArchiveEngine.isLazyZIPURL(cleanURLString),
               let url = MediaLocator.url(for: cleanURLString),
               !url.isFileURL,
-              MangaPageDiskCache.read(for: cleanURLString) == nil else { return }
+              !MangaPageDiskCache.exists(for: cleanURLString) else { return }
         if let data = await MangaPageDownloadCoordinator.shared.fetch(
             urlString: cleanURLString,
             url: url,
@@ -978,6 +1169,12 @@ actor MangaRingBufferCache {
         let loaded: DecodedMangaPage?
         let alreadyCropped: Bool
         if let running = inFlight[index], running.cropped == autoCrop {
+            if pageURLs.indices.contains(index) {
+                let (cleanURL, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(pageURLs[index])
+                if !cleanURL.isEmpty {
+                    await MangaPageDownloadCoordinator.shared.promotePriority(for: cleanURL)
+                }
+            }
             alreadyCropped = running.cropped
             loaded = await running.task.value
         } else {

@@ -1079,7 +1079,8 @@ actor AIGatewayClient {
         user: String,
         using cfg: AIGatewayConfig? = nil,
         jsonMode: Bool = false,
-        timeoutSeconds: TimeInterval = 45
+        timeoutSeconds: TimeInterval = 45,
+        temperature: Double? = nil
     ) async throws -> String {
         try await completeRaw(
             system: system,
@@ -1088,7 +1089,8 @@ actor AIGatewayClient {
             jsonMode: jsonMode,
             timeoutSeconds: timeoutSeconds,
             relaxedParams: false,
-            allowAuthRefresh: true
+            allowAuthRefresh: true,
+            temperature: temperature
         )
     }
 
@@ -1099,8 +1101,10 @@ actor AIGatewayClient {
         jsonMode: Bool = false,
         timeoutSeconds: TimeInterval = 90,
         relaxedParams: Bool = false,
-        allowAuthRefresh: Bool = true
+        allowAuthRefresh: Bool = true,
+        temperature: Double? = nil
     ) async throws -> String {
+        let effectiveTemp = temperature ?? 0.2
         if cfg.provider == .localOnDevice {
             do {
                 return try await OnDeviceLocalTextAIEngine.shared.completeSemanticPrompt(
@@ -1132,7 +1136,7 @@ actor AIGatewayClient {
         func buildGeminiGenConfig() -> JSONValue {
             var gc: [String: JSONValue] = [:]
             if !relaxedParams {
-                gc["temperature"] = .number(0.2)
+                gc["temperature"] = .number(effectiveTemp)
             }
             if jsonMode && !relaxedParams {
                 gc["responseMimeType"] = .string("application/json")
@@ -1174,7 +1178,7 @@ actor AIGatewayClient {
                     ])
                 ]
                 if !relaxedParams && !isOpenAIReasoning {
-                    p["temperature"] = .number(0.2)
+                    p["temperature"] = .number(effectiveTemp)
                 }
                 if jsonMode && !relaxedParams && !isOpenAIReasoning {
                     p["response_format"] = .object(["type": .string("json_object")])
@@ -1213,7 +1217,7 @@ actor AIGatewayClient {
                 ])
             ]
             if !relaxedParams {
-                p["temperature"] = .number(0.2)
+                p["temperature"] = .number(effectiveTemp)
             }
             payload = p
         default:
@@ -1259,7 +1263,7 @@ actor AIGatewayClient {
                     ])
                 ]
                 if !relaxedParams && !isOpenAIReasoning {
-                    p["temperature"] = .number(0.2)
+                    p["temperature"] = .number(effectiveTemp)
                 }
                 if jsonMode && !relaxedParams && !isOpenAIReasoning {
                     p["response_format"] = .object(["type": .string("json_object")])
@@ -1292,7 +1296,8 @@ actor AIGatewayClient {
                         jsonMode: jsonMode,
                         timeoutSeconds: timeoutSeconds,
                         relaxedParams: relaxedParams,
-                        allowAuthRefresh: false
+                        allowAuthRefresh: false,
+                        temperature: temperature
                     )
                 }
                 throw gwErr
@@ -1304,7 +1309,8 @@ actor AIGatewayClient {
                     jsonMode: jsonMode,
                     timeoutSeconds: timeoutSeconds,
                     relaxedParams: true,
-                    allowAuthRefresh: allowAuthRefresh
+                    allowAuthRefresh: allowAuthRefresh,
+                    temperature: temperature
                 )
             default:
                 throw gwErr

@@ -2067,17 +2067,32 @@ final class VaxJSRuntime: @unchecked Sendable {
             }
 
             var snap = box.snapshot()
+            let cfMitigated = (snap.headers["cf-mitigated"] ?? "").lowercased().contains("challenge")
             if !snap.isSuccessful,
                cancelToken?.isCancelled != true,
                spec.method == "GET",
                !isVaxWorker,
-               (snap.statusCode == 403 || snap.statusCode == 503),
+               (snap.statusCode == 403 || snap.statusCode == 503 || cfMitigated),
                let cfURL = URL(string: candidate),
-               HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: snap.body, title: "") {
+               (cfMitigated || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: snap.body, title: "")) {
                 let cfSem = DispatchSemaphore(value: 0)
                 final class CFResBox: @unchecked Sendable {
-                    var html: String?
-                    var finalURL: String?
+                    private let lock = NSLock()
+                    private var html: String?
+                    private var finalURL: String?
+
+                    func store(html: String, finalURL: String) {
+                        lock.lock()
+                        self.html = html
+                        self.finalURL = finalURL
+                        lock.unlock()
+                    }
+
+                    func snapshot() -> (html: String?, finalURL: String?) {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        return (html, finalURL)
+                    }
                 }
                 let cfBox = CFResBox()
                 let refHdr = req.value(forHTTPHeaderField: "Referer")
@@ -2089,8 +2104,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                         timeout: 4.8
                     ), !rendered.isEmpty,
                        !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rendered, title: "") {
-                        cfBox.html = rendered
-                        cfBox.finalURL = navURL.absoluteString
+                        cfBox.store(html: rendered, finalURL: navURL.absoluteString)
                     }
                     cfSem.signal()
                 }
@@ -2105,16 +2119,17 @@ final class VaxJSRuntime: @unchecked Sendable {
                         return VaxHTTPResData(isSuccessful: false, statusCode: 499, body: "", headers: [:], setCookies: [], finalURL: candidate)
                     }
                 }
-                if let cfHTML = cfBox.html, !cfHTML.isEmpty {
+                let cfSnap = cfBox.snapshot()
+                if let cfHTML = cfSnap.html, !cfHTML.isEmpty {
                     SharedDeadHostCache.shared.recordHealthyHost(cfURL.host)
-                    VaxUpstreamEngine.clearAuthChallenges()
+                    VaxUpstreamEngine.clearAuthChallenge(forHost: cfURL.host)
                     snap = VaxHTTPResData(
                         isSuccessful: true,
                         statusCode: 200,
                         body: cfHTML,
                         headers: snap.headers,
                         setCookies: snap.setCookies,
-                        finalURL: cfBox.finalURL ?? snap.finalURL
+                        finalURL: cfSnap.finalURL ?? snap.finalURL
                     )
                 }
             }
@@ -2425,25 +2440,92 @@ final class VaxJSRuntime: @unchecked Sendable {
 
     /// Invokes multiple calls sequentially inside a least-busy pooled isolated `JSContext` slot.
     func invokeSequence(script: String, steps: [(fn: String, args: [String])]) async -> [String?] {
+        let token = VaxCancellationToken()
         let isForeground = (Task.currentPriority >= .medium)
-        return await withCheckedContinuation { cont in
-            contextInitQueue.async {
-                guard let entry = self.acquireOrCreatePoolEntry(script: script, isForeground: isForeground) else {
-                    cont.resume(returning: Array(repeating: nil, count: steps.count))
+        let emptyResult: [String?] = Array(repeating: nil, count: steps.count)
+        final class SeqOnceBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<[String?], Never>?
+            private var resolved: [String?]?
+            private var resumed = false
+
+            func bind(_ cont: CheckedContinuation<[String?], Never>) -> Bool {
+                let immediate: [String?]? = lock.withLock {
+                    guard !resumed else { return nil }
+                    if let val = resolved {
+                        resolved = nil
+                        resumed = true
+                        return val
+                    }
+                    continuation = cont
+                    return nil
+                }
+                if let immediate {
+                    cont.resume(returning: immediate)
+                    return false
+                }
+                return true
+            }
+
+            func resume(_ value: [String?]) {
+                let cont: CheckedContinuation<[String?], Never>? = lock.withLock {
+                    guard !resumed, resolved == nil else { return nil }
+                    if let c = continuation {
+                        continuation = nil
+                        resumed = true
+                        return c
+                    }
+                    resolved = value
+                    return nil
+                }
+                cont?.resume(returning: value)
+            }
+        }
+        let box = SeqOnceBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                guard box.bind(cont) else { return }
+                if token.isCancelled {
+                    box.resume(emptyResult)
                     return
                 }
-                entry.queue.async {
-                    defer {
-                        entry.domRegistry.clear()
-                        self.releasePoolEntry(entry)
+                contextInitQueue.async {
+                    if token.isCancelled {
+                        box.resume(emptyResult)
+                        return
                     }
-                    entry.metaBox.clearException()
-                    let out = steps.map { step in
-                        self.callFunction(in: entry.context, name: step.fn, args: step.args)
+                    guard let entry = self.acquireOrCreatePoolEntry(script: script, isForeground: isForeground) else {
+                        box.resume(emptyResult)
+                        return
                     }
-                    cont.resume(returning: out)
+                    entry.queue.async {
+                        defer {
+                            entry.metaBox.setCancellationToken(nil)
+                            entry.domRegistry.clear()
+                            self.releasePoolEntry(entry)
+                        }
+                        if token.isCancelled {
+                            box.resume(emptyResult)
+                            return
+                        }
+                        entry.metaBox.setCancellationToken(token)
+                        entry.metaBox.clearException()
+                        var out: [String?] = []
+                        out.reserveCapacity(steps.count)
+                        for step in steps {
+                            if token.isCancelled {
+                                box.resume(emptyResult)
+                                return
+                            }
+                            out.append(self.callFunction(in: entry.context, name: step.fn, args: step.args))
+                        }
+                        box.resume(token.isCancelled ? emptyResult : out)
+                    }
                 }
             }
+        } onCancel: {
+            token.cancel()
+            box.resume(emptyResult)
         }
     }
 
@@ -5630,9 +5712,10 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
 
     private static let slugCacheTTL: TimeInterval = 120.0
 
-    private let mediaSession: URLSession
+    private let sessionLock = NSLock()
+    private var _mediaSession: URLSession?
     private let streamDelegate = StreamTaskDelegate()
-    private let streamSession: URLSession
+    private var _streamSession: URLSession?
     private let stateLock = NSLock()
     private var sessions: [String: Session] = [:]
     private var sessionOrder: [String] = []
@@ -5641,21 +5724,48 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
     private var activeTasks: [ObjectIdentifier: (token: String, task: Task<Void, Never>)] = [:]
     private let maxSessions = 6
 
-    private override init() {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 18
-        cfg.timeoutIntervalForResource = 60
-        cfg.httpMaximumConnectionsPerHost = 6
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.mediaSession = URLSession(configuration: cfg)
+    private var mediaSession: URLSession {
+        sessionLock.withLock {
+            if let existing = _mediaSession { return existing }
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 18
+            cfg.timeoutIntervalForResource = 60
+            cfg.httpMaximumConnectionsPerHost = 6
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
+            let created = URLSession(configuration: cfg)
+            _mediaSession = created
+            return created
+        }
+    }
 
-        let streamCfg = URLSessionConfiguration.ephemeral
-        streamCfg.timeoutIntervalForRequest = 18
-        streamCfg.timeoutIntervalForResource = 90
-        streamCfg.httpMaximumConnectionsPerHost = 6
-        streamCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.streamSession = URLSession(configuration: streamCfg, delegate: self.streamDelegate, delegateQueue: nil)
+    private var streamSession: URLSession {
+        sessionLock.withLock {
+            if let existing = _streamSession { return existing }
+            let streamCfg = URLSessionConfiguration.ephemeral
+            streamCfg.timeoutIntervalForRequest = 18
+            streamCfg.timeoutIntervalForResource = 90
+            streamCfg.httpMaximumConnectionsPerHost = 6
+            streamCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            MeineNetworkRoutingManager.shared.applyProxy(to: streamCfg)
+            let created = URLSession(configuration: streamCfg, delegate: self.streamDelegate, delegateQueue: nil)
+            _streamSession = created
+            return created
+        }
+    }
+
+    private override init() {
         super.init()
+        MeineNetworkRoutingManager.shared.registerSessionRebuildHandler { [weak self] in
+            guard let self else { return }
+            let retired: [URLSession] = self.sessionLock.withLock {
+                let old = [self._mediaSession, self._streamSession].compactMap { $0 }
+                self._mediaSession = nil
+                self._streamSession = nil
+                return old
+            }
+            for s in retired { s.finishTasksAndInvalidate() }
+        }
     }
 
     func hasActiveSession(forURL url: URL) -> Bool {
@@ -8566,6 +8676,18 @@ enum VaxUpstreamEngine {
         lastAuthChallenge(forHost: url?.host)
     }
 
+    static func clearAuthChallenge(forHost rawHost: String?) {
+        guard let h = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !h.isEmpty else { return }
+        let bare = h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+        diagnosticLock.withLock {
+            _authChallengesByHost.removeValue(forKey: bare)
+            for k in Array(_authChallengesByHost.keys) where bare.hasSuffix("." + k) || k.hasSuffix("." + bare) {
+                _authChallengesByHost.removeValue(forKey: k)
+            }
+        }
+    }
+
     static func clearAuthChallenges() {
         diagnosticLock.withLock {
             _authChallengesByHost.removeAll()
@@ -10397,25 +10519,44 @@ enum VaxUpstreamEngine {
         }
 
         private let lock = NSLock()
+        private let sessionLock = NSLock()
         private var states: [Int: TaskState] = [:]
-        private var session: URLSession!
+        private var _session: URLSession?
+
+        private var session: URLSession {
+            sessionLock.withLock {
+                if let existing = _session { return existing }
+                let cfg = URLSessionConfiguration.default
+                cfg.urlCache = nil
+                cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+                cfg.httpCookieStorage = HTTPCookieStorage.shared
+                cfg.httpShouldSetCookies = true
+                cfg.httpMaximumConnectionsPerHost = 16
+                cfg.httpShouldUsePipelining = true
+                cfg.allowsExpensiveNetworkAccess = true
+                cfg.allowsConstrainedNetworkAccess = true
+                cfg.shouldUseExtendedBackgroundIdleMode = true
+                cfg.waitsForConnectivity = false
+                cfg.timeoutIntervalForRequest = 10
+                cfg.timeoutIntervalForResource = 16
+                MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
+                let created = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+                _session = created
+                return created
+            }
+        }
 
         private override init() {
             super.init()
-            let cfg = URLSessionConfiguration.default
-            cfg.urlCache = nil
-            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-            cfg.httpCookieStorage = HTTPCookieStorage.shared
-            cfg.httpShouldSetCookies = true
-            cfg.httpMaximumConnectionsPerHost = 16
-            cfg.httpShouldUsePipelining = true
-            cfg.allowsExpensiveNetworkAccess = true
-            cfg.allowsConstrainedNetworkAccess = true
-            cfg.shouldUseExtendedBackgroundIdleMode = true
-            cfg.waitsForConnectivity = false
-            cfg.timeoutIntervalForRequest = 10
-            cfg.timeoutIntervalForResource = 16
-            self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+            MeineNetworkRoutingManager.shared.registerSessionRebuildHandler { [weak self] in
+                guard let self else { return }
+                let old: URLSession? = self.sessionLock.withLock {
+                    let prev = self._session
+                    self._session = nil
+                    return prev
+                }
+                old?.finishTasksAndInvalidate()
+            }
         }
 
         func run(request: URLRequest, maxBytes: Int = 2_097_152) async -> Outcome {

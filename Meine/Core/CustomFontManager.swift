@@ -108,9 +108,6 @@ enum MangaSourceFontSignature: String, CaseIterable, Identifiable, Codable, Hash
         if role == .system || profile?.strokeStyle == .pixel {
             return .systemPixel
         }
-        if role == .horror || profile?.strokeStyle == .horror {
-            return .horrorRough
-        }
         if isFloating {
             if role == .shout || role == .narration
                 || profile?.weight == .heavy || profile?.weight == .bold
@@ -118,6 +115,9 @@ enum MangaSourceFontSignature: String, CaseIterable, Identifiable, Codable, Hash
                 return .floatingDisplay
             }
             return .floatingLight
+        }
+        if role == .horror || profile?.strokeStyle == .horror {
+            return .horrorRough
         }
         if shape == .spiky || role == .shout || profile?.strokeStyle == .brush {
             return .shoutBrush
@@ -597,6 +597,7 @@ enum CustomFontManager {
         var loaded = false
         var records: [CustomFontRecord] = []
         var byPostScriptName: [String: CustomFontRecord] = [:]
+        var visualProfileByPS: [String: FontVisualProfile] = [:]
     }
     private static let displayCache = DisplayCache()
 
@@ -613,6 +614,7 @@ enum CustomFontManager {
         registerBundledLyricFonts()
         var discovered: [CustomFontRecord] = []
         var byPS: [String: CustomFontRecord] = [:]
+        var profileByPS: [String: FontVisualProfile] = [:]
         let bundle = Bundle.main
         for spec in bundledMangaDisplaySpecs {
             let stem = (spec.fileName as NSString).deletingPathExtension
@@ -632,18 +634,20 @@ enum CustomFontManager {
                 supportsVietnamese: inspected.supportsVietnamese,
                 isBundled: true,
                 suggestedRole: spec.role,
-                isAllCapsOnly: spec.visualProfile.isAllCaps,
+                isAllCapsOnly: inspected.isAllCapsOnly,
                 uppercaseCoverage: inspected.uppercaseCoverage,
                 packTag: spec.packTag
             )
             discovered.append(rec)
             byPS[rec.postScriptName] = rec
+            profileByPS[rec.postScriptName] = spec.visualProfile
         }
 
         displayCache.lock.lock()
         displayCache.loaded = true
         displayCache.records = discovered
         displayCache.byPostScriptName = byPS
+        displayCache.visualProfileByPS = profileByPS
         displayCache.lock.unlock()
         return discovered
     }
@@ -706,6 +710,12 @@ enum CustomFontManager {
         let bundled = bundledCache.visualProfileByPS[record.postScriptName]
         bundledCache.lock.unlock()
         if let bundled { return bundled }
+
+        _ = registerBundledMangaDisplayFonts()
+        displayCache.lock.lock()
+        let displayProfile = displayCache.visualProfileByPS[record.postScriptName]
+        displayCache.lock.unlock()
+        if let displayProfile { return displayProfile }
 
         let lower = (record.fileName + " " + record.displayName).lowercased()
         let traits = UIFont(name: record.postScriptName, size: 16)?.fontDescriptor.symbolicTraits ?? []

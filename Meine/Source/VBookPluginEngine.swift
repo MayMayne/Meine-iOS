@@ -1773,8 +1773,12 @@ enum VBookJSRuntime {
                 case .cached(let hit):
                     return hit
                 case .wait(let entry, let waitSem):
+                    cancelToken?.onCancel { waitSem.signal() }
                     let waitCap = min(14.0, max(2.0, cancelToken?.deadline.timeIntervalSinceNow ?? 12.0))
                     _ = waitSem.wait(timeout: .now() + waitCap)
+                    if cancelToken?.isCancelledOrExpired == true {
+                        return #"{"ok":false,"status":504,"statusText":"Timeout","url":"","headers":{},"bodyBase64":""}"#
+                    }
                     if let shared = entry.readResult() {
                         return shared
                     }
@@ -1951,15 +1955,30 @@ enum VBookJSRuntime {
 
             let sem = DispatchSemaphore(value: 0)
             final class Box: @unchecked Sendable {
-                var data: Data?
-                var response: URLResponse?
-                var error: Error?
+                private let lock = NSLock()
+                private var data: Data?
+                private var response: URLResponse?
+                private var error: Error?
+
+                func store(data: Data?, response: URLResponse?, error: Error?) {
+                    lock.lock()
+                    self.data = data
+                    self.response = response
+                    self.error = error
+                    lock.unlock()
+                }
+
+                func snapshot() -> (data: Data?, response: URLResponse?, error: Error?) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return (data, response, error)
+                }
             }
+            let originalReq = req
+            var relayedViaWorker = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
             let box = Box()
             let task = MeineNetwork.apiSession.dataTask(with: req) { data, resp, err in
-                box.data = data
-                box.response = resp
-                box.error = err
+                box.store(data: data, response: resp, error: err)
                 sem.signal()
             }
             cancelToken?.onCancel {
@@ -1973,53 +1992,63 @@ enum VBookJSRuntime {
                 return #"{"ok":false,"status":504,"statusText":"Timeout","url":"","headers":{},"bodyBase64":""}"#
             }
 
+            var boxSnap = box.snapshot()
             // Automatic http -> https upgrade retry before recording transport strike
-            if box.response == nil,
+            if boxSnap.response == nil,
                !(cancelToken?.isCancelledOrExpired ?? false),
                finalURL.scheme?.lowercased() == "http",
                var httpsComps = URLComponents(url: finalURL, resolvingAgainstBaseURL: false) {
                 httpsComps.scheme = "https"
                 if let httpsURL = httpsComps.url {
-                    var retryReq = req
+                    var retryReq = originalReq
                     retryReq.url = httpsURL
                     retryReq.timeoutInterval = min(3.5, max(1.5, cancelToken?.deadline.timeIntervalSinceNow ?? 3.5))
+                    let retryRelayed = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &retryReq)
                     let retrySem = DispatchSemaphore(value: 0)
+                    let retryBox = Box()
                     let retryTask = MeineNetwork.apiSession.dataTask(with: retryReq) { d, r, e in
-                        box.data = d
-                        box.response = r
-                        box.error = e
+                        retryBox.store(data: d, response: r, error: e)
                         retrySem.signal()
                     }
-                    cancelToken?.onCancel { retryTask.cancel() }
-                    retryTask.resume()
-                    if retrySem.wait(timeout: .now() + retryReq.timeoutInterval + 0.4) == .timedOut {
+                    cancelToken?.onCancel {
                         retryTask.cancel()
+                        retrySem.signal()
+                    }
+                    retryTask.resume()
+                    let retryWait = retrySem.wait(timeout: .now() + retryReq.timeoutInterval + 0.4)
+                    if retryWait == .timedOut || cancelToken?.isCancelledOrExpired == true {
+                        retryTask.cancel()
+                        if cancelToken?.isCancelledOrExpired == true {
+                            return #"{"ok":false,"status":504,"statusText":"Timeout","url":"","headers":{},"bodyBase64":""}"#
+                        }
+                    } else {
+                        let retrySnap = retryBox.snapshot()
+                        if retrySnap.response != nil || retrySnap.error != nil {
+                            boxSnap = retrySnap
+                            relayedViaWorker = retryRelayed
+                        }
                     }
                 }
             }
-            if box.response == nil, let err = box.error {
+            if boxSnap.response == nil, let err = boxSnap.error {
                 SharedDeadHostCache.shared.recordTransportError(err, for: finalURL)
             }
 
-            let http = box.response as? HTTPURLResponse
-            if let http {
-                SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? finalURL.host)
-                if let respURL = http.url,
+            let http = boxSnap.response as? HTTPURLResponse
+            let effectiveRespURL: URL? = relayedViaWorker ? finalURL : http?.url
+            if http != nil {
+                SharedDeadHostCache.shared.recordHealthyHost(effectiveRespURL?.host ?? finalURL.host)
+                if !relayedViaWorker,
+                   let respURL = effectiveRespURL,
                    let respHost = respURL.host,
                    let origHost = finalURL.host,
                    respHost.caseInsensitiveCompare(origHost) != .orderedSame {
                     SharedDeadHostCache.shared.recordHealthyHost(origHost)
-                    if let scheme = respURL.scheme {
-                        VBookDomainOverrideRegistry.shared.recordRuntimeHostRedirect(
-                            fromHost: origHost,
-                            toOrigin: "\(scheme)://\(respHost)"
-                        )
-                    }
                 }
             }
-            var status = http?.statusCode ?? (box.data != nil ? 200 : 504)
-            var finalData = box.data ?? Data()
-            var resolvedURLString = http?.url?.absoluteString ?? finalURL.absoluteString
+            var status = http?.statusCode ?? (boxSnap.data != nil ? 200 : 504)
+            var finalData = boxSnap.data ?? Data()
+            var resolvedURLString = relayedViaWorker ? finalURL.absoluteString : (http?.url?.absoluteString ?? finalURL.absoluteString)
             var respHeaders: [String: String] = [:]
             if let all = http?.allHeaderFields {
                 var strFields: [String: String] = [:]
@@ -2029,7 +2058,7 @@ enum VBookJSRuntime {
                     respHeaders[ks.lowercased()] = vs
                     strFields[ks] = vs
                 }
-                if let respURL = http?.url ?? resolvedComps.url {
+                if let respURL = relayedViaWorker ? finalURL : (http?.url ?? resolvedComps.url) {
                     let newCookies = HTTPCookie.cookies(withResponseHeaderFields: strFields, for: respURL)
                     for c in newCookies { HTTPCookieStorage.shared.setCookie(c) }
                 }
@@ -2048,12 +2077,47 @@ enum VBookJSRuntime {
                 finalLooksChallenge = HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rawText, title: "")
             }
             let cfMitigated = (respHeaders["cf-mitigated"] ?? "").lowercased().contains("challenge")
-            let looksCF = (status == 403 || status == 503 || cfMitigated || finalLooksChallenge)
+            if !relayedViaWorker,
+               (200..<300).contains(status),
+               !finalLooksChallenge,
+               !cfMitigated,
+               let respURL = effectiveRespURL,
+               let respHost = respURL.host,
+               let origHost = finalURL.host,
+               respHost.caseInsensitiveCompare(origHost) != .orderedSame,
+               let scheme = respURL.scheme {
+                let respPathLow = respURL.path.lowercased()
+                let respHostLow = respHost.lowercased()
+                let looksBadRedirect = respPathLow.contains("/cdn-cgi/")
+                    || respPathLow.contains("/challenge")
+                    || respPathLow.contains("/captcha")
+                    || respPathLow.contains("/parking")
+                    || respPathLow.contains("/lander")
+                    || respPathLow.contains("/suspended")
+                    || respPathLow.contains("/blocked")
+                    || respPathLow.contains("/error")
+                    || respHostLow.contains("sedoparking")
+                    || respHostLow.contains("bodis.com")
+                    || respHostLow.contains("dan.com")
+                    || respHostLow.contains("afternic")
+                    || respHostLow.contains("hugedomains")
+                    || respHostLow.contains("parkingcrew")
+                    || respHostLow.contains("doubleclick")
+                    || respHostLow.contains("googlesyndication")
+                    || respHostLow.contains("cloudflare")
+                if !looksBadRedirect {
+                    VBookDomainOverrideRegistry.shared.recordRuntimeHostRedirect(
+                        fromHost: origHost,
+                        toOrigin: "\(scheme)://\(respHost)"
+                    )
+                }
+            }
+            let looksCF = (status != 429) && (status == 403 || status == 503 || cfMitigated || finalLooksChallenge)
             let cfRemaining = cancelToken.map { $0.deadline.timeIntervalSinceNow } ?? 6.0
             if looksCF, method == "GET", !(cancelToken?.isCancelledOrExpired ?? false), cfRemaining > 1.8 {
                 let cfBudget = min(5.5, max(2.2, cfRemaining - 0.3))
                 let explicitAcceptLow = (explicitScriptAccept ?? "").lowercased()
-                let isXHR = (req.value(forHTTPHeaderField: "X-Requested-With") ?? "").lowercased().contains("xmlhttprequest")
+                let isXHR = (originalReq.value(forHTTPHeaderField: "X-Requested-With") ?? "").lowercased().contains("xmlhttprequest")
                 let lowerPath = finalURL.path.lowercased()
                 let wantsJSON = respContentTypeLow.contains("json")
                     || (explicitAcceptLow.contains("json") && !explicitAcceptLow.contains("text/html"))
@@ -2061,50 +2125,69 @@ enum VBookJSRuntime {
                     || lowerPath.contains("/api/")
                     || lowerPath.hasSuffix(".json")
                 let sameHostOrigin = URL(string: "\(finalURL.scheme ?? "https")://\(finalURL.host ?? "")/") ?? finalURL
-                let refererHeader = req.value(forHTTPHeaderField: "Referer")
+                let refererHeader = originalReq.value(forHTTPHeaderField: "Referer")
                 let cfSem = DispatchSemaphore(value: 0)
                 final class CFBox: @unchecked Sendable {
-                    var status: Int?
-                    var url: String?
-                    var data: Data?
+                    private let lock = NSLock()
+                    private var status: Int?
+                    private var url: String?
+                    private var data: Data?
+
+                    func store(status: Int, url: String, data: Data) {
+                        lock.lock()
+                        self.status = status
+                        self.url = url
+                        self.data = data
+                        lock.unlock()
+                    }
+
+                    func snapshot() -> (status: Int?, url: String?, data: Data?) {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        return (status, url, data)
+                    }
                 }
                 let cfBox = CFBox()
+                let cfStart = Date()
                 let cfTask = Task.detached(priority: .userInitiated) {
                     // Purge expired/UA-mismatched clearance cookies from BOTH HTTPCookieStorage & WKHTTPCookieStore before headless retry.
                     await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: finalURL.host)
-                    if wantsJSON,
-                       let jsonData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(
-                           url: finalURL,
-                           origin: sameHostOrigin,
-                           timeout: cfBudget
-                       ),
-                       !jsonData.isEmpty {
-                        cfBox.status = 200
-                        cfBox.url = finalURL.absoluteString
-                        cfBox.data = jsonData
-                    } else if case .html(let renderedHTML, let navURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
-                        url: finalURL,
-                        referer: refererHeader,
-                        timeout: cfBudget
-                    ), !renderedHTML.isEmpty {
-                        var payloadText = renderedHTML
-                        if wantsJSON,
-                           let preStart = payloadText.range(of: "<pre", options: .caseInsensitive),
-                           let gt = payloadText[preStart.upperBound...].firstIndex(of: ">"),
-                           let preEnd = payloadText.range(of: "</pre>", options: .caseInsensitive, range: payloadText.index(after: gt)..<payloadText.endIndex) {
-                            let inner = String(payloadText[payloadText.index(after: gt)..<preEnd.lowerBound])
-                                .replacingOccurrences(of: "&quot;", with: "\"")
-                                .replacingOccurrences(of: "&amp;", with: "&")
-                                .replacingOccurrences(of: "&lt;", with: "<")
-                                .replacingOccurrences(of: "&gt;", with: ">")
-                            if !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                payloadText = inner
-                            }
+                    var gotJSON = false
+                    if wantsJSON {
+                        let jsonBudget = max(1.5, cfBudget - Date().timeIntervalSince(cfStart))
+                        if let jsonData = await HeadlessWebViewFetcher.shared.fetchJSONViaWebView(
+                            url: finalURL,
+                            origin: sameHostOrigin,
+                            timeout: jsonBudget
+                        ), !jsonData.isEmpty {
+                            cfBox.store(status: 200, url: finalURL.absoluteString, data: jsonData)
+                            gotJSON = true
                         }
-                        if let d = payloadText.data(using: .utf8) {
-                            cfBox.status = 200
-                            cfBox.url = navURL.absoluteString
-                            cfBox.data = d
+                    }
+                    let remainingForHTML = cfBudget - Date().timeIntervalSince(cfStart)
+                    if !gotJSON, !Task.isCancelled, (!wantsJSON || remainingForHTML > 1.8), remainingForHTML > 1.0 {
+                        if case .html(let renderedHTML, let navURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
+                            url: finalURL,
+                            referer: refererHeader,
+                            timeout: remainingForHTML
+                        ), !renderedHTML.isEmpty {
+                            var payloadText = renderedHTML
+                            if wantsJSON,
+                               let preStart = payloadText.range(of: "<pre", options: .caseInsensitive),
+                               let gt = payloadText[preStart.upperBound...].firstIndex(of: ">"),
+                               let preEnd = payloadText.range(of: "</pre>", options: .caseInsensitive, range: payloadText.index(after: gt)..<payloadText.endIndex) {
+                                let inner = String(payloadText[payloadText.index(after: gt)..<preEnd.lowerBound])
+                                    .replacingOccurrences(of: "&quot;", with: "\"")
+                                    .replacingOccurrences(of: "&amp;", with: "&")
+                                    .replacingOccurrences(of: "&lt;", with: "<")
+                                    .replacingOccurrences(of: "&gt;", with: ">")
+                                if !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    payloadText = inner
+                                }
+                            }
+                            if let d = payloadText.data(using: .utf8) {
+                                cfBox.store(status: 200, url: navURL.absoluteString, data: d)
+                            }
                         }
                     }
                     cfSem.signal()
@@ -2116,7 +2199,8 @@ enum VBookJSRuntime {
                 if cfSem.wait(timeout: .now() + cfBudget + 0.6) == .timedOut {
                     cfTask.cancel()
                 }
-                if let cfStatus = cfBox.status, let cfData = cfBox.data, !cfData.isEmpty {
+                let cfSnap = cfBox.snapshot()
+                if let cfStatus = cfSnap.status, let cfData = cfSnap.data, !cfData.isEmpty {
                     let cfText = TextEncodingDecoder.decode(cfData)
                         ?? String(data: cfData, encoding: .utf8)
                         ?? ""
@@ -2126,7 +2210,7 @@ enum VBookJSRuntime {
                         status = cfStatus
                         finalData = cfData
                         finalLooksChallenge = false
-                        resolvedURLString = cfBox.url ?? resolvedURLString
+                        resolvedURLString = cfSnap.url ?? resolvedURLString
                         if wantsJSON {
                             respHeaders["content-type"] = "application/json; charset=utf-8"
                         }
@@ -2248,17 +2332,37 @@ enum VBookJSRuntime {
 
             let sem = DispatchSemaphore(value: 0)
             final class BrowserBox: @unchecked Sendable {
-                var html: String = ""
-                var url: String = ""
-                var discoveredURLs: [String] = []
-                var opened: Bool = false
+                private let lock = NSLock()
+                private var html: String = ""
+                private var url: String = ""
+                private var discoveredURLs: [String] = []
+                private var opened: Bool = false
+
+                func setInitialURL(_ u: String) {
+                    lock.lock(); url = u; lock.unlock()
+                }
+
+                func markOpened(html: String, url: String, discoveredURLs: [String]) {
+                    lock.lock()
+                    self.opened = true
+                    self.html = html
+                    self.url = url
+                    self.discoveredURLs = discoveredURLs
+                    lock.unlock()
+                }
+
+                func snapshot() -> (opened: Bool, html: String, url: String, discoveredURLs: [String]) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return (opened, html, url, discoveredURLs)
+                }
             }
             let bBox = BrowserBox()
             let uaOpt = customUA.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : customUA
 
             if targetStr.isEmpty || targetStr.lowercased() == "about:blank" {
                 let fallbackBase = URL(string: effectiveOrigin.isEmpty ? "https://example.com/" : effectiveOrigin)
-                bBox.url = fallbackBase?.absoluteString ?? "https://example.com/"
+                bBox.setInitialURL(fallbackBase?.absoluteString ?? "https://example.com/")
                 let launchTask = Task { @MainActor in
                     if let snap = await HeadlessWebViewFetcher.shared.openBrowserHTMLSession(
                         sessionID: sessionID,
@@ -2267,10 +2371,7 @@ enum VBookJSRuntime {
                         userAgent: uaOpt,
                         timeout: budget
                     ) {
-                        bBox.opened = true
-                        bBox.html = snap.html
-                        bBox.url = snap.finalURL
-                        bBox.discoveredURLs = snap.capturedURLs
+                        bBox.markOpened(html: snap.html, url: snap.finalURL, discoveredURLs: snap.capturedURLs)
                     }
                     sem.signal()
                 }
@@ -2281,15 +2382,19 @@ enum VBookJSRuntime {
                 if sem.wait(timeout: .now() + budget + 1.0) == .timedOut {
                     launchTask.cancel()
                 }
-                if !bBox.opened {
+                let snap = bBox.snapshot()
+                if !snap.opened {
                     browserLeases.remove(sessionID)
+                    Task { @MainActor in
+                        HeadlessWebViewFetcher.shared.closeBrowserSession(sessionID: sessionID)
+                    }
                 }
                 let out: [String: Any] = [
-                    "ok": bBox.opened,
-                    "sessionID": bBox.opened ? sessionID : "",
-                    "url": bBox.url,
-                    "html": bBox.html,
-                    "urls": bBox.discoveredURLs
+                    "ok": snap.opened,
+                    "sessionID": snap.opened ? sessionID : "",
+                    "url": snap.url,
+                    "html": snap.html,
+                    "urls": snap.discoveredURLs
                 ]
                 if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
                     return s
@@ -2303,7 +2408,7 @@ enum VBookJSRuntime {
                 browserLeases.remove(sessionID)
                 return #"{"ok":false,"sessionID":"","url":"","html":"","urls":[]}"#
             }
-            bBox.url = targetURL.absoluteString
+            bBox.setInitialURL(targetURL.absoluteString)
             let ref = effectiveBaseHost.isEmpty ? nil : (effectiveBaseHost.hasSuffix("/") ? effectiveBaseHost : (effectiveBaseHost + "/"))
             let launchTask = Task { @MainActor in
                 if let snap = await HeadlessWebViewFetcher.shared.openBrowserSession(
@@ -2313,16 +2418,13 @@ enum VBookJSRuntime {
                     referer: ref,
                     timeout: budget
                 ) {
-                    bBox.opened = true
-                    bBox.html = snap.html
-                    bBox.url = snap.finalURL
                     let navURL = URL(string: snap.finalURL) ?? targetURL
                     SharedDeadHostCache.shared.recordHealthyHost(navURL.host ?? targetURL.host)
                     var merged = snap.capturedURLs
                     for u in Self.extractEmbeddedMediaAndAPIURLs(fromHTML: snap.html, baseURL: navURL) where !merged.contains(u) {
                         merged.append(u)
                     }
-                    bBox.discoveredURLs = merged
+                    bBox.markOpened(html: snap.html, url: snap.finalURL, discoveredURLs: merged)
                 }
                 sem.signal()
             }
@@ -2333,15 +2435,19 @@ enum VBookJSRuntime {
             if sem.wait(timeout: .now() + budget + 1.2) == .timedOut {
                 launchTask.cancel()
             }
-            if !bBox.opened {
+            let snap = bBox.snapshot()
+            if !snap.opened {
                 browserLeases.remove(sessionID)
+                Task { @MainActor in
+                    HeadlessWebViewFetcher.shared.closeBrowserSession(sessionID: sessionID)
+                }
             }
             let out: [String: Any] = [
-                "ok": !bBox.html.isEmpty,
-                "sessionID": bBox.opened ? sessionID : "",
-                "url": bBox.url,
-                "html": bBox.html,
-                "urls": bBox.discoveredURLs
+                "ok": !snap.html.isEmpty,
+                "sessionID": snap.opened ? sessionID : "",
+                "url": snap.url,
+                "html": snap.html,
+                "urls": snap.discoveredURLs
             ]
             if let d = try? JSONSerialization.data(withJSONObject: out), let s = String(data: d, encoding: .utf8) {
                 return s
@@ -4837,6 +4943,12 @@ enum VBookUpstreamEngine {
         }
     }
 
+    private static func isJSONAPIEndpointURL(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        let path = url.path.lowercased()
+        return host.hasPrefix("api.") || path.contains("/api/") || path.hasSuffix(".json")
+    }
+
     private static func executeTOCRetryAfterWebView(
         pkg: LoadedVBookPackage,
         tocFile: String,
@@ -4850,7 +4962,8 @@ enum VBookUpstreamEngine {
         source: SourceManifest,
         detailSkipMarkers: SourceSkipMarkerSpan?,
         isComicWork: Bool,
-        isAnimeWork: Bool
+        isAnimeWork: Bool,
+        priority: Bool = true
     ) async -> (chapters: [CatalogItem], allWavesSucceeded: Bool, firstError: String?) {
         var retryTocURLs: [String] = [finalURL.absoluteString]
         var firstError: String? = nil
@@ -4861,7 +4974,7 @@ enum VBookUpstreamEngine {
                 in: pkg,
                 arguments: [finalURL.absoluteString],
                 overrideBaseHost: effectiveHost,
-                priority: true
+                priority: priority
             )
             if retryPageRes.ok, let arr = retryPageRes.dataJSON.array {
                 let urls = arr.compactMap(\.string).filter { !$0.isEmpty }.map {
@@ -4887,7 +5000,7 @@ enum VBookUpstreamEngine {
                             in: pkg,
                             arguments: [targetTOC],
                             overrideBaseHost: effectiveHost,
-                            priority: true
+                            priority: priority
                         )
                         return (pIdx, targetTOC, retryRes.ok, (retryRes.ok ? retryRes.dataJSON.array : nil) ?? [], retryRes.error)
                     }
@@ -5110,7 +5223,7 @@ enum VBookUpstreamEngine {
             }
             var res = await VBookJSRuntime.executeScript(named: scriptFile, in: pkg, arguments: [inputArg, pageArg], overrideBaseHost: effectiveHost)
             var items = stampDetailScheme(mapBookList(res.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
-            if page <= 1 && items.isEmpty {
+            if page <= 1 && res.ok && items.isEmpty {
                 let retryOne = await VBookJSRuntime.executeScript(named: scriptFile, in: pkg, arguments: [inputArg, "1"], overrideBaseHost: effectiveHost)
                 let retryItems = stampDetailScheme(mapBookList(retryOne.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
                 if !retryItems.isEmpty || (!res.ok && retryOne.ok) {
@@ -5188,7 +5301,7 @@ enum VBookUpstreamEngine {
                 }
                 var listRes = await VBookJSRuntime.executeScript(named: tabScript, in: pkg, arguments: [tabInput, pageArg], overrideBaseHost: effectiveHost)
                 var items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
-                if page <= 1 && items.isEmpty {
+                if page <= 1 && listRes.ok && items.isEmpty {
                     let retryOne = await VBookJSRuntime.executeScript(named: tabScript, in: pkg, arguments: [tabInput, "1"], overrideBaseHost: effectiveHost)
                     let retryItems = stampDetailScheme(mapBookList(retryOne.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
                     if !retryItems.isEmpty || (!listRes.ok && retryOne.ok) {
@@ -5219,7 +5332,7 @@ enum VBookUpstreamEngine {
             }
             var listRes = await VBookJSRuntime.executeScript(named: "gen.js", in: pkg, arguments: ["", pageArg], overrideBaseHost: effectiveHost)
             var items = stampDetailScheme(mapBookList(listRes.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
-            if page <= 1 && items.isEmpty {
+            if page <= 1 && listRes.ok && items.isEmpty {
                 let retryOne = await VBookJSRuntime.executeScript(named: "gen.js", in: pkg, arguments: ["", "1"], overrideBaseHost: effectiveHost)
                 let retryItems = stampDetailScheme(mapBookList(retryOne.dataJSON, upstreamID: upstreamID, pkg: pkg, origin: origin, effectiveHost: effectiveHost, defaultKind: kind), zipURL: zipURL)
                 if !retryItems.isEmpty || (!listRes.ok && retryOne.ok) {
@@ -5321,18 +5434,19 @@ enum VBookUpstreamEngine {
         let pageFile = pkg.manifest.script["page"]
         let tocFile = pkg.manifest.script["toc"]
 
+        let isForeground = (Task.currentPriority > .utility)
         // Parallelize independent `detail.js` with `page.js` (or direct `toc.js([bookURL])` when `page.js` is absent)
         async let detailResultTask: VBookJSResult? = {
             guard let detailFile else { return nil }
-            return await VBookJSRuntime.executeScript(named: detailFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0, priority: true)
+            return await VBookJSRuntime.executeScript(named: detailFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0, priority: isForeground)
         }()
         async let pageResultTask: VBookJSResult? = {
             guard let pageFile else { return nil }
-            return await VBookJSRuntime.executeScript(named: pageFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0, priority: true)
+            return await VBookJSRuntime.executeScript(named: pageFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0, priority: isForeground)
         }()
         async let directTocResultTask: VBookJSResult? = {
             guard pageFile == nil, let tocFile else { return nil }
-            return await VBookJSRuntime.executeScript(named: tocFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0, priority: true)
+            return await VBookJSRuntime.executeScript(named: tocFile, in: pkg, arguments: [bookURL], overrideBaseHost: effectiveHost, timeoutSeconds: 18.0, priority: isForeground)
         }()
 
         let detResOpt = await detailResultTask
@@ -5469,7 +5583,7 @@ enum VBookUpstreamEngine {
                                     arguments: [targetTOC],
                                     overrideBaseHost: effectiveHost,
                                     timeoutSeconds: 18.0,
-                                    priority: true
+                                    priority: isForeground
                                 )
                                 return (pIdx, targetTOC, tocRes.ok, (tocRes.ok ? tocRes.dataJSON.array : nil) ?? [], tocRes.error, tocRes.sawChallengeOrBlocked)
                             }
@@ -5577,13 +5691,16 @@ enum VBookUpstreamEngine {
         if chapters.isEmpty && isComicWork,
            let detailPageURL = URL(string: bookURL),
            let detailScheme = detailPageURL.scheme?.lowercased(),
-           (detailScheme == "http" || detailScheme == "https") {
+           (detailScheme == "http" || detailScheme == "https"),
+           !isJSONAPIEndpointURL(detailPageURL),
+           !SharedDeadHostCache.shared.isDeadHost(detailPageURL.host) {
             let refererHeader = effectiveHost.isEmpty
                 ? bookURL
                 : (effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/"))
             var detailHTML = ""
             var finalDetailURL = detailPageURL
             var needWebView = false
+            var fallbackNetworkFailed = false
 
             var req = URLRequest(url: detailPageURL)
             req.timeoutInterval = 10
@@ -5596,23 +5713,27 @@ enum VBookUpstreamEngine {
                     forHTTPHeaderField: "User-Agent"
                 )
             }
-            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-               let http = resp as? HTTPURLResponse {
-                SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? detailPageURL.host)
-                if (200..<300).contains(http.statusCode),
-                   let decoded = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8),
-                   !decoded.isEmpty {
-                    if HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
+            do {
+                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                if let http = resp as? HTTPURLResponse {
+                    SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? detailPageURL.host)
+                    let cfMitigated = (http.value(forHTTPHeaderField: "cf-mitigated") ?? "").lowercased().contains("challenge")
+                    if (200..<300).contains(http.statusCode),
+                       let decoded = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8),
+                       !decoded.isEmpty {
+                        if cfMitigated || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
+                            needWebView = true
+                        } else {
+                            detailHTML = decoded
+                            finalDetailURL = http.url ?? detailPageURL
+                        }
+                    } else if http.statusCode == 403 || http.statusCode == 503 || cfMitigated {
                         needWebView = true
-                    } else {
-                        detailHTML = decoded
-                        finalDetailURL = http.url ?? detailPageURL
                     }
-                } else if http.statusCode == 403 || http.statusCode == 503 || http.statusCode == 429 {
-                    needWebView = true
                 }
-            } else {
-                needWebView = true
+            } catch {
+                fallbackNetworkFailed = true
+                SharedDeadHostCache.shared.recordTransportError(error, for: detailPageURL)
             }
 
             if !detailHTML.isEmpty {
@@ -5639,9 +5760,9 @@ enum VBookUpstreamEngine {
                 }
             }
 
-            if chapters.isEmpty && (needWebView || tocSawChallengeOrBlocked || detailHTML.count < 24_000) {
-                if tocSawChallengeOrBlocked {
-                    WebViewCookieBridge.purgeClearanceCookies(forHost: detailPageURL.host)
+            if chapters.isEmpty && !fallbackNetworkFailed && (needWebView || tocSawChallengeOrBlocked) {
+                if tocSawChallengeOrBlocked || needWebView {
+                    await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: detailPageURL.host)
                 }
                 switch await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                     url: detailPageURL,
@@ -5664,7 +5785,8 @@ enum VBookUpstreamEngine {
                             source: source,
                             detailSkipMarkers: detailSkipMarkers,
                             isComicWork: true,
-                            isAnimeWork: false
+                            isAnimeWork: false,
+                            priority: isForeground
                         )
                         if !retryOutcome.allWavesSucceeded { allTocWavesSucceeded = false }
                         if firstTocError == nil, let err = retryOutcome.firstError { firstTocError = err }
@@ -5708,7 +5830,8 @@ enum VBookUpstreamEngine {
                             source: source,
                             detailSkipMarkers: detailSkipMarkers,
                             isComicWork: true,
-                            isAnimeWork: false
+                            isAnimeWork: false,
+                            priority: isForeground
                         )
                         if !retryOutcome.allWavesSucceeded { allTocWavesSucceeded = false }
                         if firstTocError == nil, let err = retryOutcome.firstError { firstTocError = err }
@@ -5729,11 +5852,14 @@ enum VBookUpstreamEngine {
         // 2-stage recovery for non-comic works (video/anime/shorts/novel, e.g. hhpanda.st behind Cloudflare) when TOC is empty:
         // Stage 1: warm detail page via headless WKWebView (minting & syncing fresh cookies + activeUserAgent), clear fast cache, and re-run toc.js once.
         // Stage 2: if toc.js still returns 0 rows on cinema/shorts, scrape episode anchors directly from rendered HTML via parseWPMangaChapters(isAnime: true).
-        if chapters.isEmpty && !isComicWork, let detailPageURL = URL(string: bookURL) {
+        if chapters.isEmpty && !isComicWork,
+           let detailPageURL = URL(string: bookURL),
+           !isJSONAPIEndpointURL(detailPageURL),
+           !SharedDeadHostCache.shared.isDeadHost(detailPageURL.host) {
             let refererHeader = effectiveHost.isEmpty
                 ? bookURL
                 : (effectiveHost.hasSuffix("/") ? effectiveHost : (effectiveHost + "/"))
-            WebViewCookieBridge.purgeClearanceCookies(forHost: detailPageURL.host)
+            await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: detailPageURL.host)
             if case .html(let rendered, let finalURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
                 url: detailPageURL,
                 referer: refererHeader,
@@ -5754,7 +5880,8 @@ enum VBookUpstreamEngine {
                         source: source,
                         detailSkipMarkers: detailSkipMarkers,
                         isComicWork: false,
-                        isAnimeWork: isAnimeWork
+                        isAnimeWork: isAnimeWork,
+                        priority: isForeground
                     )
                     if !retryOutcome.allWavesSucceeded { allTocWavesSucceeded = false }
                     if firstTocError == nil, let err = retryOutcome.firstError { firstTocError = err }
@@ -5858,33 +5985,74 @@ enum VBookUpstreamEngine {
         return vbookImageScriptSchemePrefix + b64
     }
 
+    private final class VBookImageDecodeCoalescer: @unchecked Sendable {
+        static let shared = VBookImageDecodeCoalescer()
+        private let lock = NSLock()
+        private var inFlight: [String: (token: UUID, task: Task<Data?, Never>)] = [:]
+        private let cache: NSCache<NSString, NSData> = {
+            let c = NSCache<NSString, NSData>()
+            c.countLimit = 48
+            c.totalCostLimit = 32 * 1024 * 1024
+            return c
+        }()
+
+        func decode(_ key: String, work: @escaping @Sendable () async -> Data?) async -> Data? {
+            if let hit = cache.object(forKey: key as NSString) {
+                return hit as Data
+            }
+            let task: Task<Data?, Never> = lock.withLock {
+                if let existing = inFlight[key] {
+                    return existing.task
+                }
+                let token = UUID()
+                let created = Task<Data?, Never> {
+                    let result = await work()
+                    if let result, !result.isEmpty {
+                        self.cache.setObject(result as NSData, forKey: key as NSString, cost: result.count)
+                    }
+                    self.lock.withLock {
+                        if self.inFlight[key]?.token == token {
+                            self.inFlight.removeValue(forKey: key)
+                        }
+                    }
+                    return result
+                }
+                inFlight[key] = (token, created)
+                return created
+            }
+            return await task.value
+        }
+    }
+
     static func decodeVBookImageScriptURL(_ urlString: String) async -> Data? {
         guard isVBookImageScriptURL(urlString) else { return nil }
-        let encoded = String(urlString.dropFirst(vbookImageScriptSchemePrefix.count))
-        guard let jsonData = VBookJSRuntime.decodeFlexibleBase64(encoded),
-              let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: String],
-              let zipURL = dict["zip"], !zipURL.isEmpty,
-              let scriptName = dict["script"], !scriptName.isEmpty,
-              let input = dict["input"], !input.isEmpty,
-              let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else {
-            return nil
+        return await VBookImageDecodeCoalescer.shared.decode(urlString) {
+            let encoded = String(urlString.dropFirst(vbookImageScriptSchemePrefix.count))
+            guard let jsonData = VBookJSRuntime.decodeFlexibleBase64(encoded),
+                  let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: String],
+                  let zipURL = dict["zip"], !zipURL.isEmpty,
+                  let scriptName = dict["script"], !scriptName.isEmpty,
+                  let input = dict["input"], !input.isEmpty,
+                  let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else {
+                return nil
+            }
+            let host = dict["host"] ?? ""
+            let res = await VBookJSRuntime.executeScript(
+                named: scriptName,
+                in: pkg,
+                arguments: [input],
+                overrideBaseHost: host.isEmpty ? nil : host,
+                timeoutSeconds: 10.0,
+                priority: true
+            )
+            guard res.ok else { return nil }
+            var b64 = (res.dataJSON.string ?? res.dataJSON["data"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !b64.isEmpty else { return nil }
+            if b64.lowercased().hasPrefix("data:image/"), let comma = b64.firstIndex(of: ",") {
+                b64 = String(b64[b64.index(after: comma)...])
+            }
+            return VBookJSRuntime.decodeFlexibleBase64(b64)
         }
-        let host = dict["host"] ?? ""
-        let res = await VBookJSRuntime.executeScript(
-            named: scriptName,
-            in: pkg,
-            arguments: [input],
-            overrideBaseHost: host.isEmpty ? nil : host,
-            timeoutSeconds: 16.0,
-            priority: true
-        )
-        guard res.ok else { return nil }
-        var b64 = (res.dataJSON.string ?? res.dataJSON["data"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !b64.isEmpty else { return nil }
-        if b64.lowercased().hasPrefix("data:image/"), let comma = b64.firstIndex(of: ",") {
-            b64 = String(b64[b64.index(after: comma)...])
-        }
-        return VBookJSRuntime.decodeFlexibleBase64(b64)
     }
 
     /// Extracts a clean HTTP(S), `data:image/`, or `vbook-img://` image URL from a vBook comic page entry
@@ -5960,7 +6128,7 @@ enum VBookUpstreamEngine {
             nativeCuuTruyenDiag = MangaChapterPageResolver.takeLastDiagnostic()
         }
 
-        let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL], overrideBaseHost: effectiveHost, timeoutSeconds: 16.0, priority: true)
+        let res = await VBookJSRuntime.executeScript(named: chapFile, in: pkg, arguments: [chapURL], overrideBaseHost: effectiveHost, timeoutSeconds: 12.0, priority: true)
         let httpPageURLObj: URL? = {
             guard let u = URL(string: chapURL),
                   let scheme = u.scheme?.lowercased(),
@@ -6072,6 +6240,7 @@ enum VBookUpstreamEngine {
                     var chosenRequiresNoReferer = false
                     var firstSanitized: String? = nil
                     var firstSanitizedRequiresNoReferer = false
+                    var backupURLs: [String] = []
                     for cand in candidateLinks {
                         guard let resolved = sanitizeVBookImageURL(cand, fallbackOrigin: httpPageURLObj ?? origin) else { continue }
                         let noRef = cand.lowercased().contains("referrerpolicy=no-referrer")
@@ -6080,9 +6249,12 @@ enum VBookUpstreamEngine {
                             firstSanitizedRequiresNoReferer = noRef
                         }
                         if !MangaChapterPageResolver.isBannerOrPlaceholderImageURL(resolved) {
-                            chosenURL = resolved
-                            chosenRequiresNoReferer = noRef
-                            break
+                            if chosenURL == nil {
+                                chosenURL = resolved
+                                chosenRequiresNoReferer = noRef
+                            } else if resolved != chosenURL && !backupURLs.contains(resolved) {
+                                backupURLs.append(resolved)
+                            }
                         }
                     }
                     let drmToken = entry["drm_data"]?.string ?? entry["drmData"]?.string
@@ -6099,6 +6271,18 @@ enum VBookUpstreamEngine {
                     }
                     filtered.append(finalPageURL)
                     registerEntryHeaders(for: finalPageURL, entry: entry, requiresNoReferer: chosenRequiresNoReferer, explicitHosts: &hosts)
+                    if !backupURLs.isEmpty {
+                        MangaImageFallbackRegistry.shared.register(primary: finalPageURL, fallbacks: backupURLs)
+                        for fb in backupURLs {
+                            registerEntryHeaders(for: fb, entry: entry, requiresNoReferer: chosenRequiresNoReferer, explicitHosts: &hosts)
+                        }
+                        if entry["headers"]?.object == nil && !chosenRequiresNoReferer {
+                            let httpBackups = backupURLs.filter { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
+                            if !httpBackups.isEmpty {
+                                registerImageHostHeaders(httpBackups, refererBase: fullChapterReferer ?? effectiveHost)
+                            }
+                        }
+                    }
                 }
                 let fallback = Self.resolveFilteredComicPagesWithFallback(filtered: filtered, rawSanitized: rawSanitized)
                 if fallback.usedFallback {
@@ -6121,15 +6305,18 @@ enum VBookUpstreamEngine {
         var chapDiagnosticNote: String? = initialParsed.note
 
         let isDuaLeo = lowerChap.contains("dualeotruyen")
+        let isJSONChapURL = httpPageURLObj.map { isJSONAPIEndpointURL($0) } ?? false
 
         // Fallback & `<canvas>` / DuaLeo V12 upgrade: when `chap.js` returns <= 2 pages (e.g. only 1-2 credit banners around `<canvas>` pages), inspect chapter HTML
         var fetchedHTML: String? = nil
         var fallbackHTTPStatus: Int? = nil
         var fallbackNetworkError: String? = nil
         var fallbackSawChallenge = false
-        if (isDuaLeo && out.count < 3) || out.count <= 2, let pageURL = httpPageURLObj {
+        if !isJSONChapURL && ((isDuaLeo && out.count < 3) || out.count <= 2),
+           let pageURL = httpPageURLObj,
+           !SharedDeadHostCache.shared.isDeadHost(pageURL.host) {
             var req = URLRequest(url: pageURL)
-            req.timeoutInterval = 10
+            req.timeoutInterval = 7.5
             if let originReferer {
                 req.setValue(originReferer, forHTTPHeaderField: "Referer")
             }
@@ -6149,7 +6336,8 @@ enum VBookUpstreamEngine {
                     let html = TextEncodingDecoder.decode(data) ?? String(data: data, encoding: .utf8) ?? ""
                     fetchedHTML = html
                     let resolvedPageURL = http.url ?? pageURL
-                    if http.statusCode == 403 || http.statusCode == 503 || http.statusCode == 429 {
+                    let cfMitigated = (http.value(forHTTPHeaderField: "cf-mitigated") ?? "").lowercased().contains("challenge")
+                    if http.statusCode == 403 || http.statusCode == 503 || cfMitigated {
                         fallbackSawChallenge = true
                     } else if (200..<300).contains(http.statusCode), !html.isEmpty {
                         if HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: html, title: "") {
@@ -6178,6 +6366,7 @@ enum VBookUpstreamEngine {
                     }
                 }
             } catch {
+                SharedDeadHostCache.shared.recordTransportError(error, for: pageURL)
                 fallbackNetworkError = error.localizedDescription
             }
         }
@@ -6185,7 +6374,12 @@ enum VBookUpstreamEngine {
         // Escalate to offscreen WKWebView whenever `out.isEmpty` or `<= 2` pages with `<canvas>` / DuaLeo / WebKit JS challenge
         var triedWebView = false
         var wvFilteredAllCount = 0
-        if ((isDuaLeo && out.count < 3) || out.count <= 2), let pageURL = httpPageURLObj {
+        if !isJSONChapURL
+            && fallbackNetworkError == nil
+            && fallbackHTTPStatus != 429
+            && ((isDuaLeo && out.count < 3) || out.count <= 2),
+           let pageURL = httpPageURLObj,
+           !SharedDeadHostCache.shared.isDeadHost(pageURL.host) {
             let lowerHTML = (fetchedHTML ?? "").lowercased()
             let hasDynamicOrCanvasMarkers = lowerHTML.contains("<canvas")
                 || lowerHTML.contains("__v7")
@@ -6200,13 +6394,13 @@ enum VBookUpstreamEngine {
             if needsWebView {
                 triedWebView = true
                 if res.sawChallengeOrBlocked || fallbackSawChallenge {
-                    WebViewCookieBridge.purgeClearanceCookies(forHost: pageURL.host)
+                    await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: pageURL.host)
                 }
                 let minUpgradeCount = out.isEmpty ? 1 : max(3, out.count + 1)
                 let rawWVPages = await HeadlessWebViewFetcher.shared.extractChapterImagesViaWebView(
                     url: pageURL,
                     referer: fullChapterReferer,
-                    timeout: 14.0
+                    timeout: 10.0
                 )
                 let wvPages = rawWVPages.filter { !MangaChapterPageResolver.isBannerOrPlaceholderImageURL($0) }
                 if wvPages.isEmpty && !rawWVPages.isEmpty {
@@ -6222,7 +6416,7 @@ enum VBookUpstreamEngine {
                         in: pkg,
                         arguments: [chapURL],
                         overrideBaseHost: effectiveHost,
-                        timeoutSeconds: 16.0,
+                        timeoutSeconds: 10.0,
                         priority: true
                     )
                     let retryParsed = parseChapResult(retryRes)

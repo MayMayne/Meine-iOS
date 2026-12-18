@@ -34,6 +34,7 @@ struct MeineApp: App {
         MeineSecurityHardening.activateReleaseProtections()
         MeineNetworkRoutingManager.shared.apply(clearDeadHosts: false)
         CustomFontManager.registerBundledComicFonts()
+        CustomFontManager.registerBundledMangaDisplayFonts()
         CustomFontManager.registerBundledLyricFonts()
         _ = MeineWidgetIntentRegistry.registerAll()
         BackgroundTranslateScheduler.registerIfNeeded { task in
@@ -1297,7 +1298,8 @@ struct HomeView: View {
                        !app.loadingSplitCatalogIDs.contains(active.id.rawValue) {
                         if supportsBrowse {
                             let existingBrowse = app.browseState(for: active.id, upstreamIDs: initialUps)
-                            if existingBrowse.items.isEmpty && !existingBrowse.isLoading {
+                            let hasLiveTask = app.hasActiveBrowseTask(forSource: active.id, upstreamIDs: initialUps)
+                            if existingBrowse.items.isEmpty && (!existingBrowse.isLoading || !hasLiveTask) {
                                 await app.loadBrowseTabAndWait(sourceID: active.id, upstreamIDs: initialUps, reset: true)
                             }
                         } else {
@@ -1982,6 +1984,8 @@ struct HomeView: View {
                         Spacer(minLength: 4)
                         Button {
                             Task {
+                                SharedDeadHostCache.shared.clearAll()
+                                ParkJSRuntimeHost.shared.clearTransientResponseCache()
                                 VaxJSRuntime.shared.clearScriptCache()
                                 VaxUpstreamEngine.clearDeadHosts()
                                 await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
@@ -2497,7 +2501,9 @@ struct HomeView: View {
                         ) {
                             HapticTap.selection()
                             activeFilterTags.removeAll()
-                            app.loadBrowseTab(sourceID: source.id, upstreamIDs: activeUpstreamIDs, sort: .popular, clearGenres: true, reset: true)
+                            if !(browseState.isLoading && browseState.sort == .popular && browseState.selectedGenres.isEmpty) {
+                                app.loadBrowseTab(sourceID: source.id, upstreamIDs: activeUpstreamIDs, sort: .popular, clearGenres: true, reset: true)
+                            }
                         }
 
                         browsePill(
@@ -2510,7 +2516,9 @@ struct HomeView: View {
                         ) {
                             HapticTap.selection()
                             activeFilterTags.removeAll()
-                            app.loadBrowseTab(sourceID: source.id, upstreamIDs: activeUpstreamIDs, sort: .latest, clearGenres: true, reset: true)
+                            if !(browseState.isLoading && browseState.sort == .latest && browseState.selectedGenres.isEmpty) {
+                                app.loadBrowseTab(sourceID: source.id, upstreamIDs: activeUpstreamIDs, sort: .latest, clearGenres: true, reset: true)
+                            }
                         }
                     }
 
@@ -4353,6 +4361,13 @@ private struct ContinueRibbonSection: View {
                                         app.inVault(sourceID: entry.sourceID, item: entry.item) ? "Bỏ lưu" : "Lưu vào Thư viện",
                                         systemImage: app.inVault(sourceID: entry.sourceID, item: entry.item) ? "bookmark.slash" : "bookmark"
                                     )
+                                }
+                                Divider()
+                                Button(role: .destructive) {
+                                    HapticTap.light()
+                                    app.removeProgressCompletely(for: entry.snap.ref, includeSiblingEpisodes: true)
+                                } label: {
+                                    Label("Xoá khỏi lịch sử", systemImage: "trash")
                                 }
                             }
                         }
@@ -7634,77 +7649,26 @@ private struct PublicPlaylistShareSheet: View {
 // MARK: - Recents & Universal Progress Timeline
 
 struct RecentsView: View {
+    private struct ResolvedRecentEntry: Identifiable {
+        let key: String
+        let snapshot: ProgressSnapshot
+        let item: CatalogItem
+        var id: String { key }
+    }
+
     @Environment(AppModel.self) private var app
     @State private var recentsPath = NavigationPath()
+    @State private var isSelecting = false
+    @State private var selectedKeys: Set<String> = []
+    @State private var confirmClearAll = false
 
     var body: some View {
-        let recentList = recent
+        let recentList = resolvedRecent
+        let hasAnyHistory = !recentList.isEmpty || !app.progressByKey.isEmpty
         NavigationStack(path: $recentsPath) {
             List {
-                ForEach(recentList, id: \.ref) { snapshot in
-                    if let item = app.item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID.rawValue) {
-                        ZStack {
-                            NavigationLink(value: Route.item(snapshot.ref.sourceID.rawValue, item.id)) {
-                                EmptyView()
-                            }
-                            .opacity(0)
-
-                            HStack(spacing: 12) {
-                                let cover = app.downloads.localCoverURL(sourceID: snapshot.ref.sourceID, itemID: item.id)?.absoluteString ?? item.coverURL
-                                let shape = app.theme.controlShape()
-                                ZStack {
-                                    shape
-                                        .fill(app.theme.chipUnselectedFill)
-                                    if cover != nil {
-                                        CachedCoverImage(urlString: cover, fallbackSymbol: item.symbol, maxPixelSize: 144)
-                                    } else {
-                                        Image(systemName: item.symbol)
-                                            .font(.title3)
-                                            .foregroundStyle(app.theme.filledAccentColor)
-                                    }
-                                }
-                                .frame(width: 44, height: 44)
-                                .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text("\(progressSummary(snapshot)) · \(relative(snapshot.updatedAt))")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    if let frac = snapshot.completionFraction {
-                                        ProgressView(value: frac)
-                                            .tint(app.theme.filledAccentColor)
-                                    }
-                                }
-                                Spacer(minLength: 4)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.vertical, 8)
-                            .padding(.horizontal, 12)
-                            .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
-                        }
-                        .contextMenu {
-                            SourceDownloadContextMenuItems(sourceID: snapshot.ref.sourceID, item: item)
-                            Button(role: .destructive) {
-                                app.removeProgress(for: snapshot.ref)
-                            } label: {
-                                Label("Xoá khỏi Tiến trình", systemImage: "trash")
-                            }
-                        }
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                        .swipeActions(edge: .trailing) {
-                            Button("Xóa", role: .destructive) {
-                                app.removeProgress(for: snapshot.ref)
-                            }
-                        }
-                    }
+                ForEach(recentList) { entry in
+                    recentRow(entry)
                 }
             }
             .listStyle(.plain)
@@ -7719,59 +7683,266 @@ struct RecentsView: View {
             .onDisappear {
                 ScrollMotionGate.shared.isScrolling = false
             }
-            .navigationTitle("Tiến trình")
+            .navigationTitle(isSelecting ? "Đã chọn \(selectedKeys.count)" : "Tiến trình")
+            .toolbar {
+                recentsToolbar(for: recentList, hasAnyHistory: hasAnyHistory)
+            }
+            .confirmationDialog(
+                "Xoá sạch toàn bộ tiến trình xem/đọc?",
+                isPresented: $confirmClearAll,
+                titleVisibility: .visible
+            ) {
+                Button("Xoá tất cả", role: .destructive) {
+                    app.clearAllProgressCompletely()
+                    selectedKeys.removeAll()
+                    isSelecting = false
+                    app.showHUD("Đã xoá sạch lịch sử")
+                }
+                Button("Huỷ", role: .cancel) {}
+            }
             .overlay {
                 if recentList.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "play.circle")
-                            .font(.system(size: 44, weight: .ultraLight))
-                            .foregroundStyle(.secondary)
-                        Text("Chưa có lịch sử phát")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(32)
+                    recentsEmptyOverlay
                 }
             }
             .navigationDestination(for: Route.self) { route in
-                switch route {
-                case .item(let source, let id, let chapterIdx):
-                    let sid = SourceID(rawValue: source)
-                    if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID || app.downloads.isDownloaded(sourceID: sid, itemID: id)),
-                       let item = app.item(sourceID: sid, itemID: id) {
-                        PlayerHost(sourceID: sid, item: item, initialChapterIndex: chapterIdx)
-                    } else {
-                        MissingView()
-                    }
-                case .work(let source, let workID):
-                    let sid = SourceID(rawValue: source)
-                    if app.source(byID: sid) != nil {
-                        WorkDetailView(sourceID: sid, workID: workID) { s, it, chIdx in
-                            recentsPath.append(Route.item(s.rawValue, it.id, chIdx))
-                        }
-                    } else {
-                        MissingView()
-                    }
-                case .collection(let cid):
-                    if let col = app.visibleCollections.first(where: { $0.id == cid }) {
-                        CollectionDetailView(collection: col)
-                    } else {
-                        MissingView()
-                    }
-                case .genre(let name, let kind, let sourceIDRaw):
-                    GenreExploreView(
-                        genreName: name,
-                        initialKind: kind,
-                        initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
-                    )
-                }
+                recentsDestination(for: route)
             }
         }
         .toolbar(.hidden, for: .tabBar)
     }
 
-    private var recent: [ProgressSnapshot] {
-        app.sortedRecentSnapshots
+    private var resolvedRecent: [ResolvedRecentEntry] {
+        app.sortedRecentSnapshots.compactMap { snap in
+            guard let item = app.item(sourceID: snap.ref.sourceID, itemID: snap.ref.itemID.rawValue) else { return nil }
+            return ResolvedRecentEntry(key: app.progressKey(snap.ref), snapshot: snap, item: item)
+        }
+    }
+
+    @ViewBuilder
+    private func recentRow(_ entry: ResolvedRecentEntry) -> some View {
+        let isSelected = selectedKeys.contains(entry.key)
+        Group {
+            if isSelecting {
+                Button {
+                    HapticTap.selection()
+                    toggleSelection(entry.key)
+                } label: {
+                    recentRowCard(entry, isSelected: isSelected)
+                }
+                .buttonStyle(.plain)
+            } else {
+                ZStack {
+                    NavigationLink(value: Route.item(entry.snapshot.ref.sourceID.rawValue, entry.item.id)) {
+                        EmptyView()
+                    }
+                    .opacity(0)
+                    recentRowCard(entry, isSelected: false)
+                }
+            }
+        }
+        .contextMenu {
+            SourceDownloadContextMenuItems(sourceID: entry.snapshot.ref.sourceID, item: entry.item)
+            Button(role: .destructive) {
+                HapticTap.light()
+                app.removeProgressCompletely(for: entry.snapshot.ref, includeSiblingEpisodes: false)
+                selectedKeys.remove(entry.key)
+            } label: {
+                Label("Xoá khỏi lịch sử", systemImage: "trash")
+            }
+            Button(role: .destructive) {
+                HapticTap.light()
+                app.removeProgressCompletely(for: entry.snapshot.ref, includeSiblingEpisodes: true)
+                selectedKeys.remove(entry.key)
+            } label: {
+                Label("Xoá cả bộ truyện/phim", systemImage: "trash.fill")
+            }
+        }
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+        .swipeActions(edge: .trailing) {
+            if !isSelecting {
+                Button("Xoá", role: .destructive) {
+                    HapticTap.light()
+                    app.removeProgressCompletely(for: entry.snapshot.ref, includeSiblingEpisodes: false)
+                }
+            }
+        }
+    }
+
+    private func recentRowCard(_ entry: ResolvedRecentEntry, isSelected: Bool) -> some View {
+        let cover = app.downloads.localCoverURL(sourceID: entry.snapshot.ref.sourceID, itemID: entry.item.id)?.absoluteString ?? entry.item.coverURL
+        let shape = app.theme.controlShape()
+        return HStack(spacing: 12) {
+            if isSelecting {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? app.theme.filledAccentColor : .secondary)
+            }
+            ZStack {
+                shape
+                    .fill(app.theme.chipUnselectedFill)
+                if cover != nil {
+                    CachedCoverImage(urlString: cover, fallbackSymbol: entry.item.symbol, maxPixelSize: 144)
+                } else {
+                    Image(systemName: entry.item.symbol)
+                        .font(.title3)
+                        .foregroundStyle(app.theme.filledAccentColor)
+                }
+            }
+            .frame(width: 44, height: 44)
+            .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.item.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text("\(progressSummary(entry.snapshot)) · \(relative(entry.snapshot.updatedAt))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if let frac = entry.snapshot.completionFraction {
+                    ProgressView(value: frac)
+                        .tint(app.theme.filledAccentColor)
+                }
+            }
+            Spacer(minLength: 4)
+            if !isSelecting {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .meineSurface(
+            .scrollCard,
+            cornerRadius: app.theme.cardCornerRadius,
+            border: isSelected ? app.theme.filledAccentColor.opacity(0.65) : app.theme.hairlineBorderColor
+        )
+    }
+
+    private var recentsEmptyOverlay: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "play.circle")
+                .font(.system(size: 44, weight: .ultraLight))
+                .foregroundStyle(.secondary)
+            Text("Chưa có lịch sử phát")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .padding(32)
+    }
+
+    @ToolbarContentBuilder
+    private func recentsToolbar(for recentList: [ResolvedRecentEntry], hasAnyHistory: Bool) -> some ToolbarContent {
+        if isSelecting {
+            ToolbarItem(placement: .topBarLeading) {
+                let allSelected = !recentList.isEmpty && selectedKeys.count >= recentList.count
+                Button(allSelected ? "Bỏ chọn" : "Chọn hết") {
+                    HapticTap.selection()
+                    if allSelected {
+                        selectedKeys.removeAll()
+                    } else {
+                        selectedKeys = Set(recentList.map(\.key))
+                    }
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button(role: .destructive) {
+                    deleteSelected(from: recentList)
+                } label: {
+                    Text("Xoá (\(selectedKeys.count))")
+                        .foregroundStyle(selectedKeys.isEmpty ? Color.secondary : Color.red)
+                }
+                .disabled(selectedKeys.isEmpty)
+
+                Button("Xong") {
+                    HapticTap.selection()
+                    isSelecting = false
+                    selectedKeys.removeAll()
+                }
+                .fontWeight(.semibold)
+            }
+        } else {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if !recentList.isEmpty {
+                    Button("Chọn") {
+                        HapticTap.selection()
+                        selectedKeys.removeAll()
+                        isSelecting = true
+                    }
+                }
+                if hasAnyHistory {
+                    Menu {
+                        Button(role: .destructive) {
+                            HapticTap.light()
+                            confirmClearAll = true
+                        } label: {
+                            Label("Xoá tất cả lịch sử", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .accessibilityLabel("Tuỳ chọn lịch sử")
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func recentsDestination(for route: Route) -> some View {
+        switch route {
+        case .item(let source, let id, let chapterIdx):
+            let sid = SourceID(rawValue: source)
+            if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID || app.downloads.isDownloaded(sourceID: sid, itemID: id)),
+               let item = app.item(sourceID: sid, itemID: id) {
+                PlayerHost(sourceID: sid, item: item, initialChapterIndex: chapterIdx)
+            } else {
+                MissingView()
+            }
+        case .work(let source, let workID):
+            let sid = SourceID(rawValue: source)
+            if app.source(byID: sid) != nil {
+                WorkDetailView(sourceID: sid, workID: workID) { s, it, chIdx in
+                    recentsPath.append(Route.item(s.rawValue, it.id, chIdx))
+                }
+            } else {
+                MissingView()
+            }
+        case .collection(let cid):
+            if let col = app.visibleCollections.first(where: { $0.id == cid }) {
+                CollectionDetailView(collection: col)
+            } else {
+                MissingView()
+            }
+        case .genre(let name, let kind, let sourceIDRaw):
+            GenreExploreView(
+                genreName: name,
+                initialKind: kind,
+                initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
+            )
+        }
+    }
+
+    private func toggleSelection(_ key: String) {
+        if selectedKeys.contains(key) {
+            selectedKeys.remove(key)
+        } else {
+            selectedKeys.insert(key)
+        }
+    }
+
+    private func deleteSelected(from recentList: [ResolvedRecentEntry]) {
+        let refs = recentList.filter { selectedKeys.contains($0.key) }.map(\.snapshot.ref)
+        guard !refs.isEmpty else { return }
+        HapticTap.light()
+        app.removeProgressBatch(refs: refs, includeSiblingEpisodes: false)
+        selectedKeys.removeAll()
+        isSelecting = false
+        app.showHUD("Đã xoá \(refs.count) mục khỏi lịch sử")
     }
 
     private func progressSummary(_ snap: ProgressSnapshot) -> String {

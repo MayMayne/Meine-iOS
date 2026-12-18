@@ -1835,9 +1835,10 @@ enum CSSWebScraperEngine {
             }
             return (originString(for: originURL) ?? originURL.absoluteString)
         }()
+        let syncedUA = WebViewCookieBridge.syncedUserAgent(forHost: originURL.host)
         var hdrs: [String: String] = [
             "Referer": fullReferer,
-            "User-Agent": LiveMangaSourceEngine.browserUA
+            "User-Agent": (syncedUA?.isEmpty == false ? syncedUA! : LiveMangaSourceEngine.browserUA)
         ]
         if let hdrObj = config["headers"]?.object {
             for (k, v) in hdrObj {
@@ -1860,6 +1861,57 @@ enum CSSWebScraperEngine {
         }
     }
 
+    private static func fetchWebHTML(url: URL, config: JSONValue) async -> (html: String, finalURL: URL)? {
+        let rewrittenStr = RuntimeDomainRedirectRegistry.shared.rewriteURLString(url.absoluteString)
+        let effectiveTargetURL = URL(string: rewrittenStr) ?? url
+        guard !SharedDeadHostCache.shared.isDeadHost(effectiveTargetURL.host) else {
+            return nil
+        }
+        var req = configuredWebRequest(url: effectiveTargetURL, config: config, refererURL: effectiveTargetURL)
+        let refererHeader = req.value(forHTTPHeaderField: "Referer")
+        let relayed = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+
+        var shouldEscalate = false
+        var escalationURL = effectiveTargetURL
+        do {
+            let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+            let http = resp as? HTTPURLResponse
+            let code = http?.statusCode ?? 200
+            let finalURL = relayed ? effectiveTargetURL : (resp.url ?? effectiveTargetURL)
+            escalationURL = finalURL
+            SharedDeadHostCache.shared.recordHealthyHost(finalURL.host ?? effectiveTargetURL.host)
+            let decoded = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+            let cfMitigated = (http?.value(forHTTPHeaderField: "cf-mitigated") ?? "").lowercased().contains("challenge")
+            if (200..<300).contains(code), let decoded, !decoded.isEmpty {
+                if cfMitigated || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: decoded, title: "") {
+                    shouldEscalate = true
+                } else {
+                    return (decoded, finalURL)
+                }
+            } else if code == 403 || code == 503 || cfMitigated {
+                shouldEscalate = true
+            } else {
+                return nil
+            }
+        } catch {
+            SharedDeadHostCache.shared.recordTransportError(error, for: effectiveTargetURL)
+            return nil
+        }
+
+        if shouldEscalate, !Task.isCancelled {
+            if case .html(let rendered, let navURL) = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(
+                url: escalationURL,
+                referer: refererHeader,
+                timeout: 7.5
+            ), !rendered.isEmpty,
+               !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: rendered, title: "") {
+                SharedDeadHostCache.shared.recordHealthyHost(navURL.host ?? escalationURL.host)
+                return (rendered, navURL)
+            }
+        }
+        return nil
+    }
+
     /// Resolves detail page (synopsis, genres, chapter/episode list, or direct video/audio streams) from a Web HTML page!
     static func fetchWebWorkDetail(
         work: CatalogWork,
@@ -1867,16 +1919,11 @@ enum CSSWebScraperEngine {
         config: JSONValue,
         sourceName: String
     ) async -> CatalogWork? {
-        let effectiveTargetURL = RuntimeDomainRedirectRegistry.shared.rewriteURL(detailURL)
-        let req = configuredWebRequest(url: effectiveTargetURL, config: config, refererURL: effectiveTargetURL)
-
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
-              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+        guard let fetched = await fetchWebHTML(url: detailURL, config: config) else {
             return nil
         }
-
-        let resolvedDetailURL = resp.url ?? effectiveTargetURL
+        let html = fetched.html
+        let resolvedDetailURL = fetched.finalURL
         let doc = HTMLParser.parse(html, baseURL: resolvedDetailURL)
         var updated = work
         var didHydrateContent = false
@@ -2014,9 +2061,9 @@ enum CSSWebScraperEngine {
             }
         } else if work.kind == .manga {
             let imgSel = (config["chapterImageSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let pages = extractChapterImages(doc: doc, originURL: detailURL, selector: imgSel, rawHTML: html)
+            let pages = extractChapterImages(doc: doc, originURL: resolvedDetailURL, selector: imgSel, rawHTML: html)
             if !pages.isEmpty {
-                registerImageHeaders(for: pages, originURL: detailURL, config: config)
+                registerImageHeaders(for: pages, originURL: resolvedDetailURL, config: config)
                 var single = updated.primaryItem
                 single.pageURLs = pages
                 updated.episodes = [single]
@@ -2030,29 +2077,25 @@ enum CSSWebScraperEngine {
 
     /// Fetches chapter images (Manga) OR chapter prose (Novel) OR video stream (Cinema) from an arbitrary chapter HTML page.
     static func fetchWebChapterImages(url: URL, config: JSONValue) async -> [String] {
-        let req = configuredWebRequest(url: url, config: config, refererURL: url)
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
-              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+        guard let fetched = await fetchWebHTML(url: url, config: config) else {
             return []
         }
-        let doc = HTMLParser.parse(html, baseURL: url)
+        let html = fetched.html
+        let finalURL = fetched.finalURL
+        let doc = HTMLParser.parse(html, baseURL: finalURL)
         let sel = (config["chapterImageSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let pages = extractChapterImages(doc: doc, originURL: url, selector: sel, rawHTML: html)
+        let pages = extractChapterImages(doc: doc, originURL: finalURL, selector: sel, rawHTML: html)
         if !pages.isEmpty {
-            registerImageHeaders(for: pages, originURL: url, config: config)
+            registerImageHeaders(for: pages, originURL: finalURL, config: config)
         }
         return pages
     }
 
     static func fetchWebChapterText(url: URL, config: JSONValue) async -> String? {
-        let req = configuredWebRequest(url: url, config: config, refererURL: url)
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 200),
-              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+        guard let fetched = await fetchWebHTML(url: url, config: config) else {
             return nil
         }
-        let doc = HTMLParser.parse(html, baseURL: url)
+        let doc = HTMLParser.parse(fetched.html, baseURL: fetched.finalURL)
         let sel = (config["chapterTextSelector"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let text = extractChapterText(doc: doc, selector: sel)
         return text.isEmpty ? nil : text
