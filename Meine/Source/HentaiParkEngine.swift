@@ -1303,13 +1303,15 @@ enum HentaiParkUpstreamEngine {
 
     static func webURL(forUpstream upstream: UpstreamDescriptor) -> URL? {
         let key = upstream.config["key"]?.string ?? ""
-        if let homepage = upstream.config["homepage"]?.string, let u = URL(string: homepage) {
+        if let homepage = upstream.config["homepage"]?.string,
+           let u = URL(string: homepage),
+           !UpstreamRunner.isNonWebManifestURL(u) {
             return u
         }
         return knownHomepage(for: key).flatMap(URL.init(string:))
     }
 
-    private static func knownHomepage(for key: String) -> String? {
+    static func knownHomepage(for key: String) -> String? {
         switch key.lowercased() {
         case "asmrgay": return "https://www.asmrgay.com"
         case "asmrhoney": return "https://asmrhoney.com"
@@ -1319,6 +1321,13 @@ enum HentaiParkUpstreamEngine {
         case "cam4": return "https://www.cam4.com"
         case "camwhoresbay_recording": return "https://www.camwhoresbay.com"
         case "canovel": return "https://canovel.com"
+        case "catalog-dlsite": return "https://www.dlsite.com"
+        case "catalog-fanza": return "https://www.dmm.co.jp"
+        case "catalog-fc2": return "https://adult.contents.fc2.com"
+        case "catalog-javmenu": return "https://javmenu.com"
+        case "catalog-mgs": return "https://www.mgstage.com"
+        case "catalog-studios": return "https://www.dmm.co.jp"
+        case "catalog-toranoana": return "https://ec.toranoana.jp"
         case "cool18": return "https://www.cool18.com"
         case "cosplaytele": return "https://cosplaytele.com"
         case "danbooru": return "https://danbooru.donmai.us"
@@ -1347,6 +1356,8 @@ enum HentaiParkUpstreamEngine {
         case "koreanbj_recording": return "https://ww1.koreanbj.club"
         case "literotica", "literotica_audio": return "https://www.literotica.com"
         case "lushstories": return "https://www.lushstories.com"
+        case "metadata-javbus": return "https://www.javbus.com"
+        case "metadata-javdb": return "https://javdb.com"
         case "missav": return "https://missav.ai"
         case "myfans": return "https://myfans.jp"
         case "nhentai": return "https://nhentai.net"

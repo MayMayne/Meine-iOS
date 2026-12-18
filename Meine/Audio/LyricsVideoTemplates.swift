@@ -364,10 +364,209 @@ enum LyricsVideoOverlayAnimation: String, CaseIterable, Identifiable, Codable, S
     }
 }
 
+enum LyricsVideoStickerCategory: String, CaseIterable, Identifiable, Sendable {
+    case popular
+    case music
+    case camera
+    case aesthetic
+    case doodle
+    case tags
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .popular: return "Nổi bật"
+        case .music: return "Âm nhạc"
+        case .camera: return "Máy quay"
+        case .aesthetic: return "Nhật ký"
+        case .doodle: return "Trang trí"
+        case .tags: return "Vietsub"
+        }
+    }
+}
+
+enum LyricsVideoStickerArt: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    // Music (6)
+    case vinylDecal
+    case cassetteMini
+    case spotifyCode
+    case miniPlayerBar
+    case headphoneBadge
+    case musicNotes
+    // Camera / VHS / Film (6)
+    case recTimecode
+    case camcorderFrame
+    case batteryHD
+    case vhsDateStamp
+    case filmStrip
+    case barcodeLabel
+    // Y2K / Scrapbook / Aesthetic (8)
+    case washiTapeCream
+    case washiTapeGrid
+    case postageStamp
+    case memoPaper
+    case loadingBar
+    case parentalAdvisory
+    case heartEnvelope
+    case polaroidTag
+    // Doodle / Decorative (10)
+    case sparkleCluster
+    case shootingStar
+    case doodleHeart
+    case pixelHeart
+    case butterfly
+    case crescentMoon
+    case fluffyCloud
+    case ribbonBow
+    case daisyFlower
+    case handCrown
+    // Vietsub / Mood Graphic Stamps (6)
+    case vietsubOfficial
+    case slowedReverb
+    case spedUp
+    case repeatOne
+    case soundOn
+    case moodHeart
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .vinylDecal: return "Đĩa than"
+        case .cassetteMini: return "Cassette"
+        case .spotifyCode: return "Mã nhạc"
+        case .miniPlayerBar: return "Thanh phát"
+        case .headphoneBadge: return "Tai nghe"
+        case .musicNotes: return "Nốt nhạc"
+        case .recTimecode: return "REC"
+        case .camcorderFrame: return "Khung quay"
+        case .batteryHD: return "Pin HD"
+        case .vhsDateStamp: return "Ngày film"
+        case .filmStrip: return "Dải phim"
+        case .barcodeLabel: return "Mã vạch"
+        case .washiTapeCream: return "Băng keo kem"
+        case .washiTapeGrid: return "Băng caro"
+        case .postageStamp: return "Tem thư"
+        case .memoPaper: return "Giấy note"
+        case .loadingBar: return "Loading"
+        case .parentalAdvisory: return "Advisory"
+        case .heartEnvelope: return "Thư tim"
+        case .polaroidTag: return "Kẹp ảnh"
+        case .sparkleCluster: return "Lấp lánh"
+        case .shootingStar: return "Sao băng"
+        case .doodleHeart: return "Tim vẽ tay"
+        case .pixelHeart: return "Tim pixel"
+        case .butterfly: return "Bươm bướm"
+        case .crescentMoon: return "Trăng sao"
+        case .fluffyCloud: return "Đám mây"
+        case .ribbonBow: return "Nơ ruy băng"
+        case .daisyFlower: return "Hoa cúc"
+        case .handCrown: return "Vương miện"
+        case .vietsubOfficial: return "Vietsub"
+        case .slowedReverb: return "Slowed"
+        case .spedUp: return "Sped Up"
+        case .repeatOne: return "Repeat"
+        case .soundOn: return "Đeo tai nghe"
+        case .moodHeart: return "100% Mood"
+        }
+    }
+
+    var category: LyricsVideoStickerCategory {
+        switch self {
+        case .vinylDecal, .cassetteMini, .spotifyCode, .miniPlayerBar, .headphoneBadge, .musicNotes:
+            return .music
+        case .recTimecode, .camcorderFrame, .batteryHD, .vhsDateStamp, .filmStrip, .barcodeLabel:
+            return .camera
+        case .washiTapeCream, .washiTapeGrid, .postageStamp, .memoPaper, .loadingBar, .parentalAdvisory, .heartEnvelope, .polaroidTag:
+            return .aesthetic
+        case .sparkleCluster, .shootingStar, .doodleHeart, .pixelHeart, .butterfly, .crescentMoon, .fluffyCloud, .ribbonBow, .daisyFlower, .handCrown:
+            return .doodle
+        case .vietsubOfficial, .slowedReverb, .spedUp, .repeatOne, .soundOn, .moodHeart:
+            return .tags
+        }
+    }
+
+    var isPopular: Bool {
+        switch self {
+        case .sparkleCluster, .ribbonBow, .daisyFlower, .recTimecode, .vinylDecal,
+             .vietsubOfficial, .washiTapeCream, .doodleHeart, .butterfly, .parentalAdvisory,
+             .cassetteMini, .crescentMoon:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var isDynamic: Bool {
+        self == .recTimecode
+    }
+
+    var defaultAnimation: LyricsVideoOverlayAnimation {
+        switch self {
+        case .vinylDecal: return .spin
+        case .sparkleCluster, .crescentMoon, .fluffyCloud, .butterfly: return .float
+        case .doodleHeart, .pixelHeart, .musicNotes: return .beatPop
+        default: return .none
+        }
+    }
+
+    var logicalSize: CGSize {
+        switch self {
+        case .recTimecode: return CGSize(width: 170, height: 42)
+        case .spotifyCode, .miniPlayerBar, .loadingBar, .washiTapeCream, .washiTapeGrid: return CGSize(width: 178, height: 54)
+        case .filmStrip: return CGSize(width: 186, height: 64)
+        case .barcodeLabel, .batteryHD, .vhsDateStamp: return CGSize(width: 146, height: 52)
+        case .parentalAdvisory: return CGSize(width: 148, height: 90)
+        case .cassetteMini: return CGSize(width: 142, height: 92)
+        case .vietsubOfficial, .slowedReverb, .spedUp, .repeatOne, .soundOn, .moodHeart: return CGSize(width: 158, height: 54)
+        case .camcorderFrame: return CGSize(width: 164, height: 112)
+        case .postageStamp, .memoPaper, .polaroidTag, .heartEnvelope: return CGSize(width: 118, height: 102)
+        default: return CGSize(width: 108, height: 108)
+        }
+    }
+}
+
+struct LyricsVideoStickerPack: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let icon: LyricsVideoStickerArt
+    let items: [(art: LyricsVideoStickerArt, x: Double, y: Double, scale: Double, rot: Double)]
+
+    static let all: [LyricsVideoStickerPack] = [
+        LyricsVideoStickerPack(id: "cam90s", name: "Máy quay", icon: .recTimecode, items: [
+            (.recTimecode, -0.27, -0.39, 0.85, 0),
+            (.batteryHD, 0.30, -0.39, 0.78, 0),
+            (.vhsDateStamp, 0.27, 0.39, 0.84, 0)
+        ]),
+        LyricsVideoStickerPack(id: "scrapbook", name: "Nhật ký", icon: .ribbonBow, items: [
+            (.washiTapeCream, -0.26, -0.38, 0.88, -14),
+            (.ribbonBow, 0.31, -0.35, 0.88, 12),
+            (.daisyFlower, -0.30, 0.34, 0.90, -8)
+        ]),
+        LyricsVideoStickerPack(id: "y2k", name: "Y2K", icon: .sparkleCluster, items: [
+            (.sparkleCluster, -0.31, -0.33, 0.95, 0),
+            (.butterfly, 0.32, -0.30, 0.85, 16),
+            (.pixelHeart, 0.30, 0.34, 0.82, -10)
+        ]),
+        LyricsVideoStickerPack(id: "vietsub", name: "Vietsub MV", icon: .vietsubOfficial, items: [
+            (.vietsubOfficial, -0.25, -0.38, 0.86, -4),
+            (.soundOn, 0.24, 0.38, 0.82, 0),
+            (.sparkleCluster, 0.33, -0.34, 0.72, 0)
+        ]),
+        LyricsVideoStickerPack(id: "chill", name: "Chill", icon: .vinylDecal, items: [
+            (.vinylDecal, -0.32, -0.34, 0.88, 0),
+            (.repeatOne, 0.26, -0.38, 0.82, 0),
+            (.crescentMoon, 0.31, 0.33, 0.84, -12)
+        ])
+    ]
+}
+
 enum LyricsVideoOverlayKind: Codable, Hashable, Equatable, Sendable {
     case emoji(String)
     case textBadge(text: String, subtitle: String?, style: LyricsVideoBadgePreset)
     case symbol(String)
+    case sticker(LyricsVideoStickerArt)
+    case customImage(path: String)
 }
 
 struct LyricsVideoOverlayItem: Identifiable, Codable, Hashable, Equatable, Sendable {

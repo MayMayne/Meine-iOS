@@ -50,6 +50,10 @@ enum LyricsVideoOverlaysRenderer {
                 drawSymbol(name, scale: s, item: item, into: ctx)
             case .textBadge(let text, let subtitle, let preset):
                 drawTextBadge(text: text, subtitle: subtitle, preset: preset, scale: s, item: item, time: time, audioEnergy: audioEnergy, cache: cache, into: ctx)
+            case .sticker(let art):
+                LyricsVideoStickersRenderer.drawSticker(art, scale: s, item: item, time: time, audioEnergy: audioEnergy, cache: cache, into: ctx)
+            case .customImage(let path):
+                LyricsVideoStickersRenderer.drawCustomImage(path: path, scale: s, item: item, cache: cache, into: ctx)
             }
             ctx.restoreGState()
         }

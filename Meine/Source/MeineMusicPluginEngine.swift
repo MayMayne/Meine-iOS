@@ -152,6 +152,7 @@ struct MeineMusicPluginEntry: Identifiable, Hashable, Sendable {
     var platforms: [String]
     var badges: [String]
     var description: String
+    var homepage: String? = nil
 
     func resolvedScriptURL(repoRawBase: String) -> String? {
         if let direct = directScriptURL, !direct.isEmpty { return direct }
@@ -179,6 +180,9 @@ struct MeineMusicPluginEntry: Identifiable, Hashable, Sendable {
         }
         if let sURL = resolvedScriptURL(repoRawBase: repoRawBase) {
             cfg["scriptURL"] = .string(sURL)
+        }
+        if let homepage, !homepage.isEmpty {
+            cfg["homepage"] = .string(homepage)
         }
         if !platforms.isEmpty {
             cfg["platforms"] = .array(platforms.map { .string($0) })
@@ -339,7 +343,8 @@ enum MeineMusicRepoParser {
                     directScriptURL: row["url"]?.string ?? row["scriptURL"]?.string,
                     platforms: platforms,
                     badges: badges,
-                    description: row["description"]?.string ?? ""
+                    description: row["description"]?.string ?? "",
+                    homepage: row["homepage"]?.string
                 ))
             }
             guard !entries.isEmpty else { return nil }
@@ -389,7 +394,8 @@ enum MeineMusicRepoParser {
                     directScriptURL: normalizedIndexURL(from: rawPluginURL),
                     platforms: [],
                     badges: isLyricsOnly ? ["Lời bài hát", "MusicFree"] : ["MusicFree"],
-                    description: row["desc"]?.string ?? row["description"]?.string ?? "Plugin MusicFree nhập trực tiếp"
+                    description: row["desc"]?.string ?? row["description"]?.string ?? "Plugin MusicFree nhập trực tiếp",
+                    homepage: row["homepage"]?.string
                 ))
             }
             guard !entries.isEmpty else { return nil }

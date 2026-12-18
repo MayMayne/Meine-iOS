@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.music",
   "name": "Meine · Âm Nhạc & Lyrics",
-  "version": "5.62.1",
+  "version": "5.62.2",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/nhac-va-lyrics.json",
   "passwordProtected": false,
   "design": {
@@ -40,7 +40,8 @@
           "Full Track",
           "FLAC/320k"
         ],
-        "description": "BXH Apple Music Top 50 Việt Nam, US-UK, UK, Hàn Quốc & Nhật Bản thời gian thực — tự động phát bản đầy đủ 320k/FLAC, không preview 30s."
+        "description": "BXH Apple Music Top 50 Việt Nam, US-UK, UK, Hàn Quốc & Nhật Bản thời gian thực — tự động phát bản đầy đủ 320k/FLAC, không preview 30s.",
+        "homepage": "https://music.apple.com/vn"
       }
     },
     {
@@ -68,7 +69,8 @@
           "Global",
           "Full Track"
         ],
-        "description": "BXH Spotify Top 50 Việt Nam, Viral 50 VN, Hot Hits Vietnam & Global Top 50 — tự động ghép luồng Hi-Fi 320k/FLAC trọn bài."
+        "description": "BXH Spotify Top 50 Việt Nam, Viral 50 VN, Hot Hits Vietnam & Global Top 50 — tự động ghép luồng Hi-Fi 320k/FLAC trọn bài.",
+        "homepage": "https://open.spotify.com"
       }
     },
     {
@@ -96,7 +98,8 @@
           "FLAC/320k",
           "Zing LRC"
         ],
-        "description": "BXH #zingchart Top 100 Việt Nam thời gian thực, Top 50 Apple VN & V-Pop Hot — phát 100% trọn bài (FLAC/320k) kèm lời đồng bộ."
+        "description": "BXH #zingchart Top 100 Việt Nam thời gian thực, Top 50 Apple VN & V-Pop Hot — phát 100% trọn bài (FLAC/320k) kèm lời đồng bộ.",
+        "homepage": "https://zingmp3.vn/zing-chart"
       }
     },
     {
@@ -124,7 +127,8 @@
           "Remix",
           "Full Track"
         ],
-        "description": "V-Pop Thịnh Hành YouTube VN, Nhạc Trẻ Remix, Ballad Chill & US-UK Hot — phát Full Audio 320k/FLAC."
+        "description": "V-Pop Thịnh Hành YouTube VN, Nhạc Trẻ Remix, Ballad Chill & US-UK Hot — phát Full Audio 320k/FLAC.",
+        "homepage": "https://music.youtube.com"
       }
     },
     {
@@ -151,7 +155,8 @@
           "US-UK",
           "Full Track"
         ],
-        "description": "BXH Deezer Global Top 50 & Top Worldwide — tự động phát bản đầy đủ 320k/FLAC, không preview 30s."
+        "description": "BXH Deezer Global Top 50 & Top Worldwide — tự động phát bản đầy đủ 320k/FLAC, không preview 30s.",
+        "homepage": "https://www.deezer.com"
       }
     },
     {
@@ -179,7 +184,8 @@
           "K-Pop",
           "Full Track"
         ],
-        "description": "BXH Top 50 Việt Nam, US-UK, K-Pop & J-Pop từ Apple Music với ảnh bìa 600px HD — tự động phát bản đầy đủ 320k/FLAC, không bao giờ cắt 30s."
+        "description": "BXH Top 50 Việt Nam, US-UK, K-Pop & J-Pop từ Apple Music với ảnh bìa 600px HD — tự động phát bản đầy đủ 320k/FLAC, không bao giờ cắt 30s.",
+        "homepage": "https://music.apple.com/vn"
       }
     },
     {
@@ -207,7 +213,8 @@
           "Hot 200",
           "Song Ngữ"
         ],
-        "description": "Kho nhạc khổng lồ V-Pop, US-UK, K-Pop, C-Pop & Anime OST chất lượng Lossless FLAC / 320k MP3 trọn bài kèm lời song ngữ."
+        "description": "Kho nhạc khổng lồ V-Pop, US-UK, K-Pop, C-Pop & Anime OST chất lượng Lossless FLAC / 320k MP3 trọn bài kèm lời song ngữ.",
+        "homepage": "https://music.163.com"
       }
     },
     {
@@ -235,7 +242,8 @@
           "Full Track",
           "No Preview"
         ],
-        "description": "SoundCloud bản lọc nghiêm ngặt 100% trọn bài (loại bỏ hoàn toàn bản Go+ preview 30s), ưu tiên V-Pop, Indie, Lofi & Remix Việt."
+        "description": "SoundCloud bản lọc nghiêm ngặt 100% trọn bài (loại bỏ hoàn toàn bản Go+ preview 30s), ưu tiên V-Pop, Indie, Lofi & Remix Việt.",
+        "homepage": "https://soundcloud.com"
       }
     },
     {
@@ -262,7 +270,8 @@
           "Full Track",
           "Global"
         ],
-        "description": "Phát trực tiếp nhạc quốc tế, US-UK & Pop chất lượng cao 320kbps AAC trọn bài, ảnh bìa 500px HD."
+        "description": "Phát trực tiếp nhạc quốc tế, US-UK & Pop chất lượng cao 320kbps AAC trọn bài, ảnh bìa 500px HD.",
+        "homepage": "https://www.jiosaavn.com"
       }
     },
     {
@@ -289,7 +298,8 @@
           "C-Pop",
           "Douyin Hot"
         ],
-        "description": "Kho nhạc Hoa, Douyin Hot, V-Pop & US-UK chất lượng 320k trọn bài (đã lọc bỏ đoạn cắt ngắn)."
+        "description": "Kho nhạc Hoa, Douyin Hot, V-Pop & US-UK chất lượng 320k trọn bài (đã lọc bỏ đoạn cắt ngắn).",
+        "homepage": "https://www.kuwo.cn"
       }
     },
     {
@@ -316,7 +326,8 @@
           "Anime OST",
           "Cover"
         ],
-        "description": "Âm thanh Full M4A trực tiếp từ Bilibili — lý tưởng cho Anime OST, bản Cover Acoustic, Piano & nhạc Việt."
+        "description": "Âm thanh Full M4A trực tiếp từ Bilibili — lý tưởng cho Anime OST, bản Cover Acoustic, Piano & nhạc Việt.",
+        "homepage": "https://www.bilibili.com/audio/home"
       }
     },
     {
@@ -343,7 +354,8 @@
           "Vinahouse",
           "DJ Mix"
         ],
-        "description": "Kho Vinahouse, Remix Việt, EDM & Deep House chất lượng 320kbps MP3 phát trực tiếp trọn bài."
+        "description": "Kho Vinahouse, Remix Việt, EDM & Deep House chất lượng 320kbps MP3 phát trực tiếp trọn bài.",
+        "homepage": "https://hearthis.at"
       }
     },
     {
@@ -370,7 +382,8 @@
           "Bolero",
           "VOV VN"
         ],
-        "description": "Hơn 35 kênh phát thanh & nhạc sống Việt Nam 24/7 (Zing Bolero, VOV Giao Thông, Acoustic, Lofi & K-Pop)."
+        "description": "Hơn 35 kênh phát thanh & nhạc sống Việt Nam 24/7 (Zing Bolero, VOV Giao Thông, Acoustic, Lofi & K-Pop).",
+        "homepage": "https://vov.vn"
       }
     },
     {
@@ -497,7 +510,8 @@
           "Châu Á",
           "Full MP3"
         ],
-        "description": "Kho nhạc châu Á, K-Pop, C-Pop & quốc tế phát trực tiếp bản MP3 đầy đủ từ JOOX."
+        "description": "Kho nhạc châu Á, K-Pop, C-Pop & quốc tế phát trực tiếp bản MP3 đầy đủ từ JOOX.",
+        "homepage": "https://www.joox.com"
       }
     },
     {
@@ -523,7 +537,8 @@
           "C-Pop",
           "OST"
         ],
-        "description": "Kho nhạc Hoa ngữ, nhạc phim Trung Quốc & Pop từ QQ Music."
+        "description": "Kho nhạc Hoa ngữ, nhạc phim Trung Quốc & Pop từ QQ Music.",
+        "homepage": "https://y.qq.com"
       }
     },
     {
@@ -549,7 +564,8 @@
           "Live HLS",
           "Sân Khấu"
         ],
-        "description": "Các màn trình diễn sân khấu & bảng xếp hạng âm nhạc phát trực tiếp chuẩn HLS."
+        "description": "Các màn trình diễn sân khấu & bảng xếp hạng âm nhạc phát trực tiếp chuẩn HLS.",
+        "homepage": "https://music.cctv.com"
       }
     },
     {
@@ -575,7 +591,8 @@
           "DJ Mix",
           "Full Set"
         ],
-        "description": "Kho nhạc DJ, Vina Bounce & Club Mix trọn set chất lượng cao."
+        "description": "Kho nhạc DJ, Vina Bounce & Club Mix trọn set chất lượng cao.",
+        "homepage": "https://www.djcsj.com"
       }
     },
     {
@@ -601,7 +618,8 @@
           "DJ Mix",
           "MP3"
         ],
-        "description": "Tuyển tập DJ Club & remix sôi động trọn bài."
+        "description": "Tuyển tập DJ Club & remix sôi động trọn bài.",
+        "homepage": "https://www.meilidj.com"
       }
     },
     {
@@ -627,7 +645,8 @@
           "EDM",
           "Full MP3"
         ],
-        "description": "Nhạc điện tử EDM & remix tốc độ cao từ Space DJ."
+        "description": "Nhạc điện tử EDM & remix tốc độ cao từ Space DJ.",
+        "homepage": "https://www.spacedj.cn"
       }
     },
     {
@@ -655,7 +674,8 @@
           "No Preview",
           "Multi-Engine"
         ],
-        "description": "Bộ giải mã nhạc trọn bài đa tầng (KXWA FLAC/320k + Bileizhen Hi-Fi + SoundCloud Strict Full), kiểm tra kích thước tệp để loại bỏ hoàn toàn preview 30s."
+        "description": "Bộ giải mã nhạc trọn bài đa tầng (KXWA FLAC/320k + Bileizhen Hi-Fi + SoundCloud Strict Full), kiểm tra kích thước tệp để loại bỏ hoàn toàn preview 30s.",
+        "homepage": "https://music.163.com"
       }
     },
     {
@@ -682,7 +702,8 @@
           "320k",
           "WY/KW"
         ],
-        "description": "Bộ giải mã nguồn mở XingHai hỗ trợ NetEase & KuWo chất lượng cao đến FLAC 24-bit."
+        "description": "Bộ giải mã nguồn mở XingHai hỗ trợ NetEase & KuWo chất lượng cao đến FLAC 24-bit.",
+        "homepage": "https://y.qq.com"
       }
     },
     {
@@ -703,7 +724,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.2.0",
         "description": "Lời TTML từng chữ và LRC qua api.lrc.cx.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://lrcmux.dev"
       }
     },
     {
@@ -724,7 +746,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.2.0",
         "description": "Kho lời LRC đồng bộ đa ngôn ngữ từ LRCLIB.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://www.megalobiz.com"
       }
     },
     {
@@ -745,7 +768,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.2.0",
         "description": "Lời TTML và LRC từ api.lrc.cx, dự phòng LRCLIB.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://www.geciqianxun.com"
       }
     },
     {
@@ -766,7 +790,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.2.0",
         "description": "Lời TTML và LRC đồng bộ từ api.lrc.cx.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://www.geciwang.com"
       }
     },
     {
@@ -787,7 +812,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.1.0",
         "description": "Lời TTML và LRC qua api.lrc.cx.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://music.migu.cn"
       }
     },
     {
@@ -808,7 +834,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.1.0",
         "description": "Lời YRC từng chữ, LRC và bản dịch từ NetEase.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://music.163.com"
       }
     },
     {
@@ -829,7 +856,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Kho lời LRC đồng bộ từ QiShui Music.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://music.douyin.com"
       }
     },
     {
@@ -850,7 +878,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lời bài hát indie châu Á từ StreetVoice.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://streetvoice.com"
       }
     },
     {
@@ -871,7 +900,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "0.0.0",
         "description": "Lời bài hát đồng bộ từ Udio.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://www.udio.com"
       }
     },
     {
@@ -892,7 +922,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "0.3.0",
         "description": "Kho lời LRC đồng bộ từ KuGou (XiaoGou).",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://www.kugou.com"
       }
     },
     {
@@ -913,7 +944,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "0.3.0",
         "description": "Kho lời LRC đồng bộ từ XiaoYun.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://music.163.com"
       }
     },
     {
@@ -934,7 +966,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "20.10.38",
         "description": "Kho lời bài hát tổng hợp từ ZongZi.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://y.qq.com"
       }
     },
     {
@@ -955,7 +988,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.2.0",
         "description": "Lời TTML từng chữ và LRC từ api.lrc.cx.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://docs.lrc.cx"
       }
     },
     {
@@ -976,7 +1010,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.2.0",
         "description": "Lời LRC từ Zing MP3, dự phòng lrc.red và LRCLIB.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://zingmp3.vn"
       }
     },
     {
@@ -997,7 +1032,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Kho lời mở LRCLIB.net, khớp không dấu tiếng Việt và thời lượng.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://lrclib.net"
       }
     },
     {
@@ -1018,7 +1054,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lời LRC đồng bộ và bản dịch từ QQ Music.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://y.qq.com"
       }
     },
     {
@@ -1039,7 +1076,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.1.0",
         "description": "Lời LRC đồng bộ theo mã hash từ KuGou KRCS.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://www.kugou.com"
       }
     },
     {
@@ -1060,7 +1098,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lời bài hát quốc tế từ Lyrics.ovh, dự phòng LRCLIB.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://lyrics.ovh"
       }
     },
     {
@@ -1081,7 +1120,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.1.0",
         "description": "Lời YRC từng chữ, LRC và bản dịch từ WangYi Cloud.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://music.163.com"
       }
     },
     {
@@ -1102,7 +1142,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Kho lời TTML từng chữ từ lrc.red.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://lrc.red"
       }
     },
     {
@@ -1123,7 +1164,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lời ELRC từng chữ chuyển từ KPoe LyricsPlus.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://lyricsplus.binimum.org"
       }
     },
     {
@@ -1144,7 +1186,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lời ELRC từng chữ và LRC từ SimpMusic.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://simpmusic.org"
       }
     },
     {
@@ -1165,7 +1208,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lời TTML từng chữ từ bộ nhớ đệm BetterLyrics.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://better-lyrics.boidu.dev"
       }
     },
     {
@@ -1186,7 +1230,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lời QQ QRC từng chữ đã giải mã từ Portato.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://y.qq.com"
       }
     },
     {
@@ -1207,7 +1252,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lời TTML từng chữ kèm bản dịch từ AMLL DB.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://amll.dev"
       }
     },
     {
@@ -1228,7 +1274,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lyrics from Unison — lời TTML từng chữ cộng đồng.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://unison.betterlyrics.org"
       }
     },
     {
@@ -1249,7 +1296,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lời LRC nhạc Việt trực tiếp từ Zing MP3.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://zingmp3.vn"
       }
     },
     {
@@ -1270,7 +1318,8 @@
         "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
         "version": "1.0.0",
         "description": "Lời LRC đồng bộ tra cứu theo mã ISRC.",
-        "defaultKind": "music"
+        "defaultKind": "music",
+        "homepage": "https://lyricify.app"
       }
     }
   ],

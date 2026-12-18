@@ -8399,8 +8399,23 @@ enum VaxUpstreamEngine {
     }
 
     static func webURL(forUpstream upstream: UpstreamDescriptor) -> URL? {
-        let raw = upstream.config["sourceURL"]?.string ?? upstream.config["baseURL"]?.string
-        return raw.flatMap(URL.init(string:))
+        let key = upstream.config["key"]?.string ?? upstream.config["pluginID"]?.string ?? upstream.id
+        let scriptURL = upstream.config["scriptURL"]?.string
+        let candidates = [
+            VaxDomainOverrideRegistry.shared.overrideURL(key: key, scriptURL: scriptURL),
+            upstream.config["homepage"]?.string,
+            upstream.config["sourceURL"]?.string,
+            upstream.config["baseURL"]?.string,
+            upstream.config["baseUrl"]?.string
+        ]
+        for raw in candidates {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+                  let u = URL(string: raw),
+                  let sch = u.scheme?.lowercased(), (sch == "http" || sch == "https"),
+                  !UpstreamRunner.isNonWebManifestURL(u) else { continue }
+            return u
+        }
+        return nil
     }
 
     private static func resolveConfig(for config: JSONValue) -> (category: VaxRepoCategory, key: String, siteName: String, scriptURL: String, mediaKind: MediaKind) {

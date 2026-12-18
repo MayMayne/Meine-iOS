@@ -13316,11 +13316,12 @@ enum UpstreamRunner {
                 let clean = raw.replacingOccurrences(of: "/api/v2", with: "")
                 return URL(string: clean) ?? URL(string: "https://cuutruyen.net")
             case .vbookJS:
-                if let raw = up.config["sourceURL"]?.string ?? up.config["baseURL"]?.string, let u = URL(string: raw) { return u }
+                if let raw = up.config["sourceURL"]?.string ?? up.config["baseURL"]?.string,
+                   let u = URL(string: raw), !isNonWebManifestURL(u) { return u }
             case .hentaiPark:
-                if let u = HentaiParkUpstreamEngine.webURL(forUpstream: up) { return u }
+                if let u = HentaiParkUpstreamEngine.webURL(forUpstream: up), !isNonWebManifestURL(u) { return u }
             case .vaxJS:
-                if let u = VaxUpstreamEngine.webURL(forUpstream: up) { return u }
+                if let u = VaxUpstreamEngine.webURL(forUpstream: up), !isNonWebManifestURL(u) { return u }
             case .meineMusic:
                 if let raw = up.config["homepage"]?.string, let u = URL(string: raw), !isNonWebManifestURL(u) { return u }
             case .wpManga, .stremioAddon, .suwayomi, .opds, .iptvM3U, .xtreamCodes, .podcastRSS, .directMedia, .torrServer:
@@ -13330,7 +13331,7 @@ enum UpstreamRunner {
                 let cfg = DynamicAPIConfig.parse(from: up.config)
                 if let explicit = cfg.webURL, let u = URL(string: explicit), !isNonWebManifestURL(u) { return u }
                 if let listStr = cfg.listURL ?? cfg.popularURL, let u = URL(string: listStr),
-                   let scheme = u.scheme, let host = u.host {
+                   let scheme = u.scheme, let host = u.host, !isNonWebManifestURL(u) {
                     return URL(string: "\(scheme)://\(host)")
                 }
             case .scraper:
@@ -13344,19 +13345,24 @@ enum UpstreamRunner {
                 }
             }
         }
+        if upstreamID != nil {
+            return nil
+        }
         if let fallback = source.updateURL, !isNonWebManifestURL(fallback) {
             return fallback
         }
         return nil
     }
 
-    private static func isNonWebManifestURL(_ url: URL) -> Bool {
+    static func isNonWebManifestURL(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
-        if ["json", "js", "m3u", "m3u8", "xml", "rss", "txt", "zip"].contains(ext) {
+        if ["json", "js", "mjs", "m3u", "m3u8", "xml", "rss", "txt", "zip", "mp4", "mp3", "m4a", "ts", "mkv"].contains(ext) {
             return true
         }
         let host = (url.host ?? "").lowercased()
-        return host == "cdn.jsdelivr.net" || host == "raw.githubusercontent.com"
+        return host == "cdn.jsdelivr.net"
+            || host == "raw.githubusercontent.com"
+            || host == "gist.githubusercontent.com"
     }
 
     /// Collects all HTTP hostnames belonging to a source (used for WebView cookie status & per-source cookie clearing).
@@ -13367,7 +13373,7 @@ enum UpstreamRunner {
         for m in source.mirrors {
             if let h = m.host?.lowercased() { found.insert(h) }
         }
-        let keys = ["url", "baseURL", "listURL", "searchURL", "detailURL", "popularURL", "latestURL", "coverBaseURL", "streamBaseURL", "webURL", "serverURL", "sourceURL"]
+        let keys = ["homepage", "url", "baseURL", "listURL", "searchURL", "detailURL", "popularURL", "latestURL", "coverBaseURL", "streamBaseURL", "webURL", "serverURL", "sourceURL"]
         for up in source.upstreams {
             for k in keys {
                 if let raw = up.config[k]?.string,
@@ -13386,8 +13392,9 @@ enum UpstreamRunner {
     /// Resolves a real `https://` web URL for opening a specific work (manga, movie, or novel) in the in-app `WKWebView`.
     static func webURL(forWork work: CatalogWork, in source: SourceManifest?) -> URL? {
         if let detail = work.detailURL {
-            if detail.hasPrefix("http://") || detail.hasPrefix("https://") {
-                return URL(string: detail)
+            if detail.hasPrefix("http://") || detail.hasPrefix("https://"),
+               let u = URL(string: detail), !isNonWebManifestURL(u) {
+                return u
             }
             if detail.hasPrefix("mangadex://manga/") {
                 let id = String(detail.dropFirst("mangadex://manga/".count)).split(separator: "?").first.map(String.init) ?? ""
@@ -13442,7 +13449,10 @@ enum UpstreamRunner {
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
             let rw = VaxDomainOverrideRegistry.shared.rewriteURLString(RuntimeDomainRedirectRegistry.shared.rewriteURLString(trimmed))
-            return URL(string: rw) ?? MediaLocator.url(for: rw)
+            if let u = URL(string: rw) ?? MediaLocator.url(for: rw), !isNonWebManifestURL(u) {
+                return u
+            }
+            return nil
         }
         if trimmed.hasPrefix("vbook://detail|") || trimmed.hasPrefix("vbook://chap|") {
             let parts = trimmed.split(separator: "|", maxSplits: 2).map(String.init)
@@ -13507,16 +13517,35 @@ enum UpstreamRunner {
                 candidate = ""
             }
             if let u = MediaLocator.url(for: candidate),
-               let sch = u.scheme?.lowercased(), (sch == "http" || sch == "https") {
+               let sch = u.scheme?.lowercased(), (sch == "http" || sch == "https"),
+               !isNonWebManifestURL(u) {
                 return u
             }
         }
-        if trimmed.hasPrefix("hentaipark://") || trimmed.hasPrefix("tyt://") {
-            let parts = trimmed.split(separator: "|").map(String.init)
-            if let httpPart = parts.reversed().first(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") }),
-               let u = MediaLocator.url(for: httpPart) {
+        if let parsed = HentaiParkUpstreamEngine.parseScheme(trimmed) {
+            for candidate in [parsed.subID, parsed.workID] where candidate.hasPrefix("http://") || candidate.hasPrefix("https://") {
+                if let u = MediaLocator.url(for: candidate), !isNonWebManifestURL(u) {
+                    return u
+                }
+            }
+            if let matched = source?.upstreams.first(where: {
+                $0.kind == .hentaiPark && (($0.config["key"]?.string ?? "").caseInsensitiveCompare(parsed.sourceKey) == .orderedSame)
+            }), let u = HentaiParkUpstreamEngine.webURL(forUpstream: matched) {
                 return u
             }
+            if let hp = HentaiParkUpstreamEngine.knownHomepage(for: parsed.sourceKey),
+               let u = URL(string: hp) {
+                return u
+            }
+            return nil
+        }
+        if trimmed.hasPrefix("tyt://") {
+            let parts = trimmed.split(separator: "|").map(String.init)
+            if let httpPart = parts.reversed().first(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") }),
+               let u = MediaLocator.url(for: httpPart), !isNonWebManifestURL(u) {
+                return u
+            }
+            return nil
         }
         return nil
     }
@@ -13524,8 +13553,10 @@ enum UpstreamRunner {
     /// Resolves a real `https://` web URL for opening a specific chapter/episode in the in-app `WKWebView`.
     static func webURL(forChapter item: CatalogItem, in source: SourceManifest?) -> URL? {
         if let detail = item.detailURL {
-            if detail.hasPrefix("http://") || detail.hasPrefix("https://") {
-                return URL(string: RuntimeDomainRedirectRegistry.shared.rewriteURLString(detail))
+            if detail.hasPrefix("http://") || detail.hasPrefix("https://"),
+               let u = URL(string: RuntimeDomainRedirectRegistry.shared.rewriteURLString(detail)),
+               !isNonWebManifestURL(u) {
+                return u
             }
             if detail.hasPrefix("mangadex://chapter/") {
                 let cid = String(detail.dropFirst("mangadex://chapter/".count))

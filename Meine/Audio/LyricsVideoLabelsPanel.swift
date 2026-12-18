@@ -1,44 +1,411 @@
+import PhotosUI
 import SwiftUI
+import UIKit
 
-// MARK: - Tab: Text Labels, Floating Badges/Stickers & Watermark (v5.62)
+// MARK: - Tab: Lyrics-Video Stickers, Text Label Background & Watermark (v5.63)
 
 struct LyricsVideoLabelsPanel: View {
     @Binding var project: LyricsVideoProject
     @Binding var selectedOverlayID: UUID?
     let tealFill: Color
+    var currentTime: Double = 0
+    var onSelectOverlayCanvas: () -> Void = {}
 
-    private let quickBadges: [(label: String, preset: LyricsVideoBadgePreset, bg: String, fg: String, border: String)] = [
-        ("REC", .liveDot, "#18181B", "#FFFFFF", "#EF4444"),
-        ("LYRICS", .pill, "#0F172A", "#FFFFFF", "#38BDF8"),
-        ("VIETSUB", .vietsubStamp, "#1C1917", "#FDE047", "#FDE047"),
-        ("HD", .outlineBox, "#000000", "#FFFFFF", "#FFFFFF"),
-        ("NOW PLAYING", .nowPlaying, "#111827", "#FFFFFF", "#22D3EE"),
-        ("2026", .dateStamp, "#000000", "#FB923C", "#FB923C"),
-        ("SIDE A", .tape, "#FDE68A", "#1C1917", "#1C1917")
+    private enum SubTab: String, CaseIterable, Identifiable {
+        case stickers
+        case textBG
+        case watermark
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .stickers: return "Nhãn dán"
+            case .textBG: return "Nền chữ"
+            case .watermark: return "Watermark"
+            }
+        }
+    }
+
+    private enum StickerFilter: Hashable, Identifiable {
+        case category(LyricsVideoStickerCategory)
+        case textTags
+        case emojis
+
+        var id: String {
+            switch self {
+            case .category(let c): return "cat_\(c.rawValue)"
+            case .textTags: return "textTags"
+            case .emojis: return "emojis"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .category(let c): return c.title
+            case .textTags: return "Chữ mẫu"
+            case .emojis: return "Emoji"
+            }
+        }
+    }
+
+    @State private var subTab: SubTab = .stickers
+    @State private var filter: StickerFilter = .category(.popular)
+    @State private var stickerPhotoItem: PhotosPickerItem? = nil
+
+    private let allFilters: [StickerFilter] = [
+        .category(.popular),
+        .category(.doodle),
+        .category(.music),
+        .category(.camera),
+        .category(.aesthetic),
+        .category(.tags),
+        .textTags,
+        .emojis
     ]
-    private let quickEmojis = ["✨", "🔥", "🦋", "🌙", "❤️‍🔥", "💫"]
+
+    private let textTagTemplates: [(label: String, sub: String?, preset: LyricsVideoBadgePreset, bg: String, fg: String, border: String)] = [
+        ("VIETSUB", "LYRICS", .vietsubStamp, "#18181B", "#FDE047", "#FDE047"),
+        ("OFFICIAL LYRICS", nil, .pill, "#0F172A", "#FFFFFF", "#38BDF8"),
+        ("REC", nil, .liveDot, "#18181B", "#FFFFFF", "#EF4444"),
+        ("NOW PLAYING", nil, .nowPlaying, "#111827", "#FFFFFF", "#22D3EE"),
+        ("SLOWED + REVERB", nil, .neonTag, "#1E1B4B", "#E9D5FF", "#A855F7"),
+        ("SPED UP", nil, .ribbon, "#BE123C", "#FFFFFF", "#FDA4AF"),
+        ("LO-FI CHILL", nil, .glassChip, "#0F172A", "#FFFFFF", "#94A3B8"),
+        ("ACOUSTIC", nil, .tape, "#FDE68A", "#1C1917", "#1C1917"),
+        ("SAD VIBES", nil, .outlineBox, "#000000", "#CBD5E1", "#94A3B8"),
+        ("CHORUS", nil, .tagSticker, "#0E7490", "#FFFFFF", "#67E8F9"),
+        ("PART 1", nil, .pill, "#18181B", "#F8FAFC", "#64748B"),
+        ("POV:", nil, .tape, "#FFFFFF", "#111827", "#111827"),
+        ("SUB BY @", nil, .verified, "#0F172A", "#FFFFFF", "#38BDF8"),
+        ("FULL AUDIO", nil, .outlineBox, "#000000", "#FFFFFF", "#FFFFFF"),
+        ("NIGHTCORE", nil, .neonTag, "#3B0764", "#F5D0FE", "#E879F9"),
+        ("OUTRO", nil, .dateStamp, "#000000", "#FB923C", "#FB923C")
+    ]
+
+    private let stickerEmojis = [
+        "✨", "🦋", "🌙", "🌸", "💫", "❤️‍🔥", "🫧", "🎀",
+        "🥀", "🎧", "🎵", "☁️", "⭐️", "🔥", "💌", "🕊️",
+        "🧸", "🌷", "⚡️", "💿", "🎬", "❄️", "🌈", "🤍"
+    ]
 
     private var selectedOverlayIndex: Int? {
         guard let id = selectedOverlayID else { return nil }
         return project.overlays.firstIndex(where: { $0.id == id })
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            textLabelSection
-            floatingOverlaysSection
-            watermarkSection
+    private var filteredStickers: [LyricsVideoStickerArt] {
+        switch filter {
+        case .category(.popular):
+            return LyricsVideoStickerArt.allCases.filter(\.isPopular)
+        case .category(let cat):
+            return LyricsVideoStickerArt.allCases.filter { $0.category == cat }
+        default:
+            return []
         }
     }
 
-    // MARK: - 1. Text Label Background
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            subTabBar
+            switch subTab {
+            case .stickers:
+                stickersSection
+            case .textBG:
+                textLabelSection
+            case .watermark:
+                watermarkSection
+            }
+        }
+        .onChange(of: stickerPhotoItem) { _, newItem in
+            guard let newItem else { return }
+            importStickerImage(from: newItem)
+            stickerPhotoItem = nil
+        }
+    }
+
+    private var subTabBar: some View {
+        HStack(spacing: 6) {
+            ForEach(SubTab.allCases) { tab in
+                let sel = (subTab == tab)
+                let countBadge = (tab == .stickers && !project.overlays.isEmpty) ? " (\(project.overlays.count))" : ""
+                Button {
+                    HapticTap.selection()
+                    subTab = tab
+                } label: {
+                    Text(tab.title + countBadge)
+                        .font(.caption.weight(sel ? .bold : .medium))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .background(sel ? tealFill : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: - 1. Illustrated Stickers, Combos & Custom PNG
+
+    private var stickersSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !project.overlays.isEmpty {
+                activeOverlaysStrip
+            }
+
+            if let idx = selectedOverlayIndex {
+                LyricsVideoOverlayItemEditor(
+                    item: $project.overlays[idx],
+                    tealFill: tealFill,
+                    currentTime: currentTime
+                )
+            }
+
+            // 1-tap curated combos + import PNG / custom text badge
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    PhotosPicker(selection: $stickerPhotoItem, matching: .images) {
+                        Label("Ảnh PNG", systemImage: "photo.badge.plus")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 32)
+                            .background(tealFill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        HapticTap.medium()
+                        addOverlay(makeStaggeredOverlay(kind: .textBadge(text: "LYRICS", subtitle: nil, style: .pill)))
+                    } label: {
+                        Label("Nhãn chữ", systemImage: "plus")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 32)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    ForEach(LyricsVideoStickerPack.all) { pack in
+                        Button {
+                            HapticTap.medium()
+                            applyStickerPack(pack)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if let thumb = LyricsVideoStickersRenderer.thumbnail(for: pack.icon, size: 22) {
+                                    Image(uiImage: thumb)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 20, height: 20)
+                                }
+                                Text("Bộ \(pack.name)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(height: 32)
+                            .background(Color.white.opacity(0.09), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Category filter pills
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(allFilters) { f in
+                        let sel = (filter == f)
+                        Button {
+                            HapticTap.selection()
+                            filter = f
+                        } label: {
+                            Text(f.title)
+                                .font(.caption2.weight(sel ? .bold : .medium))
+                                .foregroundStyle(sel ? .white : .white.opacity(0.72))
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(sel ? tealFill.opacity(0.9) : Color.white.opacity(0.08), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Content grid
+            switch filter {
+            case .category:
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                    spacing: 8
+                ) {
+                    ForEach(filteredStickers) { art in
+                        Button {
+                            HapticTap.selection()
+                            var item = makeStaggeredOverlay(kind: .sticker(art))
+                            item.animation = art.defaultAnimation
+                            addOverlay(item)
+                        } label: {
+                            VStack(spacing: 4) {
+                                if let thumb = LyricsVideoStickersRenderer.thumbnail(for: art, size: 72) {
+                                    Image(uiImage: thumb)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(height: 44)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.title3)
+                                        .foregroundStyle(.white.opacity(0.7))
+                                        .frame(height: 44)
+                                }
+                                Text(art.title)
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.78))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.78)
+                            }
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity)
+                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+            case .textTags:
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)],
+                    spacing: 6
+                ) {
+                    ForEach(textTagTemplates, id: \.label) { chip in
+                        Button {
+                            HapticTap.selection()
+                            var item = makeStaggeredOverlay(kind: .textBadge(text: chip.label, subtitle: chip.sub, style: chip.preset))
+                            item.bgColor = LyricsVideoRGBA(hex: chip.bg, alpha: 0.88)
+                            item.fgColor = LyricsVideoRGBA(hex: chip.fg)
+                            item.borderColor = LyricsVideoRGBA(hex: chip.border)
+                            addOverlay(item)
+                        } label: {
+                            Text(chip.label == "REC" ? "● REC" : chip.label)
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(LyricsVideoRGBA(hex: chip.fg).swiftUIColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .padding(.horizontal, 10)
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .background(LyricsVideoRGBA(hex: chip.bg, alpha: 0.82).swiftUIColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(LyricsVideoRGBA(hex: chip.border, alpha: 0.7).swiftUIColor, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+            case .emojis:
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 6),
+                    spacing: 6
+                ) {
+                    ForEach(stickerEmojis, id: \.self) { em in
+                        Button {
+                            HapticTap.selection()
+                            addOverlay(makeStaggeredOverlay(kind: .emoji(em)))
+                        } label: {
+                            Text(em)
+                                .font(.title2)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private var activeOverlaysStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(project.overlays) { item in
+                    let sel = (selectedOverlayID == item.id)
+                    HStack(spacing: 3) {
+                        Button {
+                            HapticTap.selection()
+                            selectedOverlayID = item.id
+                            onSelectOverlayCanvas()
+                        } label: {
+                            Text(overlaySummary(item))
+                                .font(.caption2.weight(sel ? .bold : .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .padding(.leading, 9)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            HapticTap.light()
+                            var copy = item
+                            copy.id = UUID()
+                            copy.x = min(0.44, item.x + 0.06)
+                            copy.y = min(0.44, item.y + 0.06)
+                            copy.zIndex = nextZIndex
+                            addOverlay(copy)
+                        } label: {
+                            Image(systemName: "plus.square.on.square")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .frame(width: 20, height: 28)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            HapticTap.light()
+                            project.overlays.removeAll { $0.id == item.id }
+                            if selectedOverlayID == item.id {
+                                selectedOverlayID = project.overlays.last?.id
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.8))
+                                .frame(width: 22, height: 28)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(height: 30)
+                    .background(sel ? tealFill : Color.white.opacity(0.10), in: Capsule())
+                }
+
+                if project.overlays.count >= 2 {
+                    Button {
+                        HapticTap.light()
+                        project.overlays.removeAll()
+                        selectedOverlayID = nil
+                    } label: {
+                        Text("Xoá hết")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.red.opacity(0.9))
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .background(Color.red.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: - 2. Text Label Background
 
     private var textLabelSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Nhãn nền chữ")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.68))
-
             LazyVGrid(
                 columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)],
                 spacing: 6
@@ -107,151 +474,10 @@ struct LyricsVideoLabelsPanel: View {
         }
     }
 
-    // MARK: - 2. Floating Badges & Stickers
-
-    private var floatingOverlaysSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Nhãn & Sticker nổi")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.68))
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    addButton("+ Nhãn chữ", symbol: "tag.fill") {
-                        addOverlay(LyricsVideoOverlayItem(
-                            kind: .textBadge(text: "LYRICS", subtitle: nil, style: .pill),
-                            zIndex: nextZIndex
-                        ))
-                    }
-                    addButton("+ Sticker", symbol: "face.smiling.fill") {
-                        addOverlay(LyricsVideoOverlayItem(
-                            kind: .emoji("✨"),
-                            zIndex: nextZIndex
-                        ))
-                    }
-                    addButton("+ Biểu tượng", symbol: "star.fill") {
-                        addOverlay(LyricsVideoOverlayItem(
-                            kind: .symbol("music.note"),
-                            zIndex: nextZIndex
-                        ))
-                    }
-                }
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(quickBadges, id: \.label) { chip in
-                        Button {
-                            HapticTap.selection()
-                            var item = LyricsVideoOverlayItem(
-                                kind: .textBadge(text: chip.label == "REC" ? "REC" : chip.label, subtitle: nil, style: chip.preset),
-                                zIndex: nextZIndex
-                            )
-                            item.bgColor = LyricsVideoRGBA(hex: chip.bg, alpha: 0.88)
-                            item.fgColor = LyricsVideoRGBA(hex: chip.fg)
-                            item.borderColor = LyricsVideoRGBA(hex: chip.border)
-                            addOverlay(item)
-                        } label: {
-                            Text(chip.label == "REC" ? "REC ●" : chip.label)
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .frame(height: 30)
-                                .background(Color.white.opacity(0.10), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    ForEach(quickEmojis, id: \.self) { em in
-                        Button {
-                            HapticTap.selection()
-                            addOverlay(LyricsVideoOverlayItem(kind: .emoji(em), zIndex: nextZIndex))
-                        } label: {
-                            Text(em)
-                                .font(.subheadline)
-                                .frame(width: 32, height: 30)
-                                .background(Color.white.opacity(0.10), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            if !project.overlays.isEmpty {
-                activeOverlaysStrip
-            }
-
-            if let idx = selectedOverlayIndex {
-                LyricsVideoOverlayItemEditor(
-                    item: $project.overlays[idx],
-                    tealFill: tealFill
-                )
-            }
-        }
-    }
-
-    private var activeOverlaysStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(project.overlays) { item in
-                    let sel = (selectedOverlayID == item.id)
-                    HStack(spacing: 4) {
-                        Button {
-                            HapticTap.selection()
-                            selectedOverlayID = item.id
-                        } label: {
-                            Text(overlaySummary(item))
-                                .font(.caption2.weight(sel ? .bold : .medium))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                                .padding(.leading, 8)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            HapticTap.light()
-                            var copy = item
-                            copy.id = UUID()
-                            copy.x = min(0.45, item.x + 0.05)
-                            copy.y = min(0.45, item.y + 0.05)
-                            copy.zIndex = nextZIndex
-                            addOverlay(copy)
-                        } label: {
-                            Image(systemName: "plus.square.on.square")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.white.opacity(0.75))
-                                .frame(width: 20, height: 28)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            HapticTap.light()
-                            project.overlays.removeAll { $0.id == item.id }
-                            if selectedOverlayID == item.id {
-                                selectedOverlayID = project.overlays.last?.id
-                            }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.8))
-                                .frame(width: 22, height: 28)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .frame(height: 30)
-                    .background(sel ? tealFill : Color.white.opacity(0.10), in: Capsule())
-                }
-            }
-        }
-    }
-
     // MARK: - 3. Watermark
 
     private var watermarkSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Watermark")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.68))
-
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(LyricsVideoWatermarkPosition.allCases) { pos in
@@ -288,9 +514,61 @@ struct LyricsVideoLabelsPanel: View {
         (project.overlays.map(\.zIndex).max() ?? 0) + 1
     }
 
+    private func makeStaggeredOverlay(kind: LyricsVideoOverlayKind) -> LyricsVideoOverlayItem {
+        let slots: [(Double, Double)] = [
+            (-0.26, -0.34), (0.26, -0.34), (-0.26, 0.32), (0.26, 0.32), (0.0, -0.36), (0.0, 0.34)
+        ]
+        let slot = slots[project.overlays.count % slots.count]
+        return LyricsVideoOverlayItem(kind: kind, x: slot.0, y: slot.1, zIndex: nextZIndex)
+    }
+
     private func addOverlay(_ item: LyricsVideoOverlayItem) {
         project.overlays.append(item)
         selectedOverlayID = item.id
+        onSelectOverlayCanvas()
+    }
+
+    private func applyStickerPack(_ pack: LyricsVideoStickerPack) {
+        var lastID: UUID?
+        var z = nextZIndex
+        for spec in pack.items {
+            var item = LyricsVideoOverlayItem(
+                kind: .sticker(spec.art),
+                x: spec.x,
+                y: spec.y,
+                scale: spec.scale,
+                rotationDeg: spec.rot,
+                zIndex: z
+            )
+            item.animation = spec.art.defaultAnimation
+            project.overlays.append(item)
+            lastID = item.id
+            z += 1
+        }
+        if let lastID {
+            selectedOverlayID = lastID
+            onSelectOverlayCanvas()
+        }
+    }
+
+    private func importStickerImage(from pickerItem: PhotosPickerItem) {
+        Task {
+            guard let data = try? await pickerItem.loadTransferable(type: Data.self),
+                  !data.isEmpty else { return }
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("meine_lvs_picks", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let isPNG = data.count >= 8 && data.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47])
+            let ext = isPNG ? "png" : "jpg"
+            let dest = dir.appendingPathComponent("stk_\(UUID().uuidString).\(ext)")
+            try? data.write(to: dest, options: .atomic)
+            await MainActor.run {
+                var item = makeStaggeredOverlay(kind: .customImage(path: dest.path))
+                // PNG stays borderless by default; opaque photos get a crisp white sticker cutout border
+                item.borderColor = LyricsVideoRGBA(r: 1, g: 1, b: 1, a: isPNG ? 0.0 : 0.96)
+                addOverlay(item)
+                HapticTap.medium()
+            }
+        }
     }
 
     private func overlaySummary(_ item: LyricsVideoOverlayItem) -> String {
@@ -298,22 +576,9 @@ struct LyricsVideoLabelsPanel: View {
         case .emoji(let s): return s
         case .symbol(let s): return s
         case .textBadge(let text, _, _): return text.isEmpty ? "Nhãn" : text
+        case .sticker(let art): return art.title
+        case .customImage: return "Ảnh PNG"
         }
-    }
-
-    private func addButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
-        Button {
-            HapticTap.medium()
-            action()
-        } label: {
-            Label(title, systemImage: symbol)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .frame(height: 34)
-                .background(tealFill, in: Capsule())
-        }
-        .buttonStyle(.plain)
     }
 
     private func labelSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, text: String) -> some View {
@@ -333,6 +598,7 @@ struct LyricsVideoLabelsPanel: View {
 private struct LyricsVideoOverlayItemEditor: View {
     @Binding var item: LyricsVideoOverlayItem
     let tealFill: Color
+    let currentTime: Double
 
     private let symbolChoices = [
         "music.note", "heart.fill", "star.fill", "sparkles",
@@ -345,6 +611,7 @@ private struct LyricsVideoOverlayItemEditor: View {
             kindSpecificControls
             animationPicker
             transformSliders
+            timingControls
             colorControls
         }
         .padding(10)
@@ -355,7 +622,7 @@ private struct LyricsVideoOverlayItemEditor: View {
     private var kindSpecificControls: some View {
         switch item.kind {
         case .emoji(let current):
-            TextField("Sticker / Emoji", text: Binding(
+            TextField("Emoji", text: Binding(
                 get: { current },
                 set: { item.kind = .emoji($0) }
             ))
@@ -424,6 +691,18 @@ private struct LyricsVideoOverlayItemEditor: View {
                     }
                 }
             }
+
+        case .sticker:
+            EmptyView()
+
+        case .customImage:
+            Toggle("Viền trắng sticker", isOn: Binding(
+                get: { item.borderColor.a > 0.55 },
+                set: { item.borderColor = LyricsVideoRGBA(r: 1, g: 1, b: 1, a: $0 ? 0.96 : 0.0) }
+            ))
+            .font(.caption)
+            .foregroundStyle(.white)
+            .tint(tealFill)
         }
     }
 
@@ -452,7 +731,7 @@ private struct LyricsVideoOverlayItemEditor: View {
     private var transformSliders: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Vị trí & xoay").font(.caption2.weight(.semibold)).foregroundStyle(.white.opacity(0.68))
+                Text("Cỡ & xoay").font(.caption2.weight(.semibold)).foregroundStyle(.white.opacity(0.68))
                 Spacer()
                 Button("Đặt giữa") {
                     HapticTap.light()
@@ -464,41 +743,84 @@ private struct LyricsVideoOverlayItemEditor: View {
                 .foregroundStyle(.cyan)
                 .buttonStyle(.plain)
             }
-            sliderRow("Cỡ", value: $item.scale, range: 0.35...2.8, text: String(format: "%.2f×", item.scale))
+            sliderRow("Cỡ", value: $item.scale, range: 0.30...3.0, text: String(format: "%.2f×", item.scale))
             sliderRow("Xoay", value: $item.rotationDeg, range: -180...180, text: "\(Int(item.rotationDeg.rounded()))°")
             sliderRow("Độ mờ", value: $item.opacity, range: 0.1...1.0, text: "\(Int(item.opacity * 100))%")
+        }
+    }
+
+    private var timingControls: some View {
+        HStack(spacing: 6) {
+            let hasRange = item.startTime != nil || item.endTime != nil
+            Button(hasRange ? "Hiện cả video" : "Từ \(fmtSec(currentTime))") {
+                HapticTap.light()
+                if hasRange {
+                    item.startTime = nil
+                    item.endTime = nil
+                } else {
+                    item.startTime = max(0, currentTime)
+                }
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(Color.white.opacity(0.10), in: Capsule())
+            .buttonStyle(.plain)
+
+            if item.startTime != nil {
+                Button(item.endTime == nil ? "Đến \(fmtSec(currentTime))" : "Hết \(fmtSec(item.endTime ?? 0))") {
+                    HapticTap.light()
+                    item.endTime = max((item.startTime ?? 0) + 0.5, currentTime)
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(tealFill.opacity(0.75), in: Capsule())
+                .buttonStyle(.plain)
+            }
         }
     }
 
     @ViewBuilder
     private var colorControls: some View {
         switch item.kind {
-        case .emoji:
+        case .emoji, .customImage:
             EmptyView()
         case .symbol:
-            ColorPicker("Màu chữ", selection: Binding(
+            ColorPicker("Màu biểu tượng", selection: Binding(
                 get: { item.fgColor.swiftUIColor },
                 set: { item.fgColor = LyricsVideoRGBA(color: $0) }
             ), supportsOpacity: true)
             .font(.caption)
             .foregroundStyle(.white)
+        case .sticker(let art):
+            if [.sparkleCluster, .shootingStar, .butterfly, .musicNotes, .spotifyCode, .miniPlayerBar].contains(art) {
+                ColorPicker("Màu nhấn", selection: Binding(
+                    get: { item.fgColor.swiftUIColor },
+                    set: { item.fgColor = LyricsVideoRGBA(color: $0) }
+                ), supportsOpacity: false)
+                .font(.caption)
+                .foregroundStyle(.white)
+            }
         case .textBadge:
             HStack(spacing: 10) {
-                ColorPicker("Màu nền", selection: Binding(
+                ColorPicker("Nền", selection: Binding(
                     get: { item.bgColor.swiftUIColor },
                     set: { item.bgColor = LyricsVideoRGBA(color: $0) }
                 ), supportsOpacity: true)
                 .font(.caption2)
                 .foregroundStyle(.white)
 
-                ColorPicker("Màu chữ", selection: Binding(
+                ColorPicker("Chữ", selection: Binding(
                     get: { item.fgColor.swiftUIColor },
                     set: { item.fgColor = LyricsVideoRGBA(color: $0) }
                 ), supportsOpacity: false)
                 .font(.caption2)
                 .foregroundStyle(.white)
 
-                ColorPicker("Màu viền", selection: Binding(
+                ColorPicker("Viền", selection: Binding(
                     get: { item.borderColor.swiftUIColor },
                     set: { item.borderColor = LyricsVideoRGBA(color: $0) }
                 ), supportsOpacity: true)
@@ -517,5 +839,10 @@ private struct LyricsVideoOverlayItemEditor: View {
             }
             Slider(value: value, in: range).tint(tealFill)
         }
+    }
+
+    private func fmtSec(_ sec: Double) -> String {
+        let s = max(0, Int(sec.rounded(.down)))
+        return String(format: "%d:%02d", s / 60, s % 60)
     }
 }

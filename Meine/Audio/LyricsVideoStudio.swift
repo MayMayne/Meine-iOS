@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreGraphics
 import PhotosUI
+import QuartzCore
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -130,14 +131,23 @@ struct LyricsVideoStudioView: View {
     @State private var loopTrimPreview: Bool = true
 
     // Export modal & thumbnail state
+    @AppStorage("meine.lvs.lastResolution") private var savedResolutionRaw: String = ""
+    @AppStorage("meine.lvs.lastFPS") private var savedFPS: Int = 0
+    @AppStorage("meine.lvs.lastCodec") private var savedCodecRaw: String = ""
+    @AppStorage("meine.lvs.autoSavePhotos") private var autoSaveToPhotos: Bool = true
+
     @State private var isExporting = false
     @State private var exportProgress: Double = 0
     @State private var exportStatus: String = ""
     @State private var exportedURL: URL? = nil
+    @State private var exportedFileSize: Int64 = 0
+    @State private var exportElapsedSeconds: Double = 0
     @State private var exportError: String? = nil
+    @State private var photoSaveError: String? = nil
     @State private var showExportSheet = false
     @State private var showShareSheet = false
     @State private var savedToPhotos = false
+    @State private var isSavingToPhotos = false
     @State private var thumbnailStatus: String? = nil
     @State private var exportTask: Task<Void, Never>? = nil
 
@@ -227,23 +237,29 @@ struct LyricsVideoStudioView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Đóng trình thiết kế Lyrics Video")
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Lyrics Video Studio")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text("\(project.aspect.title) · \(project.resolution.title) · \(lines.count) câu")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.62))
-                    .monospacedDigit()
-                    .lineLimit(1)
+            Button {
+                HapticTap.light()
+                openExportSheet()
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Lyrics Video Studio")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text("\(project.aspect.title) · \(project.resolution == .hd720 ? "720p" : "1080p") \(project.fps)fps · \(lines.count) câu")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.65))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
             }
+            .buttonStyle(.plain)
 
             Spacer(minLength: 8)
 
             Button {
                 HapticTap.medium()
-                startExport()
+                openExportSheet()
             } label: {
                 let r = project.effectiveClipRange(trackDuration: trackDuration)
                 let exportLabel = project.useTrim ? "Xuất \(formatTime(r.end - r.start))" : "Xuất video"
@@ -587,7 +603,13 @@ struct LyricsVideoStudioView: View {
                 case .typography:
                     typographyInspector
                 case .labels:
-                    LyricsVideoLabelsPanel(project: $project, selectedOverlayID: $selectedOverlayID, tealFill: tealFill)
+                    LyricsVideoLabelsPanel(
+                        project: $project,
+                        selectedOverlayID: $selectedOverlayID,
+                        tealFill: tealFill,
+                        currentTime: currentPreviewTime,
+                        onSelectOverlayCanvas: { canvasTarget = .overlay }
+                    )
                 case .effects:
                     effectsInspector
                 case .exportYT:
@@ -1465,55 +1487,75 @@ struct LyricsVideoStudioView: View {
 
     private var exportProgressSheet: some View {
         NavigationStack {
-            VStack(spacing: 20) {
-                Spacer()
+            VStack(spacing: 18) {
+                Spacer(minLength: 4)
                 if let url = exportedURL, !isExporting {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 56))
+                        .font(.system(size: 52))
                         .foregroundStyle(.green)
                     Text("Xuất video thành công")
                         .font(.title3.weight(.bold))
                     let clipR = project.effectiveClipRange(trackDuration: trackDuration)
-                    let trimTag = project.useTrim ? " · Đoạn \(formatTime(clipR.start))–\(formatTime(clipR.end)) (\(formatTime(clipR.end - clipR.start)))" : ""
-                    Text("\(project.aspect.title) · \(project.resolution.title)\(trimTag)\(project.vocalRemovalEnabled ? " · Đã tắt tiếng ca sĩ" : "")")
+                    let sizeMB = Double(exportedFileSize) / (1024.0 * 1024.0)
+                    let sizeTag = exportedFileSize > 0 ? String(format: " · %.1f MB", sizeMB) : ""
+                    let timeTag = exportElapsedSeconds >= 0.2 ? String(format: " · %.1fs", exportElapsedSeconds) : ""
+                    let trimTag = project.useTrim ? " · \(formatTime(clipR.start))–\(formatTime(clipR.end))" : ""
+                    Text("\(project.aspect.title) · \(project.resolution == .hd720 ? "720p" : "1080p") \(project.fps)fps\(trimTag)\(sizeTag)\(timeTag)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                        .monospacedDigit()
+                    if let pErr = photoSaveError {
+                        Text(pErr)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .multilineTextAlignment(.center)
+                    }
                     VStack(spacing: 10) {
                         Button {
-                            Task {
-                                do {
-                                    try await LyricsVideoExporter.saveVideoToPhotos(url)
-                                    savedToPhotos = true
-                                    HapticTap.medium()
-                                } catch {
-                                    exportError = error.localizedDescription
-                                }
-                            }
+                            saveExportedVideoToPhotos(url)
                         } label: {
-                            Label(savedToPhotos ? "Đã lưu vào Ảnh" : "Lưu vào Ảnh", systemImage: savedToPhotos ? "checkmark" : "square.and.arrow.down")
+                            let labelText = isSavingToPhotos ? "Đang lưu vào Ảnh…" : (savedToPhotos ? "Đã lưu vào Ảnh" : "Lưu vào Ảnh")
+                            let iconName = savedToPhotos ? "checkmark" : "square.and.arrow.down"
+                            Label(labelText, systemImage: iconName)
                                 .font(.body.weight(.semibold))
                                 .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity, minHeight: 50)
-                                .background(tealFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(savedToPhotos ? Color.green.opacity(0.85) : tealFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .disabled(savedToPhotos)
+                        .disabled(savedToPhotos || isSavingToPhotos)
 
-                        Button {
-                            showShareSheet = true
-                        } label: {
-                            Label("Chia sẻ tệp MP4", systemImage: "square.and.arrow.up")
-                                .font(.body.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 50)
-                                .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        HStack(spacing: 10) {
+                            Button {
+                                showShareSheet = true
+                            } label: {
+                                Label("Chia sẻ", systemImage: "square.and.arrow.up")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                HapticTap.light()
+                                exportedURL = nil
+                                exportError = nil
+                                photoSaveError = nil
+                                savedToPhotos = false
+                            } label: {
+                                Label("Xuất lại", systemImage: "arrow.clockwise")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
-                    .padding(.top, 8)
+                    .padding(.top, 6)
                 } else if let err = exportError, !isExporting {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 48))
+                        .font(.system(size: 46))
                         .foregroundStyle(.orange)
                     Text("Không thể xuất video")
                         .font(.title3.weight(.bold))
@@ -1521,7 +1563,35 @@ struct LyricsVideoStudioView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                } else {
+                    VStack(spacing: 10) {
+                        Button {
+                            HapticTap.medium()
+                            startExport()
+                        } label: {
+                            Label("Thử lại", systemImage: "arrow.clockwise")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .background(tealFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        if project.codec == .hevc {
+                            Button {
+                                HapticTap.medium()
+                                project.codec = .h264
+                                startExport(forceH264: true)
+                            } label: {
+                                Text("Thử lại với H.264")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.top, 6)
+                } else if isExporting {
                     ProgressView(value: exportProgress, total: 1.0)
                         .progressViewStyle(.linear)
                         .tint(tealFill)
@@ -1531,7 +1601,7 @@ struct LyricsVideoStudioView: View {
                         .monospacedDigit()
                     if project.useTrim {
                         let clipR = project.effectiveClipRange(trackDuration: trackDuration)
-                        Text("Đang xuất đoạn \(formatTime(clipR.start))–\(formatTime(clipR.end)) (\(formatTime(clipR.end - clipR.start)))")
+                        Text("Đoạn \(formatTime(clipR.start))–\(formatTime(clipR.end)) (\(formatTime(clipR.end - clipR.start)))")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
@@ -1540,16 +1610,19 @@ struct LyricsVideoStudioView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                        .monospacedDigit()
                     Button("Huỷ xuất", role: .destructive) {
                         exportTask?.cancel()
                         isExporting = false
                         showExportSheet = false
                     }
                     .padding(.top, 8)
+                } else {
+                    quickExportConfigContent
                 }
-                Spacer()
+                Spacer(minLength: 4)
             }
-            .padding(24)
+            .padding(22)
             .navigationTitle("Xuất Lyrics Video")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1565,8 +1638,102 @@ struct LyricsVideoStudioView: View {
                 }
             }
         }
+        .interactiveDismissDisabled(isExporting)
         .presentationDetents([.medium])
         .presentationDragIndicator(.visible)
+    }
+
+    private var quickExportConfigContent: some View {
+        let clipR = project.effectiveClipRange(trackDuration: trackDuration)
+        let dur = max(1.0, clipR.end - clipR.start)
+        let vRate = project.codec == .hevc ? Double(project.resolution.videoBitrate) * 0.72 : Double(project.resolution.videoBitrate)
+        let estMB = max(0.5, ((vRate + 192_000) * dur) / 8.0 / (1024.0 * 1024.0))
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                quickPresetCard("Nhanh", sub: "720p · 30fps", selected: project.resolution == .hd720 && project.fps == 30) {
+                    project.resolution = .hd720
+                    project.fps = 30
+                }
+                quickPresetCard("Chuẩn", sub: "1080p · 30fps", selected: project.resolution == .fhd1080 && project.fps == 30) {
+                    project.resolution = .fhd1080
+                    project.fps = 30
+                }
+                quickPresetCard("Mượt", sub: "1080p · 60fps", selected: project.resolution == .fhd1080 && project.fps == 60) {
+                    project.resolution = .fhd1080
+                    project.fps = 60
+                }
+            }
+
+            HStack {
+                Text("Định dạng")
+                    .font(.subheadline)
+                Spacer()
+                HStack(spacing: 6) {
+                    ForEach(LyricsVideoCodec.allCases) { codec in
+                        let sel = (project.codec == codec)
+                        Button {
+                            HapticTap.selection()
+                            project.codec = codec
+                        } label: {
+                            Text(codec.title)
+                                .font(.caption.weight(sel ? .bold : .medium))
+                                .foregroundStyle(sel ? .white : .primary)
+                                .padding(.horizontal, 12)
+                                .frame(height: 30)
+                                .background(sel ? tealFill : Color.secondary.opacity(0.16), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Toggle("Tự lưu vào Ảnh", isOn: $autoSaveToPhotos)
+                .font(.subheadline)
+                .tint(tealFill)
+
+            HStack {
+                Text(project.useTrim ? "Đoạn \(formatTime(clipR.start))–\(formatTime(clipR.end))" : "Toàn bài (\(formatTime(dur)))")
+                Spacer()
+                Text(String(format: "~%.1f MB · %@", estMB, project.aspect.title))
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+
+            Button {
+                HapticTap.medium()
+                startExport()
+            } label: {
+                Label("Bắt đầu xuất (\(formatTime(dur)))", systemImage: "square.and.arrow.up")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .monospacedDigit()
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .background(tealFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 4)
+        }
+    }
+
+    private func quickPresetCard(_ title: String, sub: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            HapticTap.selection()
+            action()
+        } label: {
+            VStack(spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.bold))
+                Text(sub)
+                    .font(.caption2)
+                    .foregroundStyle(selected ? .white.opacity(0.86) : .secondary)
+                    .monospacedDigit()
+            }
+            .foregroundStyle(selected ? .white : .primary)
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .background(selected ? tealFill : Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Small Reusable Controls
@@ -1686,6 +1853,15 @@ struct LyricsVideoStudioView: View {
 
     private func setupInitialState() {
         CustomFontManager.registerBundledLyricFonts()
+        if let res = LyricsVideoResolution(rawValue: savedResolutionRaw) {
+            project.resolution = res
+        }
+        if [24, 30, 60].contains(savedFPS) {
+            project.fps = Int32(savedFPS)
+        }
+        if let codec = LyricsVideoCodec(rawValue: savedCodecRaw) {
+            project.codec = codec
+        }
         project.lyricTimeOffset = initialOffset
         project.vocalRemovalEnabled = engine.vocalRemovalEnabled
         project.vocalRemovalStrength = engine.vocalRemovalStrength
@@ -1939,14 +2115,55 @@ struct LyricsVideoStudioView: View {
         engine.applyVocalRemoval(enabled: project.vocalRemovalEnabled, strength: val, preserveBass: project.vocalRemovalPreserveBass)
     }
 
-    private func startExport() {
+    private func openExportSheet() {
+        if !isExporting {
+            exportedURL = nil
+            exportError = nil
+            photoSaveError = nil
+            savedToPhotos = false
+            isSavingToPhotos = false
+        }
+        showExportSheet = true
+    }
+
+    private func saveExportedVideoToPhotos(_ url: URL) {
+        guard !isSavingToPhotos && !savedToPhotos else { return }
+        isSavingToPhotos = true
+        photoSaveError = nil
+        Task {
+            do {
+                try await LyricsVideoExporter.saveVideoToPhotos(url)
+                await MainActor.run {
+                    self.savedToPhotos = true
+                    self.isSavingToPhotos = false
+                    HapticTap.medium()
+                }
+            } catch {
+                await MainActor.run {
+                    self.photoSaveError = error.localizedDescription
+                    self.isSavingToPhotos = false
+                }
+            }
+        }
+    }
+
+    private func startExport(forceH264: Bool = false) {
         if engine.playing { engine.toggle() }
+        if forceH264 { project.codec = .h264 }
+        savedResolutionRaw = project.resolution.rawValue
+        savedFPS = Int(project.fps)
+        savedCodecRaw = project.codec.rawValue
+
         isExporting = true
         exportProgress = 0.01
         exportStatus = "Đang tìm nguồn âm thanh…"
         exportedURL = nil
+        exportedFileSize = 0
+        exportElapsedSeconds = 0
         exportError = nil
+        photoSaveError = nil
         savedToPhotos = false
+        isSavingToPhotos = false
         showExportSheet = true
 
         let projSnapshot = project
@@ -1961,12 +2178,36 @@ struct LyricsVideoStudioView: View {
         let sidSnapshot = sourceID
         let downloads = app.downloads
         let prefQ = app.preferredMusicQuality
+        let musicUpstreams = app.allInstalledMusicUpstreams()
+        let shouldAutoSave = autoSaveToPhotos
+        let startedAt = CACurrentMediaTime()
+
+        @MainActor final class BGTaskHolder {
+            var id: UIBackgroundTaskIdentifier = .invalid
+            func end() {
+                UIApplication.shared.isIdleTimerDisabled = false
+                if id != .invalid {
+                    let current = id
+                    id = .invalid
+                    UIApplication.shared.endBackgroundTask(current)
+                }
+            }
+        }
+        let bgHolder = BGTaskHolder()
+        UIApplication.shared.isIdleTimerDisabled = true
+        bgHolder.id = UIApplication.shared.beginBackgroundTask(withName: "MeineLyricsVideoExport") {
+            Task { @MainActor in bgHolder.end() }
+        }
+        let endBGTask: @MainActor () -> Void = {
+            bgHolder.end()
+        }
 
         exportTask?.cancel()
         exportTask = Task {
             var tempAudioToDelete: URL? = nil
             defer {
                 if let tempAudioToDelete { try? FileManager.default.removeItem(at: tempAudioToDelete) }
+                Task { @MainActor in endBGTask() }
             }
             do {
                 let resolved = try await LyricsVideoExporter.resolveLocalAudioURL(
@@ -1974,7 +2215,13 @@ struct LyricsVideoStudioView: View {
                     sourceID: sidSnapshot,
                     downloads: downloads,
                     engine: engine,
-                    preferredQuality: prefQ
+                    preferredQuality: prefQ,
+                    installedUpstreams: musicUpstreams,
+                    onStatus: { status in
+                        Task { @MainActor in
+                            self.exportStatus = status
+                        }
+                    }
                 )
                 if resolved.isTemporary { tempAudioToDelete = resolved.url }
                 let output = try await Task.detached(priority: .userInitiated) {
@@ -1996,13 +2243,23 @@ struct LyricsVideoStudioView: View {
                         }
                     )
                 }.value
+                let elapsed = max(0.1, CACurrentMediaTime() - startedAt)
+                let fSize = ((try? FileManager.default.attributesOfItem(atPath: output.path))?[.size] as? Int64) ?? 0
                 await MainActor.run {
                     self.exportedURL = output
+                    self.exportedFileSize = fSize
+                    self.exportElapsedSeconds = elapsed
                     self.isExporting = false
+                    HapticTap.medium()
+                    if shouldAutoSave {
+                        self.saveExportedVideoToPhotos(output)
+                    }
                 }
             } catch {
                 await MainActor.run {
-                    self.exportError = error.localizedDescription
+                    if !Task.isCancelled {
+                        self.exportError = error.localizedDescription
+                    }
                     self.isExporting = false
                 }
             }

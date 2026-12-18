@@ -14016,6 +14016,128 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(ordered.contains(where: { $0.key == "builtin_a" }))
         XCTAssertTrue(ordered.contains(where: { $0.key == "builtin_b" }))
     }
+
+    func testV563WebURLGuardStickerCatalogAndExportAudioSniff() async throws {
+        // 1) WebView URL guard blocks raw JSON/JS/M3U & CDN/raw GitHub hosts
+        XCTAssertTrue(UpstreamRunner.isNonWebManifestURL(try XCTUnwrap(URL(string: "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/phim.json"))))
+        XCTAssertTrue(UpstreamRunner.isNonWebManifestURL(try XCTUnwrap(URL(string: "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/av123.js"))))
+        XCTAssertTrue(UpstreamRunner.isNonWebManifestURL(try XCTUnwrap(URL(string: "https://example.com/live/index.m3u8"))))
+        XCTAssertFalse(UpstreamRunner.isNonWebManifestURL(try XCTUnwrap(URL(string: "https://123av.com"))))
+        XCTAssertFalse(UpstreamRunner.isNonWebManifestURL(try XCTUnwrap(URL(string: "https://hanime1.me/watch?v=1"))))
+
+        // 2) hentaipark:// unwrapping must return the site homepage, never the trailing scriptURL
+        let av123Scheme = HentaiParkUpstreamEngine.makeDetailScheme(
+            sourceKey: "av123",
+            workID: "ipzz-964",
+            scriptURL: "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/av123.js"
+        )
+        XCTAssertEqual(UpstreamRunner.unwrapSchemeWebURL(av123Scheme)?.absoluteString, "https://123av.com")
+
+        // Every bundled Hentai-Park source has a known homepage
+        for entry in ParkRuntimeBundle.bundledSources {
+            let hp = HentaiParkUpstreamEngine.knownHomepage(for: entry.key)
+            XCTAssertNotNil(hp, "Missing knownHomepage for bundled Hentai-Park key \(entry.key)")
+        }
+        let vaxUp = UpstreamDescriptor(
+            id: "vax.movie.test",
+            kind: .vaxJS,
+            config: .object(["key": .string("test"), "baseUrl": .string("https://example.com")]),
+            name: "Test",
+            enabled: true
+        )
+        XCTAssertEqual(VaxUpstreamEngine.webURL(forUpstream: vaxUp)?.absoluteString, "https://example.com")
+
+        // 3) 36 illustrated stickers + 5 curated packs render cleanly (legacy badge count unchanged)
+        XCTAssertEqual(LyricsVideoStickerArt.allCases.count, 36)
+        XCTAssertEqual(LyricsVideoStickerPack.all.count, 5)
+        XCTAssertEqual(LyricsVideoBadgePreset.allCases.count, 12)
+        for art in LyricsVideoStickerArt.allCases {
+            XCTAssertNotNil(LyricsVideoStickersRenderer.thumbnail(for: art, size: 64), "Missing thumbnail for sticker \(art.rawValue)")
+        }
+        var proj = LyricsVideoProject()
+        proj.backgroundMode = .gradient
+        proj.overlays = [
+            LyricsVideoOverlayItem(kind: .sticker(.recTimecode), x: -0.25, y: -0.35),
+            LyricsVideoOverlayItem(kind: .sticker(.ribbonBow), x: 0.25, y: -0.32),
+            LyricsVideoOverlayItem(kind: .sticker(.parentalAdvisory), x: 0.0, y: 0.34)
+        ]
+        let preview = LyricsVideoFrameRenderer.renderPreviewImage(
+            size: CGSize(width: 240, height: 320),
+            time: 12.5,
+            duration: 60.0,
+            project: proj,
+            lines: [LyricLine(id: 0, time: 0, endTime: 20, text: "Test sticker", words: [])],
+            syncMode: .lineSynced,
+            translations: [:],
+            title: "Song",
+            artist: "Artist",
+            primaryBackground: nil,
+            nextBackground: nil,
+            crossfade: 0,
+            artwork: nil,
+            audioEnergy: 0.5,
+            cache: LyricsVideoRenderCache()
+        )
+        XCTAssertNotNil(preview)
+
+        // 4) Audio magic-byte sniffing & misnamed WAV repair (prevents AVError -11828)
+        XCTAssertEqual(LyricsVideoExporter.sniffAudioExtension(dataPrefix: Data([0x49, 0x44, 0x33, 0x03])), "mp3")
+        XCTAssertEqual(LyricsVideoExporter.sniffAudioExtension(dataPrefix: Data([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70])), "m4a")
+        XCTAssertEqual(LyricsVideoExporter.sniffAudioExtension(dataPrefix: Data([0x66, 0x4C, 0x61, 0x43])), "flac")
+        XCTAssertEqual(LyricsVideoExporter.sniffAudioExtension(dataPrefix: Data("RIFF\u{24}\u{00}\u{00}\u{00}WAVE".utf8)), "wav")
+        XCTAssertEqual(LyricsVideoExporter.sniffAudioExtension(dataPrefix: Data("OggS".utf8)), "ogg")
+        XCTAssertEqual(LyricsVideoExporter.sniffAudioExtension(dataPrefix: Data("#EXTM3U\n#EXT-X-VERSION:3".utf8)), "m3u8")
+        XCTAssertEqual(LyricsVideoExporter.sniffAudioExtension(dataPrefix: Data("<!DOCTYPE html><html>".utf8)), "invalid")
+        XCTAssertEqual(LyricsVideoExporter.sniffAudioExtension(dataPrefix: Data("{\"err\":-201}".utf8)), "invalid")
+
+        let tmp = FileManager.default.temporaryDirectory
+        let fakeM4A = tmp.appendingPathComponent("test_v563_html_\(UUID().uuidString).m4a")
+        try Data("<!DOCTYPE html><html><body>blocked</body></html>".utf8).write(to: fakeM4A)
+        defer { try? FileManager.default.removeItem(at: fakeM4A) }
+        let htmlRes = await LyricsVideoExporter.prepareOpenableAudioFile(from: fakeM4A, isTemporary: false)
+        if case .success = htmlRes {
+            XCTFail("HTML disguised as .m4a must be rejected")
+        }
+
+        // Valid minimal 0.1s 16-bit mono 8000 Hz PCM WAV misnamed as .m4a -> repaired to .wav & opened by AVURLAsset
+        let numSamples = 800
+        let dataBytes = numSamples * 2
+        var wav = Data()
+        wav.append(contentsOf: "RIFF".utf8)
+        var chunkSize = UInt32(36 + dataBytes).littleEndian
+        wav.append(Data(bytes: &chunkSize, count: 4))
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        var sub1 = UInt32(16).littleEndian
+        var pcmFmt = UInt16(1).littleEndian
+        var channels = UInt16(1).littleEndian
+        var sr = UInt32(8000).littleEndian
+        var byteRate = UInt32(16000).littleEndian
+        var blockAlign = UInt16(2).littleEndian
+        var bps = UInt16(16).littleEndian
+        wav.append(Data(bytes: &sub1, count: 4))
+        wav.append(Data(bytes: &pcmFmt, count: 2))
+        wav.append(Data(bytes: &channels, count: 2))
+        wav.append(Data(bytes: &sr, count: 4))
+        wav.append(Data(bytes: &byteRate, count: 4))
+        wav.append(Data(bytes: &blockAlign, count: 2))
+        wav.append(Data(bytes: &bps, count: 2))
+        wav.append(contentsOf: "data".utf8)
+        var sub2 = UInt32(dataBytes).littleEndian
+        wav.append(Data(bytes: &sub2, count: 4))
+        wav.append(Data(count: dataBytes))
+
+        let misnamed = tmp.appendingPathComponent("test_v563_misnamed_\(UUID().uuidString).m4a")
+        try wav.write(to: misnamed)
+        defer { try? FileManager.default.removeItem(at: misnamed) }
+        let repaired = await LyricsVideoExporter.prepareOpenableAudioFile(from: misnamed, isTemporary: false)
+        switch repaired {
+        case .success(let ok):
+            defer { if ok.isTemporary { try? FileManager.default.removeItem(at: ok.url) } }
+            XCTAssertEqual(ok.url.pathExtension.lowercased(), "wav")
+        case .failure(let err):
+            XCTFail("Misnamed valid WAV should be repaired and opened: \(err.localizedDescription)")
+        }
+    }
 }
 
 

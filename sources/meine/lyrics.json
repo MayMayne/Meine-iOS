@@ -20,7 +20,8 @@
         "Apple TTML",
         "V-Pop & Global"
       ],
-      "description": "Lời TTML từng chữ và LRC từ api.lrc.cx."
+      "description": "Lời TTML từng chữ và LRC từ api.lrc.cx.",
+      "homepage": "https://docs.lrc.cx"
     },
     {
       "key": "mf_lrc_vpop",
@@ -37,7 +38,8 @@
         "Zing LRC",
         "Word-Sync"
       ],
-      "description": "Lời LRC từ Zing MP3, dự phòng lrc.red và LRCLIB."
+      "description": "Lời LRC từ Zing MP3, dự phòng lrc.red và LRCLIB.",
+      "homepage": "https://zingmp3.vn"
     },
     {
       "key": "mf_lrc_lrclib",
@@ -54,7 +56,8 @@
         "Open Source",
         "Global"
       ],
-      "description": "Kho lời mở LRCLIB.net, khớp không dấu tiếng Việt và thời lượng."
+      "description": "Kho lời mở LRCLIB.net, khớp không dấu tiếng Việt và thời lượng.",
+      "homepage": "https://lrclib.net"
     },
     {
       "key": "mf_lrc_qqmusic",
@@ -71,7 +74,8 @@
         "Synced LRC",
         "C-Pop & OST"
       ],
-      "description": "Lời LRC đồng bộ và bản dịch từ QQ Music."
+      "description": "Lời LRC đồng bộ và bản dịch từ QQ Music.",
+      "homepage": "https://y.qq.com"
     },
     {
       "key": "mf_lrc_kugou_pro",
@@ -87,7 +91,8 @@
         "Hash Match",
         "Synced LRC"
       ],
-      "description": "Lời LRC đồng bộ theo mã hash từ KuGou KRCS."
+      "description": "Lời LRC đồng bộ theo mã hash từ KuGou KRCS.",
+      "homepage": "https://www.kugou.com"
     },
     {
       "key": "mf_lrc_lyricsovh",
@@ -103,7 +108,8 @@
         "US-UK",
         "Indie & Pop"
       ],
-      "description": "Lời bài hát quốc tế từ Lyrics.ovh, dự phòng LRCLIB."
+      "description": "Lời bài hát quốc tế từ Lyrics.ovh, dự phòng LRCLIB.",
+      "homepage": "https://lyrics.ovh"
     },
     {
       "key": "mf_lrcmux",
@@ -120,7 +126,8 @@
         "TTML/ELRC",
         "Global"
       ],
-      "description": "Lời TTML từng chữ và LRC qua api.lrc.cx."
+      "description": "Lời TTML từng chữ và LRC qua api.lrc.cx.",
+      "homepage": "https://lrcmux.dev"
     },
     {
       "key": "mf_megalobiz",
@@ -136,7 +143,8 @@
         "Synced LRC",
         "Global"
       ],
-      "description": "Kho lời LRC đồng bộ đa ngôn ngữ từ LRCLIB."
+      "description": "Kho lời LRC đồng bộ đa ngôn ngữ từ LRCLIB.",
+      "homepage": "https://www.megalobiz.com"
     },
     {
       "key": "mf_geciqianxun",
@@ -151,7 +159,8 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Lời TTML và LRC từ api.lrc.cx, dự phòng LRCLIB."
+      "description": "Lời TTML và LRC từ api.lrc.cx, dự phòng LRCLIB.",
+      "homepage": "https://www.geciqianxun.com"
     },
     {
       "key": "mf_geciwang",
@@ -166,7 +175,8 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Lời TTML và LRC đồng bộ từ api.lrc.cx."
+      "description": "Lời TTML và LRC đồng bộ từ api.lrc.cx.",
+      "homepage": "https://www.geciwang.com"
     },
     {
       "key": "mf_lrc_migu",
@@ -181,7 +191,8 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Lời TTML và LRC qua api.lrc.cx."
+      "description": "Lời TTML và LRC qua api.lrc.cx.",
+      "homepage": "https://music.migu.cn"
     },
     {
       "key": "mf_lrc_netease",
@@ -198,7 +209,8 @@
         "YRC/LRC",
         "Song Ngữ"
       ],
-      "description": "Lời YRC từng chữ, LRC và bản dịch từ NetEase."
+      "description": "Lời YRC từng chữ, LRC và bản dịch từ NetEase.",
+      "homepage": "https://music.163.com"
     },
     {
       "key": "mf_lrc_qishui",
@@ -213,7 +225,8 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Kho lời LRC đồng bộ từ QiShui Music."
+      "description": "Kho lời LRC đồng bộ từ QiShui Music.",
+      "homepage": "https://music.douyin.com"
     },
     {
       "key": "mf_lrc_streetvoice",
@@ -228,7 +241,8 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Lời bài hát indie châu Á từ StreetVoice."
+      "description": "Lời bài hát indie châu Á từ StreetVoice.",
+      "homepage": "https://streetvoice.com"
     },
     {
       "key": "mf_lrc_udio",
@@ -243,7 +257,8 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Lời bài hát đồng bộ từ Udio."
+      "description": "Lời bài hát đồng bộ từ Udio.",
+      "homepage": "https://www.udio.com"
     },
     {
       "key": "mf_lrc_xiaogou",
@@ -258,7 +273,8 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Kho lời LRC đồng bộ từ KuGou (XiaoGou)."
+      "description": "Kho lời LRC đồng bộ từ KuGou (XiaoGou).",
+      "homepage": "https://www.kugou.com"
     },
     {
       "key": "mf_lrc_xiaoyun",
@@ -273,7 +289,8 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Kho lời LRC đồng bộ từ XiaoYun."
+      "description": "Kho lời LRC đồng bộ từ XiaoYun.",
+      "homepage": "https://music.163.com"
     },
     {
       "key": "mf_lrc_zongzi",
@@ -288,7 +305,8 @@
       "badges": [
         "Synced LRC"
       ],
-      "description": "Kho lời bài hát tổng hợp từ ZongZi."
+      "description": "Kho lời bài hát tổng hợp từ ZongZi.",
+      "homepage": "https://y.qq.com"
     },
     {
       "key": "mf_lrc_wangyi",
@@ -305,7 +323,8 @@
         "YRC/LRC",
         "Song Ngữ"
       ],
-      "description": "Lời YRC từng chữ, LRC và bản dịch từ WangYi Cloud."
+      "description": "Lời YRC từng chữ, LRC và bản dịch từ WangYi Cloud.",
+      "homepage": "https://music.163.com"
     },
     {
       "key": "mf_lrc_lrcred",
@@ -322,7 +341,8 @@
         "Apple TTML",
         "Global"
       ],
-      "description": "Kho lời TTML từng chữ từ lrc.red."
+      "description": "Kho lời TTML từng chữ từ lrc.red.",
+      "homepage": "https://lrc.red"
     },
     {
       "key": "mf_lrc_lyricsplus",
@@ -339,7 +359,8 @@
         "ELRC",
         "Global"
       ],
-      "description": "Lời ELRC từng chữ chuyển từ KPoe LyricsPlus."
+      "description": "Lời ELRC từng chữ chuyển từ KPoe LyricsPlus.",
+      "homepage": "https://lyricsplus.binimum.org"
     },
     {
       "key": "mf_lrc_simpmusic",
@@ -356,7 +377,8 @@
         "ELRC",
         "Nhạc Việt"
       ],
-      "description": "Lời ELRC từng chữ và LRC từ SimpMusic."
+      "description": "Lời ELRC từng chữ và LRC từ SimpMusic.",
+      "homepage": "https://simpmusic.org"
     },
     {
       "key": "mf_lrc_betterlyrics",
@@ -373,7 +395,8 @@
         "Apple TTML",
         "Cache"
       ],
-      "description": "Lời TTML từng chữ từ bộ nhớ đệm BetterLyrics."
+      "description": "Lời TTML từng chữ từ bộ nhớ đệm BetterLyrics.",
+      "homepage": "https://better-lyrics.boidu.dev"
     },
     {
       "key": "mf_lrc_portato_qq",
@@ -390,7 +413,8 @@
         "QQ QRC",
         "Global"
       ],
-      "description": "Lời QQ QRC từng chữ đã giải mã từ Portato."
+      "description": "Lời QQ QRC từng chữ đã giải mã từ Portato.",
+      "homepage": "https://y.qq.com"
     },
     {
       "key": "mf_lrc_amll",
@@ -407,7 +431,8 @@
         "TTML",
         "Song Ngữ"
       ],
-      "description": "Lời TTML từng chữ kèm bản dịch từ AMLL DB."
+      "description": "Lời TTML từng chữ kèm bản dịch từ AMLL DB.",
+      "homepage": "https://amll.dev"
     },
     {
       "key": "mf_lrc_unison",
@@ -423,7 +448,8 @@
         "Word-Sync",
         "TTML"
       ],
-      "description": "Lyrics from Unison — lời TTML từng chữ cộng đồng."
+      "description": "Lyrics from Unison — lời TTML từng chữ cộng đồng.",
+      "homepage": "https://unison.betterlyrics.org"
     },
     {
       "key": "mf_lrc_zingmp3",
@@ -439,7 +465,8 @@
         "Nhạc Việt",
         "Zing LRC"
       ],
-      "description": "Lời LRC nhạc Việt trực tiếp từ Zing MP3."
+      "description": "Lời LRC nhạc Việt trực tiếp từ Zing MP3.",
+      "homepage": "https://zingmp3.vn"
     },
     {
       "key": "mf_lrc_lyricify",
@@ -456,7 +483,8 @@
         "ISRC",
         "Global"
       ],
-      "description": "Lời LRC đồng bộ tra cứu theo mã ISRC."
+      "description": "Lời LRC đồng bộ tra cứu theo mã ISRC.",
+      "homepage": "https://lyricify.app"
     }
   ]
 }
