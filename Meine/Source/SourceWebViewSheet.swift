@@ -525,14 +525,14 @@ private final class FetcherOnceBox<T: Sendable>: @unchecked Sendable {
         let immediate: T? = lock.withLock {
             if finished {
                 let val = pendingValue
-                pendingValue = nil
+                pendingValue = .none
                 return val
             }
             continuation = cont
-            return nil
+            return .none
         }
-        if let immediate {
-            cont.resume(returning: immediate)
+        if case .some(let val) = immediate {
+            cont.resume(returning: val)
         }
     }
 
@@ -858,7 +858,7 @@ final class HeadlessWebViewFetcher: NSObject {
         let clamped = max(0.4, timeoutSeconds)
         let box = FetcherOnceBox<T?>()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { cont in
+            await withCheckedContinuation { (cont: CheckedContinuation<T?, Never>) in
                 box.install(cont)
                 let timer = Task { @MainActor in
                     try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
@@ -882,7 +882,7 @@ final class HeadlessWebViewFetcher: NSObject {
         if Task.isCancelled { return onCancelValue }
         let box = FetcherOnceBox<T>()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { cont in
+            await withCheckedContinuation { (cont: CheckedContinuation<T, Never>) in
                 box.install(cont)
                 Task { @MainActor in
                     let value = await task.value
