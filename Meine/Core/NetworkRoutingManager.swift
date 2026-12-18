@@ -524,6 +524,19 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
         return false
     }
 
+    func excludedDomains(for cfg: MeineNetworkRoutingConfig? = nil) -> [String] {
+        let activeCfg = cfg ?? config
+        var excluded: [String] = ["localhost", "local", "park.meine.local"]
+        let host = activeCfg.cleanedProxyHost
+        if !host.isEmpty, !excluded.contains(host) {
+            excluded.append(host)
+        }
+        if let dohHost = activeCfg.resolvedDoHURL?.host?.lowercased(), !excluded.contains(dohHost) {
+            excluded.append(dohHost)
+        }
+        return excluded
+    }
+
     func activeProxyConfigurations(for overrideCfg: MeineNetworkRoutingConfig? = nil, password overridePassword: String? = nil) -> [ProxyConfiguration] {
         let (cfg, pw) = lock.withLock { (overrideCfg ?? _config, overridePassword ?? _proxyPassword) }
         guard cfg.proxyEnabled, cfg.proxyProtocol != .workerRelay, cfg.isProxyConfigurationValid else {
@@ -550,13 +563,12 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
             proxy.applyCredential(username: user, password: pw)
         }
         proxy.allowFailover = cfg.allowFailover
-        var excluded: [String] = ["localhost", "127.0.0.1", "::1", "local", "park.meine.local", host]
-        if let dohHost = cfg.resolvedDoHURL?.host?.lowercased(), !excluded.contains(dohHost) {
-            excluded.append(dohHost)
-        }
-        proxy.excludedDomains = excluded
         if cfg.proxyScope == .blockedOnly {
-            proxy.matchDomains = effectiveBlockedDomains(for: cfg)
+            let domains = effectiveBlockedDomains(for: cfg).filter { !$0.isEmpty && $0.contains(".") }
+            guard !domains.isEmpty else { return [] }
+            proxy.matchDomains = domains
+        } else {
+            proxy.excludedDomains = excludedDomains(for: cfg)
         }
         return [proxy]
     }
@@ -745,13 +757,10 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
         sessionCfg.httpCookieStorage = nil
 
         if cfg.proxyEnabled && cfg.proxyProtocol != .workerRelay {
-            // Test through the configured proxy directly (even if blockedOnly) by clearing matchDomains.
-            sessionCfg.proxyConfigurations = activeProxyConfigurations(for: cfg).map { item in
-                var copy = item
-                copy.matchDomains = []
-                copy.allowFailover = false
-                return copy
-            }
+            var testCfg = cfg
+            testCfg.proxyScope = .allSources
+            testCfg.allowFailover = false
+            sessionCfg.proxyConfigurations = activeProxyConfigurations(for: testCfg)
         }
 
         let session = URLSession(configuration: sessionCfg)
@@ -809,10 +818,17 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
             )
         } catch {
             let ms = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
+            let code = (error as NSError).code
+            let detail: String
+            if cfg.proxyEnabled && cfg.proxyProtocol != .workerRelay && code == NSURLErrorBadURL {
+                detail = "Không kết nối được máy chủ \(cfg.proxyProtocol.title) (kiểm tra lại host, cổng hoặc mật khẩu)."
+            } else {
+                detail = error.localizedDescription
+            }
             return MeineNetworkTestResult(
                 ok: false,
                 headline: "Kết nối thất bại · \(ms) ms",
-                detail: error.localizedDescription
+                detail: detail
             )
         }
     }

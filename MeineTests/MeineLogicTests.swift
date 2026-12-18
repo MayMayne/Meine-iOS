@@ -14259,7 +14259,10 @@ final class MeineLogicTests: XCTestCase {
         let proxies = mgr.activeProxyConfigurations(for: cfg, password: "secret")
         XCTAssertEqual(proxies.count, 1)
         XCTAssertTrue(proxies[0].matchDomains.contains("123av.com"))
-        XCTAssertTrue(proxies[0].excludedDomains.contains("127.0.0.1"))
+        XCTAssertFalse(proxies[0].matchDomains.contains("localhost"))
+        XCTAssertFalse(proxies[0].matchDomains.contains(""))
+        XCTAssertTrue(mgr.excludedDomains(for: cfg).contains("localhost"))
+        XCTAssertTrue(mgr.excludedDomains(for: cfg).contains("cloudflare-dns.com"))
 
         cfg.proxyScope = .allSources
         XCTAssertTrue(mgr.shouldRouteThroughProxy(host: "kkphim.com", config: cfg))
