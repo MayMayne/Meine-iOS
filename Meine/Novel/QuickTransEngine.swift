@@ -221,13 +221,13 @@ final class QuickTransEngine: @unchecked Sendable {
                   let data = try? Data(contentsOf: fileURL),
                   let text = decodeDictionaryText(data) else { return }
             importedAny = true
-            text.enumerateLines { rawLine, _ in
+            for rawLine in text.split(whereSeparator: \.isNewline) {
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !line.isEmpty, !line.hasPrefix("//"), !line.hasPrefix("#") else { return }
-                guard let eqIdx = line.firstIndex(of: "=") else { return }
+                guard !line.isEmpty, !line.hasPrefix("//"), !line.hasPrefix("#") else { continue }
+                guard let eqIdx = line.firstIndex(of: "=") else { continue }
                 let key = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces)
                 let rawVal = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
-                guard !key.isEmpty else { return }
+                guard !key.isEmpty else { continue }
                 let firstMeaning = rawVal.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawVal
                 handler(key, firstMeaning.trimmingCharacters(in: .whitespaces))
             }
@@ -257,7 +257,7 @@ final class QuickTransEngine: @unchecked Sendable {
            let data = try? Data(contentsOf: ignURL),
            let text = decodeDictionaryText(data) {
             importedAny = true
-            text.enumerateLines { rawLine, _ in
+            for rawLine in text.split(whereSeparator: \.isNewline) {
                 let w = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !w.isEmpty { newIgnored.insert(w) }
             }
