@@ -2,6 +2,7 @@ import CommonCrypto
 import CoreMedia
 import CoreText
 import CryptoKit
+import Network
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -14202,6 +14203,103 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertGreaterThan(haloImg.size.width, 40)
         XCTAssertGreaterThan(haloImg.size.height, 20)
+    }
+
+    func testV565NetworkRoutingDoHProxyWorkerAndMobileConfig() throws {
+        let mgr = MeineNetworkRoutingManager.shared
+        let original = mgr.config
+        defer { mgr.update(config: original, proxyPassword: "", workerToken: "", applyImmediately: true) }
+
+        // 1) Defaults & backward-compatible Codable decoding
+        let emptyDecoded = try JSONDecoder().decode(MeineNetworkRoutingConfig.self, from: Data("{}".utf8))
+        XCTAssertFalse(emptyDecoded.dnsEnabled)
+        XCTAssertFalse(emptyDecoded.proxyEnabled)
+        XCTAssertEqual(emptyDecoded.dnsProvider, .cloudflare)
+        XCTAssertEqual(emptyDecoded.proxyScope, .blockedOnly)
+        XCTAssertEqual(emptyDecoded.resolvedDoHURLString, "https://cloudflare-dns.com/dns-query")
+        XCTAssertTrue(emptyDecoded.resolvedBootstrapIPs.contains("1.1.1.1"))
+
+        // 2) Proxy paste parser (SOCKS5 with creds, HTTPS, raw host:port, Cloudflare Worker)
+        let s5 = MeineNetworkRoutingConfig.parseProxyInput("socks5://alice:p%40ss@10.20.30.40:1088")
+        XCTAssertEqual(s5?.proto, .socks5)
+        XCTAssertEqual(s5?.host, "10.20.30.40")
+        XCTAssertEqual(s5?.port, 1088)
+        XCTAssertEqual(s5?.username, "alice")
+        XCTAssertEqual(s5?.password, "p@ss")
+
+        let hp = MeineNetworkRoutingConfig.parseProxyInput("https://proxy.example.com:8443")
+        XCTAssertEqual(hp?.proto, .https)
+        XCTAssertEqual(hp?.port, 8443)
+
+        let wk = MeineNetworkRoutingConfig.parseProxyInput("https://my-relay.workers.dev")
+        XCTAssertEqual(wk?.proto, .workerRelay)
+        XCTAssertEqual(wk?.workerURL, "https://my-relay.workers.dev")
+
+        // 3) Split-tunnel routing vs loopback/private exclusions & dynamic vpnHint domains
+        mgr.registerBlockedDomains(["https://custom-blocked.example.org/cn"])
+        var cfg = MeineNetworkRoutingConfig()
+        cfg.proxyEnabled = true
+        cfg.proxyProtocol = .socks5
+        cfg.proxyHost = "203.0.113.10"
+        cfg.proxyPort = 1080
+        cfg.proxyScope = .blockedOnly
+        cfg.customProxiedDomains = "*.extra-site.net, https://www.another.io/path"
+
+        XCTAssertTrue(mgr.shouldRouteThroughProxy(host: "123av.com", config: cfg))
+        XCTAssertTrue(mgr.shouldRouteThroughProxy(host: "rec2.123av.com", config: cfg))
+        XCTAssertTrue(mgr.shouldRouteThroughProxy(host: "sub.extra-site.net", config: cfg))
+        XCTAssertTrue(mgr.shouldRouteThroughProxy(host: "another.io", config: cfg))
+        XCTAssertTrue(mgr.shouldRouteThroughProxy(host: "custom-blocked.example.org", config: cfg))
+        XCTAssertFalse(mgr.shouldRouteThroughProxy(host: "kkphim.com", config: cfg))
+        XCTAssertFalse(mgr.shouldRouteThroughProxy(host: "127.0.0.1", config: cfg))
+        XCTAssertFalse(mgr.shouldRouteThroughProxy(host: "localhost", config: cfg))
+        XCTAssertFalse(mgr.shouldRouteThroughProxy(host: "192.168.1.5", config: cfg))
+        XCTAssertFalse(mgr.shouldRouteThroughProxy(host: "cloudflare-dns.com", config: cfg))
+
+        let proxies = mgr.activeProxyConfigurations(for: cfg, password: "secret")
+        XCTAssertEqual(proxies.count, 1)
+        XCTAssertTrue(proxies[0].matchDomains.contains("123av.com"))
+        XCTAssertTrue(proxies[0].excludedDomains.contains("127.0.0.1"))
+
+        cfg.proxyScope = .allSources
+        XCTAssertTrue(mgr.shouldRouteThroughProxy(host: "kkphim.com", config: cfg))
+        XCTAssertFalse(mgr.shouldRouteThroughProxy(host: "127.0.0.1", config: cfg))
+        XCTAssertTrue(mgr.activeProxyConfigurations(for: cfg).first?.matchDomains.isEmpty == true)
+
+        // 4) Cloudflare Worker relay URL rewriting & token injection
+        var wCfg = MeineNetworkRoutingConfig()
+        wCfg.proxyEnabled = true
+        wCfg.proxyProtocol = .workerRelay
+        wCfg.workerURL = "https://meine-test.workers.dev"
+        wCfg.proxyScope = .blockedOnly
+        mgr.update(config: wCfg, workerToken: "tok-123", applyImmediately: false)
+
+        var blockedReq = URLRequest(url: URL(string: "https://123av.com/cn/hot")!)
+        blockedReq.setValue("https://123av.com/", forHTTPHeaderField: "Referer")
+        XCTAssertTrue(mgr.applyWorkerRelayIfNeeded(to: &blockedReq))
+        XCTAssertEqual(blockedReq.url?.host, "meine-test.workers.dev")
+        XCTAssertEqual(blockedReq.value(forHTTPHeaderField: "X-Meine-Target-URL"), "https://123av.com/cn/hot")
+        XCTAssertEqual(blockedReq.value(forHTTPHeaderField: "X-Meine-Target-Referer"), "https://123av.com/")
+        XCTAssertEqual(blockedReq.value(forHTTPHeaderField: "X-Meine-Relay-Token"), "tok-123")
+
+        var normalReq = URLRequest(url: URL(string: "https://kkphim.com/api")!)
+        XCTAssertFalse(mgr.applyWorkerRelayIfNeeded(to: &normalReq))
+        XCTAssertEqual(normalReq.url?.host, "kkphim.com")
+
+        // 5) DoH .mobileconfig profile XML generation
+        let profileData = MeineNetworkRoutingManager.buildDoHMobileConfig(provider: .cloudflare, customURL: "", customIPs: "")
+        XCTAssertNotNil(profileData)
+        let profileText = String(data: profileData ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(profileText.contains("com.apple.dnsSettings.managed"))
+        XCTAssertTrue(profileText.contains("https://cloudflare-dns.com/dns-query"))
+        XCTAssertTrue(profileText.contains("1.1.1.1"))
+
+        // 6) Validation rejects invalid custom DoH URL and empty proxy
+        XCTAssertNil(MeineNetworkRoutingManager.buildDoHMobileConfig(provider: .custom, customURL: "http://insecure.example/dns", customIPs: ""))
+        var invalidProxy = MeineNetworkRoutingConfig()
+        invalidProxy.proxyEnabled = true
+        invalidProxy.proxyHost = ""
+        XCTAssertNotNil(invalidProxy.proxyValidationMessage)
     }
 }
 

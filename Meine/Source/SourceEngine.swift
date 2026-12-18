@@ -517,8 +517,12 @@ enum MeineNetwork {
     /// Shared URLCache backing `apiSession`, exposed for diagnostics and targeted cache purges.
     static let apiURLCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 128 * 1024 * 1024)
 
-    /// Dedicated API / Cloud Drive / Source session with shared cookie jar (synced with in-app WebView for Cloudflare clearance).
-    static let apiSession: URLSession = {
+    private static let sessionLock = NSLock()
+    private static var _apiSession: URLSession?
+    private static var _imageSession: URLSession?
+    private static var _mangaPageSession: URLSession?
+
+    private static func makeAPISession() -> URLSession {
         let cfg = URLSessionConfiguration.default
         cfg.urlCache = apiURLCache
         cfg.requestCachePolicy = .useProtocolCachePolicy
@@ -532,11 +536,11 @@ enum MeineNetwork {
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 60
         cfg.waitsForConnectivity = false
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
-    }()
+    }
 
-    /// Isolated cover image session (`urlCache = nil` because `ThumbnailDiskCache` handles disk caching without double SQLite writes).
-    static let imageSession: URLSession = {
+    private static func makeImageSession() -> URLSession {
         let cfg = URLSessionConfiguration.default
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -549,11 +553,11 @@ enum MeineNetwork {
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 35
         cfg.waitsForConnectivity = false
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
-    }()
+    }
 
-    /// Dedicated Manga page download pool (`urlCache = nil`, backed by actor-free `MangaPageDiskCache`, synced cookies for WebView bypass).
-    static let mangaPageSession: URLSession = {
+    private static func makeMangaPageSession() -> URLSession {
         let cfg = URLSessionConfiguration.default
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -566,8 +570,53 @@ enum MeineNetwork {
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 45
         cfg.waitsForConnectivity = false
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
-    }()
+    }
+
+    /// Gracefully retires cached source sessions so subsequent requests pick up updated proxy routing immediately.
+    static func rebuildSessionsForRoutingChange() {
+        let retired: [URLSession] = sessionLock.withLock {
+            let old = [_apiSession, _imageSession, _mangaPageSession].compactMap { $0 }
+            _apiSession = nil
+            _imageSession = nil
+            _mangaPageSession = nil
+            return old
+        }
+        for session in retired {
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    /// Dedicated API / Cloud Drive / Source session with shared cookie jar (synced with in-app WebView for Cloudflare clearance).
+    static var apiSession: URLSession {
+        sessionLock.withLock {
+            if let existing = _apiSession { return existing }
+            let created = makeAPISession()
+            _apiSession = created
+            return created
+        }
+    }
+
+    /// Isolated cover image session (`urlCache = nil` because `ThumbnailDiskCache` handles disk caching without double SQLite writes).
+    static var imageSession: URLSession {
+        sessionLock.withLock {
+            if let existing = _imageSession { return existing }
+            let created = makeImageSession()
+            _imageSession = created
+            return created
+        }
+    }
+
+    /// Dedicated Manga page download pool (`urlCache = nil`, backed by actor-free `MangaPageDiskCache`, synced cookies for WebView bypass).
+    static var mangaPageSession: URLSession {
+        sessionLock.withLock {
+            if let existing = _mangaPageSession { return existing }
+            let created = makeMangaPageSession()
+            _mangaPageSession = created
+            return created
+        }
+    }
 
     /// Zero-disk, zero-cookie ephemeral session for AI APIs, OAuth tokens, Alist login, and Linked Cloud Storage uploads.
     static let ephemeralSession: URLSession = {

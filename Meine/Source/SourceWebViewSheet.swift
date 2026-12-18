@@ -645,6 +645,11 @@ final class HeadlessWebViewFetcher: NSObject {
                 self?.evictIdleWebViews(keepPrimaryGeneral: false)
             }
         }
+        MeineNetworkRoutingManager.shared.registerSessionRebuildHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.evictIdleWebViews(keepPrimaryGeneral: false)
+            }
+        }
     }
 
     func evictIdleWebViews(keepPrimaryGeneral: Bool = false) {

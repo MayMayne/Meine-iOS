@@ -32,6 +32,7 @@ struct MeineApp: App {
 
     init() {
         MeineSecurityHardening.activateReleaseProtections()
+        MeineNetworkRoutingManager.shared.apply(clearDeadHosts: false)
         CustomFontManager.registerBundledComicFonts()
         CustomFontManager.registerBundledLyricFonts()
         _ = MeineWidgetIntentRegistry.registerAll()
@@ -1889,6 +1890,8 @@ struct HomeView: View {
                         HStack(spacing: 10) {
                             MeineActionButton(title: "Thử lại", systemImage: "arrow.clockwise", prominent: true) {
                                 Task {
+                                    SharedDeadHostCache.shared.clearAll()
+                                    ParkJSRuntimeHost.shared.clearTransientResponseCache()
                                     VaxJSRuntime.shared.clearScriptCache()
                                     VaxUpstreamEngine.clearDeadHosts()
                                     MusicFreeJSRuntime.shared.clearScriptCache()

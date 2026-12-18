@@ -475,15 +475,20 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         }
     }
 
-    private static let noRedirectSession: URLSession = {
+    private var _noRedirectSession: URLSession?
+    private func currentNoRedirectSession() -> URLSession {
+        if let existing = _noRedirectSession { return existing }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 30
         cfg.httpCookieStorage = HTTPCookieStorage.shared
         cfg.httpShouldSetCookies = true
         cfg.waitsForConnectivity = false
-        return URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
-    }()
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
+        let created = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        _noRedirectSession = created
+        return created
+    }
 
     private var webView: WKWebView?
     private var isBooted = false
@@ -491,6 +496,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var isBooting = false
     private var loadedSourceKeys: Set<String> = []
     private var manifestCache: [String: [String: Any]] = [:]
+    private var vpnHintSourceKeys: Set<String> = []
     private var cookieJarBySource: [String: [String: [String: String]]] = [:] // sourceKey -> host -> name:value
     private var pendingInvocations: [String: CheckedContinuation<[String: Any]?, Never>] = [:]
     private var pendingTimeoutTasks: [String: Task<Void, Never>] = [:]
@@ -521,6 +527,15 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     private override init() {
         super.init()
+        MeineNetworkRoutingManager.shared.registerSessionRebuildHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let old = self._noRedirectSession {
+                    self._noRedirectSession = nil
+                    old.finishTasksAndInvalidate()
+                }
+            }
+        }
         ThermalGovernor.registerReliefHandler { [weak self] tier, didEnterBackground in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -803,6 +818,19 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             return nil
         }
         manifestCache[key] = obj
+        if let net = obj["network"] as? [String: Any], (net["vpnHint"] as? Bool) == true {
+            vpnHintSourceKeys.insert(key)
+            var domains: [String] = []
+            if let list = obj["domains"] as? [String] { domains.append(contentsOf: list) }
+            if let hp = obj["homepage"] as? String { domains.append(hp) }
+            if let origin = net["origin"] as? String { domains.append(origin) }
+            if let media = obj["media"] as? [String: Any], let mOrigin = media["origin"] as? String {
+                domains.append(mOrigin)
+            }
+            if !domains.isEmpty {
+                MeineNetworkRoutingManager.shared.registerBlockedDomains(domains)
+            }
+        }
         return obj
     }
 
@@ -1091,15 +1119,20 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                trimmedVal.lowercased() != "identity" {
                 continue
             }
-            // Filter bogus truncated UAs (e.g. camwhoresbay_recording sends `'Mozilla/5.0'`, triggering HTTP 403)
-            if k.caseInsensitiveCompare("User-Agent") == .orderedSame,
+            // Filter bogus truncated UAs on GET (e.g. camwhoresbay_recording sends `'Mozilla/5.0'`, triggering HTTP 403),
+            // while preserving explicit User-Agent on POST/non-GET requests (e.g. 123AV rec2 API signs with `'Mozilla/5.0'`).
+            if method == "GET",
+               k.caseInsensitiveCompare("User-Agent") == .orderedSame,
                (trimmedVal.count < 24 || trimmedVal.lowercased() == "mozilla/5.0") {
                 continue
             }
             req.setValue(v, forHTTPHeaderField: k)
         }
         CloudHTTPAuthRegistry.shared.apply(to: &req)
-        if let syncedUA, !syncedUA.isEmpty {
+        let hasExplicitNonGetUA = (method != "GET") && headers.keys.contains {
+            $0.caseInsensitiveCompare("User-Agent") == .orderedSame
+        }
+        if let syncedUA, !syncedUA.isEmpty, !hasExplicitNonGetUA {
             req.setValue(syncedUA, forHTTPHeaderField: "User-Agent")
         }
         // Attach domain-scoped cookies from CloudHTTPAuthRegistry, HTTPCookieStorage.shared, and per-source jar
@@ -1127,19 +1160,20 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             }
         }
 
-        let targetSession = followRedirects ? MeineNetwork.apiSession : Self.noRedirectSession
+        let relayedViaWorker = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+        let targetSession = followRedirects ? MeineNetwork.apiSession : currentNoRedirectSession()
 
         do {
             let (data, resp) = try await targetSession.data(for: req)
             let http = resp as? HTTPURLResponse
             if let http {
-                SharedDeadHostCache.shared.recordHealthyHost(http.url?.host ?? url.host)
+                SharedDeadHostCache.shared.recordHealthyHost(relayedViaWorker ? url.host : (http.url?.host ?? url.host))
             }
             let status = http?.statusCode ?? 200
-            let finalURL = http?.url?.absoluteString ?? url.absoluteString
+            let finalURL = relayedViaWorker ? url.absoluteString : (http?.url?.absoluteString ?? url.absoluteString)
 
             // Store response Set-Cookie into source's domain-scoped cookie jar
-            if !sourceKey.isEmpty, let http, let respURL = http.url ?? Optional(url), let host = respURL.host?.lowercased(),
+            if !sourceKey.isEmpty, let http, let respURL = relayedViaWorker ? Optional(url) : (http.url ?? Optional(url)), let host = respURL.host?.lowercased(),
                let allHeaders = http.allHeaderFields as? [String: String] {
                 let cookies = HTTPCookie.cookies(withResponseHeaderFields: allHeaders, for: respURL)
                 if !cookies.isEmpty {
@@ -1224,6 +1258,17 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             return (true, resultDict)
         } catch {
             SharedDeadHostCache.shared.recordTransportError(error, for: url)
+            let code = (error as NSError).code
+            let isLikelyBlockedCode = code == NSURLErrorCannotConnectToHost
+                || code == NSURLErrorCannotFindHost
+                || code == NSURLErrorDNSLookupFailed
+                || code == NSURLErrorTimedOut
+                || code == NSURLErrorNetworkConnectionLost
+                || code == NSURLErrorSecureConnectionFailed
+            if isLikelyBlockedCode,
+               (vpnHintSourceKeys.contains(sourceKey) || MeineNetworkRoutingManager.shared.isKnownBlockedHost(url.host)) {
+                return (false, "\(error.localizedDescription) (Có thể bị nhà mạng chặn — bật DNS/Proxy trong Cài đặt → Mạng hoặc 1.1.1.1/VPN.)")
+            }
             return (false, error.localizedDescription)
         }
     }

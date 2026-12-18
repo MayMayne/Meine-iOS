@@ -1471,21 +1471,39 @@ final class VaxJSRuntime: @unchecked Sendable {
     private let maxSlotsPerScript = 4
     private let maxPooledContexts = 24
     private let noRedirectDelegate = VaxNoRedirectDelegate()
-    private let noRedirectSession: URLSession
+    private let noRedirectLock = NSLock()
+    private var _noRedirectSession: URLSession?
+    private var noRedirectSession: URLSession {
+        noRedirectLock.withLock {
+            if let existing = _noRedirectSession { return existing }
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 10
+            cfg.timeoutIntervalForResource = 16
+            cfg.httpMaximumConnectionsPerHost = 12
+            cfg.waitsForConnectivity = false
+            cfg.urlCache = nil
+            cfg.httpCookieStorage = HTTPCookieStorage.shared
+            cfg.httpShouldSetCookies = true
+            cfg.httpCookieAcceptPolicy = .always
+            MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
+            let created = URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
+            _noRedirectSession = created
+            return created
+        }
+    }
 
     private static let desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
     private init() {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 16
-        cfg.httpMaximumConnectionsPerHost = 12
-        cfg.waitsForConnectivity = false
-        cfg.urlCache = nil
-        cfg.httpCookieStorage = HTTPCookieStorage.shared
-        cfg.httpShouldSetCookies = true
-        cfg.httpCookieAcceptPolicy = .always
-        noRedirectSession = URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
+        MeineNetworkRoutingManager.shared.registerSessionRebuildHandler { [weak self] in
+            guard let self else { return }
+            let old = self.noRedirectLock.withLock { () -> URLSession? in
+                let prev = self._noRedirectSession
+                self._noRedirectSession = nil
+                return prev
+            }
+            old?.finishTasksAndInvalidate()
+        }
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
@@ -1961,6 +1979,7 @@ final class VaxJSRuntime: @unchecked Sendable {
 
             let box = VaxHTTPResponseBox()
             let sem = DispatchSemaphore(value: 0)
+            let relayedViaWorker = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
             let session = spec.followRedirects ? MeineNetwork.apiSession : noRedirectSession
             let task = session.dataTask(with: req) { data, resp, err in
                 if let err {
@@ -1975,7 +1994,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                 var ok = false
                 if let http = resp as? HTTPURLResponse {
                     statusCode = http.statusCode
-                    finalURL = http.url?.absoluteString ?? candidate
+                    finalURL = relayedViaWorker ? candidate : (http.url?.absoluteString ?? candidate)
                     var stringHeaders: [String: String] = [:]
                     for (k, v) in http.allHeaderFields {
                         let keyStr = String(describing: k)
@@ -1984,7 +2003,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                         hdrMap[keyStr] = valStr
                         hdrMap[keyStr.lowercased()] = valStr
                     }
-                    if let respURL = http.url ?? URL(string: candidate) {
+                    if let respURL = relayedViaWorker ? url : (http.url ?? URL(string: candidate)) {
                         let parsedCookies = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: respURL)
                         if !spec.noCookie && !parsedCookies.isEmpty {
                             HTTPCookieStorage.shared.setCookies(parsedCookies, for: respURL, mainDocumentURL: respURL)

@@ -5681,10 +5681,18 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
     private var offlineDirectories: [String: URL] = [:]
     private let offlineFileQueue = DispatchQueue(label: "app.meine.media.proxy.offline-hls", qos: .userInitiated, attributes: .concurrent)
     private let relayDelegate: RelaySessionDelegate
-    private let relaySession: URLSession
+    private let relayOpQueue: OperationQueue
+    private var _relaySession: URLSession?
+    private var relaySession: URLSession {
+        stateLock.withLock {
+            if let existing = _relaySession { return existing }
+            let created = Self.makeRelaySession(delegate: relayDelegate, queue: relayOpQueue)
+            _relaySession = created
+            return created
+        }
+    }
 
-    private init() {
-        let delegate = RelaySessionDelegate()
+    private static func makeRelaySession(delegate: RelaySessionDelegate, queue: OperationQueue) -> URLSession {
         let cfg = URLSessionConfiguration.default
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -5696,6 +5704,12 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         // CRITICAL: On iOS CFNetwork, timeoutIntervalForResource = 0 is a 0-second deadline (immediate -1001 timeout!).
         cfg.timeoutIntervalForResource = 86_400
         cfg.waitsForConnectivity = false
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
+        return URLSession(configuration: cfg, delegate: delegate, delegateQueue: queue)
+    }
+
+    private init() {
+        let delegate = RelaySessionDelegate()
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.media.header.proxy.session"
         // CRITICAL: Serial delegate queue guarantees strictly in-order callbacks per task, while NWConnection writes
@@ -5703,8 +5717,18 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         opQueue.maxConcurrentOperationCount = 1
         opQueue.qualityOfService = .userInitiated
         self.relayDelegate = delegate
-        self.relaySession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: opQueue)
+        self.relayOpQueue = opQueue
+        self._relaySession = Self.makeRelaySession(delegate: delegate, queue: opQueue)
         delegate.owner = self
+        MeineNetworkRoutingManager.shared.registerSessionRebuildHandler { [weak self] in
+            guard let self else { return }
+            let old = self.stateLock.withLock { () -> URLSession? in
+                let prev = self._relaySession
+                self._relaySession = nil
+                return prev
+            }
+            old?.finishTasksAndInvalidate()
+        }
     }
 
     fileprivate func unregisterPullBox(id: UInt64) {
@@ -7426,6 +7450,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         if let rangeHeader, !rangeHeader.isEmpty {
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
         }
+        MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
 
         let task = relaySession.dataTask(with: req)
         let taskID = task.taskIdentifier

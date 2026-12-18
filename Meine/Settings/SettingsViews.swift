@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 enum SettingsRoute: Hashable {
     case sources
     case sourceDetail(SourceID)
+    case network
     case appearance
     case playerReader
     case ai
@@ -22,6 +23,7 @@ struct SettingsRootView: View {
     @Environment(AppModel.self) private var app
     @State private var settingsPath: [SettingsRoute] = []
     @State private var localAI = LocalAIModelManager.shared
+    @State private var networkSummary: String = MeineNetworkRoutingManager.shared.statusSummary()
 
     var body: some View {
         NavigationStack(path: $settingsPath) {
@@ -32,6 +34,13 @@ struct SettingsRootView: View {
                         symbol: "antenna.radiowaves.left.and.right",
                         title: "Nguồn",
                         detail: "\(app.sources.count) nguồn"
+                    )
+
+                    settingsRow(
+                        route: .network,
+                        symbol: "network.badge.shield.half.filled",
+                        title: "Mạng (DNS & VPN)",
+                        detail: networkSummary
                     )
 
                     settingsRow(
@@ -122,6 +131,12 @@ struct SettingsRootView: View {
             .onDisappear {
                 ScrollMotionGate.shared.isScrolling = false
             }
+            .onAppear {
+                networkSummary = MeineNetworkRoutingManager.shared.statusSummary()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: MeineNetworkRoutingManager.didChangeNotification)) { _ in
+                networkSummary = MeineNetworkRoutingManager.shared.statusSummary()
+            }
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.large)
             .navigationDestination(for: SettingsRoute.self) { route in
@@ -130,6 +145,9 @@ struct SettingsRootView: View {
                     SourceManagerView()
                 case .sourceDetail(let sourceID):
                     SourceDetailManagementView(sourceID: sourceID)
+                case .network:
+                    NetworkRoutingSettingsView()
+                        .hidesMeineTabBar()
                 case .appearance:
                     AppearanceMaterialSettingsView()
                 case .playerReader:
