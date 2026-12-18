@@ -558,6 +558,24 @@ struct MangaReaderView: View {
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        let detectedSig = MangaSourceFontSignature.classify(
+                            profile: bubble.originalFontProfile,
+                            shape: bubble.shape,
+                            role: bubble.role,
+                            isEnclosedBalloon: bubble.isEnclosedBalloon
+                        )
+                        let allSelectable = CustomFontManager.allMangaSelectableFonts(userFonts: app.customFonts)
+                        let activeMappedPS = app.mangaTranslationSettings.assignedFontPSName(forSourceSignature: detectedSig.rawValue)
+                        let activeFontName: String = {
+                            if let ps = activeMappedPS, let f = allSelectable.first(where: { $0.postScriptName == ps }) {
+                                return f.displayName
+                            }
+                            if let def = CustomFontManager.defaultFont(forSourceSignature: detectedSig) {
+                                return def.displayName
+                            }
+                            return "Mặc định"
+                        }()
+
                         HStack(spacing: 8) {
                             Text(bubble.role.label)
                                 .font(.caption.weight(.semibold))
@@ -565,14 +583,54 @@ struct MangaReaderView: View {
                                 .padding(.vertical, 5)
                                 .background(app.theme.chipSelectedFill, in: Capsule())
                                 .foregroundStyle(app.theme.filledAccentInkColor)
-                            if let fid = bubble.customFontID {
-                                let fName = app.customFonts.first(where: { $0.postScriptName == fid })?.displayName ?? fid
-                                Text(fName)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+                            Label(detectedSig.label, systemImage: detectedSig.symbol)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(app.theme.chipUnselectedFill, in: Capsule())
+                                .foregroundStyle(app.theme.inkColor)
+                                .lineLimit(1)
                             Spacer()
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Font cho kiểu chữ gốc này")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Menu {
+                                    Button {
+                                        app.mangaTranslationSettings.setAssignedFontPSName(nil, forSourceSignature: detectedSig.rawValue)
+                                        app.persistSoon()
+                                        app.showHUD("Đã đặt lại font mặc định cho \(detectedSig.label)")
+                                    } label: {
+                                        Label("Mặc định", systemImage: "arrow.counterclockwise")
+                                    }
+                                    ForEach(allSelectable) { fontRec in
+                                        Button {
+                                            app.mangaTranslationSettings.setAssignedFontPSName(fontRec.postScriptName, forSourceSignature: detectedSig.rawValue)
+                                            app.persistSoon()
+                                            app.showHUD("Đã nhớ \(fontRec.displayName) cho \(detectedSig.label)")
+                                        } label: {
+                                            if activeMappedPS == fontRec.postScriptName {
+                                                Label(fontRec.displayName, systemImage: "checkmark")
+                                            } else {
+                                                Text(fontRec.displayName)
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(activeFontName)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.caption2)
+                                    }
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                }
+                            }
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
@@ -3954,13 +4012,16 @@ struct MangaFontRoleStudioSheet: View {
     @State private var importMessage: String?
 
     private var allFonts: [CustomFontRecord] {
-        let bundled = CustomFontManager.bundledComicFonts()
-        var seen = Set(bundled.map(\.postScriptName))
-        var merged = bundled
-        for f in app.customFonts where seen.insert(f.postScriptName).inserted {
-            merged.append(f)
+        CustomFontManager.allMangaSelectableFonts(userFonts: app.customFonts)
+    }
+
+    private func activeSourceFont(for sig: MangaSourceFontSignature) -> CustomFontRecord? {
+        if let mapped = app.mangaTranslationSettings.assignedFontPSName(forSourceSignature: sig.rawValue),
+           let hit = allFonts.first(where: { $0.postScriptName == mapped }) {
+            return hit
         }
-        return merged
+        return CustomFontManager.defaultFont(forSourceSignature: sig)
+            ?? CustomFontManager.defaultBundledComicFont(for: sig.fallbackRole)
     }
 
     private func samplePhrase(for role: MangaFontRole) -> String {
@@ -3990,7 +4051,7 @@ struct MangaFontRoleStudioSheet: View {
             List {
                 Section {
                     Toggle(
-                        "AI tự chọn font theo ngữ cảnh thoại",
+                        "Tự nhận diện & ghi nhớ theo font gốc",
                         isOn: Binding(
                             get: { app.mangaTranslationSettings.autoSelectRoleFonts },
                             set: {
@@ -4044,6 +4105,57 @@ struct MangaFontRoleStudioSheet: View {
                     Text("Tự động chọn & Nhập font")
                 } footer: {
                     Text("Hỗ trợ .ttf, .otf, .zip.")
+                }
+
+                Section {
+                    ForEach(MangaSourceFontSignature.allCases) { sig in
+                        let current = activeSourceFont(for: sig)
+                        let isCustomMapped = app.mangaTranslationSettings.assignedFontPSName(forSourceSignature: sig.rawValue) != nil
+                        HStack(spacing: 8) {
+                            Image(systemName: sig.symbol)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(isCustomMapped ? app.theme.filledAccentColor : .secondary)
+                                .frame(width: 22)
+                            Text(sig.label)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Spacer()
+                            Menu {
+                                Button {
+                                    app.mangaTranslationSettings.setAssignedFontPSName(nil, forSourceSignature: sig.rawValue)
+                                    app.persistSoon()
+                                } label: {
+                                    Label("Mặc định", systemImage: "arrow.counterclockwise")
+                                }
+                                ForEach(allFonts) { fontRec in
+                                    Button {
+                                        app.mangaTranslationSettings.setAssignedFontPSName(fontRec.postScriptName, forSourceSignature: sig.rawValue)
+                                        app.persistSoon()
+                                    } label: {
+                                        if current?.postScriptName == fontRec.postScriptName {
+                                            Label(fontRec.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text(fontRec.displayName)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Text(current?.displayName ?? "Mặc định")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    if !app.mangaTranslationSettings.sourceFontMap.isEmpty {
+                        Button("Đặt lại toàn bộ ghi nhớ font gốc", role: .destructive) {
+                            app.mangaTranslationSettings.sourceFontMap.removeAll()
+                            app.persistSoon()
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                } header: {
+                    Text("Ghi nhớ theo font gốc nhận diện")
                 }
 
                 Section("Phân bổ font theo 8 loại lời thoại") {

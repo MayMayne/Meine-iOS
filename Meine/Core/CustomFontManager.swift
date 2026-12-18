@@ -39,6 +39,105 @@ struct FontVisualProfile: Codable, Equatable, Hashable, Sendable {
     var hasOutline: Bool = false
 }
 
+/// Stable visual signature of a manga's original lettering style so a chosen Vietnamese font
+/// stays consistently bound to that same original font across pages, chapters, and series.
+enum MangaSourceFontSignature: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case dialogueHand
+    case dialogueBold
+    case dialogueItalic
+    case narrationSerif
+    case floatingDisplay
+    case floatingLight
+    case shoutBrush
+    case thoughtLight
+    case horrorRough
+    case systemPixel
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .dialogueHand: return "Thoại viết tay thường"
+        case .dialogueBold: return "Thoại in đậm"
+        case .dialogueItalic: return "Thoại nghiêng / nhấn mạnh"
+        case .narrationSerif: return "Dẫn chuyện khung vuông"
+        case .floatingDisplay: return "Chữ nổi không khung (đậm)"
+        case .floatingLight: return "Chữ nổi không khung (mảnh)"
+        case .shoutBrush: return "Hét / nét cọ mạnh"
+        case .thoughtLight: return "Suy nghĩ / nét mảnh"
+        case .horrorRough: return "Kinh dị / nền tối"
+        case .systemPixel: return "Hệ thống / bảng game"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .dialogueHand: return "text.bubble"
+        case .dialogueBold: return "bold"
+        case .dialogueItalic: return "italic"
+        case .narrationSerif: return "rectangle.inset.filled"
+        case .floatingDisplay: return "textformat.size.larger"
+        case .floatingLight: return "textformat"
+        case .shoutBrush: return "exclamationmark.bubble.fill"
+        case .thoughtLight: return "cloud"
+        case .horrorRough: return "flame.fill"
+        case .systemPixel: return "cpu"
+        }
+    }
+
+    var fallbackRole: MangaFontRole {
+        switch self {
+        case .dialogueHand, .dialogueBold, .dialogueItalic: return .dialogue
+        case .narrationSerif: return .narration
+        case .floatingDisplay: return .shout
+        case .floatingLight: return .dialogue
+        case .shoutBrush: return .shout
+        case .thoughtLight: return .thought
+        case .horrorRough: return .horror
+        case .systemPixel: return .system
+        }
+    }
+
+    static func classify(
+        profile: FontVisualProfile?,
+        shape: MangaBubbleShape,
+        role: MangaFontRole,
+        isEnclosedBalloon: Bool? = nil
+    ) -> MangaSourceFontSignature {
+        let isFloating = (isEnclosedBalloon == false) || shape == .floating
+        if role == .system || profile?.strokeStyle == .pixel {
+            return .systemPixel
+        }
+        if role == .horror || profile?.strokeStyle == .horror {
+            return .horrorRough
+        }
+        if isFloating {
+            if role == .shout || role == .narration
+                || profile?.weight == .heavy || profile?.weight == .bold
+                || profile?.isAllCaps == true {
+                return .floatingDisplay
+            }
+            return .floatingLight
+        }
+        if shape == .spiky || role == .shout || profile?.strokeStyle == .brush {
+            return .shoutBrush
+        }
+        if shape == .rectBox || role == .narration || profile?.strokeStyle == .serif {
+            return .narrationSerif
+        }
+        if shape == .cloud || role == .thought || profile?.weight == .light {
+            return .thoughtLight
+        }
+        if profile?.isItalic == true {
+            return .dialogueItalic
+        }
+        if profile?.weight == .bold || profile?.weight == .heavy {
+            return .dialogueBold
+        }
+        return .dialogueHand
+    }
+}
+
 /// Manages both bundled Vietnamese comic lettering fonts (`Meine/Fonts/`) and user-imported fonts
 /// (`.ttf`, `.otf`, `.ttc`, `.zip` packs) via modern `CTFontManagerRegisterFontsForURL`,
 /// measuring lowercase + uppercase Vietnamese diacritic coverage and all-caps behavior automatically.
@@ -448,6 +547,137 @@ enum CustomFontManager {
         return finalFont
     }
 
+    static let bundledMangaDisplaySpecs: [BundledComicFontSpec] = [
+        BundledComicFontSpec(
+            fileName: "Lyric_BeVietnamPro-Black.ttf",
+            displayName: "Be Vietnam Black (Nổi bật)",
+            role: .shout,
+            packTag: "VN",
+            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .heavy, isAllCaps: true)
+        ),
+        BundledComicFontSpec(
+            fileName: "Lyric_BeVietnamPro-Bold.ttf",
+            displayName: "Be Vietnam Bold (Thoại đậm)",
+            role: .dialogue,
+            packTag: "VN",
+            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .bold)
+        ),
+        BundledComicFontSpec(
+            fileName: "Lyric_Anton-Regular.ttf",
+            displayName: "Anton Display (Tiêu đề)",
+            role: .shout,
+            packTag: "VN",
+            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .heavy, isCondensed: true, isAllCaps: true)
+        ),
+        BundledComicFontSpec(
+            fileName: "Lyric_PatrickHand-Regular.ttf",
+            displayName: "Patrick Hand (Viết tay)",
+            role: .dialogue,
+            packTag: "VN",
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .regular)
+        ),
+        BundledComicFontSpec(
+            fileName: "Lyric_PlayfairDisplay-VF.ttf",
+            displayName: "Playfair Serif (Dẫn chuyện)",
+            role: .narration,
+            packTag: "VN",
+            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular)
+        ),
+        BundledComicFontSpec(
+            fileName: "Lyric_LoraItalic-VF.ttf",
+            displayName: "Lora Italic (Nghiêng · Suy nghĩ)",
+            role: .thought,
+            packTag: "VN",
+            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .light, isItalic: true)
+        )
+    ]
+
+    private final class DisplayCache: @unchecked Sendable {
+        let lock = NSLock()
+        var loaded = false
+        var records: [CustomFontRecord] = []
+        var byPostScriptName: [String: CustomFontRecord] = [:]
+    }
+    private static let displayCache = DisplayCache()
+
+    @discardableResult
+    static func registerBundledMangaDisplayFonts() -> [CustomFontRecord] {
+        displayCache.lock.lock()
+        if displayCache.loaded {
+            let cached = displayCache.records
+            displayCache.lock.unlock()
+            return cached
+        }
+        displayCache.lock.unlock()
+
+        registerBundledLyricFonts()
+        var discovered: [CustomFontRecord] = []
+        var byPS: [String: CustomFontRecord] = [:]
+        let bundle = Bundle.main
+        for spec in bundledMangaDisplaySpecs {
+            let stem = (spec.fileName as NSString).deletingPathExtension
+            let ext = (spec.fileName as NSString).pathExtension
+            guard let url = bundle.url(forResource: stem, withExtension: ext)
+                    ?? bundle.url(forResource: stem, withExtension: ext, subdirectory: "Fonts") else {
+                continue
+            }
+            var regErr: Unmanaged<CFError>?
+            _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &regErr)
+            guard let inspected = inspectFontFile(at: url) else { continue }
+            let rec = CustomFontRecord(
+                displayName: spec.displayName,
+                postScriptName: inspected.postScriptName,
+                fileName: spec.fileName,
+                vietnameseCoverage: inspected.vietnameseCoverage,
+                supportsVietnamese: inspected.supportsVietnamese,
+                isBundled: true,
+                suggestedRole: spec.role,
+                isAllCapsOnly: spec.visualProfile.isAllCaps,
+                uppercaseCoverage: inspected.uppercaseCoverage,
+                packTag: spec.packTag
+            )
+            discovered.append(rec)
+            byPS[rec.postScriptName] = rec
+        }
+
+        displayCache.lock.lock()
+        displayCache.loaded = true
+        displayCache.records = discovered
+        displayCache.byPostScriptName = byPS
+        displayCache.lock.unlock()
+        return discovered
+    }
+
+    static func allMangaSelectableFonts(userFonts: [CustomFontRecord]) -> [CustomFontRecord] {
+        let comic = bundledComicFonts()
+        let display = registerBundledMangaDisplayFonts()
+        var seen = Set<String>()
+        var out: [CustomFontRecord] = []
+        for rec in comic + display + userFonts {
+            if seen.insert(rec.postScriptName).inserted {
+                out.append(rec)
+            }
+        }
+        return out
+    }
+
+    static func defaultFont(forSourceSignature sig: MangaSourceFontSignature) -> CustomFontRecord? {
+        let preferredPS: String? = {
+            switch sig {
+            case .floatingDisplay: return "BeVietnamPro-Black"
+            case .dialogueBold: return "BeVietnamPro-Bold"
+            case .dialogueItalic: return "Lora-Italic"
+            case .floatingLight: return "PatrickHand-Regular"
+            case .narrationSerif: return "PlayfairDisplay-Regular"
+            default: return nil
+            }
+        }()
+        if let preferredPS, let hit = bundledRecord(postScriptName: preferredPS) {
+            return hit
+        }
+        return defaultBundledComicFont(for: sig.fallbackRole)
+    }
+
     static func defaultBundledComicFont(for role: MangaFontRole) -> CustomFontRecord? {
         _ = registerBundledComicFonts()
         bundledCache.lock.lock()
@@ -459,9 +689,15 @@ enum CustomFontManager {
     static func bundledRecord(postScriptName: String) -> CustomFontRecord? {
         _ = registerBundledComicFonts()
         bundledCache.lock.lock()
-        let hit = bundledCache.byPostScriptName[postScriptName]
+        let comicHit = bundledCache.byPostScriptName[postScriptName]
         bundledCache.lock.unlock()
-        return hit
+        if let comicHit { return comicHit }
+
+        _ = registerBundledMangaDisplayFonts()
+        displayCache.lock.lock()
+        let displayHit = displayCache.byPostScriptName[postScriptName]
+        displayCache.lock.unlock()
+        return displayHit
     }
 
     static func visualProfile(for record: CustomFontRecord) -> FontVisualProfile {

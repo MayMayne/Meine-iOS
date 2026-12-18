@@ -5124,7 +5124,11 @@ struct MangaBubbleOverlayView: View {
             let colors = resolvedColors(for: bubble)
             let pad = CGFloat(min(max(settings.maskBorderPaddingPx, 1.0), 4.0))
 
-            if (settings.maskStyle == .tightTextFit || bubble.isEnclosedBalloon == false || bubble.shape == .floating) && !bubble.lineRects.isEmpty {
+            if (bubble.isEnclosedBalloon == false || bubble.shape == .floating) {
+                // Out-of-bubble floating text over artwork (giống IMG_5488): never draw an opaque box over artwork!
+                // Clean glyph-only inpainting (above) + thick smooth white halo text handles masking cleanly.
+                EmptyView()
+            } else if settings.maskStyle == .tightTextFit && !bubble.lineRects.isEmpty {
                 ForEach(Array(bubble.lineRects.enumerated()), id: \.offset) { lIdx, lr in
                     let lrw = max(10, lr.width * w + pad * 2)
                     let lrh = max(10, lr.height * h + pad * 2)
@@ -5174,7 +5178,20 @@ struct MangaBubbleOverlayView: View {
     private func translatedTextView(_ bubble: TranslatedBubble, pageWidth w: CGFloat, pageHeight h: CGFloat, pageBaseFont: CGFloat) -> some View {
         let resolvedFont = resolveFontRecord(for: bubble)
         let psName = resolvedFont?.postScriptName
-        let isAllCaps = resolvedFont?.isAllCapsOnly ?? false
+        let isFloating = (bubble.isEnclosedBalloon == false) || bubble.shape == .floating
+        let isFloatingDisplay = isFloating && (
+            bubble.role == .narration
+                || bubble.role == .shout
+                || bubble.originalFontProfile?.weight == .heavy
+                || bubble.originalFontProfile?.weight == .bold
+                || (bubble.originalRelativeScale ?? 1.0) >= 1.08
+        )
+        let isAllCaps = (resolvedFont?.isAllCapsOnly ?? false) || isFloatingDisplay
+        let effectiveEmphasis: MangaTextEmphasis = {
+            if isFloatingDisplay { return .boldUppercase }
+            if isFloating && bubble.emphasis == .normal { return .bold }
+            return bubble.emphasis
+        }()
 
         let textW = max(32, bubble.textRect.width * w)
         let textH = max(18, bubble.textRect.height * h)
@@ -5198,10 +5215,9 @@ struct MangaBubbleOverlayView: View {
         let textCenterY = min(max(textH * 0.5, targetMidY * h), max(textH * 0.5, h - textH * 0.5))
 
         let colors = resolvedColors(for: bubble)
-        let isFloating = (bubble.isEnclosedBalloon == false) || bubble.shape == .floating
         let effectiveOutline: MangaOutlineStyle = {
             if isFloating {
-                return (bubble.outline == .none) ? .comicStroke : bubble.outline
+                return (bubble.outline == .horrorGlow) ? .horrorGlow : .comicStroke
             }
             if bubble.outline == .comicStroke || bubble.outline == .horrorGlow || bubble.bgConfidence < 0.62 {
                 return bubble.outline
@@ -5215,14 +5231,14 @@ struct MangaBubbleOverlayView: View {
             boxSize: CGSize(width: textW, height: textH),
             postScriptName: psName,
             role: bubble.role,
-            emphasis: bubble.emphasis,
+            emphasis: effectiveEmphasis,
             alignment: bubble.alignment,
             fontScale: settings.fontSizeScale,
             isAllCapsFont: isAllCaps,
             inkColor: colors.ink,
             outlineColor: colors.outline,
             outlineStyle: effectiveOutline,
-            shape: bubble.shape,
+            shape: isFloating ? .floating : bubble.shape,
             targetFontSize: desiredPt,
             maxBoxSize: CGSize(width: max(32, w - 8), height: max(18, h - 8))
         )
@@ -5305,8 +5321,8 @@ struct MangaBubbleOverlayView: View {
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
-    /// Role-First Consistency: guarantees every bubble of the same role uses one cohesive manga font family across the chapter
-    /// instead of switching fonts randomly per-bubble from noisy OCR pixel density.
+    /// Persistent Original-Font Consistency: detects original font signature (`MangaSourceFontSignature`)
+    /// and always reuses the user's remembered Vietnamese font for that signature across pages and chapters.
     private func resolveFontRecord(for bubble: TranslatedBubble) -> CustomFontRecord? {
         if !settings.autoSelectRoleFonts {
             if let overridePS = settings.singleOverrideFontPSName, !overridePS.isEmpty {
@@ -5314,16 +5330,27 @@ struct MangaBubbleOverlayView: View {
             }
             return CustomFontManager.defaultBundledComicFont(for: .dialogue)
         }
-        if let aiFontID = bubble.customFontID, !aiFontID.isEmpty, let matched = lookupFontRecord(psName: aiFontID) {
+        let sig = MangaSourceFontSignature.classify(
+            profile: bubble.originalFontProfile,
+            shape: bubble.shape,
+            role: bubble.role,
+            isEnclosedBalloon: bubble.isEnclosedBalloon
+        )
+        if let mappedPS = settings.assignedFontPSName(forSourceSignature: sig.rawValue),
+           let matched = lookupFontRecord(psName: mappedPS) {
             return matched
         }
         if let rolePS = settings.assignedFontPSName(for: bubble.role), let matched = lookupFontRecord(psName: rolePS) {
             return matched
         }
+        if let aiFontID = bubble.customFontID, !aiFontID.isEmpty, let matched = lookupFontRecord(psName: aiFontID) {
+            return matched
+        }
         if let userRoleFont = customFonts.first(where: { $0.supportsVietnamese && $0.suggestedRole == bubble.role }) {
             return userRoleFont
         }
-        return CustomFontManager.defaultBundledComicFont(for: bubble.role)
+        return CustomFontManager.defaultFont(forSourceSignature: sig)
+            ?? CustomFontManager.defaultBundledComicFont(for: bubble.role)
     }
 
     private func lookupFontRecord(psName: String) -> CustomFontRecord? {

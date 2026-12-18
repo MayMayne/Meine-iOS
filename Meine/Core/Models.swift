@@ -1659,6 +1659,8 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
     var autoSelectRoleFonts: Bool = true
     /// Maps `MangaFontRole.rawValue` -> PostScript font name (bundled or user-imported).
     var roleFontMap: [String: String] = [:]
+    /// Persistent memory: maps detected original font signature (`MangaSourceFontSignature.rawValue`) -> chosen Vietnamese PostScript font name.
+    var sourceFontMap: [String: String] = [:]
     var singleOverrideFontPSName: String? = nil
     var fontSizeScale: Double = 1.0
     var colabOCRServerURL: String = ""
@@ -1675,6 +1677,7 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
         maskBorderPaddingPx: Double = 1.5,
         autoSelectRoleFonts: Bool = true,
         roleFontMap: [String: String] = [:],
+        sourceFontMap: [String: String] = [:],
         singleOverrideFontPSName: String? = nil,
         fontSizeScale: Double = 1.0,
         colabOCRServerURL: String = ""
@@ -1690,6 +1693,7 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
         self.maskBorderPaddingPx = min(max(maskBorderPaddingPx, 1.0), 4.0)
         self.autoSelectRoleFonts = autoSelectRoleFonts
         self.roleFontMap = roleFontMap
+        self.sourceFontMap = sourceFontMap
         self.singleOverrideFontPSName = singleOverrideFontPSName
         self.fontSizeScale = fontSizeScale
         self.colabOCRServerURL = colabOCRServerURL
@@ -1698,7 +1702,7 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case enabled, backendRaw, ocrSpeedRaw, sourceLanguage, targetLanguageCode
         case lookaheadEnabled, showSFX, maskStyle, maskBorderPaddingPx
-        case autoSelectRoleFonts, roleFontMap, singleOverrideFontPSName, fontSizeScale, colabOCRServerURL
+        case autoSelectRoleFonts, roleFontMap, sourceFontMap, singleOverrideFontPSName, fontSizeScale, colabOCRServerURL
     }
 
     init(from decoder: Decoder) throws {
@@ -1714,6 +1718,7 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
         maskBorderPaddingPx = min(max(try c.decodeIfPresent(Double.self, forKey: .maskBorderPaddingPx) ?? 1.5, 1.0), 4.0)
         autoSelectRoleFonts = try c.decodeIfPresent(Bool.self, forKey: .autoSelectRoleFonts) ?? true
         roleFontMap = try c.decodeIfPresent([String: String].self, forKey: .roleFontMap) ?? [:]
+        sourceFontMap = try c.decodeIfPresent([String: String].self, forKey: .sourceFontMap) ?? [:]
         singleOverrideFontPSName = try c.decodeIfPresent(String.self, forKey: .singleOverrideFontPSName)
         fontSizeScale = try c.decodeIfPresent(Double.self, forKey: .fontSizeScale) ?? 1.0
         colabOCRServerURL = try c.decodeIfPresent(String.self, forKey: .colabOCRServerURL) ?? ""
@@ -1728,6 +1733,20 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
             roleFontMap[role.rawValue] = psName
         } else {
             roleFontMap.removeValue(forKey: role.rawValue)
+        }
+    }
+
+    func assignedFontPSName(forSourceSignature sig: String) -> String? {
+        guard !sig.isEmpty else { return nil }
+        return sourceFontMap[sig]
+    }
+
+    mutating func setAssignedFontPSName(_ psName: String?, forSourceSignature sig: String) {
+        guard !sig.isEmpty else { return }
+        if let psName, !psName.isEmpty {
+            sourceFontMap[sig] = psName
+        } else {
+            sourceFontMap.removeValue(forKey: sig)
         }
     }
 }
@@ -2263,6 +2282,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
     var pageMode: Bool = false
     var autoScrollSpeed: Double = 42.0
     var translateEngineRaw: String = "aiGateway"
+    var qtModeRaw: String = "pure"
+    var qtAIFreedomPercent: Int = 50
     var ttsSpeed: Double = 1.0
     var ttsPitch: Double = 1.0
     var ttsDialogueModulation: Bool = true
@@ -2276,6 +2297,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         pageMode: Bool = false,
         autoScrollSpeed: Double = 42.0,
         translateEngineRaw: String = "aiGateway",
+        qtModeRaw: String = "pure",
+        qtAIFreedomPercent: Int = 50,
         ttsSpeed: Double = 1.0,
         ttsPitch: Double = 1.0,
         ttsDialogueModulation: Bool = true,
@@ -2289,6 +2312,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         self.pageMode = pageMode
         self.autoScrollSpeed = min(max(autoScrollSpeed, 12.0), 160.0)
         self.translateEngineRaw = translateEngineRaw
+        self.qtModeRaw = qtModeRaw
+        self.qtAIFreedomPercent = min(max(qtAIFreedomPercent, 0), 100)
         self.ttsSpeed = min(max(ttsSpeed, 0.5), 2.2)
         self.ttsPitch = min(max(ttsPitch, 0.6), 1.5)
         self.ttsDialogueModulation = ttsDialogueModulation
@@ -2298,7 +2323,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case fontScale, lineSpacing, textOpacity, pageMode, autoScrollSpeed
-        case translateEngineRaw, translateModeRaw, ttsSpeed, ttsPitch, ttsDialogueModulation, ttsMixMusic, ttsUseGateway
+        case translateEngineRaw, translateModeRaw, qtModeRaw, qtAIFreedomPercent
+        case ttsSpeed, ttsPitch, ttsDialogueModulation, ttsMixMusic, ttsUseGateway
     }
 
     init(from decoder: Decoder) throws {
@@ -2313,6 +2339,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         translateEngineRaw = try c.decodeIfPresent(String.self, forKey: .translateEngineRaw)
             ?? (try c.decodeIfPresent(String.self, forKey: .translateModeRaw))
             ?? "aiGateway"
+        qtModeRaw = try c.decodeIfPresent(String.self, forKey: .qtModeRaw) ?? "pure"
+        qtAIFreedomPercent = min(max(try c.decodeIfPresent(Int.self, forKey: .qtAIFreedomPercent) ?? 50, 0), 100)
         ttsSpeed = min(max(try c.decodeIfPresent(Double.self, forKey: .ttsSpeed) ?? 1.0, 0.5), 2.2)
         ttsPitch = min(max(try c.decodeIfPresent(Double.self, forKey: .ttsPitch) ?? 1.0, 0.6), 1.5)
         ttsDialogueModulation = try c.decodeIfPresent(Bool.self, forKey: .ttsDialogueModulation) ?? true
@@ -2328,6 +2356,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         try c.encode(pageMode, forKey: .pageMode)
         try c.encode(autoScrollSpeed, forKey: .autoScrollSpeed)
         try c.encode(translateEngineRaw, forKey: .translateEngineRaw)
+        try c.encode(qtModeRaw, forKey: .qtModeRaw)
+        try c.encode(qtAIFreedomPercent, forKey: .qtAIFreedomPercent)
         try c.encode(ttsSpeed, forKey: .ttsSpeed)
         try c.encode(ttsPitch, forKey: .ttsPitch)
         try c.encode(ttsDialogueModulation, forKey: .ttsDialogueModulation)

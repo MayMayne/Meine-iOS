@@ -58,6 +58,10 @@ struct NovelReaderView: View {
 
     // Translation state
     @State private var translateMode: NovelTranslateEngine = .aiGateway
+    @State private var qtMode: QuickTransMode = .pure
+    @State private var qtFreedomPercent: Int = 50
+    @State private var showQTDictImporter = false
+    @State private var qtDictStats = QuickTransEngine.shared.stats()
     @State private var showAppleSheet = false
     @State private var appleText = ""
     @State private var paragraphOpacities: [NovelParagraphAnchor: Double] = [:]
@@ -353,6 +357,8 @@ struct NovelReaderView: View {
         .onChange(of: textOpacity) { _, _ in saveNovelReaderDefaults() }
         .onChange(of: autoScrollSpeed) { _, _ in saveNovelReaderDefaults() }
         .onChange(of: translateMode) { _, _ in saveNovelReaderDefaults() }
+        .onChange(of: qtMode) { _, _ in saveNovelReaderDefaults() }
+        .onChange(of: qtFreedomPercent) { _, _ in saveNovelReaderDefaults() }
         .onChange(of: ttsSpeed) { _, _ in saveNovelReaderDefaults() }
         .onChange(of: ttsPitch) { _, _ in saveNovelReaderDefaults() }
         .onChange(of: ttsDialogueModulation) { _, _ in saveNovelReaderDefaults() }
@@ -1395,18 +1401,24 @@ struct NovelReaderView: View {
     // MARK: - Drawer 3: Non-AI & 4-Layer AI Translation
 
     private var translateDrawer: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             Text("Dịch thay thế tại chỗ")
                 .font(.headline)
 
-            Picker("Động cơ dịch", selection: $translateMode) {
-                ForEach(NovelTranslateEngine.allCases) { mode in
-                    Text(mode.shortTitle).tag(mode)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(NovelTranslateEngine.allCases) { mode in
+                        MeineChoiceChip(
+                            title: mode.shortTitle,
+                            isSelected: translateMode == mode
+                        ) {
+                            translateMode = mode
+                        }
+                    }
                 }
             }
-            .pickerStyle(.segmented)
 
-            // Three execution modes: Chapter / Continue (SHA-256) / All
+            // Single chapter / Continue / All
             HStack(spacing: 10) {
                 translateActionButton(symbol: "character.book.closed", title: "Dịch chương") {
                     translateCurrentChapter()
@@ -1420,7 +1432,50 @@ struct NovelReaderView: View {
             }
             .disabled(isTranslating)
 
+            // Batch translate 5 / 10 / 15 chapters from current chapter
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Dịch hàng loạt từ chương hiện tại")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    ForEach([5, 10, 15], id: \.self) { count in
+                        let avail = max(0, chapters.count - chapterIndex)
+                        let actual = min(count, avail)
+                        Button {
+                            HapticTap.medium()
+                            translateNextChapters(count: count)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "bolt.horizontal.circle")
+                                    .font(.caption.weight(.semibold))
+                                Text("\(count) tập")
+                                    .font(.caption.weight(.semibold))
+                                    .monospacedDigit()
+                            }
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .background(
+                                app.theme.chipUnselectedFill,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isTranslating || actual == 0)
+                    }
+                }
+            }
+
             if isTranslating {
+                if let batchProgressText {
+                    Text(batchProgressText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .monospacedDigit()
+                }
                 Button(role: .destructive) {
                     batchTask?.cancel()
                     batchTask = nil
@@ -1433,7 +1488,12 @@ struct NovelReaderView: View {
                 .buttonStyle(MeineButtonStyle(.destructive))
             }
 
-            if translateMode == .aiGateway {
+            if translateMode == .quickTrans {
+                Divider()
+                quickTransSettingsSection
+            }
+
+            if translateMode == .aiGateway || (translateMode == .quickTrans && qtMode.usesAI) {
                 Divider()
                 let textProviders = app.textCapableAIProviders
                 if !textProviders.isEmpty {
@@ -1628,6 +1688,121 @@ struct NovelReaderView: View {
             storySynopsisDraft = ctx.storySynopsis
             customPromptDraft = ctx.customPrompt
             negativeDraft = ctx.negative.joined(separator: ", ")
+        }
+    }
+
+    private var quickTransSettingsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Chế độ QuickTrans")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(qtMode.badgeLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentColor)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(QuickTransMode.allCases) { m in
+                        MeineChoiceChip(
+                            title: m.shortTitle,
+                            isSelected: qtMode == m
+                        ) {
+                            qtMode = m
+                        }
+                    }
+                }
+            }
+
+            if qtMode == .aiFreedom {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Mức độ AI chỉnh sửa trên nền QT")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(qtFreedomPercent)%")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .monospacedDigit()
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(qtFreedomPercent) },
+                            set: { qtFreedomPercent = Int(($0 / 5.0).rounded()) * 5 }
+                        ),
+                        in: 0...100,
+                        step: 5
+                    )
+                    .tint(app.theme.filledAccentColor)
+
+                    HStack(spacing: 8) {
+                        ForEach([0, 20, 50, 80, 100], id: \.self) { pct in
+                            MeineChoiceChip(
+                                title: "\(pct)%",
+                                isSelected: qtFreedomPercent == pct
+                            ) {
+                                qtFreedomPercent = pct
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dictionary stats & .txt / .zip importer
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Từ điển: \(qtDictStats.namesCount) Names · \(qtDictStats.vietPhraseCount) VietPhrase · \(qtDictStats.phienAmCount) Hán-Việt")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+
+                HStack(spacing: 8) {
+                    Button {
+                        HapticTap.light()
+                        showQTDictImporter = true
+                    } label: {
+                        Label("Nạp từ điển QT (.txt / .zip)", systemImage: "folder.badge.plus")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .background(
+                                app.theme.chipUnselectedFill,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    if qtDictStats.hasImportedFiles {
+                        Button("Mặc định", role: .destructive) {
+                            HapticTap.light()
+                            QuickTransEngine.shared.resetImportedDictionaries()
+                            qtDictStats = QuickTransEngine.shared.stats()
+                            app.showHUD("Đã khôi phục từ điển QT mặc định")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
+                        .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showQTDictImporter) {
+            DocumentPicker(contentTypes: [.plainText, .zip, .data, .item]) { url in
+                do {
+                    let msg = try QuickTransEngine.shared.importDictionary(from: url)
+                    qtDictStats = QuickTransEngine.shared.stats()
+                    app.showHUD(msg)
+                } catch {
+                    app.showError("Không nạp được từ điển QT: \(error.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -2223,6 +2398,8 @@ struct NovelReaderView: View {
         pageMode = d.pageMode
         autoScrollSpeed = d.autoScrollSpeed
         translateMode = NovelTranslateEngine(rawValue: d.translateEngineRaw) ?? .aiGateway
+        qtMode = QuickTransMode(rawValue: d.qtModeRaw) ?? .pure
+        qtFreedomPercent = min(max(d.qtAIFreedomPercent, 0), 100)
         ttsSpeed = d.ttsSpeed
         ttsPitch = d.ttsPitch
         ttsDialogueModulation = d.ttsDialogueModulation
@@ -2239,6 +2416,8 @@ struct NovelReaderView: View {
         d.pageMode = pageMode
         d.autoScrollSpeed = autoScrollSpeed
         d.translateEngineRaw = translateMode.rawValue
+        d.qtModeRaw = qtMode.rawValue
+        d.qtAIFreedomPercent = qtFreedomPercent
         d.ttsSpeed = ttsSpeed
         d.ttsPitch = ttsPitch
         d.ttsDialogueModulation = ttsDialogueModulation
@@ -2735,10 +2914,39 @@ struct NovelReaderView: View {
         batchTask = Task { await translateBatch(indices: slice, skipCached: true) }
     }
 
+    private func translateNextChapters(count: Int) {
+        guard chapters.indices.contains(chapterIndex) else { return }
+        let end = min(chapters.count, chapterIndex + max(1, count))
+        let slice = Array(chapterIndex..<end)
+        batchTask?.cancel()
+        batchTask = Task { await translateBatch(indices: slice, skipCached: true) }
+    }
+
     private func translateAll() {
         let all = Array(chapters.indices)
         batchTask?.cancel()
         batchTask = Task { await translateBatch(indices: all, skipCached: false) }
+    }
+
+    private func ensureChapterBodyLoaded(index idx: Int) async {
+        guard chapters.indices.contains(idx) else { return }
+        if !chapters[idx].body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
+        inflateLazyChapterIfNeeded(index: idx)
+        if !chapters[idx].body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
+        guard let entryPath = chapters[idx].archiveEntryPath else { return }
+        if entryPath.hasPrefix("vbook://chap|") || entryPath.hasPrefix("hentaipark://novel|")
+            || VaxUpstreamEngine.isNovelScheme(entryPath)
+            || entryPath.hasPrefix("http://") || entryPath.hasPrefix("https://") {
+            let result = await fetchDynamicChapterTextDetailed(ref: entryPath)
+            if let fetched = result.body, !fetched.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               chapters.indices.contains(idx) {
+                chapters[idx].body = fetched
+                if bodies.indices.contains(idx) && bodies[idx].isEmpty {
+                    bodies[idx] = fetched
+                    updateMemoizedParagraphs(for: idx)
+                }
+            }
+        }
     }
 
     private func summarizeCurrentChapterWithAI() {
@@ -2807,14 +3015,24 @@ struct NovelReaderView: View {
             app.activeBackgroundStatus = nil
             remainingBatchIndices = []
         }
+        var completedCount = 0
         for (pos, idx) in indices.enumerated() {
             guard !Task.isCancelled, chapters.indices.contains(idx) else { break }
             remainingBatchIndices = Array(indices.dropFirst(pos))
-            inflateLazyChapterIfNeeded(index: idx)
+            batchProgressText = "Đang tải chương \(pos + 1)/\(total)…"
+            app.activeBackgroundStatus = batchProgressText
+            await ensureChapterBodyLoaded(index: idx)
+            guard !Task.isCancelled, chapters.indices.contains(idx) else { break }
             let chapter = chapters[idx]
+            guard !chapter.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let cacheKey = TranslationContinue.cacheKey(chapterID: chapter.id, original: chapter.body)
-            if skipCached, app.translatedChapterText(for: cacheKey) != nil {
+            if skipCached, let cached = app.translatedChapterText(for: cacheKey) {
                 app.translatedChapterIDs.insert(chapter.id)
+                if bodies.indices.contains(idx) && bodies[idx] != cached {
+                    bodies[idx] = cached
+                    updateMemoizedParagraphs(for: idx)
+                }
+                completedCount += 1
                 continue
             }
             batchProgressText = "Đang dịch chương \(pos + 1)/\(total)…"
@@ -2827,6 +3045,10 @@ struct NovelReaderView: View {
                 originalRaw: chapter.body
             )
             if !ok { break }
+            completedCount += 1
+        }
+        if !Task.isCancelled && total > 1 && completedCount > 0 {
+            app.showHUD("Đã dịch xong \(completedCount)/\(total) chương")
         }
     }
 
@@ -2854,6 +3076,17 @@ struct NovelReaderView: View {
                 translated = try await AIGatewayClient.shared.translate(
                     segments: segments,
                     context: ctx,
+                    previousContext: previousContext
+                )
+            case .quickTrans:
+                if qtMode.usesAI && !(qtMode == .aiFreedom && qtFreedomPercent <= 0) {
+                    _ = await app.ensureFreshActiveAIConfig()
+                }
+                translated = try await QuickTransEngine.shared.translateWithMode(
+                    segments: segments,
+                    context: ctx,
+                    mode: qtMode,
+                    freedomPercent: qtFreedomPercent,
                     previousContext: previousContext
                 )
             case .googleWeb:
@@ -3119,6 +3352,7 @@ struct NovelReaderView: View {
 
 private enum NovelTranslateEngine: String, CaseIterable, Identifiable {
     case aiGateway
+    case quickTrans
     case googleWeb
     case deepLFree
     case appleOffline
@@ -3127,6 +3361,7 @@ private enum NovelTranslateEngine: String, CaseIterable, Identifiable {
     var shortTitle: String {
         switch self {
         case .aiGateway: return "AI"
+        case .quickTrans: return "QuickTrans"
         case .googleWeb: return "Google"
         case .deepLFree: return "DeepL"
         case .appleOffline: return "Apple"

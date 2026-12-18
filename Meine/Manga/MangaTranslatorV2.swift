@@ -2924,7 +2924,11 @@ enum MangaCoreTextTypesetterV2 {
         let innerRect: CGRect
 
         init(boxSize: CGSize, shape: MangaBubbleShape, outlineStyle: MangaOutlineStyle) {
-            let strokePad: CGFloat = (outlineStyle == .comicStroke) ? 3.0 : (outlineStyle == .none ? 0.0 : 2.0)
+            let strokePad: CGFloat = {
+                if shape == .floating && outlineStyle != .none { return 10.0 }
+                if outlineStyle == .comicStroke { return 4.0 }
+                return outlineStyle == .none ? 0.0 : 2.0
+            }()
             let rawW = max(24, ceil(boxSize.width))
             let rawH = max(18, ceil(boxSize.height))
             let basePadX: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 8 : 6
@@ -3349,7 +3353,7 @@ enum MangaCoreTextTypesetterV2 {
         let resolvedScale = min(max(displayScale, 2.0), 3.0)
         let inkRGB = sRGBBytes(inkColor)
         let outRGB = sRGBBytes(outlineColor)
-        let cacheKey = "v528|\(Int(geom.canvasW))x\(Int(geom.canvasH))|\(Int((fontSize * 10).rounded()))|\(postScriptName ?? "sys")|\(role.rawValue)|\(emphasis.rawValue)|\(alignment.rawValue)|\(outlineStyle.rawValue)|\(effectiveShape.rawValue)|\(tightLineHeight ? 1 : 0)|\(inkRGB.0)_\(inkRGB.1)_\(inkRGB.2)|\(outRGB.0)_\(outRGB.1)_\(outRGB.2)|\(Int(resolvedScale * 10))|\(text)" as NSString
+        let cacheKey = "v564|\(Int(geom.canvasW))x\(Int(geom.canvasH))|\(Int((fontSize * 10).rounded()))|\(postScriptName ?? "sys")|\(role.rawValue)|\(emphasis.rawValue)|\(alignment.rawValue)|\(outlineStyle.rawValue)|\(effectiveShape.rawValue)|\(tightLineHeight ? 1 : 0)|\(inkRGB.0)_\(inkRGB.1)_\(inkRGB.2)|\(outRGB.0)_\(outRGB.1)_\(outRGB.2)|\(Int(resolvedScale * 10))|\(text)" as NSString
         if let hit = renderCache.object(forKey: cacheKey) {
             return hit
         }
@@ -3445,29 +3449,52 @@ enum MangaCoreTextTypesetterV2 {
             cg.translateBy(x: 0, y: centerShiftY)
 
             if outlineStyle != .none {
-                let strokeAttr = buildAttributedString(
-                    text: text,
-                    fontSize: fontSize,
-                    postScriptName: postScriptName,
-                    role: role,
-                    emphasis: emphasis,
-                    alignment: alignment,
-                    ink: outlineColor,
-                    tightLineHeight: tightLineHeight
-                )
-                let strokeSetter = CTFramesetterCreateWithAttributedString(strokeAttr)
-                let strokeFrame = CTFramesetterCreateFrame(strokeSetter, CFRange(location: 0, length: strokeAttr.length), fullPath, nil)
-                let radius: CGFloat = (outlineStyle == .comicStroke) ? 1.35 : 0.85
-                let offsets: [(CGFloat, CGFloat)] = [
-                    (radius, 0), (-radius, 0), (0, radius), (0, -radius),
-                    (radius * 0.7, radius * 0.7), (-radius * 0.7, radius * 0.7),
-                    (radius * 0.7, -radius * 0.7), (-radius * 0.7, -radius * 0.7)
-                ]
-                for (dx, dy) in offsets {
+                if shape == .floating {
+                    // Thick smooth rounded white outer contour/halo (matching IMG_5488 manhua floating text)
+                    let haloW = max(4.2, min(8.0, fontSize * 0.30))
+                    let strokeAttr = NSMutableAttributedString(attributedString: attrPrimary)
+                    strokeAttr.addAttributes([
+                        .strokeColor: outlineColor,
+                        .strokeWidth: NSNumber(value: Float(haloW / max(1.0, fontSize) * 100.0)),
+                        .foregroundColor: outlineColor
+                    ], range: NSRange(location: 0, length: strokeAttr.length))
+                    let strokeSetter = CTFramesetterCreateWithAttributedString(strokeAttr)
+                    let strokeFrame = CTFramesetterCreateFrame(strokeSetter, CFRange(location: 0, length: strokeAttr.length), fullPath, nil)
                     cg.saveGState()
-                    cg.translateBy(x: dx, y: dy)
+                    cg.setLineJoin(.round)
+                    cg.setLineCap(.round)
+                    cg.setLineWidth(haloW)
+                    cg.setStrokeColor(outlineColor.cgColor)
+                    cg.setFillColor(outlineColor.cgColor)
+                    // Subtle soft drop glow behind the white contour so letters pop even on bright clouds
+                    cg.setShadow(offset: CGSize(width: 0, height: -0.6), blur: 2.2, color: UIColor.black.withAlphaComponent(0.28).cgColor)
                     CTFrameDraw(strokeFrame, cg)
                     cg.restoreGState()
+                } else {
+                    let strokeAttr = buildAttributedString(
+                        text: text,
+                        fontSize: fontSize,
+                        postScriptName: postScriptName,
+                        role: role,
+                        emphasis: emphasis,
+                        alignment: alignment,
+                        ink: outlineColor,
+                        tightLineHeight: tightLineHeight
+                    )
+                    let strokeSetter = CTFramesetterCreateWithAttributedString(strokeAttr)
+                    let strokeFrame = CTFramesetterCreateFrame(strokeSetter, CFRange(location: 0, length: strokeAttr.length), fullPath, nil)
+                    let radius: CGFloat = (outlineStyle == .comicStroke) ? 1.65 : 0.95
+                    let offsets: [(CGFloat, CGFloat)] = [
+                        (radius, 0), (-radius, 0), (0, radius), (0, -radius),
+                        (radius * 0.7, radius * 0.7), (-radius * 0.7, radius * 0.7),
+                        (radius * 0.7, -radius * 0.7), (-radius * 0.7, -radius * 0.7)
+                    ]
+                    for (dx, dy) in offsets {
+                        cg.saveGState()
+                        cg.translateBy(x: dx, y: dy)
+                        CTFrameDraw(strokeFrame, cg)
+                        cg.restoreGState()
+                    }
                 }
             }
 

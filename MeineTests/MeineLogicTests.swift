@@ -14138,6 +14138,71 @@ final class MeineLogicTests: XCTestCase {
             XCTFail("Misnamed valid WAV should be repaired and opened: \(err.localizedDescription)")
         }
     }
+
+    func testV564QuickTransBatchAndMangaFloatingHaloFontMemory() throws {
+        // 1) Pure QuickTrans offline conversion + per-story glossary priority + LuatNhan
+        let qt = QuickTransEngine.shared
+        let stats = qt.stats()
+        XCTAssertGreaterThan(stats.vietPhraseCount, 100)
+        XCTAssertGreaterThan(stats.phienAmCount, 150)
+        let out = qt.translateParagraph("林凡看着天空，突然说道：“我们走吧！”", glossary: ["林凡": "Lâm Phàm"])
+        XCTAssertTrue(out.contains("Lâm Phàm"), "Glossary name must override default conversion: \(out)")
+        XCTAssertTrue(out.contains("chúng ta"), "Pronoun VietPhrase expected: \(out)")
+        XCTAssertTrue(out.contains("đột nhiên"), "VietPhrase expected: \(out)")
+
+        // 2) QuickTrans + AI Mode 1 (rearrange) & Mode 2 (freedom %) prompt builders
+        let baseCtx = StoryAIContext(storyID: "s1")
+        let ctx1 = QuickTransEngine.buildHybridContext(base: baseCtx, mode: .aiRearrange, freedomPercent: 50)
+        XCTAssertTrue(ctx1.customPrompt.contains("CHẾ ĐỘ 1"))
+        let ctx2 = QuickTransEngine.buildHybridContext(base: baseCtx, mode: .aiFreedom, freedomPercent: 75)
+        XCTAssertTrue(ctx2.customPrompt.contains("75%"))
+        let paired = QuickTransEngine.buildHybridSegments(rawSegments: ["你好"], qtSegments: ["Xin chào"])
+        XCTAssertEqual(paired.count, 1)
+        XCTAssertTrue(paired[0].contains("[Gốc]:") && paired[0].contains("[QT]:"))
+
+        // 3) NovelReaderDefaults backward-compatible Codable with QT mode & freedom %
+        var nd = NovelReaderDefaults()
+        nd.translateEngineRaw = "quickTrans"
+        nd.qtModeRaw = QuickTransMode.aiFreedom.rawValue
+        nd.qtAIFreedomPercent = 65
+        let ndDec = try JSONDecoder().decode(NovelReaderDefaults.self, from: try JSONEncoder().encode(nd))
+        XCTAssertEqual(ndDec.qtModeRaw, "aiFreedom")
+        XCTAssertEqual(ndDec.qtAIFreedomPercent, 65)
+
+        // 4) MangaSourceFontSignature classification, persistent sourceFontMap, & floating halo render
+        XCTAssertEqual(MangaSourceFontSignature.allCases.count, 10)
+        let floatSig = MangaSourceFontSignature.classify(
+            profile: FontVisualProfile(strokeStyle: .sans, weight: .heavy, isAllCaps: true, hasOutline: true),
+            shape: .floating,
+            role: .narration,
+            isEnclosedBalloon: false
+        )
+        XCTAssertEqual(floatSig, .floatingDisplay)
+        XCTAssertEqual(CustomFontManager.bundledComicSpecs.count, 17)
+        XCTAssertGreaterThanOrEqual(CustomFontManager.bundledMangaDisplaySpecs.count, 6)
+
+        var ms = MangaTranslationSettings()
+        ms.setAssignedFontPSName("BeVietnamPro-Black", forSourceSignature: floatSig.rawValue)
+        let msDec = try JSONDecoder().decode(MangaTranslationSettings.self, from: try JSONEncoder().encode(ms))
+        XCTAssertEqual(msDec.assignedFontPSName(forSourceSignature: floatSig.rawValue), "BeVietnamPro-Black")
+
+        let haloImg = MangaCoreTextTypesetterV2.renderImage(
+            text: "ĐẾ VÕ ĐẠI LỤC",
+            boxSize: CGSize(width: 220, height: 80),
+            fontSize: 18,
+            postScriptName: "BeVietnamPro-Black",
+            role: .narration,
+            emphasis: .boldUppercase,
+            alignment: .center,
+            inkColor: .black,
+            outlineColor: .white,
+            outlineStyle: .comicStroke,
+            shape: .floating,
+            displayScale: 2.0
+        )
+        XCTAssertGreaterThan(haloImg.size.width, 40)
+        XCTAssertGreaterThan(haloImg.size.height, 20)
+    }
 }
 
 
