@@ -145,7 +145,6 @@ final class QuickTransEngine: @unchecked Sendable {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
-        let fm = FileManager.default
         let destDir = Self.storageDirectory
         let ext = url.pathExtension.lowercased()
 
@@ -732,12 +731,12 @@ final class QuickTransEngine: @unchecked Sendable {
         "真": "thật", "假": "giả", "虚": "hư", "实": "thực", "空": "không", "满": "đầy", "全": "toàn", "皆": "đều", "都": "đều", "只": "chỉ",
         "就": "liền", "便": "liền", "才": "mới", "又": "lại", "再": "lại", "还": "còn", "也": "cũng", "已": "đã", "将": "sẽ", "要": "muốn",
         "会": "sẽ", "能": "có thể", "可": "có thể", "当": "đương", "应": "ứng", "必": "tất", "须": "cần", "把": "đem", "被": "bị", "让": "khiến",
-        "叫": "gọi", "令": "khiến", "使": "khiến", "对": "đối", "向": "hướng", "从": "từ", "到": "đến", "至": "tới", "于": "tại", "之": "của",
+        "叫": "gọi", "令": "khiến", "使": "khiến", "对": "đối", "从": "từ", "到": "đến", "至": "tới", "于": "tại", "之": "của",
         "其": "kỳ", "此": "này", "彼": "kia", "何": "hà", "谁": "ai", "哪": "nào", "几": "mấy", "每": "mỗi", "各": "các", "众": "chúng",
         "年": "năm", "岁": "tuổi", "时": "giờ", "刻": "khắc", "息": "tức", "瞬": "thuấn", "今": "nay", "明": "minh", "昨": "hôm qua", "古": "cổ",
         "白": "trắng", "黑": "đen", "红": "đỏ", "青": "thanh", "蓝": "lam", "紫": "tím", "黄": "vàng", "绿": "lục", "灰": "xám", "银": "bạc",
         "冷": "lạnh", "热": "nóng", "寒": "hàn", "炎": "viêm", "暗": "ám", "亮": "sáng", "深": "sâu", "浅": "nông", "远": "xa", "近": "gần",
         "男": "nam", "女": "nữ", "父": "phụ", "母": "mẫu", "兄": "huynh", "弟": "đệ", "姐": "tỷ", "妹": "muội", "子": "tử", "儿": "nhi",
-        "师": "sư", "徒": "đồ", "友": "hữu", "敌": "địch", "兵": "binh", "将": "tướng", "军": "quân", "客": "khách", "官": "quan", "民": "dân"
+        "师": "sư", "徒": "đồ", "友": "hữu", "敌": "địch", "兵": "binh", "军": "quân", "客": "khách", "官": "quan", "民": "dân"
     ]
 }

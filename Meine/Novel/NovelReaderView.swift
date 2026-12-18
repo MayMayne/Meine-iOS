@@ -120,6 +120,10 @@ struct NovelReaderView: View {
     }
 
     var body: some View {
+        readerLifecycleContainer
+    }
+
+    private var readerCanvasWithChrome: some View {
         GeometryReader { geo in
             let hw = MeineSafeArea.resolved(geo.safeAreaInsets, size: geo.size)
             let isPortrait = geo.size.height >= geo.size.width
@@ -238,177 +242,193 @@ struct NovelReaderView: View {
         .enableInteractivePopBack()
         .statusBarHidden(!chromeVisible)
         .persistentSystemOverlays(chromeVisible ? .automatic : .hidden)
-        .sheet(item: $activeDrawer) { drawer in
-            switch drawer {
-            case .webView:
-                if let url = activeWebViewURL {
-                    SourceWebViewSheet(url: url, title: item.title, onCookiesSynced: {
-                        retryRemoteNovelLoad()
-                    })
-                }
-            case .chapters:
-                chapterDrawer
-                    .presentationDetents([.medium, .large])
+    }
+
+    private var readerPresentedSheets: some View {
+        readerCanvasWithChrome
+            .sheet(item: $activeDrawer) { drawer in
+                switch drawer {
+                case .webView:
+                    if let url = activeWebViewURL {
+                        SourceWebViewSheet(url: url, title: item.title, onCookiesSynced: {
+                            retryRemoteNovelLoad()
+                        })
+                    }
+                case .chapters:
+                    chapterDrawer
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                        .meineSheetPresentation()
+                default:
+                    DrawerChrome {
+                        switch drawer {
+                        case .chapters: EmptyView()
+                        case .display: displayDrawer
+                        case .translate: translateDrawer
+                        case .tts: ttsDrawer
+                        case .ambient: ambientDrawer
+                        case .webView: EmptyView()
+                        }
+                    }
+                    .presentationDetents(drawer == .ambient ? [.medium] : [.medium, .large])
                     .presentationDragIndicator(.visible)
                     .meineSheetPresentation()
-            default:
-                DrawerChrome {
-                    switch drawer {
-                    case .chapters: EmptyView()
-                    case .display: displayDrawer
-                    case .translate: translateDrawer
-                    case .tts: ttsDrawer
-                    case .ambient: ambientDrawer
-                    case .webView: EmptyView()
-                    }
                 }
-                .presentationDetents(drawer == .ambient ? [.medium] : [.medium, .large])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
             }
-        }
-        .translationPresentation(isPresented: $showAppleSheet, text: appleText)
-        .sheet(isPresented: $showChapterSummarySheet) {
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if let title = chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : nil {
-                            Text(title)
-                                .font(.headline)
-                        }
-                        if isSummarizingChapter {
-                            HStack(spacing: 10) {
-                                ProgressView()
-                                Text("AI đang tóm tắt chương hiện tại…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.vertical, 12)
-                        } else if let summary = chapterSummaryText, !summary.isEmpty {
-                            Text(summary)
-                                .font(.body)
-                                .lineSpacing(4)
-                                .textSelection(.enabled)
-                        } else {
-                            Text("Chưa có nội dung tóm tắt.")
+            .translationPresentation(isPresented: $showAppleSheet, text: appleText)
+            .sheet(isPresented: $showChapterSummarySheet) {
+                chapterSummarySheetContent
+            }
+    }
+
+    private var chapterSummarySheetContent: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let title = chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : nil {
+                        Text(title)
+                            .font(.headline)
+                    }
+                    if isSummarizingChapter {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("AI đang tóm tắt chương hiện tại…")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
+                        .padding(.vertical, 12)
+                    } else if let summary = chapterSummaryText, !summary.isEmpty {
+                        Text(summary)
+                            .font(.body)
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                    } else {
+                        Text("Chưa có nội dung tóm tắt.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(18)
                 }
-                .navigationTitle("Tóm tắt chương AI")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Đóng") { showChapterSummarySheet = false }
-                    }
-                    if let summary = chapterSummaryText, !summary.isEmpty {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Lưu vào bối cảnh") {
-                                if storySynopsisDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    storySynopsisDraft = summary
-                                } else {
-                                    storySynopsisDraft += "\n\n" + summary
-                                }
-                                savePrompts()
-                                showChapterSummarySheet = false
-                                app.showHUD("Đã thêm vào Bối cảnh truyện")
+                .padding(18)
+            }
+            .navigationTitle("Tóm tắt chương AI")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { showChapterSummarySheet = false }
+                }
+                if let summary = chapterSummaryText, !summary.isEmpty {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Lưu vào bối cảnh") {
+                            if storySynopsisDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                storySynopsisDraft = summary
+                            } else {
+                                storySynopsisDraft += "\n\n" + summary
                             }
+                            savePrompts()
+                            showChapterSummarySheet = false
+                            app.showHUD("Đã thêm vào Bối cảnh truyện")
                         }
                     }
                 }
             }
-            .presentationDetents([.medium, .large])
         }
-        .onAppear(perform: restore)
-        .task {
-            if chapters.isEmpty, let resolvedPath = resolvedNovelFilePath() {
-                let fileURL = URL(fileURLWithPath: resolvedPath)
-                let ready = await LocalFileAccessHelper.ensureLocalReady(fileURL, timeoutSeconds: 15)
-                if ready && !Task.isCancelled && chapters.isEmpty {
-                    didRestore = false
-                    restore()
+        .presentationDetents([.medium, .large])
+    }
+
+    private var readerSettingsObservers: some View {
+        readerPresentedSheets
+            .onChange(of: fontScale) { _, _ in
+                rebuildTextKitPages(anchorParagraph: paragraphIndex)
+                saveNovelReaderDefaults()
+            }
+            .onChange(of: lineSpacing) { _, _ in
+                rebuildTextKitPages(anchorParagraph: paragraphIndex)
+                saveNovelReaderDefaults()
+            }
+            .onChange(of: textOpacity) { _, _ in saveNovelReaderDefaults() }
+            .onChange(of: autoScrollSpeed) { _, _ in saveNovelReaderDefaults() }
+            .onChange(of: translateMode) { _, _ in saveNovelReaderDefaults() }
+            .onChange(of: qtMode) { _, _ in saveNovelReaderDefaults() }
+            .onChange(of: qtFreedomPercent) { _, _ in saveNovelReaderDefaults() }
+            .onChange(of: ttsSpeed) { _, _ in saveNovelReaderDefaults() }
+            .onChange(of: ttsPitch) { _, _ in saveNovelReaderDefaults() }
+            .onChange(of: ttsDialogueModulation) { _, _ in saveNovelReaderDefaults() }
+            .onChange(of: ttsMixMusic) { _, _ in saveNovelReaderDefaults() }
+            .onChange(of: ttsUseGateway) { _, _ in saveNovelReaderDefaults() }
+    }
+
+    private var readerLifecycleContainer: some View {
+        readerSettingsObservers
+            .onAppear(perform: restore)
+            .task {
+                if chapters.isEmpty, let resolvedPath = resolvedNovelFilePath() {
+                    let fileURL = URL(fileURLWithPath: resolvedPath)
+                    let ready = await LocalFileAccessHelper.ensureLocalReady(fileURL, timeoutSeconds: 15)
+                    if ready && !Task.isCancelled && chapters.isEmpty {
+                        didRestore = false
+                        restore()
+                    }
                 }
+                await periodicAutosave()
             }
-            await periodicAutosave()
-        }
-        .task(id: autoScroll) { await runAutoScroll() }
-        .onChange(of: chapterIndex) { _, newIdx in
-            guard didRestore else { return }
-            let targetID = chapters.indices.contains(newIdx) ? chapters[newIdx].id : nil
-            if inflatingChapterID != nil && inflatingChapterID != targetID {
-                cancelActiveInflation()
-            }
-            inflateLazyChapterIfNeeded(index: newIdx)
-            if pageMode {
-                rebuildTextKitPages(anchorParagraph: paragraphIndex)
-            }
-            persist()
-        }
-        .onChange(of: fontScale) { _, _ in
-            rebuildTextKitPages(anchorParagraph: paragraphIndex)
-            saveNovelReaderDefaults()
-        }
-        .onChange(of: lineSpacing) { _, _ in
-            rebuildTextKitPages(anchorParagraph: paragraphIndex)
-            saveNovelReaderDefaults()
-        }
-        .onChange(of: textOpacity) { _, _ in saveNovelReaderDefaults() }
-        .onChange(of: autoScrollSpeed) { _, _ in saveNovelReaderDefaults() }
-        .onChange(of: translateMode) { _, _ in saveNovelReaderDefaults() }
-        .onChange(of: qtMode) { _, _ in saveNovelReaderDefaults() }
-        .onChange(of: qtFreedomPercent) { _, _ in saveNovelReaderDefaults() }
-        .onChange(of: ttsSpeed) { _, _ in saveNovelReaderDefaults() }
-        .onChange(of: ttsPitch) { _, _ in saveNovelReaderDefaults() }
-        .onChange(of: ttsDialogueModulation) { _, _ in saveNovelReaderDefaults() }
-        .onChange(of: ttsMixMusic) { _, _ in saveNovelReaderDefaults() }
-        .onChange(of: ttsUseGateway) { _, _ in saveNovelReaderDefaults() }
-        .onChange(of: pageMode) { _, enabled in
-            if enabled {
-                rebuildTextKitPages(anchorParagraph: paragraphIndex)
-            } else {
-                loadedChapterIndices = chapters.indices.contains(chapterIndex) ? [chapterIndex] : []
-                pendingScrollAnchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: paragraphIndex)
-            }
-            saveNovelReaderDefaults()
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background || phase == .inactive {
+            .task(id: autoScroll) { await runAutoScroll() }
+            .onChange(of: chapterIndex) { _, newIdx in
+                guard didRestore else { return }
+                let targetID = chapters.indices.contains(newIdx) ? chapters[newIdx].id : nil
+                if inflatingChapterID != nil && inflatingChapterID != targetID {
+                    cancelActiveInflation()
+                }
+                inflateLazyChapterIfNeeded(index: newIdx)
+                if pageMode {
+                    rebuildTextKitPages(anchorParagraph: paragraphIndex)
+                }
                 persist()
-                if isTranslating {
-                    if !app.allowBackgroundTranslate {
-                        batchTask?.cancel()
-                        batchTask = nil
-                        isTranslating = false
-                        batchProgressText = nil
-                        app.activeBackgroundStatus = nil
-                        app.showHUD("Đã tạm dừng dịch hàng loạt khi chạy nền")
-                    } else {
-                        enqueueRemainingForBGTask()
-                        BackgroundTranslateScheduler.syncPolicy(enabled: true)
+            }
+            .onChange(of: pageMode) { _, enabled in
+                if enabled {
+                    rebuildTextKitPages(anchorParagraph: paragraphIndex)
+                } else {
+                    loadedChapterIndices = chapters.indices.contains(chapterIndex) ? [chapterIndex] : []
+                    pendingScrollAnchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: paragraphIndex)
+                }
+                saveNovelReaderDefaults()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background || phase == .inactive {
+                    persist()
+                    if isTranslating {
+                        if !app.allowBackgroundTranslate {
+                            batchTask?.cancel()
+                            batchTask = nil
+                            isTranslating = false
+                            batchProgressText = nil
+                            app.activeBackgroundStatus = nil
+                            app.showHUD("Đã tạm dừng dịch hàng loạt khi chạy nền")
+                        } else {
+                            enqueueRemainingForBGTask()
+                            BackgroundTranslateScheduler.syncPolicy(enabled: true)
+                        }
                     }
                 }
             }
-        }
-        .onDisappear {
-            autoScroll = false
-            cancelActiveInflation()
-            if !app.allowBackgroundTranslate {
-                batchTask?.cancel()
-                batchTask = nil
-            }
-            ttsDriver.stop()
-            ambientEngine.stop()
-            persist()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("meine.audio.policy"))) { note in
-            let raw = note.object as? String ?? note.userInfo?["policy"] as? String
-            if raw == "videoExclusive" {
+            .onDisappear {
+                autoScroll = false
+                cancelActiveInflation()
+                if !app.allowBackgroundTranslate {
+                    batchTask?.cancel()
+                    batchTask = nil
+                }
                 ttsDriver.stop()
                 ambientEngine.stop()
+                persist()
             }
-        }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("meine.audio.policy"))) { note in
+                let raw = note.object as? String ?? note.userInfo?["policy"] as? String
+                if raw == "videoExclusive" {
+                    ttsDriver.stop()
+                    ambientEngine.stop()
+                }
+            }
     }
 
     // MARK: - Floating Liquid Glass Chrome
