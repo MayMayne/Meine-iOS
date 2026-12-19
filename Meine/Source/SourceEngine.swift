@@ -2013,8 +2013,12 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
         return isNSFW ? "18+ (NSFW)" : kind.methodGroup.shortTitle
     }
 
+    var hasUserDomainOverride: Bool {
+        !(config["userOverrideURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
     var primaryEndpointURL: String? {
-        let keys = ["sourceURL", "baseURL", "url", "listURL", "popularURL", "latestURL", "endpoint", "siteURL", "apiURL", "serverURL", "torrServerURL", "feedURL", "playlistURL", "detailURL", "searchURL", "chaptersURL"]
+        let keys = ["userOverrideURL", "homepage", "sourceURL", "baseURL", "url", "listURL", "popularURL", "latestURL", "endpoint", "siteURL", "apiURL", "serverURL", "torrServerURL", "feedURL", "playlistURL", "detailURL", "searchURL", "chaptersURL"]
         for k in keys {
             if let v = config[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
                 return v
@@ -2026,6 +2030,11 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
                     return v
                 }
             }
+        }
+        if kind == .hentaiPark,
+           let key = config["key"]?.string,
+           let hp = HentaiParkUpstreamEngine.knownHomepage(for: key), !hp.isEmpty {
+            return hp
         }
         // Fallback for pure artifact descriptors only if no website/API key exists
         for ak in ["pluginZipURL", "scriptURL"] {
@@ -2044,7 +2053,7 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
         guard !trimmed.isEmpty, var dict = config.object else { return self }
 
         // NEVER include `pluginZipURL` or `scriptURL` in website domain overwrite keys!
-        let primaryKeys = ["sourceURL", "baseURL", "url", "listURL", "popularURL", "latestURL", "endpoint", "siteURL", "apiURL", "serverURL", "torrServerURL", "feedURL", "playlistURL"]
+        let primaryKeys = ["homepage", "sourceURL", "baseURL", "url", "listURL", "popularURL", "latestURL", "endpoint", "siteURL", "apiURL", "serverURL", "torrServerURL", "feedURL", "playlistURL"]
         let allEndpointKeys = primaryKeys + ["searchURL", "detailURL", "chaptersURL", "genreURL", "genresURL", "webURL", "coverBaseURL", "streamBaseURL"]
 
         let oldWebPrimaryStr: String = {
@@ -2059,6 +2068,11 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
                         return v
                     }
                 }
+            }
+            if kind == .hentaiPark,
+               let key = dict["key"]?.string,
+               let hp = HentaiParkUpstreamEngine.knownHomepage(for: key), !hp.isEmpty {
+                return hp
             }
             return ""
         }()
@@ -2095,19 +2109,21 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
             return comps.string?.replacingOccurrences(of: "__OPEN__", with: "{").replacingOccurrences(of: "__CLOSE__", with: "}")
         }
 
+        let targetSiteURL: String = {
+            if isPureOriginOnly, !oldWebPrimaryStr.isEmpty, let rewritten = rewriteEndpointString(oldWebPrimaryStr, forceReplaceIfDifferentHost: true) {
+                return rewritten
+            }
+            return normalizedInput
+        }()
+
         var copy = self
+        if !oldWebPrimaryStr.isEmpty, dict["originalBaseURL"] == nil {
+            dict["originalBaseURL"] = .string(oldWebPrimaryStr)
+        }
+        dict["userOverrideURL"] = .string(targetSiteURL)
+
         if kind == .vbookJS || kind == .vaxJS {
             // For vBook & Vax JS plugins, explicitly store user override in `sourceURL` & `baseURL` (preserving path prefix if pure origin)
-            let targetSiteURL: String = {
-                if isPureOriginOnly, !oldWebPrimaryStr.isEmpty, let rewritten = rewriteEndpointString(oldWebPrimaryStr, forceReplaceIfDifferentHost: true) {
-                    return rewritten
-                }
-                return normalizedInput
-            }()
-            if !oldWebPrimaryStr.isEmpty, dict["originalBaseURL"] == nil {
-                dict["originalBaseURL"] = .string(oldWebPrimaryStr)
-            }
-            dict["userOverrideURL"] = .string(targetSiteURL)
             dict["sourceURL"] = .string(targetSiteURL)
             dict["baseURL"] = .string(targetSiteURL)
             if var manifestObj = dict["manifest"]?.object {
@@ -2116,6 +2132,9 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
                 }
                 dict["manifest"] = .object(manifestObj)
             }
+        } else if kind == .hentaiPark {
+            dict["homepage"] = .string(targetSiteURL)
+            dict["baseURL"] = .string(targetSiteURL)
         }
 
         if let newHost, !newHost.isEmpty, let oldHost, !oldHost.isEmpty {
@@ -2131,7 +2150,7 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
                 dict[k] = .string(normalizedInput)
                 updatedAny = true
             }
-            if !updatedAny && kind != .vbookJS && kind != .vaxJS {
+            if !updatedAny && kind != .vbookJS && kind != .vaxJS && kind != .hentaiPark {
                 dict["url"] = .string(normalizedInput)
             }
         }
@@ -2161,6 +2180,32 @@ struct UpstreamDescriptor: Codable, Sendable, Equatable {
         if let nameKey = copy.name, !nameKey.isEmpty { copy.name = nameKey }
         copy.config = .object(dict)
         return copy
+    }
+
+    /// Restores the original endpoint URL saved before user domain swapping and removes `userOverrideURL`.
+    func restoringOriginalPrimaryURL() -> UpstreamDescriptor {
+        guard var dict = config.object else { return self }
+        let savedOriginal = dict["originalBaseURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackOriginal: String? = (kind == .hentaiPark)
+            ? HentaiParkUpstreamEngine.knownHomepage(for: dict["key"]?.string ?? "")
+            : nil
+        let targetOriginal = (savedOriginal?.isEmpty == false ? savedOriginal : nil) ?? fallbackOriginal
+        var restored: UpstreamDescriptor
+        if let targetOriginal, !targetOriginal.isEmpty {
+            restored = replacingPrimaryURL(targetOriginal)
+        } else {
+            restored = self
+        }
+        if var rDict = restored.config.object {
+            rDict.removeValue(forKey: "userOverrideURL")
+            rDict.removeValue(forKey: "originalBaseURL")
+            if kind == .hentaiPark, let fallbackOriginal, !fallbackOriginal.isEmpty {
+                rDict["homepage"] = .string(fallbackOriginal)
+                rDict.removeValue(forKey: "baseURL")
+            }
+            restored.config = .object(rDict)
+        }
+        return restored
     }
 }
 
@@ -13444,6 +13489,13 @@ enum UpstreamRunner {
         }
         let prioritized = list.filter { $0.kind != .otruyen } + list.filter { $0.kind == .otruyen }
         for up in prioritized {
+            if let userOv = up.config["userOverrideURL"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !userOv.isEmpty,
+               let u = URL(string: userOv),
+               let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+               !isNonWebManifestURL(u) {
+                return u
+            }
             switch up.kind {
             case .mangadex:
                 return URL(string: "https://mangadex.org")

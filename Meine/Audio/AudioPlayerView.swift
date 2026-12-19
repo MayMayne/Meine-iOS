@@ -6522,6 +6522,65 @@ struct AudioPlayerView: View {
 
     // MARK: - Playback Coordination, Real-Time DSP & Multi-Format Lyrics Loading
 
+    nonisolated static func resolveInitialQueue(
+        sourceID: SourceID,
+        item: CatalogItem,
+        pendingPlaylist: [AudioQueueEntry]?,
+        activeQueueEntries: [AudioQueueEntry],
+        loadedItemID: String?,
+        activeQueueIndex: Int,
+        seriesItems: [CatalogItem],
+        browseMusicItems: [CatalogItem],
+        catalogMusicItems: [CatalogItem]
+    ) -> (entries: [AudioQueueEntry], index: Int, consumedPendingPlaylist: Bool) {
+        var entries: [AudioQueueEntry]
+        var consumedPendingPlaylist = false
+
+        if let pending = pendingPlaylist, !pending.isEmpty {
+            entries = pending
+            consumedPendingPlaylist = true
+        } else if !activeQueueEntries.isEmpty,
+                  loadedItemID == item.id,
+                  activeQueueEntries.contains(where: { $0.sourceID == sourceID && $0.item.id == item.id }) {
+            entries = activeQueueEntries
+        } else if !seriesItems.isEmpty, seriesItems.contains(where: { $0.id == item.id }) {
+            entries = seriesItems.map { AudioQueueEntry(sourceID: sourceID, item: $0) }
+        } else if !browseMusicItems.isEmpty, browseMusicItems.contains(where: { $0.id == item.id }) {
+            entries = browseMusicItems.map { AudioQueueEntry(sourceID: sourceID, item: $0) }
+        } else if !catalogMusicItems.isEmpty, catalogMusicItems.contains(where: { $0.id == item.id }) {
+            entries = catalogMusicItems.map { AudioQueueEntry(sourceID: sourceID, item: $0) }
+        } else {
+            // Remote search hit or unlisted track not present in `src.catalog`:
+            // ALWAYS place the tapped track first so `queueIndex` plays the exact tapped song, never `src.catalog[0]`!
+            let trailing = seriesItems.isEmpty
+                ? catalogMusicItems.filter { $0.id != item.id }
+                : seriesItems.filter { $0.id != item.id }
+            let combined = [item] + trailing
+            entries = combined.map { AudioQueueEntry(sourceID: sourceID, item: $0) }
+        }
+
+        // Ironclad invariant: never allow `entries` to omit the tapped `item` unless `consumedPendingPlaylist` already carries it.
+        if !entries.contains(where: { $0.sourceID == sourceID && $0.item.id == item.id }) &&
+           !entries.contains(where: { $0.item.id == item.id }) {
+            entries.insert(AudioQueueEntry(sourceID: sourceID, item: item), at: 0)
+        }
+
+        let resolvedIndex: Int
+        if (consumedPendingPlaylist || loadedItemID == item.id),
+           entries.indices.contains(activeQueueIndex),
+           entries[activeQueueIndex].item.id == item.id {
+            resolvedIndex = activeQueueIndex
+        } else if let idx = entries.firstIndex(where: { $0.sourceID == sourceID && $0.item.id == item.id }) {
+            resolvedIndex = idx
+        } else if let idx = entries.firstIndex(where: { $0.item.id == item.id }) {
+            resolvedIndex = idx
+        } else {
+            resolvedIndex = 0
+        }
+
+        return (entries, resolvedIndex, consumedPendingPlaylist)
+    }
+
     private func boot() {
         bands = app.audioBands
         bassBoost = app.audioBassBoost
@@ -6559,38 +6618,38 @@ struct AudioPlayerView: View {
             ambientLevel: ambientLevel
         )
 
-        var consumedPendingPlaylist = false
-        if let pending = app.pendingPlaylistEntries, !pending.isEmpty {
-            queueEntries = pending
-            app.pendingPlaylistEntries = nil
-            consumedPendingPlaylist = true
-        } else if !app.activeAudioQueueEntries.isEmpty,
-                  engine.loadedItemID == item.id,
-                  app.activeAudioQueueEntries.contains(where: { $0.sourceID == sourceID && $0.item.id == item.id }) {
-            queueEntries = app.activeAudioQueueEntries
-        } else if let series = item.seriesID {
-            let found = app.itemsForSeries(series, sourceID: sourceID)
-            let list = found.isEmpty ? [item] : found
-            queueEntries = list.map { AudioQueueEntry(sourceID: sourceID, item: $0) }
-        } else if let src = app.sources.first(where: { $0.id == sourceID }) {
-            let allMusic = src.catalog.filter { $0.kind == .music }
-            let list = allMusic.isEmpty ? [item] : allMusic
-            queueEntries = list.map { AudioQueueEntry(sourceID: sourceID, item: $0) }
-        } else {
-            queueEntries = [AudioQueueEntry(sourceID: sourceID, item: item)]
-        }
+        let seriesItems: [CatalogItem] = item.seriesID.map { app.itemsForSeries($0, sourceID: sourceID) } ?? []
+        let browseMusicItems: [CatalogItem] = {
+            let sidRaw = sourceID.rawValue
+            let prefix = "\(sidRaw)::"
+            for (bKey, bState) in app.browseStates where bKey == sidRaw || bKey.hasPrefix(prefix) {
+                if bState.items.contains(where: { $0.kind == .music && $0.id == item.id }) {
+                    return bState.items.filter { $0.kind == .music }
+                }
+            }
+            return []
+        }()
+        let catalogMusicItems: [CatalogItem] = app.sources
+            .first(where: { $0.id == sourceID })?
+            .catalog
+            .filter { $0.kind == .music } ?? []
 
-        if (consumedPendingPlaylist || engine.loadedItemID == item.id),
-           queueEntries.indices.contains(app.activeAudioQueueIndex),
-           queueEntries[app.activeAudioQueueIndex].item.id == item.id {
-            queueIndex = app.activeAudioQueueIndex
-        } else if let idx = queueEntries.firstIndex(where: { $0.sourceID == sourceID && $0.item.id == item.id }) {
-            queueIndex = idx
-        } else if let idx = queueEntries.firstIndex(where: { $0.item.id == item.id }) {
-            queueIndex = idx
-        } else {
-            queueIndex = 0
+        let resolvedQueue = Self.resolveInitialQueue(
+            sourceID: sourceID,
+            item: item,
+            pendingPlaylist: app.pendingPlaylistEntries,
+            activeQueueEntries: app.activeAudioQueueEntries,
+            loadedItemID: engine.loadedItemID,
+            activeQueueIndex: app.activeAudioQueueIndex,
+            seriesItems: seriesItems,
+            browseMusicItems: browseMusicItems,
+            catalogMusicItems: catalogMusicItems
+        )
+        if resolvedQueue.consumedPendingPlaylist {
+            app.pendingPlaylistEntries = nil
         }
+        queueEntries = resolvedQueue.entries
+        queueIndex = resolvedQueue.index
         if shuffle && app.audioShuffleOrder.count == queue.count && app.audioShuffleOrder.contains(queueIndex) {
             order = app.audioShuffleOrder
         } else {

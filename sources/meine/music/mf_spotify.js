@@ -97,18 +97,35 @@ async function resolveViaNetEaseHiFi(title, artist, targetDur, quality) {
   return null;
 }
 
+function isTitleMatch(wantTitle, candTitle) {
+  var wt = normText(wantTitle);
+  var ct = normText(candTitle);
+  if (!wt || !ct) return false;
+  if (ct === wt || ct.indexOf(wt) >= 0 || wt.indexOf(ct) >= 0) return true;
+  var wToks = wt.split(/\s+/).filter(function (w) { return w.length >= 2; });
+  if (!wToks.length) return false;
+  var hits = 0;
+  for (var i = 0; i < wToks.length; i++) if (ct.indexOf(wToks[i]) >= 0) hits++;
+  return hits * 2 >= wToks.length;
+}
+
 async function resolveViaKuWo(title, artist) {
   var q = cleanText(title + " " + artist);
+  var nArtist = normText(artist).split(",")[0].trim();
   try {
     var r = await axios.get("https://search.kuwo.cn/r.s", {
-      params: { all: q, ft: "music", rformat: "json", encoding: "utf8", pn: 0, rn: 5, vipver: 1, client: "kt" },
+      params: { all: q, ft: "music", rformat: "json", encoding: "utf8", pn: 0, rn: 6, vipver: 1, client: "kt" },
       headers: { "User-Agent": UA, "Referer": "https://www.kuwo.cn/" },
       timeout: 6000
     });
     var raw = typeof r.data === "string" ? r.data : JSON.stringify(r.data || {});
     var parsed = JSON.parse(raw.replace(/'/g, '"'));
     var list = parsed && Array.isArray(parsed.abslist) ? parsed.abslist : [];
-    for (var i = 0; i < Math.min(3, list.length); i++) {
+    for (var i = 0; i < Math.min(5, list.length); i++) {
+      var candTitle = String(list[i].SONGNAME || list[i].NAME || "");
+      var candArtist = normText(String(list[i].ARTIST || ""));
+      if (!isTitleMatch(title, candTitle)) continue;
+      if (nArtist && candArtist && candArtist.indexOf(nArtist) < 0 && nArtist.indexOf(candArtist) < 0 && normText(candTitle) !== normText(title)) continue;
       var rid = String(list[i].MUSICRID || "").replace(/^MUSIC_/, "");
       if (!rid) continue;
       try {
@@ -187,7 +204,7 @@ async function resolveViaSoundCloudFull(title, artist, targetDur) {
       } else if (durSec > 480) score -= 35;
       if (score > bestScore) { bestScore = score; best = pick; }
     }
-    if (!best || bestScore < 10) return null;
+    if (!best || bestScore < 25) return null;
     var sep = best.url.indexOf("?") >= 0 ? "&" : "?";
     var sr = await axios.get(best.url + sep + "client_id=" + encodeURIComponent(cid), { headers: { "User-Agent": DESKTOP_UA }, timeout: 6500 });
     if (sr.data && sr.data.url && String(sr.data.url).indexOf("http") === 0) {
@@ -199,10 +216,18 @@ async function resolveViaSoundCloudFull(title, artist, targetDur) {
 
 async function resolveViaJioSaavn(title, artist) {
   var q = cleanText(title + " " + artist);
+  var nArtist = normText(artist).split(",")[0].trim();
   try {
-    var r = await axios.get("https://saavn.dev/api/search/songs", { params: { query: q, limit: 5 }, headers: { "User-Agent": UA }, timeout: 6000 });
+    var r = await axios.get("https://saavn.dev/api/search/songs", { params: { query: q, limit: 6 }, headers: { "User-Agent": UA }, timeout: 6000 });
     var rows = (r.data && r.data.data && Array.isArray(r.data.data.results)) ? r.data.data.results : [];
-    for (var i = 0; i < Math.min(3, rows.length); i++) {
+    for (var i = 0; i < Math.min(5, rows.length); i++) {
+      var candTitle = String(rows[i].name || rows[i].title || "");
+      var primaryArts = (rows[i].artists && Array.isArray(rows[i].artists.primary))
+        ? rows[i].artists.primary.map(function (a) { return a.name || ""; }).join(" ")
+        : String(rows[i].primaryArtists || "");
+      var candArtist = normText(primaryArts);
+      if (!isTitleMatch(title, candTitle)) continue;
+      if (nArtist && candArtist && candArtist.indexOf(nArtist) < 0 && nArtist.indexOf(candArtist) < 0 && normText(candTitle) !== normText(title)) continue;
       var dl = Array.isArray(rows[i].downloadUrl) ? rows[i].downloadUrl : [];
       var last = dl.length ? dl[dl.length - 1] : null;
       if (last && last.url && await verifyAudioSize(String(last.url))) {

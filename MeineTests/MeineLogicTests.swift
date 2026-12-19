@@ -14442,6 +14442,153 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(qt.preferredProvider, .dichHanViet)
         XCTAssertEqual(qt.customEndpointURL, "https://qt.example.com/api")
     }
+
+    func testV668MusicSearchQueueZingNCTLyricsAndDomainSwap() throws {
+        // 1) Music search wrong-track regression test: remote search hit NOT in catalog must play at index 0, never catalog[0]
+        let sid = SourceID(rawValue: "meine.music.bundle")
+        let chart1 = CatalogItem(id: "chart-1", title: "Top Chart Song 1", subtitle: "Artist A", kind: .music, symbol: "music.note")
+        let chart2 = CatalogItem(id: "chart-2", title: "Top Chart Song 2", subtitle: "Artist B", kind: .music, symbol: "music.note")
+        let searchHit = CatalogItem(id: "search-hit-99", title: "Bắc Bling", subtitle: "Hòa Minzy", kind: .music, symbol: "music.note")
+        let resolvedSearch = AudioPlayerView.resolveInitialQueue(
+            sourceID: sid,
+            item: searchHit,
+            pendingPlaylist: nil,
+            activeQueueEntries: [],
+            loadedItemID: nil,
+            activeQueueIndex: 0,
+            seriesItems: [],
+            browseMusicItems: [],
+            catalogMusicItems: [chart1, chart2]
+        )
+        XCTAssertEqual(resolvedSearch.index, 0)
+        XCTAssertEqual(resolvedSearch.entries.first?.item.id, "search-hit-99")
+        XCTAssertEqual(resolvedSearch.entries.count, 3)
+
+        // Secondary browse tab track preserves its exact index within browseMusicItems
+        let browse1 = CatalogItem(id: "browse-1", title: "Browse Track 1", subtitle: "Artist X", kind: .music, symbol: "music.note")
+        let browse2 = CatalogItem(id: "browse-2", title: "Browse Track 2", subtitle: "Artist Y", kind: .music, symbol: "music.note")
+        let resolvedBrowse = AudioPlayerView.resolveInitialQueue(
+            sourceID: sid,
+            item: browse2,
+            pendingPlaylist: nil,
+            activeQueueEntries: [],
+            loadedItemID: nil,
+            activeQueueIndex: 0,
+            seriesItems: [],
+            browseMusicItems: [browse1, browse2],
+            catalogMusicItems: [chart1, chart2]
+        )
+        XCTAssertEqual(resolvedBrowse.index, 1)
+        XCTAssertEqual(resolvedBrowse.entries[resolvedBrowse.index].item.id, "browse-2")
+
+        // 2) Zing MP3 v2 URL signing + word-synced karaoke TTML conversion
+        let signedURL = MeineNativeMusicEngine.zingMP3SignedURL(
+            path: "/api/v2/search",
+            params: ["q": "Bac Bling", "type": "song", "page": "1", "count": "10"],
+            ctime: 1_700_000_000
+        )
+        XCTAssertNotNil(signedURL)
+        let comps = signedURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        let qMap = Dictionary(uniqueKeysWithValues: (comps?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(qMap["ctime"], "1700000000")
+        XCTAssertEqual(qMap["version"], "1.6.34")
+        XCTAssertEqual(qMap["apiKey"], "88265e23d4284f25963e6eedac8fbfa3")
+        XCTAssertEqual(qMap["sig"]?.count, 128, "HMAC-SHA512 hex signature must be 128 hex characters")
+
+        let zingSentences: [JSONValue] = [
+            .object(["words": .array([
+                .object(["startTime": .number(1000), "endTime": .number(1500), "data": .string("Về")]),
+                .object(["startTime": .number(1500), "endTime": .number(1500), "data": .string("Bắc")]),
+                .object(["startTime": .number(2000), "endTime": .number(2600), "data": .string("Ninh")])
+            ])]),
+            .object(["words": .array([
+                .object(["startTime": .number(3000), "endTime": .number(3500), "data": .string("Mình")]),
+                .object(["startTime": .number(3500), "endTime": .number(4200), "data": .string("hát")])
+            ])])
+        ]
+        let ttml = MeineNativeMusicEngine.convertZingSentencesToTTML(zingSentences)
+        XCTAssertNotNil(ttml)
+        let parsedTTML = LyricParser.parseWithMode(ttml ?? "", formatHint: .ttml)
+        XCTAssertEqual(parsedTTML.syncMode, .wordSynced)
+        XCTAssertEqual(parsedTTML.lines.count, 2)
+        XCTAssertEqual(parsedTTML.lines[0].words.count, 3)
+
+        // 3) NhacCuaTui RC4 hex decryption round-trip + plain LRC passthrough
+        let plainLRC = "[00:12.34]Đừng làm trái tim anh đau\n[00:16.50]Em ơi xin đừng đi"
+        XCTAssertEqual(MeineNativeMusicEngine.decryptNhacCuaTuiRC4Hex(plainLRC), plainLRC)
+        let keyBytes = Array("Lyr1cjust4nct".utf8)
+        var s = Array(0..<256).map(UInt8.init)
+        var j = 0
+        for i in 0..<256 {
+            j = (j + Int(s[i]) + Int(keyBytes[i % keyBytes.count])) & 0xFF
+            s.swapAt(i, j)
+        }
+        var encHex = ""
+        var iRC4 = 0
+        j = 0
+        for byte in Array(plainLRC.utf8) {
+            iRC4 = (iRC4 + 1) & 0xFF
+            j = (j + Int(s[iRC4])) & 0xFF
+            s.swapAt(iRC4, j)
+            let enc = byte ^ s[(Int(s[iRC4]) + Int(s[j])) & 0xFF]
+            encHex += String(format: "%02x", enc)
+        }
+        XCTAssertEqual(MeineNativeMusicEngine.decryptNhacCuaTuiRC4Hex(encHex), plainLRC)
+
+        // 4) Soundtrack / Explicit tag stripping in track noise cleaner
+        XCTAssertEqual(
+            MeineNativeMusicEngine.stripTrackNoise("Golden (From KPop Demon Hunters Original Soundtrack)"),
+            "Golden"
+        )
+        XCTAssertEqual(
+            MeineNativeMusicEngine.stripTrackNoise("APT. (Explicit Ver.)"),
+            "APT."
+        )
+
+        // 5) Hentai-Park UpstreamDescriptor domain swap + restore + HentaiParkDomainOverrideRegistry script/URL rewriting
+        let hpUp = UpstreamDescriptor(
+            id: "hp.supjav",
+            kind: .hentaiPark,
+            config: .object([
+                "key": .string("supjav"),
+                "name": .string("SupJav"),
+                "scriptURL": .string("https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/supjav.js")
+            ]),
+            name: "SupJav",
+            category: "JAV",
+            isNSFW: true,
+            enabled: true
+        )
+        XCTAssertEqual(hpUp.primaryEndpointURL, "https://supjav.com")
+        XCTAssertFalse(hpUp.hasUserDomainOverride)
+
+        let swapped = hpUp.replacingPrimaryURL("supjav.to")
+        XCTAssertTrue(swapped.hasUserDomainOverride)
+        XCTAssertEqual(swapped.primaryEndpointURL, "https://supjav.to")
+        XCTAssertEqual(swapped.config["homepage"]?.string, "https://supjav.to")
+        XCTAssertEqual(swapped.config["originalBaseURL"]?.string, "https://supjav.com")
+        XCTAssertEqual(
+            swapped.config["scriptURL"]?.string,
+            "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources/supjav.js",
+            "Swapping domain must never overwrite scriptURL"
+        )
+
+        let restoredUp = swapped.restoringOriginalPrimaryURL()
+        XCTAssertFalse(restoredUp.hasUserDomainOverride)
+        XCTAssertEqual(restoredUp.primaryEndpointURL, "https://supjav.com")
+
+        let reg = HentaiParkDomainOverrideRegistry.shared
+        defer { reg.clearOverride(forKey: "supjav") }
+        reg.setOverride("https://supjav.to", forKey: "supjav", originalURL: "https://supjav.com")
+        let sampleScript = #"const BASE = 'https://supjav.com'; const RE = /^https?:\/\/(?:www\.)?supjav\.com\/(\d+)/i; const IMG = 'https://cdn.supjav.com/a.jpg';"#
+        let rewrittenScript = reg.rewriteScript(sampleScript, forKey: "supjav")
+        XCTAssertTrue(rewrittenScript.contains("https://supjav.to"))
+        XCTAssertTrue(rewrittenScript.contains(#"supjav\.to\/"#))
+        XCTAssertTrue(rewrittenScript.contains("https://cdn.supjav.com/a.jpg"), "Subdomain CDN hosts must remain intact")
+        let rewrittenReqURL = reg.rewriteURL(URL(string: "https://supjav.com/category/popular")!, forKey: "supjav")
+        XCTAssertEqual(rewrittenReqURL.absoluteString, "https://supjav.to/category/popular")
+        XCTAssertEqual(reg.rewriteHeaderValue("https://supjav.com/", forKey: "supjav"), "https://supjav.to/")
+    }
 }
 
 

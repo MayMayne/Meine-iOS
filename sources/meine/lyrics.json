@@ -3,8 +3,44 @@
   "category": "lyrics",
   "name": "Meine Lyrics APIs (Auto-Wired)",
   "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music",
-  "verifiedAt": "2026-12-17",
+  "verifiedAt": "2026-12-19",
   "plugins": [
+    {
+      "key": "mf_lrc_zingmp3",
+      "name": "Zing MP3 Lyrics (Karaoke từng chữ & LRC)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · Zing MP3 v2",
+      "version": "2.0.0",
+      "file": "mf_lrc_zingmp3.js",
+      "badges": [
+        "Word-Sync",
+        "Karaoke TTML",
+        "Nhạc Việt"
+      ],
+      "description": "Lời karaoke từng chữ (TTML) và LRC trực tiếp từ Zing MP3 API v2.",
+      "homepage": "https://zingmp3.vn"
+    },
+    {
+      "key": "mf_lrc_nhaccuatui",
+      "name": "NhacCuaTui Lyrics (Synced LRC)",
+      "engine": "musicfree",
+      "role": "lyrics",
+      "tab": "lyrics",
+      "recommended": true,
+      "origin": "API · NhacCuaTui",
+      "version": "1.0.0",
+      "file": "mf_lrc_nhaccuatui.js",
+      "badges": [
+        "Nhạc Việt",
+        "Synced LRC",
+        "Global"
+      ],
+      "description": "Lời bài hát đồng bộ LRC giải mã trực tiếp từ NhacCuaTui Graph API.",
+      "homepage": "https://www.nhaccuatui.com"
+    },
     {
       "key": "mf_lrc_apple_ttml",
       "name": "LrcApi · Apple Syllable TTML (Từng chữ)",
@@ -25,20 +61,20 @@
     },
     {
       "key": "mf_lrc_vpop",
-      "name": "V-Pop Lyrics · Nhạc Việt (Zing & TTML)",
+      "name": "V-Pop Lyrics · Nhạc Việt (Zing v2 & NCT)",
       "engine": "musicfree",
       "role": "lyrics",
       "tab": "lyrics",
       "recommended": true,
       "origin": "Meine · V-Pop Lyrics",
-      "version": "1.2.0",
+      "version": "2.0.0",
       "file": "mf_lrc_vpop.js",
       "badges": [
         "Nhạc Việt",
-        "Zing LRC",
-        "Word-Sync"
+        "Zing Karaoke",
+        "NhacCuaTui"
       ],
-      "description": "Lời LRC từ Zing MP3, dự phòng lrc.red và LRCLIB.",
+      "description": "Tổng hợp lời karaoke từng chữ Zing MP3 v2, NhacCuaTui LRC, lrc.red và LRCLIB.",
       "homepage": "https://zingmp3.vn"
     },
     {
@@ -334,14 +370,14 @@
       "tab": "lyrics",
       "recommended": true,
       "origin": "API · LRC.red",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "file": "mf_lrc_lrcred.js",
       "badges": [
         "Word-Sync",
         "Apple TTML",
         "Global"
       ],
-      "description": "Kho lời TTML từng chữ từ lrc.red.",
+      "description": "Kho lời TTML từng chữ từ lrc.red, dự phòng lyrics-api.binimum.org.",
       "homepage": "https://lrc.red"
     },
     {
@@ -352,14 +388,14 @@
       "tab": "lyrics",
       "recommended": true,
       "origin": "API · LyricsPlus",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "file": "mf_lrc_lyricsplus.js",
       "badges": [
         "Word-Sync",
         "ELRC",
         "Global"
       ],
-      "description": "Lời ELRC từng chữ chuyển từ KPoe LyricsPlus.",
+      "description": "Lời ELRC từng chữ đa nguồn (Apple, Musixmatch, Spotify) từ KPoe LyricsPlus.",
       "homepage": "https://lyricsplus.binimum.org"
     },
     {
@@ -450,23 +486,6 @@
       ],
       "description": "Lyrics from Unison — lời TTML từng chữ cộng đồng.",
       "homepage": "https://unison.betterlyrics.org"
-    },
-    {
-      "key": "mf_lrc_zingmp3",
-      "name": "Zing MP3 Lyrics (V-Pop LRC)",
-      "engine": "musicfree",
-      "role": "lyrics",
-      "tab": "lyrics",
-      "recommended": true,
-      "origin": "API · Zing MP3",
-      "version": "1.0.0",
-      "file": "mf_lrc_zingmp3.js",
-      "badges": [
-        "Nhạc Việt",
-        "Zing LRC"
-      ],
-      "description": "Lời LRC nhạc Việt trực tiếp từ Zing MP3.",
-      "homepage": "https://zingmp3.vn"
     },
     {
       "key": "mf_lrc_lyricify",

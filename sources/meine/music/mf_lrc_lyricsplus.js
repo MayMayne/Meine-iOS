@@ -39,7 +39,7 @@ function toElrc(d) {
 
 async function fetchKpoe(t, a, d) {
   if (!t) return null;
-  const p = { title: cl(t), source: "apple" };
+  const p = { title: cl(t), source: "apple,lyricsplus,musixmatch,spotify,musixmatch-word" };
   if (a) p.artist = String(a).trim();
   if (d > 10) p.duration = Math.round(d);
   const r = await get(API, p);
@@ -65,4 +65,4 @@ async function getLyric(it) {
   return h ? { rawLrc: h.rawLrc, translation: h.translation || undefined } : { rawLrc: "" };
 }
 
-module.exports = { platform: "LyricsPlus (KPoe Word-Sync)", version: "1.0.0", author: "Meine", srcUrl: "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_lyricsplus.js", supportedSearchType: ["music", "lyric"], search, getLyric };
+module.exports = { platform: "LyricsPlus (KPoe Word-Sync)", version: "1.1.0", author: "Meine", srcUrl: "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_lyricsplus.js", supportedSearchType: ["music", "lyric"], search, getLyric };

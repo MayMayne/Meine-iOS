@@ -496,6 +496,168 @@ private struct ParkAnyBox: @unchecked Sendable {
     let value: Any?
 }
 
+// MARK: - Hentai-Park Domain Override Registry (User-Swapped Domains Across Scripts, Requests & WebView)
+
+final class HentaiParkDomainOverrideRegistry: @unchecked Sendable {
+    static let shared = HentaiParkDomainOverrideRegistry()
+
+    private static let persistenceKey = "meine.hentaipark.domainOverrides.v1"
+
+    private let lock = NSLock()
+    private var overrideByKey: [String: String] = [:]
+    private var originalByKey: [String: String] = [:]
+
+    private init() {
+        if let saved = UserDefaults.standard.dictionary(forKey: Self.persistenceKey) {
+            if let ov = saved["override"] as? [String: String] {
+                overrideByKey = ov
+            }
+            if let orig = saved["original"] as? [String: String] {
+                originalByKey = orig
+            }
+        }
+    }
+
+    private func persistLocked() {
+        UserDefaults.standard.set([
+            "override": overrideByKey,
+            "original": originalByKey
+        ], forKey: Self.persistenceKey)
+    }
+
+    static func sanitizeURL(_ raw: String?) -> String {
+        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return "" }
+        while s.hasSuffix("/") { s.removeLast() }
+        if !s.contains("://") {
+            s = "https://\(s)"
+        }
+        guard let u = URL(string: s), let host = u.host, !host.isEmpty else { return "" }
+        return s
+    }
+
+    private static func bareHost(of host: String) -> String {
+        let low = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return low.hasPrefix("www.") ? String(low.dropFirst(4)) : low
+    }
+
+    func setOverride(_ rawOverride: String?, forKey rawKey: String, originalURL: String? = nil) {
+        let lowKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowKey.isEmpty else { return }
+        let sanitized = Self.sanitizeURL(rawOverride)
+        if sanitized.isEmpty {
+            clearOverride(forKey: lowKey)
+            return
+        }
+        let origSanitized = Self.sanitizeURL(originalURL ?? HentaiParkUpstreamEngine.knownHomepage(for: lowKey))
+        lock.lock()
+        let prev = overrideByKey[lowKey]
+        overrideByKey[lowKey] = sanitized
+        if originalByKey[lowKey] == nil, !origSanitized.isEmpty {
+            originalByKey[lowKey] = origSanitized
+        }
+        if prev != sanitized {
+            persistLocked()
+        }
+        lock.unlock()
+        SharedDeadHostCache.shared.clearHost(sanitized)
+    }
+
+    func clearOverride(forKey rawKey: String) {
+        let lowKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowKey.isEmpty else { return }
+        lock.lock()
+        let removed = overrideByKey.removeValue(forKey: lowKey) != nil
+        if removed {
+            persistLocked()
+        }
+        lock.unlock()
+    }
+
+    func overrideURL(forKey rawKey: String) -> String? {
+        let lowKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowKey.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        if let v = overrideByKey[lowKey], !v.isEmpty { return v }
+        return nil
+    }
+
+    func originalURL(forKey rawKey: String) -> String? {
+        let lowKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowKey.isEmpty else { return nil }
+        lock.lock()
+        let saved = originalByKey[lowKey]
+        lock.unlock()
+        if let saved, !saved.isEmpty { return saved }
+        return HentaiParkUpstreamEngine.knownHomepage(for: lowKey)
+    }
+
+    private func hostPair(forKey rawKey: String) -> (oldBare: String, newHost: String, newScheme: String)? {
+        let lowKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowKey.isEmpty else { return nil }
+        lock.lock()
+        let ovStr = overrideByKey[lowKey]
+        let savedOrig = originalByKey[lowKey]
+        lock.unlock()
+        guard let ovStr, !ovStr.isEmpty,
+              let newURL = URL(string: ovStr),
+              let newHost = newURL.host?.lowercased(), !newHost.isEmpty else {
+            return nil
+        }
+        let origStr = (savedOrig?.isEmpty == false ? savedOrig : nil) ?? HentaiParkUpstreamEngine.knownHomepage(for: lowKey)
+        guard let origStr,
+              let oldURL = URL(string: Self.sanitizeURL(origStr)),
+              let oldHost = oldURL.host?.lowercased(), !oldHost.isEmpty else {
+            return nil
+        }
+        let oldBare = Self.bareHost(of: oldHost)
+        let newBare = Self.bareHost(of: newHost)
+        guard !oldBare.isEmpty, oldBare != newBare || oldHost != newHost else { return nil }
+        return (oldBare, newHost, newURL.scheme?.lowercased() ?? "https")
+    }
+
+    func rewriteScript(_ script: String, forKey rawKey: String) -> String {
+        guard !script.isEmpty, let pair = hostPair(forKey: rawKey) else { return script }
+        var out = script
+        // 1) Rewrite regex-escaped domain occurrences first (e.g. `supjav\.com` -> `supjav\.to`)
+        let oldEscapedForJS = pair.oldBare.replacingOccurrences(of: ".", with: "\\.")
+        let newEscapedForJS = pair.newHost.replacingOccurrences(of: ".", with: "\\.")
+        let regexLiteralPat = "(?<![A-Za-z0-9.-])(?:www\\\\\\.)?" + NSRegularExpression.escapedPattern(for: oldEscapedForJS) + "(?![A-Za-z0-9.-])"
+        if let rx = try? NSRegularExpression(pattern: regexLiteralPat, options: [.caseInsensitive]) {
+            let tpl = NSRegularExpression.escapedTemplate(for: newEscapedForJS)
+            out = rx.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: tpl)
+        }
+        // 2) Rewrite plain domain occurrences (e.g. `https://supjav.com`, `'www.supjav.com'`, `'supjav.com'`)
+        let plainPat = "(?<![A-Za-z0-9.-])(?:www\\.)?" + NSRegularExpression.escapedPattern(for: pair.oldBare) + "(?![A-Za-z0-9.-])"
+        if let rx = try? NSRegularExpression(pattern: plainPat, options: [.caseInsensitive]) {
+            let tpl = NSRegularExpression.escapedTemplate(for: pair.newHost)
+            out = rx.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: tpl)
+        }
+        return out
+    }
+
+    func rewriteURL(_ url: URL, forKey rawKey: String) -> URL {
+        guard let pair = hostPair(forKey: rawKey),
+              let host = url.host?.lowercased(),
+              Self.bareHost(of: host) == pair.oldBare,
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        comps.host = pair.newHost
+        comps.scheme = pair.newScheme
+        return comps.url ?? url
+    }
+
+    func rewriteHeaderValue(_ value: String, forKey rawKey: String) -> String {
+        guard let u = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return value
+        }
+        let rewritten = rewriteURL(u, forKey: rawKey)
+        return rewritten == u ? value : rewritten.absoluteString
+    }
+}
+
 @MainActor
 final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     static let shared = ParkJSRuntimeHost()
@@ -596,6 +758,24 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
     func clearTransientResponseCache() {
         getResponseCache.removeAll()
         getResponseCacheBytes = 0
+    }
+
+    func evictPlugin(key rawKey: String) {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        loadedSourceKeys.remove(key)
+        manifestCache.removeValue(forKey: key)
+        let prefix = "\(key)|"
+        for k in Array(getResponseCache.keys) where k.hasPrefix(prefix) {
+            if let removed = getResponseCache.removeValue(forKey: k) {
+                getResponseCacheBytes = max(0, getResponseCacheBytes - removed.byteCost)
+            }
+        }
+        if let activeWV = webView, isBooted {
+            let safeKeyJSON = (try? String(data: JSONSerialization.data(withJSONObject: [key]), encoding: .utf8)) ?? "[\"\(key)\"]"
+            let js = "if (window.__parkLoaded) { delete window.__parkLoaded[\(safeKeyJSON)[0]]; }"
+            activeWV.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 
     func isPluginLoaded(_ key: String) -> Bool {
@@ -894,8 +1074,9 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         guard await ensureBooted(), webView != nil else { return false }
         if loadedSourceKeys.contains(key) { return true }
 
-        let scriptCode: String? = await loadPluginScript(key: key, scriptURL: scriptURL)
-        guard let scriptCode, !scriptCode.isEmpty else { return false }
+        let rawScriptCode: String? = await loadPluginScript(key: key, scriptURL: scriptURL)
+        guard let rawScriptCode, !rawScriptCode.isEmpty else { return false }
+        let scriptCode = HentaiParkDomainOverrideRegistry.shared.rewriteScript(rawScriptCode, forKey: key)
         guard let activeWV = webView, isBooted else { return false }
         if loadedSourceKeys.contains(key) { return true }
 
@@ -1304,26 +1485,36 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     private func handleNetworkRequest(payload: [String: Any]) async -> (ok: Bool, value: Any) {
         guard let urlStr = payload["url"] as? String,
-              let url = URL(string: urlStr),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+              let rawURL = URL(string: urlStr),
+              let rawScheme = rawURL.scheme?.lowercased(),
+              rawScheme == "http" || rawScheme == "https" else {
             return (false, "Invalid request URL")
         }
 
         let method = ((payload["method"] as? String) ?? "GET").uppercased()
         let mode = ((payload["mode"] as? String) ?? "auto").lowercased()
         let sourceKey = (payload["source"] as? String) ?? ""
+        let url = sourceKey.isEmpty ? rawURL : HentaiParkDomainOverrideRegistry.shared.rewriteURL(rawURL, forKey: sourceKey)
+        let scheme = url.scheme?.lowercased() ?? rawScheme
         var headers: [String: String] = [:]
         if let rawHeaders = payload["headers"] as? [String: Any] {
             for (k, v) in rawHeaders {
+                var val: String?
                 if let s = v as? String {
-                    headers[k] = s
+                    val = s
                 } else if v is NSNull {
                     continue
                 } else if let n = v as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
-                    headers[k] = n.boolValue ? "true" : "false"
+                    val = n.boolValue ? "true" : "false"
                 } else {
-                    headers[k] = String(describing: v)
+                    val = String(describing: v)
+                }
+                if let val {
+                    if !sourceKey.isEmpty, (k.caseInsensitiveCompare("Referer") == .orderedSame || k.caseInsensitiveCompare("Origin") == .orderedSame) {
+                        headers[k] = HentaiParkDomainOverrideRegistry.shared.rewriteHeaderValue(val, forKey: sourceKey)
+                    } else {
+                        headers[k] = val
+                    }
                 }
             }
         }
@@ -1349,8 +1540,9 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
             return (false, "Host temporarily unreachable")
         }
 
-        // Fast Native-First execution even for `mode == "browser"` (passes CF on av123/eporner/redgifs/rouvideo in <1s
-        // and preserves raw JSON without WKWebView `<pre>` wrapping or 9.5s DOM polling!).
+        // Fast Native-First execution (passes CF on av123/eporner/redgifs/rouvideo in <1s
+        // and preserves raw JSON without WKWebView `<pre>` wrapping), then escalates to
+        // HeadlessWebViewFetcher preserving `cf_clearance` cookies and surfacing interactive challenges.
         var req = URLRequest(url: url, timeoutInterval: timeoutSec)
         req.httpMethod = method
         MeineFastCDN.applyFastTransport(to: &req)
@@ -1470,20 +1662,20 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 ? data.base64EncodedString()
                 : (String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? "")
 
-            let looksChallenge = !wantsBase64 && HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: responseBody, title: "")
+            let cfMitigatedHeader = (http?.value(forHTTPHeaderField: "cf-mitigated") ?? "").lowercased().contains("challenge")
+            let looksChallenge = !wantsBase64 && (cfMitigatedHeader || HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: responseBody, title: ""))
 
             // Strictly honor `mode == "native"` and `followRedirects == false`;
-            // escalate GET 403/503/CF challenges (never 429 rate-limit!) within a bounded budget.
+            // escalate GET 403/503/CF challenges (never 429 rate-limit!) preserving valid `cf_clearance` cookies first.
             let shouldEscalate = status != 429 && (
                 status == 403
                 || status == 503
-                || (status == 200 && responseBody.count < 10_000 && looksChallenge)
+                || cfMitigatedHeader
+                || (status == 200 && responseBody.count < 60_000 && looksChallenge)
                 || (status != 200 && looksChallenge)
             )
             if mode != "native", followRedirects, !wantsBase64, method == "GET", shouldEscalate {
-                let escalationDeadline = Date().addingTimeInterval(min(max(timeoutSec, 7.0), 10.5))
-                purgeClearanceCookiesInMemory(forHost: url.host)
-                await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: url.host)
+                let escalationDeadline = Date().addingTimeInterval(min(max(timeoutSec, 8.0), 12.0))
                 if Task.isCancelled {
                     return (false, "Request cancelled")
                 }
@@ -1515,12 +1707,30 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                     }
                 }
 
+                // Attempt 1: keep existing WKWebView `cf_clearance` cookies from Mở Web intact!
                 let htmlRemaining = escalationDeadline.timeIntervalSinceNow
                 if !Task.isCancelled && htmlRemaining >= 2.0 {
-                    let wvRes = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: min(6.5, htmlRemaining))
-                    if case .html(let rendered, let wvFinal) = wvRes, !rendered.isEmpty {
-                        SharedDeadHostCache.shared.recordHealthyHost(wvFinal.host ?? url.host)
+                    var wvRes = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: min(7.5, htmlRemaining))
+                    // Only purge clearance cookies if WebView genuinely failed (non-challenge) and budget remains
+                    if case .failed = wvRes, !Task.isCancelled, escalationDeadline.timeIntervalSinceNow >= 3.0 {
+                        purgeClearanceCookiesInMemory(forHost: url.host)
+                        await WebViewCookieBridge.purgeClearanceCookiesAsync(forHost: url.host)
+                        wvRes = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: min(5.5, escalationDeadline.timeIntervalSinceNow))
+                    }
+                    switch wvRes {
+                    case .html(let rendered, let wvFinal) where !rendered.isEmpty:
                         let unwrapped = Self.unwrapPreformattedJSONIfPresent(rendered)
+                        let stillChallenge = !unwrapped.isJSON && HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: unwrapped.body, title: "")
+                        if stillChallenge {
+                            return (true, [
+                                "status": 403,
+                                "headers": ["cf-mitigated": "challenge", "content-type": "text/html; charset=utf-8"],
+                                "body": unwrapped.body,
+                                "url": wvFinal.absoluteString,
+                                "confirmationRequired": true
+                            ])
+                        }
+                        SharedDeadHostCache.shared.recordHealthyHost(wvFinal.host ?? url.host)
                         let ct = unwrapped.isJSON ? "application/json; charset=utf-8" : "text/html; charset=utf-8"
                         let resDict: [String: Any] = [
                             "status": 200,
@@ -1528,10 +1738,20 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                             "body": unwrapped.body,
                             "url": wvFinal.absoluteString
                         ]
-                        if cacheableGET && !HeadlessWebViewFetcher.looksLikeInteractiveChallenge(html: unwrapped.body, title: "") {
+                        if cacheableGET {
                             storeGETResponse(resDict, for: cacheKey, byteCost: unwrapped.body.utf8.count)
                         }
                         return (true, resDict)
+                    case .needsInteractiveChallenge(let challengeURL):
+                        return (true, [
+                            "status": 403,
+                            "headers": ["cf-mitigated": "challenge", "content-type": "text/html; charset=utf-8"],
+                            "body": "",
+                            "url": challengeURL.absoluteString,
+                            "confirmationRequired": true
+                        ])
+                    default:
+                        break
                     }
                 }
             }
@@ -1542,12 +1762,15 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                     respHeaders[String(describing: k).lowercased()] = String(describing: v)
                 }
             }
-            let resultDict: [String: Any] = [
+            var resultDict: [String: Any] = [
                 "status": status,
                 "headers": respHeaders,
                 "body": responseBody,
                 "url": finalURL
             ]
+            if looksChallenge && (status == 403 || status == 503 || cfMitigatedHeader) {
+                resultDict["confirmationRequired"] = true
+            }
             if cacheableGET && (200..<300).contains(status) && !looksChallenge && respHeaders["set-cookie"] == nil {
                 storeGETResponse(resultDict, for: cacheKey, byteCost: data.count)
             }
@@ -1675,6 +1898,17 @@ enum HentaiParkUpstreamEngine {
 
     static func webURL(forUpstream upstream: UpstreamDescriptor) -> URL? {
         let key = upstream.config["key"]?.string ?? ""
+        if let userOv = upstream.config["userOverrideURL"]?.string,
+           let u = URL(string: HentaiParkDomainOverrideRegistry.sanitizeURL(userOv)),
+           !UpstreamRunner.isNonWebManifestURL(u) {
+            return u
+        }
+        if !key.isEmpty,
+           let regOv = HentaiParkDomainOverrideRegistry.shared.overrideURL(forKey: key),
+           let u = URL(string: regOv),
+           !UpstreamRunner.isNonWebManifestURL(u) {
+            return u
+        }
         if let homepage = upstream.config["homepage"]?.string,
            let u = URL(string: homepage),
            !UpstreamRunner.isNonWebManifestURL(u) {
@@ -1810,14 +2044,23 @@ enum HentaiParkUpstreamEngine {
         guard !key.isEmpty else {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Thiếu key nguồn Hentai-Park")
         }
+        if let userOv = config["userOverrideURL"]?.string, !userOv.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            HentaiParkDomainOverrideRegistry.shared.setOverride(
+                userOv,
+                forKey: key,
+                originalURL: config["originalBaseURL"]?.string ?? config["homepage"]?.string ?? knownHomepage(for: key)
+            )
+        }
+        let hasDomainOverride = HentaiParkDomainOverrideRegistry.shared.overrideURL(forKey: key) != nil
 
         let effectiveQuery = [query, genre?.name]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " ")
 
-        // 1) Fast Native Swift Flagship Paths (Zero-WebKit latency for Danbooru, Yande.re, nHentai!)
-        if let nativePage = await tryFastNativeBrowse(
+        // 1) Fast Native Swift Flagship Paths (Zero-WebKit latency for Danbooru, Yande.re, nHentai — bypassed when user swaps domain)
+        if !hasDomainOverride,
+           let nativePage = await tryFastNativeBrowse(
             key: key,
             siteName: siteName,
             scriptURL: scriptURL,
@@ -1874,11 +2117,15 @@ enum HentaiParkUpstreamEngine {
         guard (resp["ok"] as? Bool) == true,
               let value = resp["value"] as? [String: Any] else {
             let errObj = resp["error"] as? [String: Any]
+            let errCode = (errObj?["code"] as? String)?.uppercased() ?? ""
             var errMsg = (errObj?["message"] as? String) ?? "Nguồn \(siteName) tạm không phản hồi"
             if let params = errObj?["params"] as? [String: Any] {
                 for (pk, pv) in params {
                     errMsg = errMsg.replacingOccurrences(of: "{\(pk)}", with: String(describing: pv))
                 }
+            }
+            if errCode == "CONFIRM_REQUIRED" || errCode == "CLOUDFLARE" || errMsg.contains("站点验证") {
+                errMsg = "Nguồn \(siteName) yêu cầu xác thực Cloudflare — bấm Mở Web để vượt kiểm tra rồi quay lại bấm Thử lại."
             }
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: errMsg)
         }

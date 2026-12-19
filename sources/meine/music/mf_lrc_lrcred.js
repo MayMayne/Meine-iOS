@@ -33,9 +33,13 @@ async function queryV1(t, a, d) {
   if (a) p.artist = String(a).trim();
   if (d > 10) p.duration = Math.round(d);
   if (!p.track) return [];
-  const r = await get(B + "/api/v1", p), j = r && r.status === 200 ? jp(r.data) : null;
-  const arr = Array.isArray(j) ? j : ((j && j.results) || (j && j.lyricsUrl ? [j] : []));
-  return Array.isArray(arr) ? arr.filter((x) => x && (x.lyricsUrl || x.isrc)) : [];
+  for (const host of [B, "https://lyrics-api.binimum.org"]) {
+    const r = await get(host + "/api/v1", p), j = r && r.status === 200 ? jp(r.data) : null;
+    const arr = Array.isArray(j) ? j : ((j && j.results) || (j && j.lyricsUrl ? [j] : []));
+    const filtered = Array.isArray(arr) ? arr.filter((x) => x && (x.lyricsUrl || x.isrc)) : [];
+    if (filtered.length) return filtered;
+  }
+  return [];
 }
 
 async function search(query, page) {
@@ -63,4 +67,4 @@ async function getLyric(it) {
   return { rawLrc: "" };
 }
 
-module.exports = { platform: "LRC.red (Apple TTML)", version: "1.0.0", author: "Meine", srcUrl: "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_lrcred.js", supportedSearchType: ["music", "lyric"], search, getLyric };
+module.exports = { platform: "LRC.red (Apple TTML)", version: "1.1.0", author: "Meine", srcUrl: "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/music/mf_lrc_lrcred.js", supportedSearchType: ["music", "lyric"], search, getLyric };

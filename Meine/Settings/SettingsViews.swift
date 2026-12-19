@@ -961,6 +961,15 @@ struct SourceDetailManagementView: View {
                     }
                 }
             }
+            if let uid = swapUpstreamID,
+               source?.upstreams.first(where: { $0.id == uid })?.hasUserDomainOverride == true {
+                Button("Khôi phục link gốc") {
+                    app.resetUpstreamURL(sourceID: sourceID, upstreamID: uid)
+                    if let updated = source {
+                        loadFields(from: updated)
+                    }
+                }
+            }
             Button("Hủy", role: .cancel) {}
         } message: {
             Text("Nhập tên miền hoặc URL mới.")

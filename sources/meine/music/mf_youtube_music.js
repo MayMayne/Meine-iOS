@@ -161,18 +161,33 @@ async function resolveViaNetEaseHiFi(title, artist, targetDur, quality) {
   return null;
 }
 
+function isTitleMatch(wantTitle, candTitle) {
+  var wt = normText(wantTitle);
+  var ct = normText(candTitle);
+  if (!wt || !ct) return false;
+  if (ct === wt || ct.indexOf(wt) >= 0 || wt.indexOf(ct) >= 0) return true;
+  var wToks = wt.split(/\s+/).filter(function (w) { return w.length >= 2; });
+  if (!wToks.length) return false;
+  var hits = 0;
+  for (var i = 0; i < wToks.length; i++) if (ct.indexOf(wToks[i]) >= 0) hits++;
+  return hits * 2 >= wToks.length;
+}
+
 async function resolveViaKuWo(title, artist) {
-  var q = cleanText(cleanSongTitle(title) + " " + artist);
+  var cTitle = cleanSongTitle(title);
+  var q = cleanText(cTitle + " " + artist);
   try {
     var r = await axios.get("https://search.kuwo.cn/r.s", {
-      params: { all: q, ft: "music", rformat: "json", encoding: "utf8", pn: 0, rn: 5, vipver: 1, client: "kt" },
+      params: { all: q, ft: "music", rformat: "json", encoding: "utf8", pn: 0, rn: 6, vipver: 1, client: "kt" },
       headers: { "User-Agent": UA, "Referer": "https://www.kuwo.cn/" },
       timeout: 6000
     });
     var raw = typeof r.data === "string" ? r.data : JSON.stringify(r.data || {});
     var parsed = JSON.parse(raw.replace(/'/g, '"'));
     var list = parsed && Array.isArray(parsed.abslist) ? parsed.abslist : [];
-    for (var i = 0; i < Math.min(3, list.length); i++) {
+    for (var i = 0; i < Math.min(5, list.length); i++) {
+      var candTitle = String(list[i].SONGNAME || list[i].NAME || "");
+      if (!isTitleMatch(cTitle, candTitle)) continue;
       var rid = String(list[i].MUSICRID || "").replace(/^MUSIC_/, "");
       if (!rid) continue;
       try {
@@ -208,29 +223,44 @@ async function getSCClientId() {
 async function resolveViaSoundCloudFull(title, artist) {
   var cid = await getSCClientId();
   if (!cid) return null;
-  var q = cleanText(cleanSongTitle(title) + " " + artist);
+  var cTitle = cleanSongTitle(title);
+  var q = cleanText(cTitle + " " + artist);
+  var nTitle = normText(cTitle);
+  var nArtist = normText(artist).split(",")[0].trim();
   try {
     var res = await axios.get("https://api-v2.soundcloud.com/search/tracks", {
-      params: { q: q, limit: 10, client_id: cid },
+      params: { q: q, limit: 12, client_id: cid },
       headers: { "User-Agent": DESKTOP_UA },
       timeout: 7000
     });
     var col = (res.data && Array.isArray(res.data.collection)) ? res.data.collection : [];
+    var best = null, bestScore = -999;
     for (var i = 0; i < col.length; i++) {
       var tr = col[i];
       if (!tr || tr.policy === "SNIP" || tr.monetization_model === "SUB_HIGH_TIER") continue;
       if (Math.round(Number(tr.duration || 0) / 1000) < 60) continue;
+      if (!isTitleMatch(cTitle, tr.title || "")) continue;
       var tcs = (tr.media && Array.isArray(tr.media.transcodings)) ? tr.media.transcodings : [];
+      var pick = null;
       for (var j = 0; j < tcs.length; j++) {
         var tc = tcs[j];
         if (!tc || !tc.url || tc.url.indexOf("/preview/") >= 0) continue;
         if (String((tc.format && tc.format.mime_type) || "").indexOf("ogg") >= 0) continue;
-        var sep = tc.url.indexOf("?") >= 0 ? "&" : "?";
-        var sr = await axios.get(tc.url + sep + "client_id=" + encodeURIComponent(cid), { headers: { "User-Agent": DESKTOP_UA }, timeout: 6000 });
-        if (sr.data && sr.data.url && String(sr.data.url).indexOf("http") === 0) {
-          return { url: String(sr.data.url), headers: { "User-Agent": DESKTOP_UA } };
-        }
+        if (tc.format && tc.format.protocol === "progressive") { pick = tc; break; }
+        if (!pick && tc.format && tc.format.protocol === "hls") pick = tc;
       }
+      if (!pick) continue;
+      var tNorm = normText(tr.title);
+      var uNorm = normText((tr.user && tr.user.username) || "");
+      var sc = (tNorm === nTitle) ? 70 : (nTitle && tNorm.indexOf(nTitle) >= 0 ? 45 : 25);
+      if (nArtist && (tNorm.indexOf(nArtist) >= 0 || uNorm.indexOf(nArtist) >= 0)) sc += 30;
+      if (sc > bestScore) { bestScore = sc; best = pick; }
+    }
+    if (!best || bestScore < 25) return null;
+    var sep = best.url.indexOf("?") >= 0 ? "&" : "?";
+    var sr = await axios.get(best.url + sep + "client_id=" + encodeURIComponent(cid), { headers: { "User-Agent": DESKTOP_UA }, timeout: 6000 });
+    if (sr.data && sr.data.url && String(sr.data.url).indexOf("http") === 0) {
+      return { url: String(sr.data.url), headers: { "User-Agent": DESKTOP_UA } };
     }
   } catch (e) {}
   return null;

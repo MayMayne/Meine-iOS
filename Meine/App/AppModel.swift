@@ -3571,14 +3571,19 @@ final class AppModel {
             }
         }
         for (bKey, bState) in browseStates where bKey == sidRaw || bKey.hasPrefix(prefix) {
-            if let hit = bState.items.first(where: {
-                $0.id == cleanID || $0.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID
-            }) {
-                return hit
+            if let exactHit = bState.items.first(where: { $0.id == cleanID || $0.id == itemID }) {
+                return exactHit
             }
         }
         if let hit = transientSearchItems["\(sidRaw)::\(cleanID)"] ?? transientSearchItems["\(sidRaw)::\(itemID)"] {
             return hit
+        }
+        for (bKey, bState) in browseStates where bKey == sidRaw || bKey.hasPrefix(prefix) {
+            if let seriesHit = bState.items.first(where: {
+                $0.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID
+            }) {
+                return seriesHit
+            }
         }
         if let pinned = pinnedItemSnapshots["\(sidRaw)::\(cleanID)"] ?? pinnedItemSnapshots["\(sidRaw)::\(itemID)"] {
             return pinned
@@ -6469,6 +6474,12 @@ final class AppModel {
             if !userOv.isEmpty {
                 VaxDomainOverrideRegistry.shared.setOverride(userOv, key: key, scriptURL: scriptURL, originalURL: orig)
             }
+        case .hentaiPark:
+            let key = cfg["key"]?.string ?? ""
+            let orig = cfg["originalBaseURL"]?.string ?? cfg["homepage"]?.string ?? HentaiParkUpstreamEngine.knownHomepage(for: key)
+            if !key.isEmpty && !userOv.isEmpty {
+                HentaiParkDomainOverrideRegistry.shared.setOverride(userOv, forKey: key, originalURL: orig)
+            }
         default:
             break
         }
@@ -6705,6 +6716,10 @@ final class AppModel {
         VBookJSRuntime.clearFastFetchCache()
         VaxJSRuntime.shared.evictAllPooledContexts()
         VaxUpstreamEngine.clearDeadHosts()
+        ParkJSRuntimeHost.shared.clearTransientResponseCache()
+        if updatedUp.kind == .hentaiPark, let hpKey = updatedUp.config["key"]?.string, !hpKey.isEmpty {
+            ParkJSRuntimeHost.shared.evictPlugin(key: hpKey)
+        }
         SharedDeadHostCache.shared.clearAll()
         hydratedWorkOrder.removeAll { $0.hasPrefix(prefix) }
         hydratedWorkEpisodes = hydratedWorkEpisodes.filter { !$0.key.hasPrefix(prefix) }
@@ -6715,6 +6730,75 @@ final class AppModel {
 
         persistSoon()
         showHUD("Đã đổi link cho \(updatedUp.displayTitle)")
+        Task { [weak self] in
+            await BrowsePageCache.shared.clear(sourceID: key)
+            await SourceGenreCache.shared.clear(sourceID: key)
+            await WPMangaPatternCache.shared.clearAll()
+            await WPMangaGenreCache.shared.clearAll()
+            await MirrorFailoverCache.shared.clearAll()
+            await WorkDetailCache.shared.clearAll()
+            await MangaChapterPageCache.shared.clearAll()
+            await VBookHomeTabCache.shared.clearAll()
+            guard let self, let liveSrc = self.source(byID: sourceID) else { return }
+            let activeUps = self.effectiveUpstreamIDs(for: liveSrc)
+            let incNSFW = self.effectiveShowNSFW(for: sourceID)
+            if UpstreamRunner.supportsBrowseTabs(for: liveSrc, includeNSFW: incNSFW, upstreamIDs: activeUps) {
+                self.loadBrowseTab(sourceID: sourceID, upstreamIDs: activeUps, reset: true)
+            } else {
+                _ = await self.updateSource(sourceID, showFeedback: true)
+            }
+        }
+    }
+
+    func resetUpstreamURL(sourceID: SourceID, upstreamID: String) {
+        guard let sIdx = sources.firstIndex(where: { $0.id == sourceID }),
+              let uIdx = sources[sIdx].upstreams.firstIndex(where: { $0.id == upstreamID }) else { return }
+        let prevUp = sources[sIdx].upstreams[uIdx]
+        let restoredUp = prevUp.restoringOriginalPrimaryURL()
+        sources[sIdx].upstreams[uIdx] = restoredUp
+        sources[sIdx].catalog.removeAll { Self.itemMatchesUpstream($0, upstreamID: upstreamID) }
+        Self.removePersistedDomainOverrides(forSourceID: sourceID, upstreamID: upstreamID)
+
+        let cfg = prevUp.config
+        switch prevUp.kind {
+        case .vbookJS:
+            let zipURL = cfg["pluginZipURL"]?.string ?? cfg["zipURL"]?.string ?? cfg["path"]?.string
+            VBookDomainOverrideRegistry.shared.setOverride(nil, zipURL: zipURL, upstreamID: prevUp.id)
+        case .vaxJS:
+            let vKey = cfg["key"]?.string ?? cfg["pluginID"]?.string ?? prevUp.id
+            let scriptURL = cfg["scriptURL"]?.string ?? cfg["file"]?.string
+            VaxDomainOverrideRegistry.shared.setOverride(nil, key: vKey, scriptURL: scriptURL)
+        case .hentaiPark:
+            if let hpKey = cfg["key"]?.string, !hpKey.isEmpty {
+                HentaiParkDomainOverrideRegistry.shared.clearOverride(forKey: hpKey)
+                ParkJSRuntimeHost.shared.evictPlugin(key: hpKey)
+            }
+        default:
+            break
+        }
+        CloudHTTPAuthRegistry.shared.registerFromManifest(sources[sIdx])
+
+        let key = sourceID.rawValue
+        let prefix = "\(key)::"
+        hydratedUpstreamKeys.remove("\(key)::\(upstreamID)")
+        failedBrowseUpstreamsBySource[key]?.remove(upstreamID)
+        genresCache.removeAll(keepingCapacity: true)
+        clearBrowseStates(for: sourceID)
+        invalidateSourceCaches(for: sourceID)
+        VBookJSRuntime.clearFastFetchCache()
+        VaxJSRuntime.shared.evictAllPooledContexts()
+        VaxUpstreamEngine.clearDeadHosts()
+        ParkJSRuntimeHost.shared.clearTransientResponseCache()
+        SharedDeadHostCache.shared.clearAll()
+        hydratedWorkOrder.removeAll { $0.hasPrefix(prefix) }
+        hydratedWorkEpisodes = hydratedWorkEpisodes.filter { !$0.key.hasPrefix(prefix) }
+        hydratedWorkEpisodeLookup = hydratedWorkEpisodeLookup.filter { !$0.key.hasPrefix(prefix) }
+        transientSearchOrder.removeAll { $0.hasPrefix(prefix) }
+        transientSearchItems = transientSearchItems.filter { !$0.key.hasPrefix(prefix) }
+        transientWorksByKey = transientWorksByKey.filter { !$0.key.hasPrefix(prefix) }
+
+        persistSoon()
+        showHUD("Đã khôi phục link gốc cho \(restoredUp.displayTitle)")
         Task { [weak self] in
             await BrowsePageCache.shared.clear(sourceID: key)
             await SourceGenreCache.shared.clear(sourceID: key)

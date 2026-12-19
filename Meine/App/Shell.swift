@@ -985,6 +985,17 @@ struct HomeView: View {
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         return scene?.screen.bounds.width ?? 390
     }()
+    @State private var swapSourceID: SourceID?
+    @State private var swapUpstream: UpstreamDescriptor?
+    @State private var swapURLDraft = ""
+    @State private var showLinkSwapAlert = false
+
+    private func presentDomainSwap(sourceID: SourceID, upstream: UpstreamDescriptor) {
+        swapSourceID = sourceID
+        swapUpstream = upstream
+        swapURLDraft = upstream.primaryEndpointURL ?? ""
+        showLinkSwapAlert = true
+    }
 
     private var navTitleText: String {
         if app.isMergedHome {
@@ -1089,6 +1100,8 @@ struct HomeView: View {
         case .webView(let url, let title, let sid):
             SourceWebViewSheet(url: url, title: title) {
                 Task {
+                    SharedDeadHostCache.shared.clearAll()
+                    ParkJSRuntimeHost.shared.clearTransientResponseCache()
                     await BrowsePageCache.shared.clear(sourceID: sid.rawValue)
                     await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
                     let effectiveUps: Set<String> = {
@@ -1271,6 +1284,26 @@ struct HomeView: View {
             .navigationDestination(for: Route.self) { routeDestination($0) }
             .sheet(item: $activeSheet) { sheet in
                 homeSheetContent(for: sheet)
+            }
+            .alert("Đổi link trang web", isPresented: $showLinkSwapAlert) {
+                TextField("https://tenmienmoi.com", text: $swapURLDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Lưu & Tải lại") {
+                    if let sid = swapSourceID, let up = swapUpstream {
+                        app.updateUpstreamURL(sourceID: sid, upstreamID: up.id, newURL: swapURLDraft)
+                    }
+                }
+                if swapUpstream?.hasUserDomainOverride == true {
+                    Button("Khôi phục link gốc") {
+                        if let sid = swapSourceID, let up = swapUpstream {
+                            app.resetUpstreamURL(sourceID: sid, upstreamID: up.id)
+                        }
+                    }
+                }
+                Button("Huỷ", role: .cancel) {}
+            } message: {
+                Text("Nhập tên miền hoặc URL mới cho \(swapUpstream?.displayTitle ?? "nguồn này").")
             }
             .task { await app.refreshSourceETags() }
             .task(id: homeReloadKey) {
@@ -1880,6 +1913,12 @@ struct HomeView: View {
             if let err = browseState.errorMessage, browseState.items.isEmpty {
                 let activeUpsAll = source.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: source.id))
                 let siblingSites = activeUpsAll.filter { !activeUpstreamIDs.contains($0.id) }
+                let selectedErrorUps = activeUpsAll.filter { activeUpstreamIDs.contains($0.id) }
+                let primaryErrorUpstream: UpstreamDescriptor? = {
+                    if selectedErrorUps.count == 1, let u = selectedErrorUps.first, u.kind != .local { return u }
+                    if activeUpsAll.count == 1, let u = activeUpsAll.first, u.kind != .local { return u }
+                    return nil
+                }()
                 VStack(spacing: 14) {
                     VStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -1889,7 +1928,7 @@ struct HomeView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             MeineActionButton(title: "Thử lại", systemImage: "arrow.clockwise", prominent: true) {
                                 Task {
                                     SharedDeadHostCache.shared.clearAll()
@@ -1905,6 +1944,11 @@ struct HomeView: View {
                             if let siteWebURL {
                                 MeineActionButton(title: "Mở Web", systemImage: "globe", prominent: false) {
                                     activeSheet = .webView(siteWebURL, activeSiteName ?? source.name, source.id)
+                                }
+                            }
+                            if let targetUp = primaryErrorUpstream {
+                                MeineActionButton(title: "Đổi link", systemImage: "link", prominent: false) {
+                                    presentDomainSwap(sourceID: source.id, upstream: targetUp)
                                 }
                             }
                         }
@@ -2541,6 +2585,37 @@ struct HomeView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Mở trang nguồn trong WebView")
+                    }
+
+                    let singleEditableUpstream: UpstreamDescriptor? = {
+                        if selectedUpstreamsList.count == 1, let u = selectedUpstreamsList.first, u.kind != .local {
+                            return u
+                        }
+                        if upstreams.count == 1, let u = upstreams.first, u.kind != .local {
+                            return u
+                        }
+                        return nil
+                    }()
+                    if let editableUp = singleEditableUpstream {
+                        let isOverridden = editableUp.hasUserDomainOverride
+                        Button {
+                            HapticTap.light()
+                            presentDomainSwap(sourceID: source.id, upstream: editableUp)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "link")
+                                    .font(.caption.weight(.semibold))
+                                Text(isOverridden ? "Đã đổi link" : "Đổi link")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(isOverridden ? accent : .primary)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(isOverridden ? accent.opacity(0.14) : Color.primary.opacity(0.08), in: pillShape)
+                            .overlay(pillShape.strokeBorder(isOverridden ? accent.opacity(0.45) : app.theme.hairlineBorderColor, lineWidth: 0.7))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Đổi tên miền hoặc URL của \(editableUp.displayTitle)")
                     }
 
                     Button {
@@ -7988,6 +8063,9 @@ private struct SourceSitePickerSheet: View {
 
     @State private var searchQuery = ""
     @State private var draftUpstreamIDs: Set<String>
+    @State private var swapUpstream: UpstreamDescriptor?
+    @State private var swapURLDraft = ""
+    @State private var showLinkSwapAlert = false
 
     init(
         sourceID: SourceID,
@@ -8030,6 +8108,7 @@ private struct SourceSitePickerSheet: View {
                         return GenreSlugHelper.fold(up.displayTitle).contains(foldedQ)
                             || GenreSlugHelper.fold(up.kind.displayName).contains(foldedQ)
                             || GenreSlugHelper.fold(up.resolvedCategory).contains(foldedQ)
+                            || GenreSlugHelper.fold(up.primaryEndpointURL ?? "").contains(foldedQ)
                     }
                     let allWithNSFWCount = source.browsableUpstreams(includeNSFW: true).count
                     let hiddenNSFWCount = includeNSFW ? 0 : max(0, allWithNSFWCount - activeUps.count)
@@ -8070,7 +8149,13 @@ private struct SourceSitePickerSheet: View {
                                 let isLastPicked = isPicked && effectiveDraft.count == 1
                                 let siteCount = countsByUp[up.id]?.count ?? 0
                                 let siteWebURL = UpstreamRunner.webURL(forSource: source, upstreamID: up.id)
-                                HStack(spacing: 10) {
+                                let hostHint: String? = {
+                                    if let raw = up.primaryEndpointURL, let h = URL(string: raw)?.host, !h.isEmpty {
+                                        return h
+                                    }
+                                    return siteWebURL?.host
+                                }()
+                                HStack(spacing: 8) {
                                     Button {
                                         if isLastPicked {
                                             HapticTap.light()
@@ -8104,10 +8189,19 @@ private struct SourceSitePickerSheet: View {
                                                             .padding(.vertical, 1)
                                                             .background(Color.red.opacity(0.14), in: Capsule())
                                                     }
+                                                    if up.hasUserDomainOverride {
+                                                        Text("Đã đổi link")
+                                                            .font(.caption2.weight(.semibold))
+                                                            .foregroundStyle(accent)
+                                                            .padding(.horizontal, 5)
+                                                            .padding(.vertical, 1)
+                                                            .background(accent.opacity(0.14), in: Capsule())
+                                                    }
                                                 }
-                                                Text(up.kind.displayName)
+                                                Text(hostHint.map { "\(up.kind.displayName) · \($0)" } ?? up.kind.displayName)
                                                     .font(.caption2)
                                                     .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
                                             }
                                             Spacer()
                                             if siteCount > 0 {
@@ -8120,6 +8214,23 @@ private struct SourceSitePickerSheet: View {
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+
+                                    if up.kind != .local {
+                                        Button {
+                                            HapticTap.light()
+                                            swapUpstream = up
+                                            swapURLDraft = up.primaryEndpointURL ?? siteWebURL?.absoluteString ?? ""
+                                            showLinkSwapAlert = true
+                                        } label: {
+                                            Image(systemName: "link")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(up.hasUserDomainOverride ? accent : .secondary)
+                                                .frame(width: 34, height: 34)
+                                                .background(up.hasUserDomainOverride ? accent.opacity(0.14) : Color.primary.opacity(0.07), in: Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("Đổi link \(up.displayTitle)")
+                                    }
 
                                     if let siteWebURL, let onOpenWebView {
                                         Button {
@@ -8179,6 +8290,26 @@ private struct SourceSitePickerSheet: View {
                     Text("Không tìm thấy nguồn")
                         .foregroundStyle(.secondary)
                 }
+            }
+            .alert("Đổi link trang web", isPresented: $showLinkSwapAlert) {
+                TextField("https://tenmienmoi.com", text: $swapURLDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Lưu & Tải lại") {
+                    if let up = swapUpstream {
+                        app.updateUpstreamURL(sourceID: sourceID, upstreamID: up.id, newURL: swapURLDraft)
+                    }
+                }
+                if swapUpstream?.hasUserDomainOverride == true {
+                    Button("Khôi phục link gốc") {
+                        if let up = swapUpstream {
+                            app.resetUpstreamURL(sourceID: sourceID, upstreamID: up.id)
+                        }
+                    }
+                }
+                Button("Huỷ", role: .cancel) {}
+            } message: {
+                Text("Nhập tên miền hoặc URL mới cho \(swapUpstream?.displayTitle ?? "trang này").")
             }
             .navigationTitle("Chọn trang & API")
             .navigationBarTitleDisplayMode(.inline)
