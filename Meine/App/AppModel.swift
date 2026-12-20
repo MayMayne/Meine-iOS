@@ -457,8 +457,8 @@ final class AppModel {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.showHUD("Đang đẩy \(item.originalFileName) lên \(profile.name)…")
-                    let secret = LinkedStorageVault.loadSecret(for: profile.id) ?? LinkedStorageSecret()
-                    let folder = (item.targetRemoteFolder?.isEmpty == false ? item.targetRemoteFolder! : profile.remoteBasePath)
+                    let secret = LinkedStorageVault.load(for: profile.id) ?? LinkedStorageSecret()
+                    let folder = item.targetRemoteFolder.flatMap { $0.isEmpty ? nil : $0 } ?? profile.remoteBasePath
                     let trimmedFolder = folder.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                     let relPath = trimmedFolder.isEmpty ? item.originalFileName : "\(trimmedFolder)/\(item.originalFileName)"
                     do {

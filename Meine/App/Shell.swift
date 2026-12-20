@@ -7577,8 +7577,8 @@ struct CollectionDetailView: View {
                 if col.items.isEmpty {
                     Text("Danh sách trống").foregroundStyle(.secondary)
                 } else {
-                    let indexedRefs: [(offset: Int, ref: ItemRef, uniqueID: String)] = {
-                        var counts: [ItemRef: Int] = [:]
+                    let indexedRefs: [(offset: Int, ref: MediaRef, uniqueID: String)] = {
+                        var counts: [MediaRef: Int] = [:]
                         return col.items.enumerated().map { idx, ref in
                             let occ = counts[ref, default: 0]
                             counts[ref] = occ + 1
