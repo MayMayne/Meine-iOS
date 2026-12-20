@@ -4642,6 +4642,27 @@ struct AudioPlayerView: View {
 
             Divider()
 
+            MeineAudioAmplifierCard(
+                preampDB: Binding(
+                    get: { app.audioPreampDB },
+                    set: { app.audioPreampDB = min(max($0, -12.0), 12.0) }
+                ),
+                volumeBoost: Binding(
+                    get: { app.audioVolumeBoost },
+                    set: { app.audioVolumeBoost = min(max($0, 1.0), 3.0) }
+                ),
+                accent: app.theme.filledAccentColor,
+                onChanged: {
+                    engine.applyAmplifier(preampDB: Float(app.audioPreampDB), volumeBoost: Float(app.audioVolumeBoost))
+                    if engine.needsAutoFallbackUpgrade {
+                        triggerLocalDSPFallbackUpgrade()
+                    }
+                },
+                onCommit: {
+                    app.persistSoon()
+                }
+            )
+
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Tăng Bass")
@@ -6051,6 +6072,27 @@ struct AudioPlayerView: View {
                 .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
             }
 
+            MeineAudioAmplifierCard(
+                preampDB: Binding(
+                    get: { app.audioPreampDB },
+                    set: { app.audioPreampDB = min(max($0, -12.0), 12.0) }
+                ),
+                volumeBoost: Binding(
+                    get: { app.audioVolumeBoost },
+                    set: { app.audioVolumeBoost = min(max($0, 1.0), 3.0) }
+                ),
+                accent: app.theme.filledAccentColor,
+                onChanged: {
+                    engine.applyAmplifier(preampDB: Float(app.audioPreampDB), volumeBoost: Float(app.audioVolumeBoost))
+                    if engine.needsAutoFallbackUpgrade {
+                        triggerLocalDSPFallbackUpgrade()
+                    }
+                },
+                onCommit: {
+                    app.persistSoon()
+                }
+            )
+
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     Image(systemName: engine.vocalRemovalEnabled ? "mic.slash.fill" : "mic")
@@ -6901,6 +6943,7 @@ struct AudioPlayerView: View {
         syncTrackedActiveLine()
 
         engine.apply(bands: bands, bass: bassBoost)
+        engine.applyAmplifier(preampDB: Float(app.audioPreampDB), volumeBoost: Float(app.audioVolumeBoost))
         engine.applyAudioMode(
             spatial: spatialMode,
             speed: speedPreset,
@@ -7017,6 +7060,7 @@ struct AudioPlayerView: View {
         app.persistSoon()
 
         engine.apply(bands: bands, bass: bassBoost)
+        engine.applyAmplifier(preampDB: Float(app.audioPreampDB), volumeBoost: Float(app.audioVolumeBoost))
         engine.applyAudioMode(
             spatial: spatialMode,
             speed: speedPreset,
@@ -11827,10 +11871,12 @@ final class AudioPlaybackEngine {
     }
 
     var isAnyEffectRequested: Bool {
+        let ampActive = abs(userPreampDB) > 0.05 || userVolumeBoost > 1.01
         if isSpokenWordMode {
-            return isVisualizerActive || spokenPreset != .off || spokenSmartVoiceBoost || spokenTrimSilence
+            return isVisualizerActive || spokenPreset != .off || spokenSmartVoiceBoost || spokenTrimSilence || ampActive
         }
         return isVisualizerActive
+            || ampActive
             || preservePitchForMusic
             || abs(musicPitchCents) > 1
             || spatialMode != .normal
@@ -11941,6 +11987,8 @@ final class AudioPlaybackEngine {
 
     private var lastBands: [Float] = Array(repeating: 0, count: 10)
     private var lastBass: Float = 0
+    private var userPreampDB: Float = 0
+    private var userVolumeBoost: Float = 1.0
     @ObservationIgnored private var lastReplayGain = true
     @ObservationIgnored private var lastBadge: String?
     @ObservationIgnored private var lastTitle: String?
@@ -12199,8 +12247,28 @@ final class AudioPlaybackEngine {
             ambientLevel: isSpokenWordMode ? 0 : ambientLevel,
             stereoWidth: isSpokenWordMode ? 1.0 : resolvedStereoWidth(),
             vocalRemovalStrength: (isSpokenWordMode || !vocalRemovalEnabled || isPlayingAIInstrumentalStem) ? 0 : vocalRemovalStrength,
-            vocalRemovalPreserveBass: vocalRemovalPreserveBass
+            vocalRemovalPreserveBass: vocalRemovalPreserveBass,
+            userPreampDB: userPreampDB,
+            volumeBoost: userVolumeBoost
         )
+    }
+
+    func applyAmplifier(preampDB: Float, volumeBoost: Float) {
+        let clampedPreamp = min(max(preampDB, -12), 12)
+        let clampedBoost = min(max(volumeBoost, 1.0), 3.0)
+        guard abs(userPreampDB - clampedPreamp) > 0.01 || abs(userVolumeBoost - clampedBoost) > 0.005 else {
+            return
+        }
+        userPreampDB = clampedPreamp
+        userVolumeBoost = clampedBoost
+        syncDSPParameters()
+        attachStreamingTapIfNeeded()
+        applyVolume(force: true)
+        #if canImport(VLCKitSPM)
+        if usingVLC, let vp = vlcPlayer {
+            applyVLCEQ(to: vp, bands: lastBands, bass: lastBass)
+        }
+        #endif
     }
 
     func applyVocalRemoval(enabled: Bool, strength: Float? = nil, preserveBass: Bool? = nil) {
@@ -13959,13 +14027,15 @@ final class AudioPlaybackEngine {
     }
 
     private func applyVLCEQ(to vp: VLCMediaPlayer, bands: [Float], bass: Float) {
-        let isFlat = abs(bass) < 0.05 && bands.allSatisfy { abs($0) < 0.05 }
+        let extraBoostDB: Float = userVolumeBoost > 2.0 ? Float(20.0 * log10(Double(userVolumeBoost) / 2.0)) : 0.0
+        let totalPreamp = min(20, max(-20, bass * 0.5 + userPreampDB + extraBoostDB))
+        let isFlat = abs(bass) < 0.05 && abs(totalPreamp) < 0.05 && bands.allSatisfy { abs($0) < 0.05 }
         if isFlat {
             if vp.equalizer != nil { vp.equalizer = nil }
             return
         }
         let vlcEQ = VLCAudioEqualizer()
-        vlcEQ.preAmplification = min(12, max(-12, bass * 0.5))
+        vlcEQ.preAmplification = totalPreamp
         for (i, band) in vlcEQ.bands.enumerated() where bands.indices.contains(i) {
             band.amplification = bands[i]
         }
@@ -14704,7 +14774,7 @@ final class AudioPlaybackEngine {
         lastAppliedVolume = value
         #if canImport(VLCKitSPM)
         if usingVLC {
-            vlcPlayer?.audio?.volume = Int32(min(150, max(0, Int(value * 100))))
+            vlcPlayer?.audio?.volume = Int32(min(200, max(0, Int((value * 100.0 * userVolumeBoost).rounded()))))
             return
         }
         #endif

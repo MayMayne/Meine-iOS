@@ -2512,12 +2512,27 @@ struct NovelReaderView: View {
 
             // Voice source selector: System iOS vs AI Models
             VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: ttsUseGateway ? "waveform.badge.mic" : "iphone")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ttsUseGateway ? app.theme.filledAccentColor : .secondary)
+                    Text(
+                        ttsUseGateway
+                            ? "Đang dùng: \(app.activeTTSProviderInstance?.label ?? "Giọng AI")"
+                            : "Đang dùng: Giọng mặc định iPhone (iOS)"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ttsUseGateway ? app.theme.filledAccentColor : .secondary)
+                    .lineLimit(1)
+                }
+
                 Picker("Nguồn giọng đọc", selection: $ttsUseGateway) {
                     Text("Giọng máy").tag(false)
                     Text("Giọng AI").tag(true)
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: ttsUseGateway) { _, _ in
+                .onChange(of: ttsUseGateway) { _, next in
+                    UserDefaults.standard.set(!next, forKey: "meine.tts.userForcedSystem")
                     if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
                 }
 
@@ -3116,7 +3131,12 @@ struct NovelReaderView: View {
         ttsPitch = d.ttsPitch
         ttsDialogueModulation = d.ttsDialogueModulation
         ttsMixMusic = d.ttsMixMusic
-        ttsUseGateway = d.ttsUseGateway
+        let userForcedSystem = UserDefaults.standard.bool(forKey: "meine.tts.userForcedSystem")
+        if !d.ttsUseGateway && !userForcedSystem && LocalAIModelManager.shared.hasAnyNeuralTTSBackbone {
+            ttsUseGateway = true
+        } else {
+            ttsUseGateway = d.ttsUseGateway
+        }
     }
 
     private func saveNovelReaderDefaults() {

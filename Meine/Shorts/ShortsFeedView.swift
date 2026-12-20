@@ -654,6 +654,9 @@ struct ShortsFeedView: View {
                     availableEditions: actionEdCtx?.editions ?? [],
                     activeEdition: actionEdCtx?.activeEdition,
                     accentHex: app.theme.darkFilledAccentHex,
+                    onAudioBoostChanged: { boost, preamp in
+                        pool.configureAudioBoost(volumeBoost: boost, preampDB: preamp)
+                    },
                     onSelectRate: { rate in
                         playbackRate = rate
                         pool.setRate(rate)
@@ -1104,13 +1107,19 @@ struct ShortsFeedView: View {
         liveSTT.sessionOwner = .shorts
         liveSTT.language = LiveSTTLanguage(rawValue: d.liveSTTLanguageRaw) ?? .auto
         liveSTT.autoTranslateToVietnamese = d.liveSTTAutoTranslate
-        subtitleTTS.useAI = d.subtitleDubbingUseAI
+        let userForcedSystem = UserDefaults.standard.bool(forKey: "meine.tts.userForcedSystem")
+        if !d.subtitleDubbingUseAI && !userForcedSystem && LocalAIModelManager.shared.hasAnyNeuralTTSBackbone {
+            subtitleTTS.useAI = true
+        } else {
+            subtitleTTS.useAI = d.subtitleDubbingUseAI
+        }
         subtitleTTS.baseRate = Double(d.subtitleDubbingRate)
         subtitleTTS.duckingGain = Float(d.subtitleDubbingDuckingVolume)
         subtitleTTS.offlineVoiceID = d.subtitleDubbingVoiceID.isEmpty ? app.offlineTTSVoiceID : d.subtitleDubbingVoiceID
         subtitleTTS.onDuckingChanged = { [pool] gain in
             pool.setVolume(gain)
         }
+        pool.configureAudioBoost(volumeBoost: app.shortsVolumeBoost, preampDB: app.shortsPreampDB)
         pool.onAutoLoopSeek = { [subtitleTTS] in
             subtitleTTS.handleSeek()
         }
@@ -3990,6 +3999,7 @@ private struct ShortsLongPressOverlay: UIViewRepresentable {
 // MARK: - TikTok Long-Press Action Menu Sheet
 
 private struct ShortsActionMenuSheet: View {
+    @Environment(AppModel.self) private var app
     var entry: ShortFeedEntry?
     var sourceName: String
     var playbackRate: Float
@@ -4004,6 +4014,7 @@ private struct ShortsActionMenuSheet: View {
     var activeEdition: String?
     var accentHex: String
 
+    var onAudioBoostChanged: (Double, Double) -> Void
     var onSelectRate: (Float) -> Void
     var onSelectEdition: (String) -> Void
     var onOpenSubtitles: () -> Void
@@ -4102,6 +4113,26 @@ private struct ShortsActionMenuSheet: View {
                         .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     }
                     .buttonStyle(.plain)
+
+                    // Audio Amplifier (Preamp & Volume Boost up to 300%)
+                    MeineAudioAmplifierCard(
+                        preampDB: Binding(
+                            get: { app.shortsPreampDB },
+                            set: { app.shortsPreampDB = min(max($0, -12.0), 12.0) }
+                        ),
+                        volumeBoost: Binding(
+                            get: { app.shortsVolumeBoost },
+                            set: { app.shortsVolumeBoost = min(max($0, 1.0), 3.0) }
+                        ),
+                        accent: accent,
+                        darkGlassStyle: true,
+                        onChanged: {
+                            onAudioBoostChanged(app.shortsVolumeBoost, app.shortsPreampDB)
+                        },
+                        onCommit: {
+                            app.persistSoon()
+                        }
+                    )
 
                     // Playback Speed Selector
                     VStack(alignment: .leading, spacing: 8) {
@@ -4507,6 +4538,56 @@ private struct ShortsSubtitleSettingsSheet: View {
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.7))
             }
+
+            // On-device SenseVoice STT & Silero VAD quick status / 1-tap download badges
+            let sttMgr = LocalAIModelManager.shared
+            let hasSense = sttMgr.installedPackIDs.contains("sensevoice-stt-int8")
+            let hasVAD = sttMgr.installedPackIDs.contains("silero-vad-onnx")
+            HStack(spacing: 8) {
+                if hasSense {
+                    Label("SenseVoice AI", systemImage: "checkmark.circle.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                } else if let pack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "sensevoice-stt-int8" }) {
+                    Button {
+                        sttMgr.downloadPack(pack)
+                    } label: {
+                        Label(
+                            sttMgr.activeDownloads[pack.id] != nil ? "Đang tải SenseVoice…" : "Tải SenseVoice Offline",
+                            systemImage: "arrow.down.circle"
+                        )
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(accent.opacity(0.28), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if hasVAD {
+                    Label("Silero VAD", systemImage: "checkmark.circle.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                } else if let pack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "silero-vad-onnx" }) {
+                    Button {
+                        sttMgr.downloadPack(pack)
+                    } label: {
+                        Label(
+                            sttMgr.activeDownloads[pack.id] != nil ? "Đang tải VAD…" : "Tải Silero VAD (2.2 MB)",
+                            systemImage: "waveform.badge.magnifyingglass"
+                        )
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
         .padding(14)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -4514,6 +4595,13 @@ private struct ShortsSubtitleSettingsSheet: View {
 
     private func installedLocalAIVoicePresets(for activeTTS: AIProviderInstance) -> [AIVoicePreset] {
         let localMgr = LocalAIModelManager.shared
+        var meineInstalled: [AIVoicePreset] = []
+        for pack in localMgr.allAvailableVoicePacks {
+            if localMgr.installedVoicePackIDs.contains(pack.id) || LocalAIModelManager.isVoicePackInstalledOnDisk(pack.id) {
+                let token = LocalAIModelCatalog.meineVoiceToken(for: pack.id)
+                meineInstalled.append(AIVoicePreset(id: token, name: "\(pack.displayName) (Giọng Meine)", subtitle: "Giọng Meine · Offline"))
+            }
+        }
         var ttsvnInstalled: [AIVoicePreset] = []
         for v in LocalAIModelCatalog.ttsvnVoices {
             if localMgr.installedTTSVNVoiceIDs.contains(v.id) || LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(v.id) {
@@ -4529,12 +4617,21 @@ private struct ShortsSubtitleSettingsSheet: View {
         var korvaInstalled: [AIVoicePreset] = []
         if localMgr.installedPackIDs.contains("korva-tts-onnx") {
             for v in LocalAIModelCatalog.korvaVoices where localMgr.installedKorvaVoiceIDs.contains(v.id) || LocalAIModelManager.isKorvaVoiceInstalledOnDisk(v.id) {
-                korvaInstalled.append(AIVoicePreset(id: v.id, name: "\(v.displayName) (KorvaTTS)", subtitle: "KorvaTTS 44.1kHz · Offline"))
+                let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+                korvaInstalled.append(AIVoicePreset(id: "korva:\(v.id)", name: "\(shortName) (KorvaTTS)", subtitle: "KorvaTTS 44.1kHz · Offline"))
             }
         }
-        let prefersVieNeu = activeTTS.id == "localai.vieneu"
-            || activeTTS.selectedSpeechModel.lowercased().contains("vieneu")
-        return prefersVieNeu ? (vieNeuInstalled + korvaInstalled + ttsvnInstalled) : (korvaInstalled + ttsvnInstalled + vieNeuInstalled)
+        let lowerModel = activeTTS.selectedSpeechModel.lowercased()
+        if activeTTS.id == AppModel.builtInLocalMeineVoicesProviderID || lowerModel.contains("meine") {
+            return meineInstalled + korvaInstalled + vieNeuInstalled + ttsvnInstalled
+        }
+        if activeTTS.id == AppModel.builtInLocalKorvaProviderID || lowerModel.contains("korva") {
+            return korvaInstalled + meineInstalled + vieNeuInstalled + ttsvnInstalled
+        }
+        if activeTTS.id == AppModel.builtInLocalVieNeuProviderID || lowerModel.contains("vieneu") {
+            return vieNeuInstalled + meineInstalled + korvaInstalled + ttsvnInstalled
+        }
+        return ttsvnInstalled + meineInstalled + korvaInstalled + vieNeuInstalled
     }
 
     private func sanitizeLocalAIVoiceOverrideIfNeeded(for instance: AIProviderInstance) {
@@ -4542,9 +4639,11 @@ private struct ShortsSubtitleSettingsSheet: View {
         let installed = installedLocalAIVoicePresets(for: instance)
         let cur = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
         if installed.isEmpty {
-            let isKnownLocal = LocalAIModelCatalog.ttsvnVoices.contains { $0.id.caseInsensitiveCompare(cur) == .orderedSame }
-                || LocalAIModelCatalog.vieNeuNanoVoices.contains { $0.caseInsensitiveCompare(cur) == .orderedSame }
-                || LocalAIModelCatalog.korvaVoices.contains { $0.id.caseInsensitiveCompare(cur) == .orderedSame }
+            let userPacks = LocalAIModelManager.shared.userImportedVoicePacks
+            let isKnownLocal = LocalAIModelCatalog.canonicalMeineVoicePackID(for: cur, extraPacks: userPacks) != nil
+                || LocalAIModelCatalog.canonicalKorvaVoiceID(for: cur) != nil
+                || LocalAIModelCatalog.canonicalTTSVNVoiceID(for: cur) != nil
+                || LocalAIModelCatalog.canonicalVieNeuVoiceName(for: cur) != nil
             if !cur.isEmpty && !isKnownLocal {
                 app.cinemaDefaults.subtitleDubbingAIVoiceOverride = ""
                 app.persistSoon()
@@ -4578,6 +4677,7 @@ private struct ShortsSubtitleSettingsSheet: View {
                     set: {
                         subtitleTTS.useAI = $0
                         app.cinemaDefaults.subtitleDubbingUseAI = $0
+                        UserDefaults.standard.set(!$0, forKey: "meine.tts.userForcedSystem")
                         if $0, let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
                             sanitizeLocalAIVoiceOverrideIfNeeded(for: activeTTS)
                         }
@@ -4682,10 +4782,10 @@ private struct ShortsSubtitleSettingsSheet: View {
                         MeineChoiceChip(title: p.name, isSelected: sel) {
                             app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
                             localMgr.preferredLocalTTSVoice = p.id
-                            let isVieNeuVoice = LocalAIModelCatalog.vieNeuNanoVoices.contains {
-                                $0.caseInsensitiveCompare(p.id) == .orderedSame
-                            }
-                            let targetProvID = isVieNeuVoice ? "localai.vieneu" : "localai.ttsvn"
+                            let targetProvID = LocalAIRuntimeEngine.providerID(
+                                forLocalVoiceID: p.id,
+                                extraPacks: localMgr.userImportedVoicePacks
+                            )
                             if activeTTS.id != targetProvID,
                                ttsProviders.contains(where: { $0.id == targetProvID }) {
                                 app.selectActiveTTSProvider(targetProvID)

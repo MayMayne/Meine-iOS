@@ -31,11 +31,14 @@
 	<key>NSFaceIDUsageDescription</key>
 	<string>Meine dùng Face ID để mở khóa nguồn riêng tư và kho danh sách mã hóa trên thiết bị này.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Meine dùng mạng cục bộ cho máy chủ truyền tệp Wi-Fi/WebDAV, máy chủ LAN (SFTP/FTP/NFS/WebDAV) và AI nội bộ.</string>
+	<string>Meine dùng mạng cục bộ cho máy chủ truyền tệp Wi-Fi/WebDAV, tìm kiếm thiết bị SMB/NAS/SFTP/FTP/NFS trong mạng LAN và AI nội bộ.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Meine dùng micro khi bạn bấm nhận diện bài hát xung quanh bằng ShazamKit trong Hộp công cụ.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_http._tcp</string>
 		<string>_webdav._tcp</string>
+		<string>_smb._tcp</string>
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Meine dùng thư viện ảnh khi bạn chọn ảnh/video cho nền trang chủ, Lyrics Video Studio và hộp công cụ ảnh/video offline.</string>

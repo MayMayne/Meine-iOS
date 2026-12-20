@@ -2176,6 +2176,18 @@ final class ShortsPlayerPool {
         return false
     }
 
+    func configureAudioBoost(volumeBoost: Double, preampDB: Double) {
+        let clampedBoost = min(max(volumeBoost, 1.0), 3.0)
+        let clampedPreamp = min(max(preampDB, -12.0), 12.0)
+        audioDSP.update(mode: .standard, volumeBoost: clampedBoost, preampDB: clampedPreamp)
+        let ampActive = clampedBoost > 1.005 || abs(clampedPreamp) > 0.1
+        if ampActive && !activeLoadedIsHLS && !activeAudioTapLockedOut {
+            Task { @MainActor [weak self] in
+                _ = await self?.attachAudioDSPForLiveSTT()
+            }
+        }
+    }
+
     func setVolume(_ volume: Float) {
         let clamped = min(max(volume, 0.0), 1.0)
         currentVolume = clamped

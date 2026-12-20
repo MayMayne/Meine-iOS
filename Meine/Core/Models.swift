@@ -2009,6 +2009,266 @@ struct SourceRuntimeRecord: Codable, Equatable, Sendable {
     }
 }
 
+enum SourceLanguage: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case vi
+    case zh
+    case en
+    case ja
+    case ko
+    case multi
+
+    var id: String { rawValue }
+
+    var flag: String {
+        switch self {
+        case .vi: return "🇻🇳"
+        case .zh: return "🇨🇳"
+        case .en: return "🇬🇧"
+        case .ja: return "🇯🇵"
+        case .ko: return "🇰🇷"
+        case .multi: return "🌐"
+        }
+    }
+
+    var shortCode: String {
+        switch self {
+        case .vi: return "VI"
+        case .zh: return "ZH"
+        case .en: return "EN"
+        case .ja: return "JA"
+        case .ko: return "KO"
+        case .multi: return "Đa ngữ"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .vi: return "Tiếng Việt"
+        case .zh: return "Tiếng Trung"
+        case .en: return "Tiếng Anh"
+        case .ja: return "Tiếng Nhật"
+        case .ko: return "Tiếng Hàn"
+        case .multi: return "Đa ngôn ngữ"
+        }
+    }
+
+    var tintHex: String {
+        switch self {
+        case .vi: return "#EF4444"
+        case .zh: return "#F59E0B"
+        case .en: return "#3B82F6"
+        case .ja: return "#EC4899"
+        case .ko: return "#8B5CF6"
+        case .multi: return "#10B981"
+        }
+    }
+
+    static func fromCode(_ raw: String?) -> SourceLanguage? {
+        guard let raw else { return nil }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+        guard !normalized.isEmpty else { return nil }
+        if normalized == "vi" || normalized.hasPrefix("vi-") || normalized.contains("viet") {
+            return .vi
+        }
+        if normalized == "zh" || normalized == "cn" || normalized.hasPrefix("zh-") || normalized.contains("chin") || normalized.contains("han") {
+            return .zh
+        }
+        if normalized == "en" || normalized.hasPrefix("en-") || normalized.contains("engl") {
+            return .en
+        }
+        if normalized == "ja" || normalized == "jp" || normalized.hasPrefix("ja-") || normalized.contains("japan") {
+            return .ja
+        }
+        if normalized == "ko" || normalized == "kr" || normalized.hasPrefix("ko-") || normalized.contains("korea") {
+            return .ko
+        }
+        if normalized == "multi" || normalized == "all" || normalized == "auto" || normalized.contains("multi") {
+            return .multi
+        }
+        return nil
+    }
+
+    static func infer(
+        for source: SourceManifest,
+        runtimeOverride: String? = nil,
+        activeUpstreamIDs: Set<String> = []
+    ) -> SourceLanguage {
+        if let explicit = fromCode(runtimeOverride) {
+            return explicit
+        }
+
+        let targetUpstreams: [UpstreamDescriptor] = {
+            if !activeUpstreamIDs.isEmpty {
+                let scoped = source.upstreams.filter { activeUpstreamIDs.contains($0.id) }
+                if !scoped.isEmpty { return scoped }
+            }
+            return source.upstreams
+        }()
+
+        // 1. Check explicit upstream locale/lang metadata
+        var detected: Set<SourceLanguage> = []
+        let configKeys = ["locale", "lang", "language", "translatedLanguage", "originalLanguage", "region"]
+        for up in targetUpstreams {
+            for key in configKeys {
+                if let val = up.config[key]?.string, let parsed = fromCode(val) {
+                    detected.insert(parsed)
+                }
+            }
+        }
+        if detected.count == 1, let single = detected.first {
+            return single
+        }
+        if detected.count > 1 {
+            return .multi
+        }
+
+        // 2. Inspect URLs, names, subtitles, and IDs
+        let upstreamBlob = targetUpstreams.map { up in
+            [
+                up.id,
+                up.displayTitle,
+                up.config["baseURL"]?.string ?? "",
+                up.config["url"]?.string ?? "",
+                up.config["siteURL"]?.string ?? "",
+                up.config["pluginURL"]?.string ?? "",
+                up.config["source"]?.string ?? ""
+            ].joined(separator: " ")
+        }.joined(separator: " ")
+        let rawBlob = "\(source.id.rawValue) \(source.name) \(upstreamBlob)"
+        let lower = rawBlob.lowercased()
+
+        // Script detection (CJK / Kana / Hangul / Vietnamese diacritics)
+        let scalars = rawBlob.unicodeScalars
+        let hasKana = scalars.contains { (0x3040...0x30FF).contains($0.value) }
+        let hasHangul = scalars.contains { (0xAC00...0xD7AF).contains($0.value) }
+        let hasHan = scalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        let viDiacritics = CharacterSet(charactersIn: "ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ")
+        let hasVietnameseChars = rawBlob.rangeOfCharacter(from: viDiacritics) != nil
+
+        if hasKana || lower.contains("syosetsu") || lower.contains("kakuyomu") || lower.contains("rawkuma") || lower.contains(".jp/") || lower.contains("nicovideo") || lower.contains("pixiv") {
+            return .ja
+        }
+        if hasHangul || lower.contains("naver") || lower.contains("kakao") || lower.contains("newtoki") || lower.contains("manhwa18") || lower.contains(".kr/") {
+            return .ko
+        }
+        let zhHints = ["biquge", "qidian", "youku", "iqiyi", "bilibili", "69shu", "uukanshu", "piaotia", "shuqi", "jjwxc", "fanqie", "manhuagui", "dongman", "v.qq.com", "tencent", "baozimh", "colamanga", "ac.qq", "kuaikan"]
+        if hasHan || zhHints.contains(where: { lower.contains($0) }) {
+            return .zh
+        }
+
+        let multiHints = ["mangadex", "keiyoushi", "soundcloud", "youtube", "deezer", "tidal", "apple music", "spotify", "itunes", "vimeo", "stremio", "xvideos", "xhamster", "pornhub", "eporner", "spankbang", "hentai"]
+        if multiHints.contains(where: { lower.contains($0) }) {
+            return .multi
+        }
+
+        let enHints = ["royalroad", "archiveofourown", "ao3", "scribblehub", "novelbin", "readcomiconline", "asuracomic", "mangakakalot", "manganelo", "lightnovelpub", "webnovel.com"]
+        if enHints.contains(where: { lower.contains($0) }) {
+            return .en
+        }
+
+        let viHints = [".vn", "truyen", "phim", "cuutruyen", "otruyen", "nettruyen", "zingmp3", "nhaccuatui", "fpt", "hhpanda", "ophim", "kkphim", "nguonc", "vbook", "metruyen", "tangthuvien", "truyenfull", "vietsub", "thuyet minh", "long tieng", "chill", "bilu", "viet"]
+        if hasVietnameseChars || viHints.contains(where: { lower.contains($0) }) {
+            return .vi
+        }
+
+        return .multi
+    }
+}
+
+struct GenreVisualStyle: Equatable, Sendable {
+    let symbol: String
+    let tintHex: String
+
+    static func resolve(for rawGenreName: String) -> GenreVisualStyle {
+        let key = rawGenreName
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if key.contains("hanh dong") || key.contains("action") || key.contains("vo thuat") || key.contains("martial") || key.contains("shonen") || key.contains("shounen") {
+            return GenreVisualStyle(symbol: "bolt.fill", tintHex: "#F97316")
+        }
+        if key.contains("tinh cam") || key.contains("lang man") || key.contains("romance") || key.contains("ngon tinh") || key.contains("dam my") || key.contains("bach hop") || key.contains("shoujo") || key.contains("love") {
+            return GenreVisualStyle(symbol: "heart.fill", tintHex: "#EC4899")
+        }
+        if key.contains("hai") || key.contains("comedy") || key.contains("chibi") {
+            return GenreVisualStyle(symbol: "face.smiling.fill", tintHex: "#F59E0B")
+        }
+        if key.contains("kinh di") || key.contains("horror") || key.contains("linh di") || key.contains("zombie") || key.contains("ma ") || key == "ma" || key.contains("quy") {
+            return GenreVisualStyle(symbol: "eye.trianglebadge.exclamationmark", tintHex: "#EF4444")
+        }
+        if key.contains("hoat hinh") || key.contains("anime") || key.contains("animation") || key.contains("cartoon") || key.contains("donghua") {
+            return GenreVisualStyle(symbol: "sparkles.tv.fill", tintHex: "#8B5CF6")
+        }
+        if key.contains("co trang") || key.contains("tien hiep") || key.contains("huyen huyen") || key.contains("kiem hiep") || key.contains("tu tien") || key.contains("xuyen khong") || key.contains("trong sinh") || key.contains("fantasy") || key.contains("isekai") || key.contains("phep thuat") || key.contains("magic") {
+            return GenreVisualStyle(symbol: "wand.and.stars", tintHex: "#A855F7")
+        }
+        if key.contains("vien tuong") || key.contains("sci-fi") || key.contains("scifi") || key.contains("khoa hoc") || key.contains("mecha") || key.contains("cyber") {
+            return GenreVisualStyle(symbol: "atom", tintHex: "#06B6D4")
+        }
+        if key.contains("hoc duong") || key.contains("school") || key.contains("thanh xuan") || key.contains("doi thuong") || key.contains("slice of life") {
+            return GenreVisualStyle(symbol: "graduationcap.fill", tintHex: "#14B8A6")
+        }
+        if key.contains("phieu luu") || key.contains("adventure") || key.contains("tham hiem") {
+            return GenreVisualStyle(symbol: "safari.fill", tintHex: "#10B981")
+        }
+        if key.contains("trinh tham") || key.contains("bi an") || key.contains("mystery") || key.contains("hinh su") || key.contains("toi pham") || key.contains("crime") || key.contains("thriller") || key.contains("giat gan") {
+            return GenreVisualStyle(symbol: "magnifyingglass.circle.fill", tintHex: "#6366F1")
+        }
+        if key.contains("tam ly") || key.contains("chinh kich") || key.contains("drama") || key.contains("bi kich") {
+            return GenreVisualStyle(symbol: "theatermasks.fill", tintHex: "#E11D48")
+        }
+        if key.contains("chien tranh") || key.contains("quan su") || key.contains("lich su") || key.contains("historical") || key.contains("war") {
+            return GenreVisualStyle(symbol: "shield.lefthalf.filled", tintHex: "#D97706")
+        }
+        if key.contains("the thao") || key.contains("sport") || key.contains("bong da") {
+            return GenreVisualStyle(symbol: "sportscourt.fill", tintHex: "#22C55E")
+        }
+        if key.contains("am nhac") || key.contains("music") || key.contains("pop") || key.contains("ballad") || key.contains("rap") || key.contains("rock") || key.contains("chill") || key.contains("lofi") || key.contains("edm") || key.contains("acoustic") || key.contains("v-pop") || key.contains("k-pop") || key.contains("us-uk") {
+            return GenreVisualStyle(symbol: "music.note", tintHex: "#EC4899")
+        }
+        if key.contains("gia dinh") || key.contains("thieu nhi") || key.contains("kids") || key.contains("family") {
+            return GenreVisualStyle(symbol: "house.fill", tintHex: "#3B82F6")
+        }
+        if key.contains("tai lieu") || key.contains("documentary") || key.contains("giao duc") {
+            return GenreVisualStyle(symbol: "book.closed.fill", tintHex: "#0EA5E9")
+        }
+        if key.contains("phim le") || key.contains("movie") || key.contains("chieu rap") {
+            return GenreVisualStyle(symbol: "film.fill", tintHex: "#F43F5E")
+        }
+        if key.contains("phim bo") || key.contains("series") || key.contains("tv show") || key.contains("truyen hinh") {
+            return GenreVisualStyle(symbol: "tv.fill", tintHex: "#6366F1")
+        }
+        if key.contains("phim ngan") || key.contains("short") || key.contains("reel") {
+            return GenreVisualStyle(symbol: "play.rectangle.on.rectangle.fill", tintHex: "#F97316")
+        }
+        if key.contains("18+") || key.contains("adult") || key.contains("ecchi") || key.contains("hentai") || key.contains("smut") || key.contains("nsfw") || key.contains("jav") {
+            return GenreVisualStyle(symbol: "flame.fill", tintHex: "#DC2626")
+        }
+        if key.contains("do thi") || key.contains("he thong") || key.contains("mat the") || key.contains("game") || key.contains("dau tri") || key.contains("vong du") {
+            return GenreVisualStyle(symbol: "gamecontroller.fill", tintHex: "#0EA5E9")
+        }
+        if key.contains("am thuc") || key.contains("cooking") || key.contains("food") {
+            return GenreVisualStyle(symbol: "fork.knife", tintHex: "#F59E0B")
+        }
+
+        let fallbacks: [GenreVisualStyle] = [
+            GenreVisualStyle(symbol: "tag.fill", tintHex: "#6366F1"),
+            GenreVisualStyle(symbol: "bookmark.fill", tintHex: "#0EA5E9"),
+            GenreVisualStyle(symbol: "sparkle", tintHex: "#A855F7"),
+            GenreVisualStyle(symbol: "star.fill", tintHex: "#F59E0B"),
+            GenreVisualStyle(symbol: "flame.fill", tintHex: "#F97316"),
+            GenreVisualStyle(symbol: "square.grid.2x2.fill", tintHex: "#10B981")
+        ]
+        var hash: UInt64 = 5381
+        for byte in key.utf8 {
+            hash = ((hash << 5) &+ hash) &+ UInt64(byte)
+        }
+        return fallbacks[Int(hash % UInt64(fallbacks.count))]
+    }
+}
+
 struct CustomSourceMergeGroup: Identifiable, Codable, Hashable, Sendable {
     var id: String
     var name: String

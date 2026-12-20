@@ -85,6 +85,14 @@ jobs:
           echo "ERROR: Failed to install MetalToolchain" >&2
           exit 1
 
+      - name: Cache SwiftPM SourcePackages (VLCKitSPM)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/SourcePackages
+          key: ${{ runner.os }}-spm-vlckit-${{ hashFiles('scripts/gen_xcodeproj.py') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-vlckit-
+
       - name: Resolve Swift Package Dependencies (VLCKitSPM)
         run: |
           set -euo pipefail

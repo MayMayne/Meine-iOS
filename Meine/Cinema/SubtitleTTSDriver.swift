@@ -265,9 +265,28 @@ final class SubtitleTTSDriver {
               classified.confidence >= 0.63 else {
             return baseConfig
         }
-        let isVieNeu = baseConfig.model.lowercased().contains("vieneu") || baseConfig.baseURL.lowercased().contains("vieneu")
+        let lowerModel = baseConfig.model.lowercased()
+        let lowerBase = baseConfig.baseURL.lowercased()
         var updated = baseConfig
-        if isVieNeu {
+        if lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices") || lowerBase.contains("meine-voices") {
+            let installedPacks = LocalAIModelManager.shared.installedVoicePackIDs
+            let targetPack = classified.isFemale ? "voice-tiktok-vi" : "voice-nomadland-vi"
+            if installedPacks.contains(targetPack) {
+                updated.ttsVoiceID = LocalAIModelCatalog.meineVoiceToken(for: targetPack)
+            }
+            return updated
+        }
+        if lowerModel.contains("korva") || lowerBase.contains("korva") {
+            let installedKorva = LocalAIModelManager.shared.installedKorvaVoiceIDs
+            let pool = classified.isFemale
+                ? ["ngoc_huyen", "khanh_vy", "bao_kim", "phuong_linh", "quynh_nhu"]
+                : ["hoang_nam", "thanh_phong", "gia_bao", "quang_huy", "huu_dat"]
+            if let matched = pool.first(where: { installedKorva.contains($0) }) {
+                updated.ttsVoiceID = "korva:\(matched)"
+            }
+            return updated
+        }
+        if lowerModel.contains("vieneu") || lowerBase.contains("vieneu") {
             updated.ttsVoiceID = classified.isFemale ? "Ái Hân" : "Adam"
             return updated
         }

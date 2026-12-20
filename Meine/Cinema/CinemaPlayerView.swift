@@ -3152,6 +3152,59 @@ struct CinemaPlayerView: View {
                     .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                     .disabled(liveSTT.isExtractingWhisper)
                 }
+                // On-device SenseVoice STT & Silero VAD quick badges
+                let sttMgr = LocalAIModelManager.shared
+                let hasSense = sttMgr.installedPackIDs.contains("sensevoice-stt-int8")
+                let hasVAD = sttMgr.installedPackIDs.contains("silero-vad-onnx")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if hasSense {
+                            Label("SenseVoice AI đã cài", systemImage: "checkmark.circle.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(app.theme.successColor)
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(app.theme.successColor.opacity(0.14), in: Capsule())
+                        } else if let pack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "sensevoice-stt-int8" }) {
+                            Button {
+                                HapticTap.light()
+                                sttMgr.downloadPack(pack)
+                            } label: {
+                                Label(
+                                    sttMgr.activeDownloads[pack.id] != nil ? "Đang tải SenseVoice…" : "Tải SenseVoice Offline",
+                                    systemImage: "arrow.down.circle"
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if hasVAD {
+                            Label("Silero VAD đã bật", systemImage: "checkmark.circle.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(app.theme.successColor)
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(app.theme.successColor.opacity(0.14), in: Capsule())
+                        } else if let pack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "silero-vad-onnx" }) {
+                            Button {
+                                HapticTap.light()
+                                sttMgr.downloadPack(pack)
+                            } label: {
+                                Label(
+                                    sttMgr.activeDownloads[pack.id] != nil ? "Đang tải Silero VAD…" : "Tải Silero VAD (2.2 MB)",
+                                    systemImage: "waveform.badge.magnifyingglass"
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(app.theme.surfaceCardFill, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
             .padding(14)
             .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
@@ -3168,6 +3221,22 @@ struct CinemaPlayerView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Thuyết minh phụ đề")
                             .font(.subheadline.weight(.semibold))
+                        let genderMgr = LocalAIModelManager.shared
+                        if genderMgr.installedPackIDs.contains("voice-gender-q8") {
+                            Text("Voice Gender AI · Tự khớp giọng Nam/Nữ")
+                                .font(.caption2)
+                                .foregroundStyle(app.theme.successColor)
+                        } else if let pack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "voice-gender-q8" }) {
+                            Button {
+                                HapticTap.light()
+                                genderMgr.downloadPack(pack)
+                            } label: {
+                                Text(genderMgr.activeDownloads[pack.id] != nil ? "Đang tải Voice Gender AI…" : "+ Tải Voice Gender AI (15.8 MB) tự khớp giọng Nam/Nữ")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                     Spacer()
                     Toggle("", isOn: Binding(
@@ -3211,13 +3280,15 @@ struct CinemaPlayerView: View {
                 }
 
                 if subtitleTTS.isEnabled {
+                    let localMgr = LocalAIModelManager.shared
                     Picker("Nguồn giọng", selection: Binding(
                         get: { subtitleTTS.useAI },
                         set: { next in
                             subtitleTTS.useAI = next
                             app.cinemaDefaults.subtitleDubbingUseAI = next
+                            UserDefaults.standard.set(!next, forKey: "meine.tts.userForcedSystem")
                             if next, let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
-                                LocalAIModelManager.shared.refreshInstalledState()
+                                localMgr.refreshInstalledState()
                                 sanitizeCinemaLocalAIVoiceOverrideIfNeeded(for: activeTTS)
                             }
                             subtitleTTS.handleSeek()
@@ -3237,7 +3308,6 @@ struct CinemaPlayerView: View {
                     .pickerStyle(.segmented)
 
                     if subtitleTTS.useAI {
-                        let localMgr = LocalAIModelManager.shared
                         let ttsProviders = app.ttsCapableAIProviders
                         if ttsProviders.isEmpty {
                             Text("Đang dùng giọng iOS. Thêm AI TTS trong Cài đặt.")
@@ -3282,10 +3352,10 @@ struct CinemaPlayerView: View {
                                                     MeineChoiceChip(title: p.name, isSelected: sel) {
                                                         app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
                                                         localMgr.preferredLocalTTSVoice = p.id
-                                                        let isVieNeuVoice = LocalAIModelCatalog.vieNeuNanoVoices.contains {
-                                                            $0.caseInsensitiveCompare(p.id) == .orderedSame
-                                                        }
-                                                        let targetProvID = isVieNeuVoice ? "localai.vieneu" : "localai.ttsvn"
+                                                        let targetProvID = LocalAIRuntimeEngine.providerID(
+                                                            forLocalVoiceID: p.id,
+                                                            extraPacks: localMgr.userImportedVoicePacks
+                                                        )
                                                         if activeTTS.id != targetProvID,
                                                            ttsProviders.contains(where: { $0.id == targetProvID }) {
                                                             app.selectActiveTTSProvider(targetProvID)
@@ -4257,29 +4327,27 @@ struct CinemaPlayerView: View {
                 .buttonStyle(.plain)
 
                 if !usingWebPlayer {
-                    HStack {
-                        Text("Khuếch đại âm lượng")
-                            .font(.caption.weight(.medium))
-                        Spacer()
-                        Text("\(Int((app.cinemaVolumeBoost * 100).rounded()))%")
-                            .font(.caption.monospacedDigit().weight(.bold))
-                            .foregroundStyle(app.cinemaVolumeBoost > 1.02 ? app.theme.filledAccentColor : .secondary)
-                    }
-                    Slider(
-                        value: Binding(
-                            get: { app.cinemaVolumeBoost },
-                            set: { val in
-                                app.cinemaVolumeBoost = min(max(val, 1.0), 2.0)
-                                host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
-                            }
+                    MeineAudioAmplifierCard(
+                        preampDB: Binding(
+                            get: { app.cinemaPreampDB },
+                            set: { app.cinemaPreampDB = min(max($0, -12.0), 12.0) }
                         ),
-                        in: 1.0...2.0,
-                        step: 0.05,
-                        onEditingChanged: { editing in
-                            if !editing { app.persistSoon() }
+                        volumeBoost: Binding(
+                            get: { app.cinemaVolumeBoost },
+                            set: { app.cinemaVolumeBoost = min(max($0, 1.0), 3.0) }
+                        ),
+                        accent: app.theme.filledAccentColor,
+                        onChanged: {
+                            host.configureAudioDSP(
+                                mode: app.cinemaAudioMode,
+                                volumeBoost: app.cinemaVolumeBoost,
+                                preampDB: app.cinemaPreampDB
+                            )
+                        },
+                        onCommit: {
+                            app.persistSoon()
                         }
                     )
-                    .tint(app.theme.filledAccentColor)
                 }
             }
 
@@ -6270,7 +6338,7 @@ struct CinemaPlayerView: View {
             startTime: mirrorNeedsVLC && resumeSec > 1 ? resumeSec : nil,
             cleanHLSAds: app.cinemaHLSAdBlockEnabled
         )
-        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
         if !mirrorNeedsVLC && resumeSec > 1 { host.seek(to: resumeSec) }
         host.play()
         app.showHUD("Đã chuyển luồng dự phòng #\(index + 1)")
@@ -6570,7 +6638,12 @@ struct CinemaPlayerView: View {
         liveSTT.language = LiveSTTLanguage(rawValue: d.liveSTTLanguageRaw) ?? .auto
         liveSTT.autoTranslateToVietnamese = d.liveSTTAutoTranslate
         subtitleTTS.isEnabled = d.subtitleDubbingEnabled
-        subtitleTTS.useAI = d.subtitleDubbingUseAI
+        let userForcedSystem = UserDefaults.standard.bool(forKey: "meine.tts.userForcedSystem")
+        if !d.subtitleDubbingUseAI && !userForcedSystem && LocalAIModelManager.shared.hasAnyNeuralTTSBackbone {
+            subtitleTTS.useAI = true
+        } else {
+            subtitleTTS.useAI = d.subtitleDubbingUseAI
+        }
         subtitleTTS.baseRate = Double(d.subtitleDubbingRate)
         subtitleTTS.duckingGain = Float(d.subtitleDubbingDuckingVolume)
         subtitleTTS.offlineVoiceID = d.subtitleDubbingVoiceID.isEmpty ? app.offlineTTSVoiceID : d.subtitleDubbingVoiceID
@@ -6937,7 +7010,7 @@ struct CinemaPlayerView: View {
                 cleanHLSAds: app.cinemaHLSAdBlockEnabled
             )
             host.setRate(playbackRate)
-            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
             host.play()
             if !needsVLC {
                 app.cinemaSession.configurePiPIfNeeded()
@@ -8168,7 +8241,7 @@ struct CinemaPlayerView: View {
             )
             host.setRate(targetIsLive ? 1.0 : playbackRate)
             host.setSubtitleDelay(cueTimeOffsetSeconds)
-            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
             host.configureColorPreset(app.effectiveCinemaColorPreset(forSeriesKey: activeSeriesKey), attachNow: false)
             syncPiPCaptionProvider()
             refreshLocalFolderSubtitlesAndEmbeddedTracks(
@@ -8594,7 +8667,7 @@ struct CinemaPlayerView: View {
             isDriveStream: true,
             startTime: rawNeedsVLC && resumeSec > 1 ? resumeSec : nil
         )
-        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
         if !rawNeedsVLC && resumeSec > 1 { host.seek(to: resumeSec) }
         host.play()
         app.showHUD("Đang chuyển sang bản gốc Google Drive…")
@@ -8791,7 +8864,7 @@ struct CinemaPlayerView: View {
                             isDriveStream: isCloud,
                             startTime: resumeSec > 1 ? resumeSec : nil
                         )
-                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                         host.play()
                         app.showHUD("Âm thanh định dạng mở rộng — tự chuyển bộ giải mã VLC")
                         continue
@@ -8901,7 +8974,7 @@ struct CinemaPlayerView: View {
                                 isDriveStream: true,
                                 startTime: useVLC && resumeSec > 1 ? resumeSec : nil
                             )
-                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                             if !useVLC && resumeSec > 1 { host.seek(to: resumeSec) }
                             host.play()
                             app.showHUD("Đã làm mới luồng nhanh Drive…")
@@ -8943,7 +9016,7 @@ struct CinemaPlayerView: View {
                         isDriveStream: isCloudDriveURL,
                         startTime: nil
                     )
-                    host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                    host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                     if resumeSec > 1 { host.seek(to: resumeSec) }
                     host.play()
                     app.showHUD("Đã tự động chuyển trình phát mở rộng (VLC)")
@@ -8969,7 +9042,7 @@ struct CinemaPlayerView: View {
                         contentType: cachedResolvedContentType,
                         isDriveStream: isCloudDriveURL
                     )
-                    host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                    host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                     if resumeSec > 1 {
                         app.cinemaSession.pendingSeekTarget = resumeSec
                         app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(3.5)
@@ -9035,7 +9108,7 @@ struct CinemaPlayerView: View {
                                 isDriveStream: true,
                                 startTime: nil
                             )
-                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                             if resumeSec > 1 { host.seek(to: resumeSec) }
                             host.play()
                             app.showHUD("Đang làm mới liên kết đám mây…")
@@ -9097,7 +9170,7 @@ struct CinemaPlayerView: View {
                                 isDriveStream: true,
                                 startTime: nil
                             )
-                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                             if resumeSec > 1 { host.seek(to: resumeSec) }
                             host.play()
                             app.showHUD("File gốc đạt giới hạn 24h — tự chuyển luồng nhanh Drive \(fastOpt.qualityBadge)")
@@ -9160,7 +9233,7 @@ struct CinemaPlayerView: View {
                         cachedResolvedPlayURLItemID = activeItem.id
                         cachedResolvedPlayURL = resolvedMirror
                         host.load(url: readyMirror, preferVLC: useVLC, isLive: false, badge: activeItem.badge, contentType: mirrorCType, isDriveStream: isCloudDriveURL)
-                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                         if resumeSec > 1 { host.seek(to: resumeSec) }
                         host.play()
                         app.showHUD("Token hết hạn — đang chuyển sang đường truyền công khai…")
@@ -9202,7 +9275,7 @@ struct CinemaPlayerView: View {
                             isDriveStream: true,
                             startTime: nil
                         )
-                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                         if resumeSec > 1 { host.seek(to: resumeSec) }
                         host.play()
                         app.showHUD("Đã chuyển luồng nhanh Drive \(fastOpt.qualityBadge) (Mặc định)")
@@ -9265,7 +9338,7 @@ struct CinemaPlayerView: View {
                                 badge: activeItem.badge,
                                 liveReconnectAttempt: liveFailoverAttempts
                             )
-                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                             host.play()
                             app.showHUD("Chuyển link dự phòng trực tiếp (\(activeMirrorIndex)/\(liveMirrors.count))…")
                             continue
@@ -9300,7 +9373,7 @@ struct CinemaPlayerView: View {
                             badge: activeItem.badge,
                             liveReconnectAttempt: liveFailoverAttempts
                         )
-                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                         host.play()
                         continue
                     }
@@ -9445,7 +9518,7 @@ struct CinemaPlayerView: View {
                                 startTime: mirrorNeedsVLC && resumeSec > 1 ? resumeSec : nil,
                                 cleanHLSAds: app.cinemaHLSAdBlockEnabled
                             )
-                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                             if !mirrorNeedsVLC && resumeSec > 1 { host.seek(to: resumeSec) }
                             host.play()
                             if !mirrorNeedsVLC {
@@ -9556,7 +9629,7 @@ struct CinemaPlayerView: View {
                             isDriveStream: true,
                             startTime: needVLC && resumeSec > 1 ? resumeSec : nil
                         )
-                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                         if !needVLC && resumeSec > 1 { host.seek(to: resumeSec) }
                         host.play()
                         app.showHUD("Đang làm mới luồng Drive…")
@@ -9585,7 +9658,7 @@ struct CinemaPlayerView: View {
                             isDriveStream: isCloudDriveURL,
                             startTime: resumeSec > 1 ? resumeSec : nil
                         )
-                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                        host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                         host.play()
                         app.showHUD("Đã tự động chuyển trình phát mở rộng (VLC)")
                     } else {
@@ -12527,6 +12600,7 @@ final class CinemaPlaybackHost {
     @ObservationIgnored private var dubbingGain: Float = 1.0
     @ObservationIgnored private var currentAudioMode: CinemaAudioMode = .standard
     @ObservationIgnored private var currentVolumeBoost: Double = 1.0
+    @ObservationIgnored private var currentPreampDB: Double = 0.0
     @ObservationIgnored private weak var boundLayer: AVPlayerLayer?
     @ObservationIgnored private var activeAsset: AVURLAsset?
     @ObservationIgnored private var loadedPlayableURL: URL?
@@ -13566,15 +13640,17 @@ final class CinemaPlaybackHost {
         return url
     }
 
-    func configureAudioDSP(mode: CinemaAudioMode, volumeBoost: Double) {
+    func configureAudioDSP(mode: CinemaAudioMode, volumeBoost: Double, preampDB: Double = 0.0) {
         currentAudioMode = mode
-        currentVolumeBoost = min(max(volumeBoost, 1.0), 2.0)
-        audioDSP.update(mode: mode, volumeBoost: currentVolumeBoost)
+        currentVolumeBoost = min(max(volumeBoost, 1.0), 3.0)
+        currentPreampDB = min(max(preampDB, -12.0), 12.0)
+        audioDSP.update(mode: mode, volumeBoost: currentVolumeBoost, preampDB: currentPreampDB)
         CinemaAudioDSPProcessor.applyAudioSessionTuning(for: mode)
         applyEffectiveVolume()
         applyVLCModeEQ()
-        // Lazily attach MTAudioProcessingTap only when user enables Cinema DSP or Volume Boost (never on HLS, Live, or locked-out items!)
-        if !usingVLC && !loadedURLIsHLS && !loadedURLIsLive && !audioTapLockedOut && !hasLiveAudioTap && (mode != .standard || currentVolumeBoost > 1.005) {
+        // Lazily attach MTAudioProcessingTap only when user enables Cinema DSP, Preamp, or Volume Boost (never on HLS, Live, or locked-out items!)
+        let ampActive = currentVolumeBoost > 1.005 || abs(currentPreampDB) > 0.1
+        if !usingVLC && !loadedURLIsHLS && !loadedURLIsLive && !audioTapLockedOut && !hasLiveAudioTap && (mode != .standard || ampActive) {
             Task { [weak self] in
                 await self?.attachAudioMixIfPossible()
             }
@@ -13584,7 +13660,9 @@ final class CinemaPlaybackHost {
     private func applyVLCModeEQ() {
         #if canImport(VLCKitSPM)
         guard usingVLC else { return }
-        if currentAudioMode == .standard {
+        let extraBoostDB: Float = currentVolumeBoost > 2.0 ? Float(20.0 * log10(currentVolumeBoost / 2.0)) : 0.0
+        let totalPreamp = min(20.0, max(-20.0, Float(currentPreampDB) + extraBoostDB + (currentAudioMode == .nightMode ? 2.5 : 0.0)))
+        if currentAudioMode == .standard && abs(totalPreamp) < 0.1 {
             if vlcPlayer.equalizer != nil {
                 vlcPlayer.equalizer = nil
             }
@@ -13592,7 +13670,7 @@ final class CinemaPlaybackHost {
         }
         let vlcEQ = VLCAudioEqualizer()
         let curve = currentAudioMode.vlcTenBandEQ
-        vlcEQ.preAmplification = currentAudioMode == .nightMode ? 2.5 : 0.0
+        vlcEQ.preAmplification = totalPreamp
         for (i, band) in vlcEQ.bands.enumerated() where curve.indices.contains(i) {
             band.amplification = curve[i]
         }
@@ -13620,7 +13698,7 @@ final class CinemaPlaybackHost {
             hasLiveAudioTap = false
             return
         }
-        let needsDSP = (currentAudioMode != .standard) || (currentVolumeBoost > 1.005) || forceForLiveSTT
+        let needsDSP = (currentAudioMode != .standard) || (currentVolumeBoost > 1.005) || abs(currentPreampDB) > 0.1 || forceForLiveSTT
         guard needsDSP else {
             hasLiveAudioTap = false
             return

@@ -226,6 +226,7 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
     private let lock = NSLock()
     private var mode: CinemaAudioMode = .standard
     private var volumeBoost: Double = 1.0
+    private var preampDB: Double = 0.0
     private var sampleRate: Double = 48_000
     private var dirty = true
 
@@ -389,10 +390,18 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         speechRing.commitWrite(newCursor: cur, count: frameCount)
     }
 
-    func update(mode: CinemaAudioMode, volumeBoost: Double) {
+    /// Computes total linear amplifier gain from volume boost (`1.0...3.0`) and preamp (`-12...+12 dB`).
+    nonisolated static func effectiveAmplifierGain(volumeBoost: Double, preampDB: Double) -> Double {
+        let clampedBoost = min(max(volumeBoost, 1.0), 3.0)
+        let clampedPreamp = min(max(preampDB, -12.0), 12.0)
+        return clampedBoost * pow(10.0, clampedPreamp / 20.0)
+    }
+
+    func update(mode: CinemaAudioMode, volumeBoost: Double, preampDB: Double = 0.0) {
         lock.lock()
         self.mode = mode
-        self.volumeBoost = min(max(volumeBoost, 1.0), 2.0)
+        self.volumeBoost = min(max(volumeBoost, 1.0), 3.0)
+        self.preampDB = min(max(preampDB, -12.0), 12.0)
         self.dirty = true
         lock.unlock()
     }
@@ -563,9 +572,9 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         if dirty { rebuildFiltersLocked() }
 
         let activeMode = mode
-        let boost = volumeBoost
+        let boost = Self.effectiveAmplifierGain(volumeBoost: volumeBoost, preampDB: preampDB)
         let sr = sampleRate
-        if activeMode == .standard && boost <= 1.005 { return }
+        if activeMode == .standard && abs(boost - 1.0) <= 0.005 { return }
 
         let attack = exp(-1.0 / (0.008 * sr))
         let release = exp(-1.0 / (0.180 * sr))
@@ -621,9 +630,9 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         if dirty { rebuildFiltersLocked() }
 
         let activeMode = mode
-        let boost = volumeBoost
+        let boost = Self.effectiveAmplifierGain(volumeBoost: volumeBoost, preampDB: preampDB)
         let sr = sampleRate
-        if activeMode == .standard && boost <= 1.005 { return }
+        if activeMode == .standard && abs(boost - 1.0) <= 0.005 { return }
 
         let attack = exp(-1.0 / (0.008 * sr))
         let release = exp(-1.0 / (0.180 * sr))
@@ -688,9 +697,9 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
         }
         if dirty { rebuildFiltersLocked() }
         let activeMode = mode
-        let boost = volumeBoost
+        let boost = Self.effectiveAmplifierGain(volumeBoost: volumeBoost, preampDB: preampDB)
         let sr = sampleRate
-        if activeMode == .standard && boost <= 1.005 { return }
+        if activeMode == .standard && abs(boost - 1.0) <= 0.005 { return }
 
         let attack = exp(-1.0 / (0.008 * sr))
         let release = exp(-1.0 / (0.180 * sr))

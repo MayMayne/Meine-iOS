@@ -625,16 +625,61 @@ actor VBookPackageStore {
         memory[key] = pkg
     }
 
+    nonisolated static var localPluginsRootDir: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return appSupport.appendingPathComponent("Meine/VBookLocalPlugins", isDirectory: true)
+    }
+
+    /// Resolves durable `meine-local-vbook://<relative>` URLs AND heals stale container-UUID `file://.../VBookLocalPlugins/...` paths across app reinstalls/updates.
+    nonisolated static func resolveLocalPluginURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "meine-local-vbook://"
+        if trimmed.lowercased().hasPrefix(prefix) {
+            let rel = String(trimmed.dropFirst(prefix.count))
+                .removingPercentEncoding ?? String(trimmed.dropFirst(prefix.count))
+            let safeParts = rel.split(separator: "/").map(String.init).filter { $0 != ".." && $0 != "." && !$0.isEmpty }
+            guard !safeParts.isEmpty else { return nil }
+            var dest = localPluginsRootDir
+            for p in safeParts { dest.appendPathComponent(p) }
+            return dest
+        }
+        if let u = URL(string: trimmed), u.isFileURL {
+            if FileManager.default.fileExists(atPath: u.path) {
+                return u
+            }
+            // Recover from rotated iOS sandbox container UUIDs for previously saved VBookLocalPlugins paths
+            let marker = "/VBookLocalPlugins/"
+            if let range = u.path.range(of: marker) {
+                let rel = String(u.path[range.upperBound...])
+                let safeParts = rel.split(separator: "/").map(String.init).filter { $0 != ".." && $0 != "." && !$0.isEmpty }
+                if !safeParts.isEmpty {
+                    var healed = localPluginsRootDir
+                    for p in safeParts { healed.appendPathComponent(p) }
+                    if FileManager.default.fileExists(atPath: healed.path) {
+                        return healed
+                    }
+                }
+            }
+            return u
+        }
+        return nil
+    }
+
     private nonisolated static func downloadAndExtractPackage(clean: String, rawURL: String, key: String, dir: URL) async -> LoadedVBookPackage? {
-        guard let url = URL(string: clean) else { return nil }
-        if url.isFileURL {
+        if let localURL = Self.resolveLocalPluginURL(from: clean) ?? Self.resolveLocalPluginURL(from: rawURL) {
             var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                if let folderPkg = Self.readPackageFromDisk(dir: url, pluginID: key) {
+            if FileManager.default.fileExists(atPath: localURL.path, isDirectory: &isDir), isDir.boolValue {
+                if let folderPkg = Self.readPackageFromDisk(dir: localURL, pluginID: key) {
                     return folderPkg
                 }
             }
+            if let d = try? Data(contentsOf: localURL) {
+                return Self.extractPackageFromZIPData(d, key: key, dir: dir)
+            }
+            return nil
         }
+        guard let url = URL(string: clean) else { return nil }
         let zipData: Data
         if url.isFileURL {
             guard let d = try? Data(contentsOf: url) else { return nil }
@@ -678,6 +723,10 @@ actor VBookPackageStore {
             zipData = downloaded
         }
 
+        return Self.extractPackageFromZIPData(zipData, key: key, dir: dir)
+    }
+
+    nonisolated static func extractPackageFromZIPData(_ zipData: Data, key: String, dir: URL) -> LoadedVBookPackage? {
         guard let entries = try? ZIPStreamArchive.indexEntries(in: zipData) else { return nil }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -724,6 +773,214 @@ actor VBookPackageStore {
             }
         }
         return LoadedVBookPackage(pluginID: key, manifest: manifest, scripts: scripts)
+    }
+
+    /// Unified local `.zip` source classifier & stager used by SourceImportSheet (all tabs) and Files "Mở bằng Meine".
+    /// Handles:
+    /// 1) Multi-plugin vBook bundles (`>= 2` `plugin.json`) → stages into durable `meine-local-vbook://` directories & returns `.vbookBundle`.
+    /// 2) Single vBook plugin (`1` `plugin.json`, root or nested) → reads REAL `plugin.json` metadata (`name`, `type`, `source`, `locale`, `author`) & stages with durable `meine-local-vbook://` path!
+    /// 3) ZIP containing Meine `.json` source manifest(s), vBook/Vax/MeineMusic/Mihon repo `.json`, or `.m3u`/`.m3u8` IPTV playlists!
+    /// 4) Media folder `.zip` (movies, music, manga, books) → returns `.mediaFolderArchive` for `AppModel.importZIPFolderSource`.
+    enum LocalZIPClassification: Sendable {
+        case manifests([SourceManifest])
+        case vbookBundle(VBookRepoIndex)
+        case vaxRepo(VaxRepoIndex)
+        case meineMusicRepo(MeineMusicRepoIndex)
+        case mihonRepo(MihonRepoIndex)
+        case mediaFolderArchive(URL)
+        case error(String)
+    }
+
+    nonisolated static func inspectAndStageLocalZIP(
+        at sourceURL: URL,
+        storageRoot: URL? = nil
+    ) -> LocalZIPClassification {
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
+
+        let destRoot = storageRoot ?? localPluginsRootDir
+        try? FileManager.default.createDirectory(at: destRoot, withIntermediateDirectories: true)
+
+        guard let entries = try? ZIPStreamArchive.indexEntries(at: sourceURL) else {
+            return .error("Tệp .zip bị hỏng hoặc không đúng chuẩn ZIP.")
+        }
+        let validFiles = entries.filter { !$0.isDirectory && !$0.isSystemJunk }
+        guard !validFiles.isEmpty else {
+            return .error("Tệp .zip đang trống.")
+        }
+
+        // 1. Check for vBook `plugin.json` entries (root or nested inside folders)
+        let pluginManifestEntries = validFiles.filter { entry in
+            let norm = entry.name.replacingOccurrences(of: "\\", with: "/")
+            return (norm as NSString).lastPathComponent.lowercased() == "plugin.json"
+        }
+
+        if !pluginManifestEntries.isEmpty {
+            let batchSlug = "pack-\(UUID().uuidString.prefix(8).lowercased())"
+            let batchRoot = destRoot.appendingPathComponent(batchSlug, isDirectory: true)
+            try? FileManager.default.createDirectory(at: batchRoot, withIntermediateDirectories: true)
+
+            var repoEntries: [VBookRepoEntry] = []
+            for (idx, mEntry) in pluginManifestEntries.enumerated() {
+                let norm = mEntry.name.replacingOccurrences(of: "\\", with: "/")
+                let prefix: String = {
+                    if let slash = norm.lastIndex(of: "/") {
+                        return String(norm[...slash])
+                    }
+                    return ""
+                }()
+                let subSlug = "p\(idx)"
+                let relDurablePath = "\(batchSlug)/\(subSlug)"
+                let pluginDir = batchRoot.appendingPathComponent(subSlug, isDirectory: true)
+                let srcDir = pluginDir.appendingPathComponent("src", isDirectory: true)
+                try? FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+
+                guard let mData = try? ZIPStreamArchive.readEntry(mEntry, from: sourceURL) else { continue }
+                try? mData.write(to: pluginDir.appendingPathComponent("plugin.json"), options: .atomic)
+                guard let decoded = try? JSONDecoder().decode(VBookPluginManifest.self, from: mData) else { continue }
+
+                let srcURL = decoded.metadata.source ?? ""
+                let author = decoded.metadata.author ?? "vBook"
+                let declaredEncrypt = decoded.metadata.encrypt ?? false
+
+                for e in validFiles {
+                    let eNorm = e.name.replacingOccurrences(of: "\\", with: "/")
+                    guard prefix.isEmpty || eNorm.hasPrefix(prefix) else { continue }
+                    let fileName = (eNorm as NSString).lastPathComponent
+                    guard fileName.lowercased().hasSuffix(".js"),
+                          let fd = try? ZIPStreamArchive.readEntry(e, from: sourceURL) else { continue }
+                    let rawStr = String(data: fd, encoding: .utf8) ?? String(data: fd, encoding: .isoLatin1) ?? ""
+                    let plainStr = decryptEncryptedVBookScriptIfNeeded(
+                        rawStr,
+                        source: srcURL,
+                        author: author,
+                        forceAttempt: declaredEncrypt
+                    )
+                    if let outD = plainStr.data(using: .utf8) {
+                        try? outD.write(to: srcDir.appendingPathComponent(fileName), options: .atomic)
+                    }
+                }
+
+                let meta = decoded.metadata
+                let durableURL = storageRoot == nil
+                    ? "meine-local-vbook://\(relDurablePath)"
+                    : pluginDir.absoluteString
+                repoEntries.append(VBookRepoEntry(
+                    name: meta.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? sourceURL.deletingPathExtension().lastPathComponent
+                        : meta.name,
+                    author: author,
+                    path: durableURL,
+                    version: meta.version ?? 1,
+                    source: srcURL,
+                    icon: nil,
+                    description: meta.description ?? "",
+                    type: meta.type ?? "novel",
+                    locale: meta.locale ?? "vi_VN",
+                    tag: meta.tag
+                ))
+            }
+
+            if repoEntries.count == 1, let single = repoEntries.first {
+                return .manifests([VBookRepoParser.makeManifest(from: single)])
+            }
+            if repoEntries.count >= 2 {
+                let zipFileName = sourceURL.lastPathComponent
+                let repo = VBookRepoIndex(
+                    repoURL: zipFileName,
+                    author: "vBook Bundle",
+                    description: "\(repoEntries.count) tiện ích mở rộng từ \(zipFileName)",
+                    entries: repoEntries
+                )
+                return .vbookBundle(repo)
+            }
+        }
+
+        // 2. Check for Meine JSON manifests, Repo indexes, or M3U/M3U8 IPTV playlists inside the ZIP
+        let jsonOrPlaylistEntries = validFiles.filter { entry in
+            let ext = ((entry.name as NSString).pathExtension).lowercased()
+            return ext == "json" || ext == "m3u" || ext == "m3u8"
+        }
+        if !jsonOrPlaylistEntries.isEmpty {
+            var parsedManifests: [SourceManifest] = []
+            for entry in jsonOrPlaylistEntries {
+                guard entry.uncompressedSize <= 32 * 1024 * 1024,
+                      let data = try? ZIPStreamArchive.readEntry(entry, from: sourceURL),
+                      !data.isEmpty else { continue }
+                let ext = ((entry.name as NSString).pathExtension).lowercased()
+                let fileLabel = ((entry.name as NSString).lastPathComponent as NSString).deletingPathExtension
+                if ext == "m3u" || ext == "m3u8" {
+                    let unzipped = IPTVExtendedParser.gunzipIfNeeded(data)
+                    if let text = String(data: unzipped, encoding: .utf8) ?? String(data: unzipped, encoding: .isoLatin1),
+                       text.contains("#EXTM3U") || text.contains("#EXTINF") {
+                        let slug = String(StableHash.sha256Hex(of: unzipped).prefix(10))
+                        let upID = "m3u-zip-\(slug)"
+                        let parsed = IPTVExtendedParser.parseExtendedM3U(text, upstreamID: upID, origin: nil)
+                        if !parsed.items.isEmpty {
+                            var cfg: [String: JSONValue] = [:]
+                            if let epg = parsed.epgURL { cfg["epgURL"] = .string(epg) }
+                            parsedManifests.append(SourceManifest(
+                                id: SourceID(rawValue: "iptv.zip.\(slug)"),
+                                name: fileLabel.isEmpty ? "IPTV Playlist" : fileLabel,
+                                version: "1.0",
+                                design: SourceDesignTheme(
+                                    eyebrow: "IPTV · ZIP",
+                                    tagline: "\(parsed.items.count) kênh IPTV từ tệp nén",
+                                    iconSymbol: "tv.and.mediabox",
+                                    accentHex: "#EF4444",
+                                    fontStyle: "cleanSans",
+                                    cardStyle: "glass",
+                                    defaultLayout: "auto"
+                                ),
+                                upstreams: cfg.isEmpty ? [] : [UpstreamDescriptor(id: upID, kind: .iptvM3U, config: .object(cfg))],
+                                catalog: parsed.items
+                            ))
+                        }
+                    }
+                    continue
+                }
+                if let musicRepo = MeineMusicRepoParser.parseRepoIndex(data: data, repoURL: entry.name) {
+                    if parsedManifests.isEmpty { return .meineMusicRepo(musicRepo) }
+                }
+                if let vaxRepo = VaxRepoParser.parseRepoIndex(data: data, repoURL: entry.name) {
+                    if parsedManifests.isEmpty { return .vaxRepo(vaxRepo) }
+                }
+                if let vRepo = VBookRepoParser.parseRepoIndex(data: data, repoURL: entry.name) {
+                    if parsedManifests.isEmpty { return .vbookBundle(vRepo) }
+                }
+                if let mRepo = MihonRepoParser.parse(data: data, repoURL: entry.name), !mRepo.extensions.isEmpty {
+                    if parsedManifests.isEmpty { return .mihonRepo(mRepo) }
+                }
+                if let nuvio = NuvioPluginRepoParser.parseManifestIfNuvioRepo(data: data) {
+                    parsedManifests.append(nuvio)
+                    continue
+                }
+                if let manifest = try? SourceImporter.decode(data: data),
+                   (!manifest.upstreams.isEmpty || !manifest.catalog.isEmpty || manifest.home != nil) {
+                    parsedManifests.append(manifest)
+                }
+            }
+            if !parsedManifests.isEmpty {
+                return .manifests(parsedManifests)
+            }
+        }
+
+        // 3. Check if the ZIP is a local media folder archive (videos, music, manga images, ebooks, etc.)
+        if let summary = ZIPStreamArchive.inspectArchiveContentKind(at: sourceURL),
+           summary.isFolderArchive || summary.imageCount > 0 {
+            let tempSubdir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("meine-smartzip-\(UUID().uuidString)", isDirectory: true)
+            let cleanName = sourceURL.lastPathComponent.isEmpty ? "Archive.zip" : sourceURL.lastPathComponent
+            let stagedZIP = tempSubdir.appendingPathComponent(cleanName)
+            try? FileManager.default.createDirectory(at: tempSubdir, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: stagedZIP)
+            if (try? FileManager.default.copyItem(at: sourceURL, to: stagedZIP)) != nil {
+                return .mediaFolderArchive(stagedZIP)
+            }
+            return .mediaFolderArchive(sourceURL)
+        }
+
+        return .error("Tệp .zip chưa chứa plugin vBook (plugin.json), nguồn JSON/M3U hay dữ liệu phim/nhạc/truyện hỗ trợ.")
     }
 
     private nonisolated static func readPackageFromDisk(dir: URL, pluginID: String) -> LoadedVBookPackage? {

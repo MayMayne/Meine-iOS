@@ -36,6 +36,8 @@ struct PersonalSourceBuilderSheet: View {
         let id = UUID().uuidString
         let name: String
         let bookmarkData: Data
+        let scopedURL: URL?
+        let relativeDocumentsSubpath: String?
         let filterKind: MediaKind?
         let upstreamID: String
     }
@@ -86,7 +88,6 @@ struct PersonalSourceBuilderSheet: View {
     // Plugin repo quick-launch sheets
     @State private var activePluginSheet: PluginBrowserSheet? = nil
     @State private var loadingPluginRepo = false
-    @State private var showLocalFolderPicker = false
     @State private var localFilterKind: MediaKind? = nil
 
     private let iconOptions = [
@@ -167,13 +168,6 @@ struct PersonalSourceBuilderSheet: View {
                     .fontWeight(.bold)
                     .disabled(existingSourceID != nil && draftUpstreams.isEmpty)
                 }
-            }
-            .fileImporter(
-                isPresented: $showLocalFolderPicker,
-                allowedContentTypes: [.folder],
-                allowsMultipleSelection: false
-            ) { result in
-                handlePickedLocalFolder(result)
             }
             .sheet(item: $activePluginSheet) { sheet in
                 switch sheet {
@@ -537,9 +531,35 @@ struct PersonalSourceBuilderSheet: View {
             Text("Chỉ Tiểu thuyết / Sách").tag(MediaKind?.some(.novel))
         }
         Button {
-            showLocalFolderPicker = true
+            HapticTap.light()
+            app.isPresentingSystemPicker = true
+            UIKitFolderPickerPresenter.shared.presentFolderPicker(
+                onPick: { picked in
+                    app.isPresentingSystemPicker = false
+                    handlePickedLocalFolderResult(picked)
+                },
+                onCancel: {
+                    app.isPresentingSystemPicker = false
+                }
+            )
         } label: {
             Label("Chọn thư mục từ Tệp / iCloud / USB…", systemImage: "folder.badge.plus")
+                .font(.subheadline.weight(.semibold))
+        }
+        Button {
+            HapticTap.light()
+            app.isPresentingSystemPicker = true
+            UIKitFolderPickerPresenter.shared.presentZIPPicker(
+                onPick: { zipURL in
+                    app.isPresentingSystemPicker = false
+                    handlePickedLocalZIP(zipURL)
+                },
+                onCancel: {
+                    app.isPresentingSystemPicker = false
+                }
+            )
+        } label: {
+            Label("Nhập tệp nén nguồn / thư mục (.ZIP)…", systemImage: "doc.zipper")
                 .font(.subheadline.weight(.semibold))
         }
     }
@@ -702,12 +722,20 @@ struct PersonalSourceBuilderSheet: View {
         HapticTap.light()
     }
 
-    private func handlePickedLocalFolder(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result, let folderURL = urls.first else { return }
-        let accessed = folderURL.startAccessingSecurityScopedResource()
-        defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
-        guard let bmData = try? folderURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) else {
-            app.showHUD("Không thể tạo quyền truy cập cho thư mục này")
+    private func handlePickedLocalFolderResult(_ picked: PickedFolderResult) {
+        let folderURL = picked.url
+        let relSubpath = LocalFolderManager.relativeSubpathIfInsideDocuments(folderURL)
+        let bmData: Data
+        if let pre = picked.bookmarkData, !pre.isEmpty {
+            bmData = pre
+        } else if relSubpath != nil {
+            bmData = Data()
+        } else if let full = (try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
+            ?? (try? folderURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)) {
+            bmData = full
+        } else {
+            if picked.accessed { folderURL.stopAccessingSecurityScopedResource() }
+            app.showHUD("Không thể tạo quyền truy cập cho thư mục này. Thử nhập dạng .ZIP.")
             return
         }
         let upID = "local-\(UUID().uuidString.prefix(8))"
@@ -716,6 +744,8 @@ struct PersonalSourceBuilderSheet: View {
             DraftLocalBookmarkEntry(
                 name: folderName,
                 bookmarkData: bmData,
+                scopedURL: picked.accessed ? folderURL : nil,
+                relativeDocumentsSubpath: relSubpath,
                 filterKind: localFilterKind,
                 upstreamID: upID
             )
@@ -735,7 +765,44 @@ struct PersonalSourceBuilderSheet: View {
             category: entryCategory
         )
         draftUpstreams.append(up)
+        app.showHUD("Đã thêm thư mục \"\(folderName)\"")
         HapticTap.light()
+    }
+
+    private func handlePickedLocalZIP(_ zipURL: URL) {
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                VBookPackageStore.inspectAndStageLocalZIP(at: zipURL)
+            }.value
+            switch outcome {
+            case .manifests(let manifests):
+                for m in manifests {
+                    for up in m.upstreams where !draftUpstreams.contains(where: { $0.id == up.id }) {
+                        draftUpstreams.append(up)
+                    }
+                    if m.upstreams.isEmpty {
+                        app.importManifest(m)
+                    }
+                }
+                app.showHUD("Đã thêm \(manifests.count) nguồn từ tệp ZIP")
+            case .vbookBundle(let repo):
+                activePluginSheet = .vbook(repo)
+            case .vaxRepo(let repo):
+                activePluginSheet = .vax(repo)
+            case .meineMusicRepo(let repo):
+                activePluginSheet = .meineMusic(repo)
+            case .mihonRepo(let repo):
+                activePluginSheet = .keiyoushi(repo)
+            case .mediaFolderArchive(let staged):
+                app.importZIPFolderSource(
+                    zipURL: staged,
+                    deleteSourceZIPAfterExtract: true,
+                    filterKind: localFilterKind
+                )
+            case .error(let msg):
+                app.showError(msg)
+            }
+        }
     }
 
     private func savePersonalSource() {
@@ -772,7 +839,9 @@ struct PersonalSourceBuilderSheet: View {
                 bookmarkData: bm.bookmarkData,
                 filterKind: bm.filterKind,
                 to: targetID,
-                upstreamID: bm.upstreamID
+                upstreamID: bm.upstreamID,
+                scopedFolderURL: bm.scopedURL,
+                relativeDocumentsSubpath: bm.relativeDocumentsSubpath
             )
         }
 

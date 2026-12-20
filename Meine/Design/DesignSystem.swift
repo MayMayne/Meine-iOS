@@ -7807,10 +7807,24 @@ final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAd
         }
     }
 
-    /// Presents a system document picker specifically for `.zip` folder archives using `asCopy: true`
-    /// (instant APFS clonefile on-device, works across every FileProvider including iCloud/Downloads/USB
+    /// Presents a system document picker specifically for `.zip` archives using `asCopy: true`
+    /// (instant APFS clonefile on-device, works across every FileProvider including iCloud/Downloads/Zalo/Telegram/USB
     /// without folder-picker restrictions or security-scoped token revocation).
     func presentZIPPicker(
+        onPick: @escaping (URL) -> Void,
+        onCancel: @escaping () -> Void = {}
+    ) {
+        var types: [UTType] = [.zip, .archive, .data, .item]
+        if let zipExt = UTType(filenameExtension: "zip"), !types.contains(zipExt) {
+            types.insert(zipExt, at: 0)
+        }
+        presentFilePicker(contentTypes: types, asCopy: true, onPick: onPick, onCancel: onCancel)
+    }
+
+    /// Presents a deadlock-proof imperative UIKit file picker for any allowed `UTType`s (immune to SwiftUI nested `.sheet` drops).
+    func presentFilePicker(
+        contentTypes: [UTType],
+        asCopy: Bool = true,
         onPick: @escaping (URL) -> Void,
         onCancel: @escaping () -> Void = {}
     ) {
@@ -7827,7 +7841,8 @@ final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAd
                 self.finishCancel()
                 return
             }
-            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.zip], asCopy: true)
+            let effectiveTypes = contentTypes.isEmpty ? [UTType.item] : contentTypes
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: effectiveTypes, asCopy: asCopy)
             picker.allowsMultipleSelection = false
             picker.delegate = self
             picker.modalPresentationStyle = UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .automatic
@@ -7974,6 +7989,173 @@ final class UIKitFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAd
             top = presented
         }
         return top
+    }
+}
+
+// MARK: - Shared Audio Amplifier Card (Preamp -12...+12 dB & Volume Boost 100%...300%)
+
+struct MeineAudioAmplifierCard: View {
+    @Binding var preampDB: Double
+    @Binding var volumeBoost: Double
+    var accent: Color = Color(hex: "#0A84FF")
+    var darkGlassStyle: Bool = false
+    var onChanged: (() -> Void)? = nil
+    var onCommit: (() -> Void)? = nil
+
+    private let boostPresets: [Double] = [1.0, 1.5, 2.0, 2.5, 3.0]
+
+    private var formattedPreamp: String {
+        if abs(preampDB) < 0.05 { return "0.0 dB" }
+        return String(format: "%+.1f dB", preampDB)
+    }
+
+    private var formattedBoostPct: String {
+        "\(Int((min(max(volumeBoost, 1.0), 3.0) * 100.0).rounded()))%"
+    }
+
+    var body: some View {
+        let primaryInk: Color = darkGlassStyle ? .white : .primary
+        let secondaryInk: Color = darkGlassStyle ? .white.opacity(0.68) : .secondary
+        let cardFill: Color = darkGlassStyle ? Color.white.opacity(0.08) : Color.primary.opacity(0.05)
+        let pillFill: Color = darkGlassStyle ? Color.white.opacity(0.14) : Color.primary.opacity(0.09)
+        let borderCol: Color = darkGlassStyle ? Color.white.opacity(0.12) : Color.primary.opacity(0.10)
+
+        VStack(alignment: .leading, spacing: 14) {
+            // 1. Preamp (-12.0 dB ... +12.0 dB)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "dial.medium.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(abs(preampDB) > 0.1 ? accent : secondaryInk)
+                    Text("Tiền khuếch đại")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(primaryInk)
+                    Spacer()
+                    Text(formattedPreamp)
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(abs(preampDB) > 0.1 ? (darkGlassStyle ? .black : .white) : primaryInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(abs(preampDB) > 0.1 ? accent : pillFill, in: Capsule())
+                    Button {
+                        HapticTap.light()
+                        preampDB = 0.0
+                        onChanged?()
+                        onCommit?()
+                    } label: {
+                        Text("Đặt lại")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(primaryInk.opacity(abs(preampDB) > 0.1 ? 0.95 : 0.55))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(pillFill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(abs(preampDB) < 0.05)
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { min(max(preampDB, -12.0), 12.0) },
+                        set: { val in
+                            let snapped = abs(val) < 0.35 ? 0.0 : (val * 2.0).rounded() / 2.0
+                            preampDB = min(max(snapped, -12.0), 12.0)
+                            onChanged?()
+                        }
+                    ),
+                    in: -12.0...12.0,
+                    step: 0.5,
+                    onEditingChanged: { editing in
+                        if !editing { onCommit?() }
+                    }
+                )
+                .tint(accent)
+            }
+
+            Divider().opacity(darkGlassStyle ? 0.25 : 0.6)
+
+            // 2. Volume Boost (100% ... 300%)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: volumeBoost > 1.02 ? "speaker.wave.3.fill" : "speaker.wave.2.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(volumeBoost > 1.02 ? accent : secondaryInk)
+                    Text("Tăng âm lượng")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(primaryInk)
+                    Spacer()
+                    Text(formattedBoostPct)
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(volumeBoost > 1.02 ? (darkGlassStyle ? .black : .white) : primaryInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(volumeBoost > 1.02 ? accent : pillFill, in: Capsule())
+                    if volumeBoost > 1.02 {
+                        Button {
+                            HapticTap.light()
+                            volumeBoost = 1.0
+                            onChanged?()
+                            onCommit?()
+                        } label: {
+                            Text("100%")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(primaryInk.opacity(0.85))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(pillFill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { min(max(volumeBoost, 1.0), 3.0) },
+                        set: { val in
+                            volumeBoost = min(max(val, 1.0), 3.0)
+                            onChanged?()
+                        }
+                    ),
+                    in: 1.0...3.0,
+                    step: 0.05,
+                    onEditingChanged: { editing in
+                        if !editing { onCommit?() }
+                    }
+                )
+                .tint(accent)
+
+                HStack(spacing: 6) {
+                    ForEach(boostPresets, id: \.self) { preset in
+                        let selected = abs(volumeBoost - preset) < 0.03
+                        Button {
+                            HapticTap.selection()
+                            volumeBoost = preset
+                            onChanged?()
+                            onCommit?()
+                        } label: {
+                            Text("\(Int((preset * 100).rounded()))%")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundStyle(selected ? (darkGlassStyle ? .black : .white) : primaryInk.opacity(0.82))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(selected ? accent : pillFill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Text("Khuếch đại bản ghi yên tĩnh (tích hợp giới hạn đỉnh mềm chống méo âm thanh lớn).")
+                .font(.caption2)
+                .foregroundStyle(secondaryInk)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(borderCol, lineWidth: 0.7)
+        )
     }
 }
 

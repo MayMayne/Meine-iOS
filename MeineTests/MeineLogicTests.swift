@@ -15076,10 +15076,286 @@ final class MeineLogicTests: XCTestCase {
             host.view.layoutIfNeeded()
         }
     }
+
+    // MARK: - Meine v6.6.6 Comprehensive Regression & Feature Verification Suite
+
+    func testV666LocalAITTSRoutingAndSileroVADTrim() {
+        // Canonical neural TTS provider routing — must NEVER silently map neural voices to system iPhone TTS
+        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "meine:nang"), "localai.meine-voices")
+        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "meine:mua"), "localai.meine-voices")
+        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "korva:vi-female"), "localai.korva")
+        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "Binh"), "localai.vieneu")
+        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "vi_VN-vais1000-medium"), "localai.ttsvn")
+
+        // Verify Silero VAD probability-guided silence trimming preserves core speech with clean margin
+        let sr = 16_000
+        let totalSamples = sr * 2 // 2 seconds
+        var samples = [Float](repeating: 0.0, count: totalSamples)
+        for i in 8_000..<24_000 {
+            samples[i] = sin(Float(i) * 0.08) * 0.45
+        }
+        // 64 VAD probability frames: frames 0..15 silent, 16..47 speech, 48..63 silent
+        let vadProbs: [Float] = (0..<64).map { ($0 >= 16 && $0 <= 47) ? 0.92 : 0.03 }
+        let trimmed = LocalAIRuntimeEngine.trimSilenceEdges(
+            samples: samples,
+            sampleRate: sr,
+            vadProbabilities: vadProbs
+        )
+        XCTAssertGreaterThan(trimmed.lowerBound, 4_000)
+        XCTAssertLessThan(trimmed.lowerBound, 8_200)
+        XCTAssertGreaterThan(trimmed.upperBound, 23_800)
+        XCTAssertLessThan(trimmed.upperBound, 29_000)
+
+        // RMS energy fallback (no VAD probs) must also trim silence accurately
+        let rmsTrimmed = LocalAIRuntimeEngine.trimSilenceEdges(samples: samples, sampleRate: sr, vadProbabilities: nil)
+        XCTAssertGreaterThan(rmsTrimmed.lowerBound, 3_000)
+        XCTAssertLessThan(rmsTrimmed.upperBound, totalSamples - 2_000)
+    }
+
+    func testV666SmartLocalZIPClassificationAndDurablePathResolution() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meine-v666-zip-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        // 1) Single vBook plugin ZIP with plugin.json (type: video + zh locale + real source URL)
+        let pluginZIP = tmpRoot.appendingPathComponent("cinema_plugin.zip")
+        let pluginJSON = """
+        {
+          "metadata": {
+            "name": "Bilu Cinema Local",
+            "author": "MeineTester",
+            "version": 2,
+            "source": "https://biluphim.example.com",
+            "type": "video",
+            "locale": "zh_CN",
+            "description": "Test video plugin"
+          },
+          "script": {
+            "home": "home.js"
+          }
+        }
+        """
+        try ZIPStoreWriter.writeArchive(
+            entries: [
+                ("plugin.json", Data(pluginJSON.utf8)),
+                ("src/home.js", Data("function execute() { return Response.success([]); }".utf8))
+            ],
+            to: pluginZIP
+        )
+        let stageDir = tmpRoot.appendingPathComponent("staged", isDirectory: true)
+        let classified = VBookPackageStore.inspectAndStageLocalZIP(at: pluginZIP, storageRoot: stageDir)
+        if case let .manifests(manifests) = classified {
+            XCTAssertEqual(manifests.count, 1)
+            let m = manifests[0]
+            XCTAssertEqual(m.name, "Bilu Cinema Local")
+            XCTAssertEqual(m.upstreams.first?.config["defaultKind"]?.string, "cinema")
+            XCTAssertEqual(m.upstreams.first?.config["baseURL"]?.string, "https://biluphim.example.com")
+            XCTAssertTrue(m.upstreams.first?.config["pluginURL"]?.string?.hasPrefix("meine-local-vbook://") == true)
+        } else {
+            XCTFail("Expected .manifests for single vBook plugin.json ZIP, got \(classified)")
+        }
+
+        // 2) Local M3U IPTV playlist inside ZIP
+        let m3uZIP = tmpRoot.appendingPathComponent("tv_channels.zip")
+        let m3uBody = "#EXTM3U\n#EXTINF:-1 tvg-logo=\"\",VTV1 HD\nhttps://live.example.com/vtv1.m3u8\n"
+        try ZIPStoreWriter.writeArchive(entries: [("vn_iptv.m3u", Data(m3uBody.utf8))], to: m3uZIP)
+        let m3uResult = VBookPackageStore.inspectAndStageLocalZIP(at: m3uZIP, storageRoot: stageDir)
+        if case let .manifests(manifests) = m3uResult {
+            XCTAssertFalse(manifests.isEmpty)
+        } else {
+            XCTFail("Expected .manifests for M3U ZIP, got \(m3uResult)")
+        }
+
+        // 3) Local media folder archive (MP3 tracks) inside ZIP
+        let mediaZIP = tmpRoot.appendingPathComponent("album_local.zip")
+        try ZIPStoreWriter.writeArchive(
+            entries: [
+                ("Album/01. Artist - Song One.mp3", Data([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])),
+                ("Album/02. Artist - Song Two.mp3", Data([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+            ],
+            to: mediaZIP
+        )
+        let mediaResult = VBookPackageStore.inspectAndStageLocalZIP(at: mediaZIP, storageRoot: stageDir)
+        if case .mediaFolderArchive = mediaResult {
+            // Expected!
+        } else {
+            XCTFail("Expected .mediaFolderArchive for MP3 archive ZIP, got \(mediaResult)")
+        }
+
+        // 4) Durable `meine-local-vbook://` and rotated container path auto-healing
+        let durable = VBookPackageStore.resolveLocalPluginURL(from: "meine-local-vbook://pack-1234/p0")
+        XCTAssertNotNil(durable)
+        XCTAssertTrue(durable?.path.hasSuffix("VBookLocalPlugins/pack-1234/p0") == true)
+
+        let rotatedOldPath = "file:///var/mobile/Containers/Data/Application/OLD-UUID-1111/Documents/VBookLocalPlugins/pack-9999/p0"
+        let healed = VBookPackageStore.resolveLocalPluginURL(from: rotatedOldPath)
+        XCTAssertNotNil(healed)
+        XCTAssertTrue(healed?.path.hasSuffix("VBookLocalPlugins/pack-9999/p0") == true)
+    }
+
+    func testV666AudioAmplifierPreampAndSoftLimiterBounded() {
+        // Unity gain at 0 dB & 100%
+        XCTAssertEqual(CinemaAudioDSPProcessor.effectiveAmplifierGain(volumeBoost: 1.0, preampDB: 0.0), 1.0, accuracy: 0.001)
+        // +12 dB preamp + 300% boost ≈ 3.0 * 3.981 = 11.94x
+        let maxGain = CinemaAudioDSPProcessor.effectiveAmplifierGain(volumeBoost: 3.0, preampDB: 12.0)
+        XCTAssertEqual(maxGain, 3.0 * pow(10.0, 12.0 / 20.0), accuracy: 0.01)
+        // -12 dB preamp attenuates cleanly below 1.0
+        XCTAssertLessThan(CinemaAudioDSPProcessor.effectiveAmplifierGain(volumeBoost: 1.0, preampDB: -12.0), 0.30)
+
+        // Drive CinemaAudioDSPProcessor at extreme +12 dB + 300% boost and verify zero clipping/NaN via soft limiter
+        let dsp = CinemaAudioDSPProcessor()
+        dsp.prepare(sampleRate: 48_000)
+        dsp.update(mode: .standard, volumeBoost: 3.0, preampDB: 12.0)
+        let frameCount = 512
+        var left = (0..<frameCount).map { sin(Float($0) * 0.12) * 0.85 }
+        var right = (0..<frameCount).map { cos(Float($0) * 0.12) * 0.85 }
+        left.withUnsafeMutableBufferPointer { lBuf in
+            right.withUnsafeMutableBufferPointer { rBuf in
+                dsp.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: frameCount, sampleRate: 48_000)
+            }
+        }
+        for i in 0..<frameCount {
+            XCTAssertTrue(left[i].isFinite && right[i].isFinite)
+            XCTAssertLessThanOrEqual(abs(left[i]), 1.0001)
+            XCTAssertLessThanOrEqual(abs(right[i]), 1.0001)
+        }
+
+        // Music AudioDSPParameters must activate DSP whenever preamp or volume boost is non-neutral
+        let neutral = AudioDSPParameters()
+        XCTAssertFalse(neutral.isAnyEffectActive)
+        let preampActive = AudioDSPParameters(userPreampDB: 6.5, volumeBoost: 1.0)
+        XCTAssertTrue(preampActive.isAnyEffectActive)
+        let boostActive = AudioDSPParameters(userPreampDB: 0.0, volumeBoost: 2.2)
+        XCTAssertTrue(boostActive.isAnyEffectActive)
+    }
+
+    func testV666SourceLanguageInferenceAndVisualGenreStyles() {
+        let zhSource = SourceManifest(
+            id: SourceID("test.zh.biquge"),
+            name: "Biquge 笔趣阁",
+            upstreams: [UpstreamDescriptor(id: "u1", kind: .vbookJS, config: .object(["locale": .string("zh-CN")]))],
+            catalog: []
+        )
+        XCTAssertEqual(SourceLanguage.infer(for: zhSource), .zh)
+        // Explicit user override takes precedence
+        XCTAssertEqual(SourceLanguage.infer(for: zhSource, runtimeOverride: "vi"), .vi)
+
+        let viSource = SourceManifest(
+            id: SourceID("test.vi.ophim"),
+            name: "OPhim Vietsub",
+            upstreams: [UpstreamDescriptor(id: "u1", kind: .rest, config: .object(["baseURL": .string("https://ophim1.com")]))],
+            catalog: []
+        )
+        XCTAssertEqual(SourceLanguage.infer(for: viSource), .vi)
+
+        let multiSource = SourceManifest(
+            id: SourceID("test.mangadex"),
+            name: "MangaDex",
+            upstreams: [],
+            catalog: []
+        )
+        XCTAssertEqual(SourceLanguage.infer(for: multiSource), .multi)
+
+        // Visual genre styles return distinct intuitive icons & valid hex tints
+        let actionStyle = GenreVisualStyle.resolve(for: "Hành động")
+        let romanceStyle = GenreVisualStyle.resolve(for: "Tình cảm")
+        let fantasyStyle = GenreVisualStyle.resolve(for: "Tiên hiệp")
+        let horrorStyle = GenreVisualStyle.resolve(for: "Kinh dị")
+        let scifiStyle = GenreVisualStyle.resolve(for: "Khoa học viễn tưởng")
+        let symbols = Set([actionStyle.symbol, romanceStyle.symbol, fantasyStyle.symbol, horrorStyle.symbol, scifiStyle.symbol])
+        XCTAssertEqual(symbols.count, 5)
+        for st in [actionStyle, romanceStyle, fantasyStyle, horrorStyle, scifiStyle] {
+            XCTAssertTrue(st.tintHex.hasPrefix("#") && st.tintHex.count == 7)
+        }
+    }
+
+    @MainActor
+    func testV666SkyLaunchingFireworksPhysicsAllShellsAndVisualizers() {
+        var fw = AudioVisualizerFireworkEngine()
+        // Launch all 5 distinct pyrotechnic shell types explicitly and step until detonation
+        for shell in FireworkShellKind.allCases {
+            fw.launchRocket(energy: 0.85, forcedShell: shell)
+        }
+        XCTAssertEqual(fw.rockets.count, 5)
+        for r in fw.rockets {
+            XCTAssertGreaterThanOrEqual(r.y, 0.78)
+            XCTAssertLessThan(r.vy, 0.0, "Rockets must launch upward into the sky!")
+        }
+
+        // Simulate 2.2 seconds of flight + detonation + particle droop
+        for frame in 0..<132 {
+            fw.step(dt: 1.0 / 60.0, bass: 0.75, mid: 0.62, treble: 0.55, isBeat: frame % 30 == 0, isPlaying: true)
+        }
+        XCTAssertGreaterThanOrEqual(fw.totalDetonations, 5)
+        XCTAssertFalse(fw.particles.isEmpty)
+        for p in fw.particles {
+            XCTAssertTrue(p.x.isFinite && p.y.isFinite && p.vx.isFinite && p.vy.isFinite)
+        }
+
+        // Render all newly elevated signature visualizers in UIHostingController without crash
+        let vizWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        let elevatedPresets: [AudioVisualizerPreset] = [
+            .bassFireworks, .solarHalo, .vinylSpectrum, .crystalShards,
+            .pulseRings, .auroraRibbon, .duneWaves, .mirrorHorizon, .matrixLED, .sonarRadar
+        ]
+        for preset in elevatedPresets {
+            let host = UIHostingController(rootView: AudioVisualizerPresetThumbnail(preset: preset, palette: preset.defaultPalette))
+            vizWindow.rootViewController = host
+            vizWindow.makeKeyAndVisible()
+            host.view.frame = vizWindow.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+    }
+
+    func testV666MP3TagFilenameParserFormatterAndLibraryCheckup() {
+        // Parse {Track}. {Artist} - {Title} with bitrate noise stripped
+        let p1 = MusicTagParserEngine.parseTagsFromFilename("03. Sơn Tùng M-TP - Lạc Trôi [320kbps].mp3", pattern: .autoSmart)
+        XCTAssertEqual(p1.trackNumber, 3)
+        XCTAssertEqual(p1.artist, "Sơn Tùng M-TP")
+        XCTAssertEqual(p1.title, "Lạc Trôi")
+
+        // Parse {Artist} - {Album} - {Title}
+        let p2 = MusicTagParserEngine.parseTagsFromFilename("Đen Vâu - Đồng Vọng - Mang Tiền Về Cho Mẹ (Official MV).m4a", pattern: .artistAlbumTitle)
+        XCTAssertEqual(p2.artist, "Đen Vâu")
+        XCTAssertEqual(p2.album, "Đồng Vọng")
+        XCTAssertEqual(p2.title, "Mang Tiền Về Cho Mẹ")
+
+        // Format filename with illegal character sanitization
+        let formatted = MusicTagParserEngine.formatFilenameFromTags(
+            title: "Nơi Này: Có Anh?",
+            artist: "Sơn Tùng / M-TP",
+            album: "Single",
+            trackNumber: "7",
+            fileExtension: "mp3",
+            pattern: .trackDotArtistTitle
+        )
+        XCTAssertFalse(formatted.contains("/"))
+        XCTAssertFalse(formatted.contains(":"))
+        XCTAssertFalse(formatted.contains("?"))
+        XCTAssertTrue(formatted.hasPrefix("07. "))
+        XCTAssertTrue(formatted.hasSuffix(".mp3"))
+
+        // Library checkup classifies complete, missing tags, and duplicates accurately
+        let complete = MusicTagTrackRecord(
+            url: URL(fileURLWithPath: "/tmp/a.mp3"), fileName: "a.mp3", fileSizeBytes: 5_000_000,
+            title: "Lạc Trôi", artist: "Sơn Tùng", album: "Single", genre: "Pop", year: "2017",
+            trackNumber: "1", comment: "", lyrics: "Loi bai hat", hasArtwork: true,
+            durationSeconds: 230, bitrateKbps: 320, sampleRateHz: 44100, channels: 2, formatLabel: "MP3"
+        )
+        let dupMissing = MusicTagTrackRecord(
+            url: URL(fileURLWithPath: "/tmp/b.mp3"), fileName: "b.mp3", fileSizeBytes: 2_000_000,
+            title: "Lac Troi", artist: "Son Tung", album: "", genre: "", year: "",
+            trackNumber: "", comment: "", lyrics: "", hasArtwork: false,
+            durationSeconds: 230, bitrateKbps: 128, sampleRateHz: 44100, channels: 2, formatLabel: "MP3"
+        )
+        let report = MusicTagParserEngine.analyzeLibraryCheckup(tracks: [complete, dupMissing])
+        XCTAssertEqual(report.totalCount, 2)
+        XCTAssertEqual(report.completeTracks.count, 1)
+        XCTAssertEqual(report.missingTagTracks.count, 1)
+        XCTAssertEqual(report.missingTagTracks.first?.missingFields, ["Album", "Ảnh bìa"])
+        XCTAssertEqual(report.duplicateGroups.count, 1)
+        XCTAssertEqual(report.duplicateTrackCount, 2)
+    }
 }
-
-
-
-
-
-

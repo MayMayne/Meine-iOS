@@ -3041,6 +3041,7 @@ struct LinkedStorageSettingsView: View {
     @State private var showPikPakSignIn = false
     @State private var testing = false
     @State private var testFeedback: (ok: Bool, message: String)? = nil
+    @State private var lanDiscovery = NearbySMBDiscoveryService()
 
     var body: some View {
         Form {
@@ -3107,6 +3108,74 @@ struct LinkedStorageSettingsView: View {
                         }
                     }
                 }
+            }
+
+            Section {
+                HStack {
+                    Label("Thiết bị SMB / WebDAV gần đây (Mạng LAN)", systemImage: "bonjour")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button {
+                        HapticTap.light()
+                        if lanDiscovery.isScanning {
+                            lanDiscovery.stopScanning()
+                        } else {
+                            lanDiscovery.startScanning()
+                        }
+                    } label: {
+                        Text(lanDiscovery.isScanning ? "Dừng quét" : "Quét mạng LAN")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if lanDiscovery.devices.isEmpty {
+                    HStack(spacing: 8) {
+                        if lanDiscovery.isScanning {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(lanDiscovery.isScanning ? "Đang dò NAS / Mac / Windows trong cùng Wi-Fi…" : "Bấm \"Quét mạng LAN\" để tự tìm NAS, Mac hoặc máy tính chia sẻ SMB/WebDAV.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(lanDiscovery.devices) { device in
+                        Button {
+                            HapticTap.selection()
+                            resetDraft()
+                            draftName = device.name
+                            draftKind = device.serviceType == "_smb._tcp" ? .sftp : .webdav
+                            draftEndpoint = device.serviceType == "_smb._tcp" ? device.suggestedHost : "http://\(device.suggestedHost):\(device.defaultPort)"
+                            draftPort = "\(device.defaultPort)"
+                            showAddForm = true
+                            app.showHUD("Đã điền máy chủ \(device.name) (\(device.suggestedHost))")
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: device.serviceType == "_smb._tcp" ? "externaldrive.connected.to.line.below" : "server.rack")
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(device.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text("\(device.protocolBadge) · \(device.suggestedHost)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("Điền nhanh")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } footer: {
+                Text("Tự động phát hiện các thiết bị quảng bá Bonjour `_smb._tcp` và `_webdav._tcp` trong mạng Wi-Fi cục bộ.")
             }
 
             Section {
@@ -3454,6 +3523,9 @@ struct LinkedStorageSettingsView: View {
         .meineTransparentNavigation()
         .navigationTitle("Kho lưu trữ liên kết")
         .hidesMeineTabBar()
+        .onDisappear {
+            lanDiscovery.stopScanning()
+        }
         .sheet(isPresented: $showPikPakSignIn) {
             PikPakWebAuthSheet(
                 title: "Đăng nhập PikPak",

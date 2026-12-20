@@ -1665,10 +1665,16 @@ final class AppModel {
         return metrics
     }
 
-    // Cinema per-series Intro/Outro skip markers, Audio Mode, and 2-tier In-Stream Ad Blocker preferences
+    // Cinema, Shorts & Audio Amplifier (Preamp -12...+12 dB + Volume Boost 100%...300%)
     var seriesSkipMarkers: [String: SeriesSkipMarkers] = [:]
     var cinemaAudioMode: CinemaAudioMode = .standard
     var cinemaVolumeBoost: Double = 1.0
+    var cinemaPreampDB: Double = 0.0
+    var shortsVolumeBoost: Double = 1.0
+    var shortsPreampDB: Double = 0.0
+    var audioPreampDB: Double = 0.0
+    var audioVolumeBoost: Double = 1.0
+    @ObservationIgnored private var localTTSObserver: NSObjectProtocol?
     var cinemaHLSAdBlockEnabled: Bool = true
     var cinemaBurnInAdDetectEnabled: Bool = false
     var cinemaBurnInAutoSkip: Bool = false
@@ -3073,6 +3079,28 @@ final class AppModel {
         }
         downloads.linkedProfileLookup = { [weak self] id in
             self?.linkedStorageProfiles.first(where: { $0.id == id })
+        }
+        localTTSObserver = NotificationCenter.default.addObserver(
+            forName: LocalAIModelManager.didActivateLocalTTSNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let providerID = note.userInfo?["providerID"] as? String
+            let voiceID = note.userInfo?["voiceID"] as? String
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let providerID, !providerID.isEmpty {
+                    self.activeTTSProviderID = providerID
+                }
+                if let voiceID, !voiceID.isEmpty {
+                    self.novelAIVoiceOverride = voiceID
+                    self.cinemaDefaults.subtitleDubbingAIVoiceOverride = voiceID
+                }
+                self.novelReaderDefaults.ttsUseGateway = true
+                self.cinemaDefaults.subtitleDubbingUseAI = true
+                UserDefaults.standard.set(false, forKey: "meine.tts.userForcedSystem")
+                self.persistSoon()
+            }
         }
         downloads.sourceNameLookup = { [weak self] sid in
             self?.source(byID: sid)?.name ?? "Meine"
@@ -6337,7 +6365,9 @@ final class AppModel {
         bookmarkData: Data,
         filterKind: MediaKind?,
         to sourceID: SourceID,
-        upstreamID: String
+        upstreamID: String,
+        scopedFolderURL: URL? = nil,
+        relativeDocumentsSubpath: String? = nil
     ) {
         let bm = LocalFolderBookmark(
             id: UUID().uuidString,
@@ -6346,11 +6376,16 @@ final class AppModel {
             addedAt: Date(),
             filterKindRaw: filterKind?.rawValue,
             sourceIDRaw: sourceID.rawValue,
-            relativeDocumentsSubpath: nil,
+            relativeDocumentsSubpath: relativeDocumentsSubpath,
             upstreamID: upstreamID
         )
         localBookmarks.removeAll { $0.sourceIDRaw == sourceID.rawValue && $0.upstreamID == upstreamID }
         localBookmarks.append(bm)
+        if let scopedFolderURL {
+            activeScopedURLs[bm.id] = scopedFolderURL
+            LocalFileAccessBroker.shared.registerRoot(scopedFolderURL, forSourceID: "\(sourceID.rawValue)::\(upstreamID)")
+            LocalFileAccessBroker.shared.notifyBookmarksReady()
+        }
         bookmarksDirty = true
         persistSoon()
         rescanLocalBookmarksAsync()
@@ -6636,6 +6671,7 @@ final class AppModel {
 
         enum ExternalImportOutcome: Sendable {
             case manifest(SourceManifest)
+            case manifests([SourceManifest])
             case playlistText(String)
             case folderZIP(URL)
             case mediaItem(CatalogItem)
@@ -6658,21 +6694,21 @@ final class AppModel {
                     }
                 }
 
-                // Inspect `.zip` Central Directory in <5ms: if it contains video/audio/novel or nested folders,
-                // extract it as a permanent Meine local folder source instead of treating it as a single CBZ!
-                if ext == "zip",
-                   let summary = ZIPStreamArchive.inspectArchiveContentKind(at: url),
-                   summary.isFolderArchive {
-                    let tempSubdir = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("meine-zip-\(UUID().uuidString)", isDirectory: true)
-                    let cleanName = url.lastPathComponent.isEmpty ? "Archive.zip" : url.lastPathComponent
-                    let tempCopy = tempSubdir.appendingPathComponent(cleanName)
-                    try? FileManager.default.createDirectory(at: tempSubdir, withIntermediateDirectories: true)
-                    try? FileManager.default.removeItem(at: tempCopy)
-                    if (try? FileManager.default.copyItem(at: url, to: tempCopy)) != nil {
-                        return .folderZIP(tempCopy)
+                // Smart `.zip` classification: supports single vBook plugin.zip (real plugin.json), multi-plugin bundles,
+                // Meine JSON/M3U zips, AND media folder archives!
+                if ext == "zip" {
+                    let zipClass = VBookPackageStore.inspectAndStageLocalZIP(at: url)
+                    switch zipClass {
+                    case .manifests(let list) where !list.isEmpty:
+                        return list.count == 1 ? .manifest(list[0]) : .manifests(list)
+                    case .vbookBundle(let repo) where !repo.entries.isEmpty:
+                        let manifests = repo.entries.map { VBookRepoParser.makeManifest(from: $0, repoURL: repo.repoURL, repoDefaultAudioMode: repo.defaultAudioMode) }
+                        return .manifests(manifests)
+                    case .mediaFolderArchive(let stagedZIP):
+                        return .folderZIP(stagedZIP)
+                    default:
+                        break
                     }
-                    try? FileManager.default.removeItem(at: tempSubdir)
                 }
 
                 let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -6694,13 +6730,18 @@ final class AppModel {
                 if let item = LocalFolderScanner.scanSingleFile(destURL, rootFolderName: "Tệp đã mở") {
                     return .mediaItem(item)
                 }
-                return .unsupported("Định dạng .\(ext.isEmpty ? "?" : ext) chưa có nội dung media đọc được.")
+                return .unsupported("Định dạng .\(ext.isEmpty ? "?" : ext) chưa có nội dung nguồn hoặc media đọc được.")
             }.value
 
             switch outcome {
             case .manifest(let manifest):
                 importManifest(manifest)
                 showHUD("Đã nạp nguồn \(manifest.name)")
+            case .manifests(let list):
+                for m in list {
+                    importManifest(m)
+                }
+                showHUD("Đã nạp \(list.count) nguồn từ tệp ZIP")
             case .playlistText(let text):
                 if importPublicPlaylistPayload(text) {
                     showHUD("Đã nhập danh sách phát")
@@ -6709,11 +6750,13 @@ final class AppModel {
                 }
             case .folderZIP(let tempZIP):
                 let parentDir = tempZIP.deletingLastPathComponent()
+                let isTempDir = parentDir.lastPathComponent.hasPrefix("meine-zip-")
+                    || parentDir.lastPathComponent.hasPrefix("meine-smartzip-")
                 importZIPFolderSource(
                     zipURL: tempZIP,
-                    deleteSourceZIPAfterExtract: true,
+                    deleteSourceZIPAfterExtract: isTempDir,
                     completion: { _, _ in
-                        if parentDir.lastPathComponent.hasPrefix("meine-zip-") {
+                        if isTempDir {
                             try? FileManager.default.removeItem(at: parentDir)
                         }
                     }
@@ -7260,6 +7303,17 @@ final class AppModel {
     func setSourceRuntime(_ record: SourceRuntimeRecord) {
         sourceRuntimeByID[record.sourceID] = record
         persistSoon()
+    }
+
+    func sourceLanguage(for source: SourceManifest, activeUpstreamIDs: Set<String> = []) -> SourceLanguage {
+        let override = sourceRuntimeByID[source.id.rawValue]?.preferredLanguage
+        return SourceLanguage.infer(for: source, runtimeOverride: override, activeUpstreamIDs: activeUpstreamIDs)
+    }
+
+    func setSourceLanguage(_ language: SourceLanguage?, for sourceID: SourceID) {
+        var rec = runtimeRecord(for: sourceID)
+        rec.preferredLanguage = language?.rawValue
+        setSourceRuntime(rec)
     }
 
     func setSourcePaused(_ sourceID: SourceID, paused: Bool) {
@@ -10444,7 +10498,12 @@ final class AppModel {
             if let savedWidgets = blob.musicWidgets { musicWidgets = savedWidgets }
             if let markers = blob.seriesSkipMarkers { seriesSkipMarkers = markers }
             if let cam = blob.cinemaAudioMode { cinemaAudioMode = cam }
-            if let cvb = blob.cinemaVolumeBoost { cinemaVolumeBoost = min(max(cvb, 1.0), 2.0) }
+            if let cvb = blob.cinemaVolumeBoost { cinemaVolumeBoost = min(max(cvb, 1.0), 3.0) }
+            if let cpd = blob.cinemaPreampDB { cinemaPreampDB = min(max(cpd, -12.0), 12.0) }
+            if let svb = blob.shortsVolumeBoost { shortsVolumeBoost = min(max(svb, 1.0), 3.0) }
+            if let spd = blob.shortsPreampDB { shortsPreampDB = min(max(spd, -12.0), 12.0) }
+            if let apd = blob.audioPreampDB { audioPreampDB = min(max(apd, -12.0), 12.0) }
+            if let avb = blob.audioVolumeBoost { audioVolumeBoost = min(max(avb, 1.0), 3.0) }
             if let hlsAd = blob.cinemaHLSAdBlockEnabled { cinemaHLSAdBlockEnabled = hlsAd }
             if let biAd = blob.cinemaBurnInAdDetectEnabled { cinemaBurnInAdDetectEnabled = biAd }
             if let biAuto = blob.cinemaBurnInAutoSkip { cinemaBurnInAutoSkip = biAuto }
@@ -11097,6 +11156,11 @@ final class AppModel {
             seriesSkipMarkers: seriesSkipMarkers,
             cinemaAudioMode: cinemaAudioMode,
             cinemaVolumeBoost: cinemaVolumeBoost,
+            cinemaPreampDB: cinemaPreampDB,
+            shortsVolumeBoost: shortsVolumeBoost,
+            shortsPreampDB: shortsPreampDB,
+            audioPreampDB: audioPreampDB,
+            audioVolumeBoost: audioVolumeBoost,
             cinemaHLSAdBlockEnabled: cinemaHLSAdBlockEnabled,
             cinemaBurnInAdDetectEnabled: cinemaBurnInAdDetectEnabled,
             cinemaBurnInAutoSkip: cinemaBurnInAutoSkip,
@@ -12170,6 +12234,11 @@ struct LibraryBlob: Codable, Sendable {
     var disabledLyricsTrackIDs: [String]?
     var audioLyricAutoMatchFormat: Bool?
     var audioLyricStyleByFormat: [String: LyricDisplayStyle]?
+    var cinemaPreampDB: Double?
+    var shortsVolumeBoost: Double?
+    var shortsPreampDB: Double?
+    var audioPreampDB: Double?
+    var audioVolumeBoost: Double?
 }
 
 extension AppModel {

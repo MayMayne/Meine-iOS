@@ -928,15 +928,58 @@ struct SourceImportSheet: View {
         UIKitFolderPickerPresenter.shared.presentZIPPicker(
             onPick: { zipURL in
                 app.isPresentingSystemPicker = false
-                busy = true
-                zipProgress = nil
-                let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                importAnyLocalZIP(zipURL, forTemplate: forTemplate, deleteAfterMediaExtract: true)
+            },
+            onCancel: {
+                app.isPresentingSystemPicker = false
+            }
+        )
+    }
+
+    private func importAnyLocalZIP(_ url: URL, forTemplate: Bool, deleteAfterMediaExtract: Bool) {
+        inlineError = nil
+        busy = true
+        zipProgress = nil
+        let cleanName = localSourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let templateDesign = forTemplate ? buildLocalTemplateDesign() : nil
+        let filterKind = (forTemplate && restrictToTemplateKind) ? selectedTemplate.preferredMediaKind : nil
+
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                VBookPackageStore.inspectAndStageLocalZIP(at: url)
+            }.value
+
+            switch outcome {
+            case .manifests(let manifests):
+                busy = false
+                for m in manifests {
+                    app.importManifest(m)
+                }
+                if manifests.count > 1 {
+                    app.showHUD("Đã nạp \(manifests.count) nguồn từ tệp ZIP")
+                }
+                dismiss()
+            case .vbookBundle(let repo):
+                busy = false
+                activePicker = .vbookBrowser(repo)
+            case .vaxRepo(let repo):
+                busy = false
+                activePicker = .vaxBrowser(repo)
+            case .meineMusicRepo(let repo):
+                busy = false
+                activePicker = .meineMusicBrowser(repo)
+            case .mihonRepo(let repo):
+                busy = false
+                activePicker = .keiyoushiBrowser(repo)
+            case .mediaFolderArchive(let stagedZIP):
+                let parentDir = stagedZIP.deletingLastPathComponent()
+                let isStagedTemp = parentDir.lastPathComponent.hasPrefix("meine-smartzip-")
                 app.importZIPFolderSource(
-                    zipURL: zipURL,
-                    deleteSourceZIPAfterExtract: true,
+                    zipURL: stagedZIP,
+                    deleteSourceZIPAfterExtract: isStagedTemp || deleteAfterMediaExtract,
                     customName: (forTemplate && !cleanName.isEmpty) ? cleanName : nil,
-                    templateDesign: forTemplate ? buildLocalTemplateDesign() : nil,
-                    filterKind: (forTemplate && restrictToTemplateKind) ? selectedTemplate.preferredMediaKind : nil,
+                    templateDesign: templateDesign,
+                    filterKind: filterKind,
                     onProgress: { prog in
                         zipProgress = prog
                     },
@@ -944,6 +987,9 @@ struct SourceImportSheet: View {
                         busy = false
                         zipProgress = nil
                         managedFolders = LocalFolderManager.existingManagedFolders()
+                        if isStagedTemp {
+                            try? FileManager.default.removeItem(at: parentDir)
+                        }
                         if ok {
                             dismiss()
                         } else if let errMsg {
@@ -951,11 +997,11 @@ struct SourceImportSheet: View {
                         }
                     }
                 )
-            },
-            onCancel: {
-                app.isPresentingSystemPicker = false
+            case .error(let msg):
+                busy = false
+                inlineError = msg
             }
-        )
+        }
     }
 
     private func createAndLinkManagedMeineFolder() {
@@ -2375,7 +2421,18 @@ struct SourceImportSheet: View {
                             HStack(spacing: 10) {
                                 Button {
                                     HapticTap.light()
-                                    activePicker = .jsonFile
+                                    app.isPresentingSystemPicker = true
+                                    UIKitFolderPickerPresenter.shared.presentFilePicker(
+                                        contentTypes: [.item, .json, .plainText, .zip, .archive, .data],
+                                        asCopy: true,
+                                        onPick: { url in
+                                            app.isPresentingSystemPicker = false
+                                            importSourceFile(url)
+                                        },
+                                        onCancel: {
+                                            app.isPresentingSystemPicker = false
+                                        }
+                                    )
                                 } label: {
                                     Label("Chọn tệp nguồn", systemImage: "doc")
                                 }
@@ -2441,7 +2498,16 @@ struct SourceImportSheet: View {
 
                         Button {
                             HapticTap.light()
-                            activePicker = .vbookZipFile
+                            app.isPresentingSystemPicker = true
+                            UIKitFolderPickerPresenter.shared.presentZIPPicker(
+                                onPick: { url in
+                                    app.isPresentingSystemPicker = false
+                                    importAnyLocalZIP(url, forTemplate: false, deleteAfterMediaExtract: true)
+                                },
+                                onCancel: {
+                                    app.isPresentingSystemPicker = false
+                                }
+                            )
                         } label: {
                             Label("File .zip", systemImage: "doc.zipper")
                         }
@@ -3262,98 +3328,7 @@ struct SourceImportSheet: View {
     }
 
     private func importLocalVBookPluginZip(_ url: URL) {
-        inlineError = nil
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        let caches = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let destDir = caches.appendingPathComponent("Meine/VBookLocalPlugins", isDirectory: true)
-        try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-        let destURL = destDir.appendingPathComponent("\(UUID().uuidString.prefix(8))-\(url.lastPathComponent)")
-        do {
-            try FileManager.default.copyItem(at: url, to: destURL)
-            if let entries = try? ZIPStreamArchive.indexEntries(at: destURL) {
-                let manifests = entries.filter { !$0.isDirectory && !$0.isSystemJunk && ($0.name as NSString).lastPathComponent == "plugin.json" }
-                if manifests.count >= 2 {
-                    busy = true
-                    let zipFileName = url.lastPathComponent
-                    Task {
-                        defer { busy = false }
-                        let outcome: (entries: [VBookRepoEntry], error: String?) = await Task.detached(priority: .userInitiated) {
-                            let packRoot = destDir.appendingPathComponent("pack-\(UUID().uuidString.prefix(8))", isDirectory: true)
-                            try? FileManager.default.createDirectory(at: packRoot, withIntermediateDirectories: true)
-                            var prefixes: [(prefix: String, manifestEntry: ZIPEntry, slug: String)] = []
-                            for (idx, mEntry) in manifests.enumerated() {
-                                let norm = mEntry.name.replacingOccurrences(of: "\\", with: "/")
-                                let prefix: String
-                                if let slash = norm.lastIndex(of: "/") {
-                                    prefix = String(norm[...slash])
-                                } else {
-                                    prefix = ""
-                                }
-                                prefixes.append((prefix, mEntry, "p\(idx)"))
-                            }
-                            var repoEntries: [VBookRepoEntry] = []
-                            for p in prefixes {
-                                let pluginDir = packRoot.appendingPathComponent(p.slug, isDirectory: true)
-                                try? FileManager.default.createDirectory(at: pluginDir, withIntermediateDirectories: true)
-                                let mData = try? ZIPStreamArchive.readEntry(p.manifestEntry, from: destURL)
-                                if let mData {
-                                    try? mData.write(to: pluginDir.appendingPathComponent("plugin.json"), options: .atomic)
-                                }
-                                let decoded = mData.flatMap { try? JSONDecoder().decode(VBookPluginManifest.self, from: $0) }
-                                let srcURL = decoded?.metadata.source ?? ""
-                                let author = decoded?.metadata.author ?? "vBook"
-                                let srcDir = pluginDir.appendingPathComponent("src", isDirectory: true)
-                                try? FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
-                                for e in entries where !e.isDirectory && !e.isSystemJunk && (p.prefix.isEmpty || e.name.replacingOccurrences(of: "\\", with: "/").hasPrefix(p.prefix)) {
-                                    let fileName = (e.name.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
-                                    guard fileName.lowercased().hasSuffix(".js"),
-                                          let fd = try? ZIPStreamArchive.readEntry(e, from: destURL) else { continue }
-                                    let rawStr = String(data: fd, encoding: .utf8) ?? String(data: fd, encoding: .isoLatin1) ?? ""
-                                    let plainStr = VBookPackageStore.decryptEncryptedVBookScriptIfNeeded(rawStr, source: srcURL, author: author)
-                                    if let outD = plainStr.data(using: .utf8) {
-                                        try? outD.write(to: srcDir.appendingPathComponent(fileName), options: .atomic)
-                                    }
-                                }
-                                if let meta = decoded?.metadata {
-                                    repoEntries.append(VBookRepoEntry(
-                                        name: meta.name,
-                                        author: meta.author ?? "vBook",
-                                        path: pluginDir.absoluteString,
-                                        version: meta.version ?? 1,
-                                        source: meta.source ?? "",
-                                        icon: nil,
-                                        description: meta.description ?? "",
-                                        type: meta.type ?? "novel",
-                                        locale: meta.locale ?? "vi_VN",
-                                        tag: meta.tag
-                                    ))
-                                }
-                            }
-                            return (repoEntries, repoEntries.isEmpty ? "Không tìm thấy plugin hợp lệ trong tệp ZIP này." : nil)
-                        }.value
-                        if !outcome.entries.isEmpty {
-                            let repo = VBookRepoIndex(
-                                repoURL: zipFileName,
-                                author: "vBook Bundle",
-                                description: "\(outcome.entries.count) tiện ích mở rộng từ \(zipFileName)",
-                                entries: outcome.entries
-                            )
-                            activePicker = .vbookBrowser(repo)
-                        } else if let err = outcome.error {
-                            inlineError = err
-                        }
-                    }
-                    return
-                }
-            }
-            let manifest = VBookRepoParser.makeManifestFromPluginZipURL(destURL, customName: url.deletingPathExtension().lastPathComponent)
-            app.importManifest(manifest)
-            dismiss()
-        } catch {
-            inlineError = "Không sao chép được tệp plugin.zip: \(error.localizedDescription)"
-        }
+        importAnyLocalZIP(url, forTemplate: false, deleteAfterMediaExtract: false)
     }
 
     private func openMihonRepo(overrideURL: String? = nil) async {

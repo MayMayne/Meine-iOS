@@ -65,6 +65,8 @@ struct AudioDSPParameters: Equatable, Sendable {
     var stereoWidth: Float = 1.0       // 0.5 ... 1.8
     var vocalRemovalStrength: Float = 0 // 0.0 (off) ... 1.0 (full karaoke beat-only)
     var vocalRemovalPreserveBass: Bool = true
+    var userPreampDB: Float = 0         // -12.0 ... +12.0 dB
+    var volumeBoost: Float = 1.0        // 1.0 (100%) ... 3.0 (300%)
 
     init(
         eqGains: [Float] = [],
@@ -80,7 +82,9 @@ struct AudioDSPParameters: Equatable, Sendable {
         ambientLevel: Float = 0.35,
         stereoWidth: Float = 1.0,
         vocalRemovalStrength: Float = 0,
-        vocalRemovalPreserveBass: Bool = true
+        vocalRemovalPreserveBass: Bool = true,
+        userPreampDB: Float = 0,
+        volumeBoost: Float = 1.0
     ) {
         self.eqGains = EQGains10(eqGains)
         self.bassBoostDB = bassBoostDB
@@ -96,6 +100,8 @@ struct AudioDSPParameters: Equatable, Sendable {
         self.stereoWidth = stereoWidth
         self.vocalRemovalStrength = min(max(vocalRemovalStrength, 0), 1)
         self.vocalRemovalPreserveBass = vocalRemovalPreserveBass
+        self.userPreampDB = min(max(userPreampDB, -12), 12)
+        self.volumeBoost = min(max(volumeBoost, 1.0), 3.0)
     }
 
     var hasActiveEQ: Bool {
@@ -112,6 +118,8 @@ struct AudioDSPParameters: Equatable, Sendable {
             || ambientLayer != .none
             || abs(stereoWidth - 1.0) > 0.02
             || vocalRemovalStrength > 0.01
+            || abs(userPreampDB) > 0.05
+            || volumeBoost > 1.01
     }
 }
 
@@ -1641,7 +1649,9 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         }()
         let targetAmbient: Float = p.ambientLayer != .none ? p.ambientLevel : 0
         let targetPreamp = autoPreampTarget
-        let targetGain = p.outputGain
+        let userPreampLinear = Float(pow(10.0, Double(min(max(p.userPreampDB, -12), 12)) / 20.0))
+        let userBoostLinear = min(max(p.volumeBoost, 1.0), 3.0)
+        let targetGain = p.outputGain * userPreampLinear * userBoostLinear
         let targetWidth: Float = {
             var w = p.stereoWidth
             if p.spokenPreset == .asmrWhisper { w = max(w, 1.18) }

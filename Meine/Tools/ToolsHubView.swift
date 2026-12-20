@@ -4,56 +4,47 @@ import UIKit
 // MARK: - Tools Hub Routes & Catalog Metadata
 
 enum ToolsHubRoute: String, Hashable, Identifiable {
-    // Ảnh & PDF
-    case subjectCutout
-    case gridCrop
-    case mediaCompression
-    case watermark
-    case gifStudio
-    case exifInspector
+    // Âm thanh & Nhạc (MP3tag)
+    case musicTagEditor
+    case musicAutoMatch
+    case musicLibraryCheckup
+    case lyricsEditor
 
-    // Video & Âm thanh
+    // Video & Chuyển đổi
+    case videoAudioExtractor
     case videoTools
     case mediaConverter
-    case lyricsEditor
+    case mediaCompression
+    case gifStudio
 
     // Quản lý File & Truyền tải
     case fileManager
     case trash
     case wifiServer
 
-    // Mã QR & Công cụ Dev
-    case qrStudio
-    case jsonViewer
-    case markdownKaTeX
-    case sqliteBrowser
-
     var id: String { rawValue }
 }
 
 private enum ToolsHubCategory: String, CaseIterable, Identifiable {
-    case imageAndPDF = "Ảnh & PDF"
-    case videoAndAudio = "Video & Âm thanh"
+    case musicAndMP3Tag = "Âm thanh & Nhạc · MP3tag"
+    case videoAndMedia = "Video & Chuyển đổi"
     case filesAndTransfer = "Quản lý File & Truyền tải"
-    case qrAndDeveloper = "Mã QR & Công cụ Dev"
 
     var id: String { rawValue }
 
     var symbol: String {
         switch self {
-        case .imageAndPDF: return "photo.on.rectangle.angled"
-        case .videoAndAudio: return "play.rectangle.on.rectangle"
+        case .musicAndMP3Tag: return "music.note.list"
+        case .videoAndMedia: return "film.stack"
         case .filesAndTransfer: return "externaldrive.fill"
-        case .qrAndDeveloper: return "wrench.and.screwdriver.fill"
         }
     }
 
     var tint: Color {
         switch self {
-        case .imageAndPDF: return Color(hex: "#E86C52")
-        case .videoAndAudio: return Color(hex: "#8B5CF6")
+        case .musicAndMP3Tag: return Color(hex: "#EC4899")
+        case .videoAndMedia: return Color(hex: "#8B5CF6")
         case .filesAndTransfer: return Color(hex: "#0EA5E9")
-        case .qrAndDeveloper: return Color(hex: "#10B981")
         }
     }
 }
@@ -81,66 +72,57 @@ private struct ToolsHubItem: Identifiable {
 
 private enum ToolsHubCatalog {
     static let allItems: [ToolsHubItem] = [
-        // 1. Ảnh & PDF
+        // 1. Âm thanh & Nhạc · MP3tag
         ToolsHubItem(
-            route: .subjectCutout,
-            category: .imageAndPDF,
-            title: "Cắt chủ thể AI",
-            subtitle: "Tách nền PNG trong suốt bằng Vision",
-            symbol: "person.and.background.dotted",
+            route: .musicTagEditor,
+            category: .musicAndMP3Tag,
+            title: "Sửa thẻ nhạc · MP3tag",
+            subtitle: "Sửa ID3/M4A hàng loạt, bìa, lời, tách/đổi tên tệp",
+            symbol: "tag.fill",
             tint: Color(hex: "#EC4899"),
-            keywords: "cutout remove background png transparent vision ai tach nen chu the"
+            keywords: "mp3tag id3 m4a tag editor metadata cover artwork rename batch sua the nhac"
         ),
         ToolsHubItem(
-            route: .gridCrop,
-            category: .imageAndPDF,
-            title: "Cắt lưới",
-            subtitle: "Chia 2×2, 3×3, 3×1 & lưới tùy chỉnh",
-            symbol: "square.grid.3x3",
-            tint: Color(hex: "#F59E0B"),
-            keywords: "grid crop split tiles instagram cat luoi anh"
+            route: .musicAutoMatch,
+            category: .musicAndMP3Tag,
+            title: "Nhận diện & Tự điền thẻ",
+            subtitle: "ShazamKit quét tệp/micro & tìm ảnh bìa HD",
+            symbol: "shazam.logo.fill",
+            tint: Color(hex: "#0EA5E9"),
+            keywords: "shazam shazamkit fingerprint auto match recognize identify cover art itunes nhan dien bai hat"
         ),
         ToolsHubItem(
-            route: .mediaCompression,
-            category: .imageAndPDF,
-            title: "Nén ảnh & PDF",
-            subtitle: "Giảm dung lượng JPEG, HEIC, PNG & PDF",
-            symbol: "doc.zipper",
-            tint: Color(hex: "#EF4444"),
-            keywords: "compress image pdf jpeg heic png dpi resize nen giam dung luong"
+            route: .musicLibraryCheckup,
+            category: .musicAndMP3Tag,
+            title: "Kiểm tra thư viện nhạc",
+            subtitle: "Tìm bài thiếu thẻ, thiếu bìa & phát hiện trùng lặp",
+            symbol: "checkmark.shield.fill",
+            tint: Color(hex: "#10B981"),
+            keywords: "checkup library missing tags duplicates audit kiem tra thu vien trung lap"
         ),
         ToolsHubItem(
-            route: .watermark,
-            category: .imageAndPDF,
-            title: "Chèn Watermark",
-            subtitle: "Đóng dấu chữ/logo, phủ chéo & lưu mẫu",
-            symbol: "signature",
-            tint: Color(hex: "#6366F1"),
-            keywords: "watermark logo text tiled preset batch dong dau ban quyen"
-        ),
-        ToolsHubItem(
-            route: .gifStudio,
-            category: .imageAndPDF,
-            title: "Studio GIF",
-            subtitle: "Ảnh/Video → GIF & tách khung PNG",
-            symbol: "photo.stack",
-            tint: Color(hex: "#14B8A6"),
-            keywords: "gif studio animate frames video to gif extract png tao gif tach khung"
-        ),
-        ToolsHubItem(
-            route: .exifInspector,
-            category: .imageAndPDF,
-            title: "Xem EXIF/GPS",
-            subtitle: "Đọc thông số máy ảnh & xóa sạch GPS",
-            symbol: "camera.aperture",
-            tint: Color(hex: "#F97316"),
-            keywords: "exif gps metadata privacy strip location camera lens xoa thong tin anh"
+            route: .lyricsEditor,
+            category: .musicAndMP3Tag,
+            title: "Biên tập Lyrics",
+            subtitle: "Chỉnh sửa lời LRC đồng bộ & nhúng vào tệp nhạc",
+            symbol: "music.quarternote.3",
+            tint: Color(hex: "#F43F5E"),
+            keywords: "lyrics lrc editor audio music loi bai hat"
         ),
 
-        // 2. Video & Âm thanh
+        // 2. Video & Chuyển đổi
+        ToolsHubItem(
+            route: .videoAudioExtractor,
+            category: .videoAndMedia,
+            title: "Tách nhạc từ Video",
+            subtitle: "Xuất M4A/WAV & tự cắt 3 giây cuối (outro)",
+            symbol: "waveform.path.badge.plus",
+            tint: Color(hex: "#F97316"),
+            keywords: "extract audio video to mp3 m4a wav outro trim tach nhac tu video"
+        ),
         ToolsHubItem(
             route: .videoTools,
-            category: .videoAndAudio,
+            category: .videoAndMedia,
             title: "Công cụ Video Offline",
             subtitle: "FPS, HDR, ghép, đảo ngược, nén, Live Photo",
             symbol: "film.stack",
@@ -149,21 +131,30 @@ private enum ToolsHubCatalog {
         ),
         ToolsHubItem(
             route: .mediaConverter,
-            category: .videoAndAudio,
+            category: .videoAndMedia,
             title: "Cắt/Ghép & Chuyển đổi",
-            subtitle: "Chuyển định dạng video & âm thanh",
+            subtitle: "Chuyển định dạng video & âm thanh cục bộ",
             symbol: "scissors",
             tint: Color(hex: "#A855F7"),
             keywords: "trim merge convert mp4 mp3 m4a wav audio media converter cat ghep"
         ),
         ToolsHubItem(
-            route: .lyricsEditor,
-            category: .videoAndAudio,
-            title: "Biên tập Lyrics",
-            subtitle: "Chỉnh sửa lời bài hát & mốc thời gian",
-            symbol: "music.note.list",
-            tint: Color(hex: "#EC4899"),
-            keywords: "lyrics lrc editor audio music loi bai hat"
+            route: .mediaCompression,
+            category: .videoAndMedia,
+            title: "Nén ảnh & PDF",
+            subtitle: "Giảm dung lượng ảnh & tài liệu nhanh gọn",
+            symbol: "doc.zipper",
+            tint: Color(hex: "#EF4444"),
+            keywords: "compress image pdf jpeg heic png resize nen giam dung luong"
+        ),
+        ToolsHubItem(
+            route: .gifStudio,
+            category: .videoAndMedia,
+            title: "Studio GIF",
+            subtitle: "Ảnh/Video → GIF động & tách khung PNG",
+            symbol: "photo.stack",
+            tint: Color(hex: "#14B8A6"),
+            keywords: "gif studio animate frames video to gif extract png tao gif tach khung"
         ),
 
         // 3. Quản lý File & Truyền tải
@@ -171,7 +162,7 @@ private enum ToolsHubCatalog {
             route: .fileManager,
             category: .filesAndTransfer,
             title: "Trình quản lý File",
-            subtitle: "Duyệt, giải nén & quản lý tệp cục bộ",
+            subtitle: "Duyệt, giải nén ZIP/RAR/7Z & quản lý tệp cục bộ",
             symbol: "folder.fill",
             tint: Color(hex: "#0EA5E9"),
             keywords: "file manager browser zip archive folder documents quan ly tep"
@@ -193,44 +184,6 @@ private enum ToolsHubCatalog {
             symbol: "wifi",
             tint: Color(hex: "#0284C7"),
             keywords: "wifi webdav http lan server transfer upload download may chu"
-        ),
-
-        // 4. Mã QR & Công cụ Dev
-        ToolsHubItem(
-            route: .qrStudio,
-            category: .qrAndDeveloper,
-            title: "Tạo & Quét mã QR",
-            subtitle: "Tạo QR kèm logo & quét camera/ảnh",
-            symbol: "qrcode.viewfinder",
-            tint: Color(hex: "#10B981"),
-            keywords: "qr code generator scanner wifi vcard camera barcode ma qr"
-        ),
-        ToolsHubItem(
-            route: .jsonViewer,
-            category: .qrAndDeveloper,
-            title: "Xem JSON",
-            subtitle: "Cây tương tác, kiểm tra lỗi, Prettify/Minify",
-            symbol: "curlybraces",
-            tint: Color(hex: "#3B82F6"),
-            keywords: "json viewer tree formatter minify prettify jsonpath validate"
-        ),
-        ToolsHubItem(
-            route: .markdownKaTeX,
-            category: .qrAndDeveloper,
-            title: "Markdown + KaTeX",
-            subtitle: "Đọc GFM & công thức LaTeX 100% Offline",
-            symbol: "function",
-            tint: Color(hex: "#06B6D4"),
-            keywords: "markdown md katex latex math formula table preview split"
-        ),
-        ToolsHubItem(
-            route: .sqliteBrowser,
-            category: .qrAndDeveloper,
-            title: "Trình xem SQLite",
-            subtitle: "Duyệt bảng Read-Only, truy vấn SQL & CSV",
-            symbol: "cylinder.split.1x2.fill",
-            tint: Color(hex: "#16A34A"),
-            keywords: "sqlite db database sql query table schema csv json browser"
         )
     ]
 }
@@ -393,17 +346,17 @@ struct ToolsHubView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text("Hộp công cụ Offline")
+                    Text("Hộp công cụ Media & File")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(ink)
-                    Text("100% cục bộ")
+                    Text("Gọn nhẹ")
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(Color.green.opacity(0.16), in: Capsule())
                         .foregroundStyle(.green)
                 }
-                Text("Xử lý ảnh, PDF, GIF, QR, EXIF, JSON, Markdown & SQLite ngay trên máy — không gửi dữ liệu lên mạng.")
+                Text("Sửa thẻ nhạc MP3tag, nhận diện ShazamKit, tách nhạc từ video, chuyển đổi media & quản lý tệp cục bộ.")
                     .font(.caption)
                     .foregroundStyle(secondaryInk)
                     .lineLimit(2)
@@ -418,7 +371,7 @@ struct ToolsHubView: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(secondaryInk)
-            TextField("Tìm công cụ (PDF, QR, GIF, EXIF, JSON, SQLite…)", text: $searchQuery)
+            TextField("Tìm công cụ (MP3tag, Shazam, tách nhạc, GIF, File…)", text: $searchQuery)
                 .font(.subheadline)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -476,21 +429,28 @@ struct ToolsHubView: View {
     @ViewBuilder
     private func destinationView(for route: ToolsHubRoute) -> some View {
         switch route {
-        // Ảnh & PDF
-        case .subjectCutout:
-            SubjectCutoutToolView()
-        case .gridCrop:
-            GridCropToolView()
-        case .mediaCompression:
-            MediaCompressionToolView()
-        case .watermark:
-            WatermarkToolView()
-        case .gifStudio:
-            GIFStudioToolView()
-        case .exifInspector:
-            ExifInspectorToolView()
+        // Âm thanh & Nhạc · MP3tag
+        case .musicTagEditor:
+            MusicTagEditorView()
+        case .musicAutoMatch:
+            MusicAutoMatchView()
+        case .musicLibraryCheckup:
+            MusicLibraryCheckupView()
+        case .lyricsEditor:
+            if let builder = lyricsEditorDestination {
+                builder()
+            } else {
+                ToolModuleStandbyView(
+                    title: "Biên tập Lyrics",
+                    symbol: "music.note.list",
+                    tint: Color(hex: "#EC4899"),
+                    description: "Chỉnh sửa lời bài hát đồng bộ thời gian LRC và nhúng thẳng vào tệp nhạc."
+                )
+            }
 
-        // Video & Âm thanh (cross-module injectable)
+        // Video & Chuyển đổi
+        case .videoAudioExtractor:
+            VideoAudioExtractorView()
         case .videoTools:
             if let builder = videoToolsDestination {
                 builder()
@@ -513,19 +473,12 @@ struct ToolsHubView: View {
                     description: "Cắt đoạn, ghép nối và chuyển đổi định dạng video/âm thanh ngay trên thiết bị."
                 )
             }
-        case .lyricsEditor:
-            if let builder = lyricsEditorDestination {
-                builder()
-            } else {
-                ToolModuleStandbyView(
-                    title: "Biên tập Lyrics",
-                    symbol: "music.note.list",
-                    tint: Color(hex: "#EC4899"),
-                    description: "Chỉnh sửa lời bài hát đồng bộ thời gian LRC và tạo thẻ trích dẫn âm nhạc."
-                )
-            }
+        case .mediaCompression:
+            MediaCompressionToolView()
+        case .gifStudio:
+            GIFStudioToolView()
 
-        // Quản lý File & Truyền tải (cross-module injectable)
+        // Quản lý File & Truyền tải
         case .fileManager:
             if let builder = fileManagerDestination {
                 builder()
@@ -559,16 +512,6 @@ struct ToolsHubView: View {
                     description: "Chia sẻ và đồng bộ tệp hai chiều giữa iPhone/iPad và máy tính trong mạng LAN."
                 )
             }
-
-        // Mã QR & Công cụ Dev
-        case .qrStudio:
-            QRCodeStudioView()
-        case .jsonViewer:
-            JSONViewerToolView()
-        case .markdownKaTeX:
-            MarkdownKaTeXViewerView()
-        case .sqliteBrowser:
-            SQLiteBrowserToolView()
         }
     }
 }

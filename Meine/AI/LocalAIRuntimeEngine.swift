@@ -1625,7 +1625,18 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
             guard let self, self.isTaskActive(urlSchemeTask) else { return }
             let targetFileURL: URL?
             if host == "bundle" {
-                targetFileURL = VietnameseIPAEngine.shared.runtimeBundleURL?.appendingPathComponent(relPath)
+                if let bundleRoot = VietnameseIPAEngine.shared.runtimeBundleURL {
+                    let direct = bundleRoot.appendingPathComponent(relPath)
+                    if FileManager.default.fileExists(atPath: direct.path) {
+                        targetFileURL = direct
+                    } else if relPath.lowercased().hasPrefix("ort-wasm") && relPath.lowercased().hasSuffix(".wasm") {
+                        targetFileURL = bundleRoot.appendingPathComponent("ort-wasm-simd.wasm")
+                    } else {
+                        targetFileURL = direct
+                    }
+                } else {
+                    targetFileURL = nil
+                }
             } else if host == "models" {
                 let safeParts = relPath.split(separator: "/").map(String.init).filter { $0 != ".." && $0 != "." }
                 if safeParts.count >= 2 {
@@ -2763,6 +2774,68 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         return sig
     }
 
+    /// Maps any Local AI voice ID (`meine:...`, `korva:...`, VieNeu name, or TTSVN ID) to its canonical `AppModel` synthetic provider ID.
+    nonisolated static func providerID(
+        forLocalVoiceID raw: String,
+        extraPacks: [LocalAIVoicePack] = []
+    ) -> String {
+        if LocalAIModelCatalog.canonicalMeineVoicePackID(for: raw, extraPacks: extraPacks) != nil {
+            return "localai.meine-voices"
+        }
+        if LocalAIModelCatalog.canonicalKorvaVoiceID(for: raw) != nil {
+            return "localai.korva"
+        }
+        if LocalAIModelCatalog.canonicalVieNeuVoiceName(for: raw) != nil {
+            return "localai.vieneu"
+        }
+        return "localai.ttsvn"
+    }
+
+    /// Computes speech-bearing sample bounds `[start..<end)` using optional Silero VAD frame probabilities (512-sample windows at 16 kHz)
+    /// or RMS energy fallback, preserving clean 120ms leading/trailing breathing margins.
+    nonisolated static func trimSilenceEdges(
+        samples: [Float],
+        sampleRate: Int,
+        vadProbabilities: [Float]? = nil,
+        energyThreshold: Float = 0.015,
+        vadThreshold: Float = 0.35
+    ) -> Range<Int> {
+        guard !samples.isEmpty, sampleRate > 0 else { return 0..<0 }
+        let marginSamples = max(0, Int(Double(sampleRate) * 0.12))
+        if let probs = vadProbabilities, !probs.isEmpty {
+            let firstFrame = probs.firstIndex(where: { $0 >= vadThreshold })
+            let lastFrame = probs.lastIndex(where: { $0 >= vadThreshold })
+            if let f = firstFrame, let l = lastFrame, l >= f {
+                let samplesPerFrame = max(1, samples.count / probs.count)
+                let start = max(0, f * samplesPerFrame - marginSamples)
+                let end = min(samples.count, (l + 1) * samplesPerFrame + marginSamples)
+                if end > start { return start..<end }
+            }
+        }
+        let window = max(64, sampleRate / 50) // 20 ms
+        let frameCount = max(1, samples.count / window)
+        var firstSpeech: Int?
+        var lastSpeech: Int?
+        for f in 0..<frameCount {
+            let s0 = f * window
+            let s1 = min(samples.count, s0 + window)
+            var sumSq: Float = 0
+            for i in s0..<s1 {
+                let v = samples[i]
+                sumSq += v * v
+            }
+            let rms = sqrt(sumSq / Float(max(1, s1 - s0)))
+            if rms >= energyThreshold {
+                if firstSpeech == nil { firstSpeech = s0 }
+                lastSpeech = s1
+            }
+        }
+        guard let start0 = firstSpeech, let end0 = lastSpeech, end0 > start0 else {
+            return 0..<samples.count
+        }
+        return max(0, start0 - marginSamples)..<min(samples.count, end0 + marginSamples)
+    }
+
     private func synthesizeBaseClauseForMeineClone(
         clause: String,
         pack: LocalAIVoicePack,
@@ -2780,6 +2853,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             )
         }
         let priority = highPriority ? 2 : 1
+        var lastNeuralError: Error?
 
         // 1. Prefer KorvaTTS 44.1kHz neural backbone when installed
         if snapshot.korvaInstalled {
@@ -2789,22 +2863,27 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             let voice = preferredCandidates.first(where: { snapshot.korvaVoices.contains($0) })
                 ?? snapshot.korvaVoices.sorted().first
                 ?? (isMale ? "hoang_nam" : "ngoc_huyen")
-            if let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
-                "runKorvaTTS",
-                payload: [
-                    "text": clause,
-                    "voice": voice,
-                    "lang": "vi",
-                    "speed": speed,
-                    "totalSteps": 10
-                ],
-                priority: priority
-            ),
-               let b64 = resp["pcm16Base64"] as? String,
-               let pcmData = Data(base64Encoded: b64),
-               pcmData.count >= 2 {
-                let sr = ((resp["sampleRate"] as? NSNumber)?.intValue).flatMap { $0 > 8_000 ? $0 : nil } ?? 44_100
-                return (Self.pcm16DataToFloatSamples(pcmData), sr)
+            do {
+                let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                    "runKorvaTTS",
+                    payload: [
+                        "text": clause,
+                        "voice": voice,
+                        "lang": "vi",
+                        "speed": speed,
+                        "totalSteps": 10
+                    ],
+                    priority: priority
+                )
+                if let b64 = resp["pcm16Base64"] as? String,
+                   let pcmData = Data(base64Encoded: b64),
+                   pcmData.count >= 2 {
+                    let sr = ((resp["sampleRate"] as? NSNumber)?.intValue).flatMap { $0 > 8_000 ? $0 : nil } ?? 44_100
+                    return (Self.pcm16DataToFloatSamples(pcmData), sr)
+                }
+            } catch {
+                if error is CancellationError { throw error }
+                lastNeuralError = error
             }
         }
 
@@ -2813,22 +2892,28 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             let voiceName = isMale ? "Đức Trí" : "Mỹ Duyên"
             let ipa = VietnameseIPAEngine.shared.phonemize(clause)
             let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
-            if ids.count > 2,
-               let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
-                "runVieNeu",
-                payload: [
-                    "voice": voiceName,
-                    "ids": ids,
-                    "speed": speed,
-                    "steps": 6,
-                    "cfg": 2.8
-                ],
-                priority: priority
-               ),
-               let b64 = resp["pcm16Base64"] as? String,
-               let pcmData = Data(base64Encoded: b64),
-               pcmData.count >= 2 {
-                return (Self.pcm16DataToFloatSamples(pcmData), 24_000)
+            if ids.count > 2 {
+                do {
+                    let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                        "runVieNeu",
+                        payload: [
+                            "voice": voiceName,
+                            "ids": ids,
+                            "speed": speed,
+                            "steps": 6,
+                            "cfg": 2.8
+                        ],
+                        priority: priority
+                    )
+                    if let b64 = resp["pcm16Base64"] as? String,
+                       let pcmData = Data(base64Encoded: b64),
+                       pcmData.count >= 2 {
+                        return (Self.pcm16DataToFloatSamples(pcmData), 24_000)
+                    }
+                } catch {
+                    if error is CancellationError { throw error }
+                    lastNeuralError = error
+                }
             }
         }
 
@@ -2838,35 +2923,42 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             let femalePreferred = ["ngoc_huyen_new", "ban_mai", "mai_phuong", "my_tam", "thanh_phuong", "phuong_trang", "chieu_thanh"]
             let chosenID = (isMale ? malePreferred : femalePreferred).first(where: { snapshot.ttsvnVoices.contains($0) })
                 ?? snapshot.ttsvnVoices.sorted().first
-            if let chosenID, let voiceCfg = try? loadTTSVNConfig(voiceID: chosenID) {
-                let ipa = VietnameseIPAEngine.shared.phonemize(clause)
-                let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
-                if ids.count > 3,
-                   let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
-                    "runTTSVN",
-                    payload: [
-                        "voiceID": chosenID,
-                        "ids": ids,
-                        "noiseScale": voiceCfg.noiseScale,
-                        "lengthScale": voiceCfg.lengthScale / speed,
-                        "noiseW": voiceCfg.noiseW
-                    ],
-                    priority: priority
-                   ),
-                   let b64 = resp["pcm16Base64"] as? String,
-                   let pcmData = Data(base64Encoded: b64),
-                   pcmData.count >= 2 {
-                    return (Self.pcm16DataToFloatSamples(pcmData), voiceCfg.sampleRate)
+            if let chosenID {
+                do {
+                    let voiceCfg = try loadTTSVNConfig(voiceID: chosenID)
+                    let ipa = VietnameseIPAEngine.shared.phonemize(clause)
+                    let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
+                    if ids.count > 3 {
+                        let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                            "runTTSVN",
+                            payload: [
+                                "voiceID": chosenID,
+                                "ids": ids,
+                                "noiseScale": voiceCfg.noiseScale,
+                                "lengthScale": voiceCfg.lengthScale / speed,
+                                "noiseW": voiceCfg.noiseW
+                            ],
+                            priority: priority
+                        )
+                        if let b64 = resp["pcm16Base64"] as? String,
+                           let pcmData = Data(base64Encoded: b64),
+                           pcmData.count >= 2 {
+                            return (Self.pcm16DataToFloatSamples(pcmData), voiceCfg.sampleRate)
+                        }
+                    }
+                } catch {
+                    if error is CancellationError { throw error }
+                    lastNeuralError = error
                 }
             }
         }
 
-        // 4. Zero-weight offline iOS AVSpeechSynthesizer buffer synthesis (works right away with just ~400 KB Nắng / Mưa!)
-        return try await Self.synthesizeOfflineSystemVietnamesePCM(
-            text: clause,
-            preferMale: isMale,
-            speed: speed
-        )
+        // 4. NEVER silently fall back to robotic iPhone default AVSpeechSynthesizer!
+        // Surface either the exact ONNX runtime error or guide the user to download a neural TTS backbone.
+        if let lastNeuralError {
+            throw LocalAIRuntimeError.bridgeExecutionFailed("Lõi AI tổng hợp cho Giọng Meine (\(pack.displayName)) gặp lỗi: \(lastNeuralError.localizedDescription)")
+        }
+        throw LocalAIRuntimeError.modelNotInstalled("Giọng Meine (\(pack.displayName)) cần ít nhất 1 lõi AI đọc đã tải (TTSVN ~63.5 MB, VieNeu-TTS v3 hoặc KorvaTTS) thay vì giọng mặc định iPhone")
     }
 
     private final class OfflineSpeechBufferCapture: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
