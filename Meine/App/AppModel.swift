@@ -20,6 +20,41 @@ struct VaultRecord: Codable, Hashable, Identifiable, Sendable {
     var title: String
     var kind: MediaKind
     var symbol: String
+    var seriesID: String? = nil
+    var workDetailURL: String? = nil
+
+    init(
+        sourceID: SourceID,
+        itemID: String,
+        title: String,
+        kind: MediaKind,
+        symbol: String,
+        seriesID: String? = nil,
+        workDetailURL: String? = nil
+    ) {
+        self.sourceID = sourceID
+        self.itemID = itemID
+        self.title = title
+        self.kind = kind
+        self.symbol = symbol
+        self.seriesID = seriesID
+        self.workDetailURL = workDetailURL
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sourceID, itemID, title, kind, symbol, seriesID, workDetailURL
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sourceID = try c.decode(SourceID.self, forKey: .sourceID)
+        itemID = try c.decode(String.self, forKey: .itemID)
+        title = try c.decode(String.self, forKey: .title)
+        kind = try c.decode(MediaKind.self, forKey: .kind)
+        symbol = try c.decode(String.self, forKey: .symbol)
+        seriesID = try c.decodeIfPresent(String.self, forKey: .seriesID)
+        workDetailURL = try c.decodeIfPresent(String.self, forKey: .workDetailURL)
+    }
 }
 
 struct AIPresetTemplate: Codable, Hashable, Identifiable, Sendable {
@@ -910,6 +945,8 @@ final class AppModel {
     @ObservationIgnored private var isSyncingDocumentsSources = false
     @ObservationIgnored private var hydratedWorkEpisodes: [String: [CatalogItem]] = [:]
     @ObservationIgnored private var hydratedWorkEpisodeLookup: [String: [String: CatalogItem]] = [:]
+    @ObservationIgnored private var hydratedWorkDetailURLs: [String: String] = [:]
+    @ObservationIgnored private var hydratedAliasToWorkKey: [String: String] = [:]
     @ObservationIgnored private var hydratedWorkOrder: [String] = []
     @ObservationIgnored private var metadataHarvestVersions: [String: UInt64] = [:]
 
@@ -1163,16 +1200,69 @@ final class AppModel {
             }
         }
 
-        // 4) Search transient works & search items
+        // 3.5) Search already-hydrated multi-episode works (including aliased legacy Vault episode IDs)
         let scopedKey = "\(sidRaw)::\(cleanID)"
+        let hydratedKey = hydratedAliasToWorkKey[scopedKey] ?? scopedKey
+        if let hydratedEps = hydratedWorkEpisodes[hydratedKey], !hydratedEps.isEmpty {
+            var built = CatalogWorkGrouper.buildWork(from: hydratedEps, sourceID: source.id)
+            if let knownURL = hydratedWorkDetailURLs[hydratedKey],
+               (built.detailURL == nil || UpstreamRunner.isEpisodeMediaScheme(built.detailURL)) {
+                built.detailURL = knownURL
+            }
+            return built
+        }
+        for (hKey, hydratedEps) in hydratedWorkEpisodes where hKey.hasPrefix(browsePrefix) && !hydratedEps.isEmpty {
+            if hydratedEps.contains(where: {
+                $0.id == cleanID || $0.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID
+            }) {
+                var built = CatalogWorkGrouper.buildWork(from: hydratedEps, sourceID: source.id)
+                if let knownURL = hydratedWorkDetailURLs[hKey],
+                   (built.detailURL == nil || UpstreamRunner.isEpisodeMediaScheme(built.detailURL)) {
+                    built.detailURL = knownURL
+                }
+                return built
+            }
+        }
+
+        // 4) Search transient works & search items
         if let transientWork = transientWorksByKey[scopedKey] {
             return transientWork
         }
         if let transientItem = transientSearchItems[scopedKey] ?? transientSearchItems["\(sidRaw)::\(workID)"] {
-            return CatalogWorkGrouper.buildWork(from: [transientItem], sourceID: source.id)
+            var enriched = transientItem
+            if let knownURL = resolvedKnownWorkDetailURL(sourceID: source.id, item: enriched) {
+                enriched.workDetailURL = knownURL
+            }
+            return CatalogWorkGrouper.buildWork(from: [enriched], sourceID: source.id)
         }
         // 5) Search persisted lightweight snapshots for Vault / Collections / Continue Watching-Reading across cold restarts
-        if let pinned = pinnedItemSnapshots[scopedKey] ?? pinnedItemSnapshots["\(sidRaw)::\(workID)"] {
+        let pinnedMatch: CatalogItem? = {
+            if let direct = pinnedItemSnapshots[scopedKey] ?? pinnedItemSnapshots["\(sidRaw)::\(workID)"] {
+                return direct
+            }
+            if let vRec = vault.first(where: {
+                $0.sourceID == source.id && ($0.itemID == cleanID || $0.seriesID == cleanID)
+            }) {
+                return pinnedItemSnapshots["\(sidRaw)::\(vRec.itemID)"]
+            }
+            return nil
+        }()
+        if var pinned = pinnedMatch {
+            // If we already hydrated this series under its canonical seriesID, prefer the full multi-episode work!
+            if let pSID = pinned.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !pSID.isEmpty {
+                let seriesKey = hydratedAliasToWorkKey["\(sidRaw)::\(pSID)"] ?? "\(sidRaw)::\(pSID)"
+                if let hydratedEps = hydratedWorkEpisodes[seriesKey], !hydratedEps.isEmpty {
+                    var built = CatalogWorkGrouper.buildWork(from: hydratedEps, sourceID: source.id)
+                    if let knownURL = hydratedWorkDetailURLs[seriesKey],
+                       (built.detailURL == nil || UpstreamRunner.isEpisodeMediaScheme(built.detailURL)) {
+                        built.detailURL = knownURL
+                    }
+                    return built
+                }
+            }
+            if let knownURL = resolvedKnownWorkDetailURL(sourceID: source.id, item: pinned) {
+                pinned.workDetailURL = knownURL
+            }
             return CatalogWorkGrouper.buildWork(from: [pinned], sourceID: source.id)
         }
         return nil
@@ -3519,19 +3609,158 @@ final class AppModel {
         scheduleDebouncedPersist()
     }
 
+    private func isValidWorkLevelDetailURL(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return false
+        }
+        return !UpstreamRunner.isEpisodeMediaScheme(trimmed)
+    }
+
+    /// Resolves the best known work-level `detailURL` (never an episode media scheme like `vax://video|...`) for an item.
+    func resolvedKnownWorkDetailURL(sourceID: SourceID, item: CatalogItem) -> String? {
+        if isValidWorkLevelDetailURL(item.workDetailURL) {
+            return item.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if isValidWorkLevelDetailURL(item.detailURL) {
+            return item.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let sidRaw = sourceID.rawValue
+        let cleanSeriesID = item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let itemKey = "\(sidRaw)::\(item.id)"
+        let seriesKey = cleanSeriesID.isEmpty ? nil : "\(sidRaw)::\(cleanSeriesID)"
+
+        if let sKey = seriesKey {
+            let aliased = hydratedAliasToWorkKey[sKey] ?? sKey
+            if isValidWorkLevelDetailURL(hydratedWorkDetailURLs[aliased]) {
+                return hydratedWorkDetailURLs[aliased]
+            }
+        }
+        let aliasedItemKey = hydratedAliasToWorkKey[itemKey] ?? itemKey
+        if isValidWorkLevelDetailURL(hydratedWorkDetailURLs[aliasedItemKey]) {
+            return hydratedWorkDetailURLs[aliasedItemKey]
+        }
+
+        if let vURL = vault.first(where: { rec in
+            guard rec.sourceID == sourceID, isValidWorkLevelDetailURL(rec.workDetailURL) else { return false }
+            if rec.itemID == item.id { return true }
+            if !cleanSeriesID.isEmpty && (rec.seriesID == cleanSeriesID || rec.itemID == cleanSeriesID) { return true }
+            return false
+        })?.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return vURL
+        }
+
+        let candidateKeys = [seriesKey, itemKey].compactMap { $0 }
+        for k in candidateKeys {
+            if let snap = pinnedItemSnapshots[k] {
+                if isValidWorkLevelDetailURL(snap.workDetailURL) {
+                    return snap.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if isValidWorkLevelDetailURL(snap.detailURL) {
+                    return snap.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            if let tWork = transientWorksByKey[k], isValidWorkLevelDetailURL(tWork.detailURL) {
+                return tWork.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let tItem = transientSearchItems[k] {
+                if isValidWorkLevelDetailURL(tItem.workDetailURL) {
+                    return tItem.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if isValidWorkLevelDetailURL(tItem.detailURL) {
+                    return tItem.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+
+        let browsePrefix = "\(sidRaw)::"
+        for (bKey, bState) in browseStates where bKey == sidRaw || bKey.hasPrefix(browsePrefix) {
+            if let match = bState.works.first(where: { work in
+                work.id == item.id
+                    || (!cleanSeriesID.isEmpty && work.id == cleanSeriesID)
+                    || work.episodes.contains(where: { $0.id == item.id })
+            }), isValidWorkLevelDetailURL(match.detailURL) {
+                return match.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        if let src = source(byID: sourceID) {
+            if let match = src.catalog.first(where: {
+                $0.id == item.id || (!cleanSeriesID.isEmpty && $0.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanSeriesID)
+            }) {
+                if isValidWorkLevelDetailURL(match.workDetailURL) {
+                    return match.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if isValidWorkLevelDetailURL(match.detailURL) {
+                    return match.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func vaultRecordMatches(record: VaultRecord, sourceID: SourceID, item: CatalogItem) -> Bool {
+        guard record.sourceID == sourceID else { return false }
+        if record.itemID == item.id { return true }
+        guard item.kind != .music else { return false }
+        let cleanSID = item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !cleanSID.isEmpty else { return false }
+        if record.seriesID == cleanSID || record.itemID == cleanSID { return true }
+        if let pinned = pinnedItemSnapshots["\(sourceID.rawValue)::\(record.itemID)"],
+           pinned.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanSID {
+            return true
+        }
+        return false
+    }
+
     func inVault(sourceID: SourceID, item: CatalogItem) -> Bool {
-        vault.contains { $0.sourceID == sourceID && $0.itemID == item.id }
+        vault.contains { vaultRecordMatches(record: $0, sourceID: sourceID, item: item) }
     }
 
     func toggleVault(sourceID: SourceID, item: CatalogItem) {
-        if let index = vault.firstIndex(where: { $0.sourceID == sourceID && $0.itemID == item.id }) {
-            vault.remove(at: index)
+        if vault.contains(where: { vaultRecordMatches(record: $0, sourceID: sourceID, item: item) }) {
+            vault.removeAll { vaultRecordMatches(record: $0, sourceID: sourceID, item: item) }
             showHUD("Đã bỏ khỏi Thư viện riêng")
         } else {
-            vault.insert(VaultRecord(sourceID: sourceID, itemID: item.id, title: item.title, kind: item.kind, symbol: item.symbol), at: 0)
-            recordPinnedItemSnapshot(sourceID: sourceID, item: item)
+            var saved = item
+            let cleanSID = saved.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedSID = (cleanSID?.isEmpty == false) ? cleanSID : nil
+            saved.seriesID = normalizedSID
+            let workURL = resolvedKnownWorkDetailURL(sourceID: sourceID, item: saved)
+            if let workURL {
+                saved.workDetailURL = workURL
+            }
+            let displayTitle: String = {
+                guard saved.kind != .music else { return saved.title }
+                if let st = saved.seriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !st.isEmpty {
+                    return st
+                }
+                let normalized = CatalogWorkGrouper.normalizeSeriesTitle(saved.title).trimmingCharacters(in: .whitespacesAndNewlines)
+                return normalized.isEmpty ? saved.title : normalized
+            }()
+            if saved.kind != .music && (saved.seriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                saved.seriesTitle = displayTitle
+            }
+            vault.insert(
+                VaultRecord(
+                    sourceID: sourceID,
+                    itemID: saved.id,
+                    title: displayTitle,
+                    kind: saved.kind,
+                    symbol: saved.symbol,
+                    seriesID: normalizedSID,
+                    workDetailURL: workURL
+                ),
+                at: 0
+            )
+            recordPinnedItemSnapshot(sourceID: sourceID, item: saved)
             showHUD("Đã thêm vào Thư viện riêng")
         }
+        persistSoon()
+    }
+
+    func removeVaultRecord(_ record: VaultRecord) {
+        vault.removeAll { $0.sourceID == record.sourceID && $0.itemID == record.itemID }
+        showHUD("Đã bỏ khỏi Thư viện riêng")
         persistSoon()
     }
 
@@ -3585,7 +3814,11 @@ final class AppModel {
                 return seriesHit
             }
         }
-        if let pinned = pinnedItemSnapshots["\(sidRaw)::\(cleanID)"] ?? pinnedItemSnapshots["\(sidRaw)::\(itemID)"] {
+        if var pinned = pinnedItemSnapshots["\(sidRaw)::\(cleanID)"] ?? pinnedItemSnapshots["\(sidRaw)::\(itemID)"] {
+            if !isValidWorkLevelDetailURL(pinned.workDetailURL),
+               let knownURL = resolvedKnownWorkDetailURL(sourceID: sourceID, item: pinned) {
+                pinned.workDetailURL = knownURL
+            }
             return pinned
         }
         if let downloadedRec = downloads.record(forKey: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: cleanID))
@@ -3632,7 +3865,7 @@ final class AppModel {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if let hydrated = await UpstreamRunner.fetchWorkDetail(source: src, work: effectiveWork), !hydrated.episodes.isEmpty {
-                    self.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id)
+                    self.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id, workDetailURL: hydrated.detailURL)
                     if hydrated.episodes.count > 1 {
                         self.activeDownloadPickerTarget = WorkDownloadPickerTarget(sourceID: sourceID, source: src, work: hydrated)
                     } else if let only = hydrated.episodes.first {
@@ -3709,34 +3942,208 @@ final class AppModel {
         }
     }
 
-    func registerHydratedEpisodes(_ episodes: [CatalogItem], sourceID: SourceID, workID: String) {
+    private static func looksLikeEpisodeOnlyTitle(_ title: String) -> Bool {
+        let lower = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
+        guard !lower.isEmpty else { return false }
+        if lower.allSatisfy({ $0.isNumber || $0 == "." || $0 == "-" }) { return true }
+        let prefixes = ["tap ", "ep ", "ep.", "episode ", "chuong ", "chap ", "chap.", "chapter ", "phan "]
+        return prefixes.contains { lower.hasPrefix($0) }
+    }
+
+    func registerHydratedEpisodes(
+        _ episodes: [CatalogItem],
+        sourceID: SourceID,
+        workID: String,
+        workDetailURL: String? = nil,
+        aliasWorkID: String? = nil
+    ) {
         guard !episodes.isEmpty else { return }
         let cleanWorkID = workID.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = "\(sourceID.rawValue)::\(cleanWorkID)"
-        hydratedWorkEpisodes[key] = episodes
-        hydratedWorkEpisodeLookup[key] = Dictionary(episodes.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let resolvedWorkURL: String? = [workDetailURL, episodes.first?.workDetailURL]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty && !UpstreamRunner.isEpisodeMediaScheme($0) })
+
+        let normalizedEpisodes: [CatalogItem]
+        if let resolvedWorkURL {
+            normalizedEpisodes = episodes.map { ep in
+                if isValidWorkLevelDetailURL(ep.workDetailURL) { return ep }
+                var copy = ep
+                copy.workDetailURL = resolvedWorkURL
+                return copy
+            }
+            hydratedWorkDetailURLs[key] = resolvedWorkURL
+        } else {
+            normalizedEpisodes = episodes
+        }
+
+        hydratedWorkEpisodes[key] = normalizedEpisodes
+        hydratedWorkEpisodeLookup[key] = Dictionary(normalizedEpisodes.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         hydratedWorkOrder.removeAll { $0 == key }
         hydratedWorkOrder.append(key)
+
+        let cleanAlias = aliasWorkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cleanAlias, !cleanAlias.isEmpty, cleanAlias != cleanWorkID {
+            let aliasKey = "\(sourceID.rawValue)::\(cleanAlias)"
+            hydratedAliasToWorkKey[aliasKey] = key
+            if let resolvedWorkURL {
+                hydratedWorkDetailURLs[aliasKey] = resolvedWorkURL
+            }
+        }
+        let resolvedSeriesID = normalizedEpisodes.first?.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let resolvedSeriesID, !resolvedSeriesID.isEmpty, resolvedSeriesID != cleanWorkID {
+            let seriesKey = "\(sourceID.rawValue)::\(resolvedSeriesID)"
+            hydratedAliasToWorkKey[seriesKey] = key
+            if let resolvedWorkURL {
+                hydratedWorkDetailURLs[seriesKey] = resolvedWorkURL
+            }
+        }
+
+        // Self-heal persisted Vault records & pinned snapshots so legacy episode-scheme bookmarks recover permanently!
+        if let resolvedWorkURL {
+            let sidPrefix = "\(sourceID.rawValue)::"
+            var matchIDs = Set<String>([cleanWorkID])
+            if let cleanAlias, !cleanAlias.isEmpty { matchIDs.insert(cleanAlias) }
+            if let resolvedSeriesID, !resolvedSeriesID.isEmpty { matchIDs.insert(resolvedSeriesID) }
+            let epIDSet = Set(normalizedEpisodes.map(\.id))
+            let resolvedSeriesTitle = normalizedEpisodes.first?.seriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var mutatedPersistence = false
+
+            for pKey in Array(pinnedItemSnapshots.keys) where pKey.hasPrefix(sidPrefix) {
+                guard var snap = pinnedItemSnapshots[pKey] else { continue }
+                let snapSID = snap.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let matches = matchIDs.contains(snap.id)
+                    || epIDSet.contains(snap.id)
+                    || (!snapSID.isEmpty && matchIDs.contains(snapSID))
+                guard matches else { continue }
+                var changed = false
+                if snap.workDetailURL != resolvedWorkURL {
+                    snap.workDetailURL = resolvedWorkURL
+                    changed = true
+                }
+                if let resolvedSeriesID, !resolvedSeriesID.isEmpty, snapSID.isEmpty {
+                    snap.seriesID = resolvedSeriesID
+                    changed = true
+                }
+                if let resolvedSeriesTitle, !resolvedSeriesTitle.isEmpty,
+                   (snap.seriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                    snap.seriesTitle = resolvedSeriesTitle
+                    changed = true
+                }
+                if changed {
+                    pinnedItemSnapshots[pKey] = snap
+                    pinnedSnapshotsDirty = true
+                    mutatedPersistence = true
+                }
+            }
+
+            for idx in vault.indices where vault[idx].sourceID == sourceID {
+                let rec = vault[idx]
+                let recSID = rec.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let pinnedSID = pinnedItemSnapshots["\(sidPrefix)\(rec.itemID)"]?.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let matches = matchIDs.contains(rec.itemID)
+                    || epIDSet.contains(rec.itemID)
+                    || (!recSID.isEmpty && matchIDs.contains(recSID))
+                    || (!pinnedSID.isEmpty && matchIDs.contains(pinnedSID))
+                guard matches else { continue }
+                if vault[idx].workDetailURL != resolvedWorkURL {
+                    vault[idx].workDetailURL = resolvedWorkURL
+                    mutatedPersistence = true
+                }
+                if let resolvedSeriesID, !resolvedSeriesID.isEmpty, vault[idx].seriesID != resolvedSeriesID {
+                    vault[idx].seriesID = resolvedSeriesID
+                    mutatedPersistence = true
+                }
+                if rec.kind != .music,
+                   let resolvedSeriesTitle, !resolvedSeriesTitle.isEmpty,
+                   Self.looksLikeEpisodeOnlyTitle(rec.title) {
+                    vault[idx].title = resolvedSeriesTitle
+                    mutatedPersistence = true
+                }
+            }
+
+            if mutatedPersistence {
+                scheduleDebouncedPersist()
+            }
+        }
+
         // Bound to last 24 hydrated works so 1,000+ chapter manga never evicts its own chapters!
         while hydratedWorkOrder.count > 24 {
             let evicted = hydratedWorkOrder.removeFirst()
             hydratedWorkEpisodes.removeValue(forKey: evicted)
             hydratedWorkEpisodeLookup.removeValue(forKey: evicted)
+            hydratedWorkDetailURLs.removeValue(forKey: evicted)
+            hydratedAliasToWorkKey = hydratedAliasToWorkKey.filter { $0.value != evicted }
         }
     }
 
     func hydratedEpisodes(forSeriesID seriesID: String?, sourceID: SourceID) -> [CatalogItem] {
         guard let rawSID = seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSID.isEmpty else { return [] }
-        if let direct = hydratedWorkEpisodes["\(sourceID.rawValue)::\(rawSID)"], !direct.isEmpty {
+        let directKey = "\(sourceID.rawValue)::\(rawSID)"
+        if let direct = hydratedWorkEpisodes[directKey], !direct.isEmpty {
             return direct
+        }
+        if let aliasedKey = hydratedAliasToWorkKey[directKey],
+           let aliased = hydratedWorkEpisodes[aliasedKey], !aliased.isEmpty {
+            return aliased
         }
         let prefix = "\(sourceID.rawValue)::"
         for (workKey, episodes) in hydratedWorkEpisodes where workKey.hasPrefix(prefix) {
-            if episodes.first?.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == rawSID {
+            if episodes.first?.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) == rawSID
+                || episodes.contains(where: { $0.id == rawSID }) {
                 return episodes
             }
         }
         return []
+    }
+
+    /// Ensures the full series episode/chapter list is hydrated when a player/reader is opened directly on a single saved episode (e.g. from Vault, Collections, or Continue Watching).
+    func ensureSeriesEpisodesHydrated(for item: CatalogItem, sourceID: SourceID) async -> [CatalogItem] {
+        guard !item.isLiveChannel && item.kind != .music else { return [] }
+        let cleanSeriesID = item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lookupID = cleanSeriesID.isEmpty ? item.id : cleanSeriesID
+        let existingBySeries = itemsForSeries(lookupID, sourceID: sourceID)
+        if existingBySeries.count > 1 {
+            return existingBySeries
+        }
+        if lookupID != item.id {
+            let existingByItem = hydratedEpisodes(forSeriesID: item.id, sourceID: sourceID)
+            if existingByItem.count > 1 {
+                return existingByItem
+            }
+        }
+        guard let src = source(byID: sourceID) else { return existingBySeries }
+        var seed = item
+        if let knownURL = resolvedKnownWorkDetailURL(sourceID: sourceID, item: item) {
+            seed.workDetailURL = knownURL
+        }
+        let work = CatalogWorkGrouper.buildWork(from: [seed], sourceID: sourceID)
+        let cacheKey = UpstreamRunner.workDetailCacheKey(sourceID: sourceID, work: work)
+        if let cached = WorkDetailCache.shared.peekSync(cacheKey), !cached.work.episodes.isEmpty {
+            if cached.work.episodes.count > 1 || !cached.isStale {
+                registerHydratedEpisodes(
+                    cached.work.episodes,
+                    sourceID: sourceID,
+                    workID: cached.work.id,
+                    workDetailURL: cached.work.detailURL,
+                    aliasWorkID: item.id
+                )
+                return cached.work.episodes
+            }
+        }
+        guard let hydrated = await UpstreamRunner.fetchWorkDetail(source: src, work: work),
+              !hydrated.episodes.isEmpty else {
+            return existingBySeries
+        }
+        registerHydratedEpisodes(
+            hydrated.episodes,
+            sourceID: sourceID,
+            workID: hydrated.id,
+            workDetailURL: hydrated.detailURL,
+            aliasWorkID: item.id
+        )
+        return hydrated.episodes
     }
 
     /// Returns ordered distinct editions (`Vietsub`, `Lồng Tiếng`, `Thuyết Minh`, …) present in a work's episodes.
@@ -3805,19 +4212,38 @@ final class AppModel {
             slim.seriesID = rawSID.isEmpty ? nil : rawSID
         }
         let sidRaw = sourceID.rawValue
-        pinnedItemSnapshots["\(sidRaw)::\(slim.id)"] = slim
-        if let sid = slim.seriesID, !sid.isEmpty, pinnedItemSnapshots["\(sidRaw)::\(sid)"] == nil {
-            pinnedItemSnapshots["\(sidRaw)::\(sid)"] = slim
+        let itemKey = "\(sidRaw)::\(slim.id)"
+        if !isValidWorkLevelDetailURL(slim.workDetailURL),
+           let knownWorkURL = resolvedKnownWorkDetailURL(sourceID: sourceID, item: slim) {
+            slim.workDetailURL = knownWorkURL
+        }
+        pinnedItemSnapshots[itemKey] = slim
+        if let sid = slim.seriesID, !sid.isEmpty {
+            let seriesKey = "\(sidRaw)::\(sid)"
+            if var existingSeries = pinnedItemSnapshots[seriesKey] {
+                if let validURL = slim.workDetailURL, isValidWorkLevelDetailURL(validURL),
+                   !isValidWorkLevelDetailURL(existingSeries.workDetailURL) {
+                    existingSeries.workDetailURL = validURL
+                    pinnedItemSnapshots[seriesKey] = existingSeries
+                }
+            } else {
+                pinnedItemSnapshots[seriesKey] = slim
+            }
         }
         if pinnedItemSnapshots.count > 650 {
             // Keep items referenced by vault, progressByKey, or collections
             var keepKeys = Set<String>()
-            for rec in vault { keepKeys.insert("\(rec.sourceID.rawValue)::\(rec.itemID)") }
+            for rec in vault {
+                keepKeys.insert("\(rec.sourceID.rawValue)::\(rec.itemID)")
+                if let rSID = rec.seriesID, !rSID.isEmpty {
+                    keepKeys.insert("\(rec.sourceID.rawValue)::\(rSID)")
+                }
+            }
             for snap in progressByKey.values { keepKeys.insert("\(snap.ref.sourceID.rawValue)::\(snap.ref.itemID)") }
             for col in publicCollections + privateCollections {
                 for ref in col.items { keepKeys.insert("\(ref.sourceID.rawValue)::\(ref.itemID)") }
             }
-            keepKeys.insert("\(sidRaw)::\(slim.id)")
+            keepKeys.insert(itemKey)
             if let sid = slim.seriesID { keepKeys.insert("\(sidRaw)::\(sid)") }
             pinnedItemSnapshots = pinnedItemSnapshots.filter { keepKeys.contains($0.key) }
         }
@@ -6612,6 +7038,8 @@ final class AppModel {
         hydratedWorkOrder.removeAll { $0.hasPrefix(prefix) }
         hydratedWorkEpisodes = hydratedWorkEpisodes.filter { !$0.key.hasPrefix(prefix) }
         hydratedWorkEpisodeLookup = hydratedWorkEpisodeLookup.filter { !$0.key.hasPrefix(prefix) }
+        hydratedWorkDetailURLs = hydratedWorkDetailURLs.filter { !$0.key.hasPrefix(prefix) }
+        hydratedAliasToWorkKey = hydratedAliasToWorkKey.filter { !$0.key.hasPrefix(prefix) && !$0.value.hasPrefix(prefix) }
         transientSearchOrder.removeAll { $0.hasPrefix(prefix) }
         transientSearchItems = transientSearchItems.filter { !$0.key.hasPrefix(prefix) }
         transientWorksByKey = transientWorksByKey.filter { !$0.key.hasPrefix(prefix) }
@@ -6724,6 +7152,8 @@ final class AppModel {
         hydratedWorkOrder.removeAll { $0.hasPrefix(prefix) }
         hydratedWorkEpisodes = hydratedWorkEpisodes.filter { !$0.key.hasPrefix(prefix) }
         hydratedWorkEpisodeLookup = hydratedWorkEpisodeLookup.filter { !$0.key.hasPrefix(prefix) }
+        hydratedWorkDetailURLs = hydratedWorkDetailURLs.filter { !$0.key.hasPrefix(prefix) }
+        hydratedAliasToWorkKey = hydratedAliasToWorkKey.filter { !$0.key.hasPrefix(prefix) && !$0.value.hasPrefix(prefix) }
         transientSearchOrder.removeAll { $0.hasPrefix(prefix) }
         transientSearchItems = transientSearchItems.filter { !$0.key.hasPrefix(prefix) }
         transientWorksByKey = transientWorksByKey.filter { !$0.key.hasPrefix(prefix) }
@@ -6793,6 +7223,8 @@ final class AppModel {
         hydratedWorkOrder.removeAll { $0.hasPrefix(prefix) }
         hydratedWorkEpisodes = hydratedWorkEpisodes.filter { !$0.key.hasPrefix(prefix) }
         hydratedWorkEpisodeLookup = hydratedWorkEpisodeLookup.filter { !$0.key.hasPrefix(prefix) }
+        hydratedWorkDetailURLs = hydratedWorkDetailURLs.filter { !$0.key.hasPrefix(prefix) }
+        hydratedAliasToWorkKey = hydratedAliasToWorkKey.filter { !$0.key.hasPrefix(prefix) && !$0.value.hasPrefix(prefix) }
         transientSearchOrder.removeAll { $0.hasPrefix(prefix) }
         transientSearchItems = transientSearchItems.filter { !$0.key.hasPrefix(prefix) }
         transientWorksByKey = transientWorksByKey.filter { !$0.key.hasPrefix(prefix) }
@@ -7416,7 +7848,9 @@ final class AppModel {
         for k in hydratedWorkEpisodes.keys where k.hasPrefix(workPrefix) {
             hydratedWorkEpisodes.removeValue(forKey: k)
             hydratedWorkEpisodeLookup.removeValue(forKey: k)
+            hydratedWorkDetailURLs.removeValue(forKey: k)
         }
+        hydratedAliasToWorkKey = hydratedAliasToWorkKey.filter { !$0.key.hasPrefix(workPrefix) && !$0.value.hasPrefix(workPrefix) }
         metadataHarvestTasks[id.rawValue]?.cancel()
         metadataHarvestTasks.removeValue(forKey: id.rawValue)
         metadataHarvestVersions.removeValue(forKey: id.rawValue)

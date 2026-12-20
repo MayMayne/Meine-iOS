@@ -9572,7 +9572,135 @@ enum VaxUpstreamEngine {
         return items
     }
 
-    // MARK: - Detail Hydration (Novel Chapters + 2-Step `extra` + Deduplicated `ep.ids` Mirrors!)
+    // MARK: - Detail Hydration (Novel Chapters + 2-Step `extra` + Named Edition Expansion + Deduplicated `ep.ids` Mirrors!)
+
+    /// Recognizes explicit audio/subtitle edition labels (e.g. `Thuyết Minh`, `Vietsub`, `Lồng Tiếng`, `Engsub`)
+    /// inside per-episode `ep.ids` arrays, while excluding generic backup mirror labels (`Server 1`, `VIP`, `HLS`).
+    static func isNamedAudioSubtitleEdition(_ rawName: String) -> Bool {
+        let folded = rawName
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
+            .replacingOccurrences(of: "đ", with: "d")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !folded.isEmpty else { return false }
+        let editionTokens = [
+            "vietsub", "viet sub", "thuyet minh", "long tieng", "phu de",
+            "engsub", "eng sub", "aisub", "ai sub", "sub viet", "ban goc",
+            "khong sub", "dubbed", "dubbing", "dub", "raw"
+        ]
+        if editionTokens.contains(where: { folded.contains($0) }) {
+            return true
+        }
+        return ["sub", "tm", "lt", "vs"].contains(folded)
+    }
+
+    /// Expands a single generic server whose episodes carry multiple distinct named language/audio editions inside `ep.ids`
+    /// (e.g. `phimngan_plugin.js` / `xemshort_plugin.js` with `[{name:"Thuyết Minh", url:...}, {name:"Vietsub", url:...}]`)
+    /// into separate edition servers so Shorts, Cinema, and WorkDetailView all expose a clean edition selector.
+    static func expandNamedEditionServers(_ servers: [JSONValue]) -> [JSONValue] {
+        guard !servers.isEmpty else { return servers }
+        var output: [JSONValue] = []
+        output.reserveCapacity(servers.count)
+
+        func foldKey(_ raw: String) -> String {
+            raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
+                .replacingOccurrences(of: "đ", with: "d")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func isGenericServerName(_ raw: String) -> Bool {
+            let f = foldKey(raw)
+            if f.isEmpty { return true }
+            return ["server", "server 1", "default", "main", "nguon", "nguon 1", "tap", "phim"].contains(f)
+        }
+
+        for srv in servers {
+            guard var srvObj = srv.object, let eps = srvObj["episodes"]?.array, !eps.isEmpty else {
+                output.append(srv)
+                continue
+            }
+            var editionOrder: [String] = []
+            var displayByFolded: [String: String] = [:]
+
+            for ep in eps {
+                guard let idsArr = ep["ids"]?.array, idsArr.count >= 2 else { continue }
+                for mid in idsArr {
+                    let rawLabel = (mid["name"]?.string ?? mid["server"]?.string ?? mid["lang"]?.string ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard isNamedAudioSubtitleEdition(rawLabel) else { continue }
+                    let fk = foldKey(rawLabel)
+                    if displayByFolded[fk] == nil {
+                        displayByFolded[fk] = rawLabel
+                        editionOrder.append(fk)
+                    }
+                }
+            }
+
+            guard editionOrder.count >= 2 else {
+                output.append(srv)
+                continue
+            }
+
+            let baseServerName = (srvObj["name"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let usePlainEditionName = isGenericServerName(baseServerName)
+
+            for fk in editionOrder {
+                let edDisplay = displayByFolded[fk] ?? fk
+                let finalSrvName: String = {
+                    if usePlainEditionName || foldKey(baseServerName).contains(fk) {
+                        return edDisplay
+                    }
+                    return "\(baseServerName) · \(edDisplay)"
+                }()
+                var splitEps: [JSONValue] = []
+                splitEps.reserveCapacity(eps.count)
+
+                for ep in eps {
+                    guard var epObj = ep.object else { continue }
+                    guard let idsArr = epObj["ids"]?.array, !idsArr.isEmpty else {
+                        splitEps.append(ep)
+                        continue
+                    }
+                    let matchingMids = idsArr.filter { mid in
+                        let lbl = (mid["name"]?.string ?? mid["server"]?.string ?? mid["lang"]?.string ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        return foldKey(lbl) == fk
+                    }
+                    guard let firstMatch = matchingMids.first else { continue }
+
+                    var chosenRef = ""
+                    for k in ["url", "id", "link"] {
+                        if let s = firstMatch[k]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                            chosenRef = s
+                            break
+                        }
+                    }
+                    let chosenDS = firstMatch["datasend"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !chosenRef.isEmpty {
+                        epObj["id"] = .string(chosenRef)
+                    }
+                    if let chosenDS, !chosenDS.isEmpty {
+                        epObj["datasend"] = .string(chosenDS)
+                    }
+                    epObj.removeValue(forKey: "link_m3u8")
+                    epObj.removeValue(forKey: "link_embed")
+                    epObj.removeValue(forKey: "url")
+                    if matchingMids.count > 1 {
+                        epObj["ids"] = .array(Array(matchingMids.dropFirst()))
+                    } else {
+                        epObj.removeValue(forKey: "ids")
+                    }
+                    splitEps.append(.object(epObj))
+                }
+
+                if !splitEps.isEmpty {
+                    srvObj["name"] = .string(finalSrvName)
+                    srvObj["episodes"] = .array(splitEps)
+                    output.append(.object(srvObj))
+                }
+            }
+        }
+        return output
+    }
 
     static func fetchWorkDetail(work: CatalogWork, detailSchemeURL: String, source: SourceManifest) async -> CatalogWork? {
         guard let parsed = parseDetailScheme(detailSchemeURL) else { return nil }
@@ -9955,7 +10083,8 @@ enum VaxUpstreamEngine {
                 return (epTitle, epSlug)
             }
 
-            for (sIdx, srv) in mergedServers.enumerated() {
+            let expandedServers = Self.expandNamedEditionServers(mergedServers)
+            for (sIdx, srv) in expandedServers.enumerated() {
                 let serverName = (srv["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                     ? srv["name"]!.string!.trimmingCharacters(in: .whitespacesAndNewlines)
                     : "Server \(sIdx + 1)"

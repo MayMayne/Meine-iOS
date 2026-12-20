@@ -755,6 +755,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
     var episode: Int?
     var episodeTotal: Int?
     var detailURL: String?
+    var workDetailURL: String?
     var httpHeaders: [String: String]?
     var introStart: Double?
     var introEnd: Double?
@@ -799,6 +800,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         episode: Int? = nil,
         episodeTotal: Int? = nil,
         detailURL: String? = nil,
+        workDetailURL: String? = nil,
         httpHeaders: [String: String]? = nil,
         introStart: Double? = nil,
         introEnd: Double? = nil,
@@ -842,6 +844,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         self.episode = episode
         self.episodeTotal = episodeTotal
         self.detailURL = detailURL
+        self.workDetailURL = workDetailURL
         self.httpHeaders = (httpHeaders?.isEmpty == false) ? httpHeaders : nil
         self.introStart = introStart
         self.introEnd = introEnd
@@ -855,7 +858,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         case synopsis, overview, summary, year, releaseYear, status, director, author
         case cast, actors, genres, rating, badge, tags, mirrors
         case localArchivePath, chapters, pageURLs, lyrics, lyricsURL, lyricOptions, subtitles, subtitleURL
-        case duration, artist, album, seriesID, seriesTitle, edition, season, episode, episodeTotal, detailURL
+        case duration, artist, album, seriesID, seriesTitle, edition, season, episode, episodeTotal, detailURL, workDetailURL
         case httpHeaders, introStart, introEnd, outroStart, outroEnd
     }
 
@@ -945,6 +948,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         episode = decodeFlexibleInt(.episode)
         episodeTotal = decodeFlexibleInt(.episodeTotal)
         detailURL = decodeFlexibleString([.detailURL])
+        workDetailURL = decodeFlexibleString([.workDetailURL])
         let decodedHeaders = c.contains(.httpHeaders) ? (try? c.decodeIfPresent([String: String].self, forKey: .httpHeaders)) : nil
         httpHeaders = (decodedHeaders?.isEmpty == false) ? decodedHeaders : nil
         introStart = decodeFlexibleDouble(.introStart)
@@ -1024,6 +1028,7 @@ struct CatalogItem: Codable, Hashable, Sendable, Identifiable {
         try c.encodeIfPresent(episode, forKey: .episode)
         try c.encodeIfPresent(episodeTotal, forKey: .episodeTotal)
         try c.encodeIfPresent(detailURL, forKey: .detailURL)
+        try c.encodeIfPresent(workDetailURL, forKey: .workDetailURL)
         if let httpHeaders, !httpHeaders.isEmpty {
             try c.encode(httpHeaders, forKey: .httpHeaders)
         }

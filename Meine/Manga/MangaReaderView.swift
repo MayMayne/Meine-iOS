@@ -2773,42 +2773,38 @@ struct MangaReaderView: View {
         chapterStreamGeneration &+= 1
         let gen = chapterStreamGeneration
 
-        let hydrated = app.hydratedEpisodes(forSeriesID: item.seriesID, sourceID: sourceID)
+        let hydrated = app.hydratedEpisodes(forSeriesID: item.seriesID ?? item.id, sourceID: sourceID)
         var resolved: [CatalogItem]
-        if !hydrated.isEmpty, hydrated.contains(where: { $0.id == item.id }) {
+        if hydrated.count > 1,
+           (hydrated.contains(where: { $0.id == item.id })
+            || (item.episode != nil && hydrated.contains(where: { $0.episode == item.episode }))) {
             resolved = hydrated
         } else {
             let catalog = app.sources.first(where: { $0.id == sourceID })?.catalog ?? [item]
             resolved = MangaSeriesResolver.resolveChapters(for: item, in: catalog)
         }
 
-        // If the reader was opened with a manga-level work placeholder (e.g. user tapped "Đọc ngay" before detail finished),
-        // resolve the chapter list immediately so Chapter 1 loads instead of showing 0 pages!
+        // If the reader was opened with a manga-level work placeholder OR a single saved chapter from Vault / Continue Reading,
+        // hydrate the full series chapter list so the user can freely switch chapters!
         let startCandidate = resolved.first(where: { $0.id == item.id }) ?? item
-        if startCandidate.pageURLs.isEmpty,
-           startCandidate.localArchivePath == nil,
-           let d = startCandidate.detailURL,
-           (d.hasPrefix("mangadex://manga/")
-            || d.hasPrefix("cuutruyen://manga/")
-            || d.hasPrefix("otruyen://manga/")
-            || d.hasPrefix("comick://manga|")
-            || d.hasPrefix("wpmanga://manga|")
-            || d.hasPrefix("cotruyenday://manga|")
-            || d.hasPrefix("vbook://detail|")
-            || d.hasPrefix("hentaipark://detail|")),
-           let src = app.source(byID: sourceID) {
-            let placeholderWork = CatalogWorkGrouper.group(items: [startCandidate], sourceID: sourceID).first
-            if let placeholderWork,
-               let fetched = await UpstreamRunner.fetchWorkDetail(source: src, work: placeholderWork),
-               !fetched.episodes.isEmpty {
-                resolved = fetched.episodes
-                app.registerHydratedEpisodes(fetched.episodes, sourceID: sourceID, workID: startCandidate.seriesID ?? fetched.id)
+        if resolved.count <= 1 && startCandidate.localArchivePath == nil {
+            let fetchedEpisodes = await app.ensureSeriesEpisodesHydrated(for: startCandidate, sourceID: sourceID)
+            if fetchedEpisodes.count > 1 {
+                resolved = fetchedEpisodes
+            } else if fetchedEpisodes.count == 1,
+                      let only = fetchedEpisodes.first,
+                      startCandidate.pageURLs.isEmpty,
+                      (!only.pageURLs.isEmpty || only.detailURL != startCandidate.detailURL) {
+                resolved = fetchedEpisodes
             }
         }
 
         guard chapterStreamGeneration == gen else { return }
         seriesChapters = resolved
-        let startIdx = resolved.firstIndex(where: { $0.id == item.id }) ?? 0
+        let startIdx = resolved.firstIndex(where: { $0.id == item.id })
+            ?? (item.episode.flatMap { epNum in resolved.firstIndex(where: { $0.episode == epNum }) })
+            ?? (item.detailURL.flatMap { d in resolved.firstIndex(where: { $0.detailURL == d }) })
+            ?? 0
         activeChapterIndex = startIdx
 
         let firstChap = await loadChapterModel(at: startIdx)

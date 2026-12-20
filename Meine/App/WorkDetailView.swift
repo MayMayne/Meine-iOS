@@ -440,7 +440,7 @@ struct WorkDetailView: View {
         let isUnhydratedDetailPlaceholder: Bool = {
             guard work.episodes.count <= 1,
                   (resumeTarget.item.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
-                  let d = resumeTarget.item.detailURL else { return false }
+                  let d = UpstreamRunner.resolvedWorkDetailURL(for: work) ?? resumeTarget.item.detailURL else { return false }
             if VaxUpstreamEngine.isDetailScheme(d) || d.hasPrefix("vbook://detail|") || d.hasPrefix("hentaipark://detail|") {
                 return true
             }
@@ -547,7 +547,18 @@ struct WorkDetailView: View {
 
             Button {
                 HapticTap.selection()
-                app.toggleVault(sourceID: sourceID, item: work.primaryItem)
+                var bookmarkItem = work.primaryItem
+                if let resolvedWorkURL = UpstreamRunner.resolvedWorkDetailURL(for: work),
+                   !UpstreamRunner.isEpisodeMediaScheme(resolvedWorkURL) {
+                    bookmarkItem.workDetailURL = resolvedWorkURL
+                }
+                if bookmarkItem.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                    bookmarkItem.seriesID = work.id
+                }
+                if bookmarkItem.seriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                    bookmarkItem.seriesTitle = work.title
+                }
+                app.toggleVault(sourceID: sourceID, item: bookmarkItem)
             } label: {
                 Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
                     .font(.body.weight(.semibold))
@@ -1283,7 +1294,13 @@ struct WorkDetailView: View {
         hydratedWork = enriched
         detailLoadFailed = false
         detailFailedReason = nil
-        app.registerHydratedEpisodes(enriched.episodes, sourceID: sourceID, workID: enriched.id)
+        app.registerHydratedEpisodes(
+            enriched.episodes,
+            sourceID: sourceID,
+            workID: enriched.id,
+            workDetailURL: enriched.detailURL,
+            aliasWorkID: workID
+        )
         if selectedEdition == nil {
             let editions = AppModel.distinctEditions(in: enriched.episodes)
             if editions.count > 1 {
@@ -1330,7 +1347,9 @@ struct WorkDetailView: View {
                 DynamicAPIConfig.parse(from: $0.config).detailURL?.isEmpty == false
             }
         }()
-        let needsDetail = (current.detailURL != nil) || upstreamHasDetailTpl
+        let resolvedDetail = UpstreamRunner.resolvedWorkDetailURL(for: current) ?? current.detailURL
+        let isLegacySingleEpisodeBookmark = current.episodes.count <= 1 && UpstreamRunner.isEpisodeMediaScheme(current.detailURL)
+        let needsDetail = (resolvedDetail != nil) || isLegacySingleEpisodeBookmark || upstreamHasDetailTpl
         if needsDetail {
             let detailKey = UpstreamRunner.workDetailCacheKey(sourceID: sourceID, work: current)
             if !force, let cached = WorkDetailCache.shared.peekSync(detailKey) {

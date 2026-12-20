@@ -7202,7 +7202,21 @@ struct VaultView: View {
             } else {
                 ForEach(filtered) { record in
                     let resolvedSource = app.source(byID: record.sourceID)
-                    let resolvedItem = app.item(sourceID: record.sourceID, itemID: record.itemID)
+                    let resolvedItem: CatalogItem? = {
+                        guard var item = app.item(sourceID: record.sourceID, itemID: record.itemID) else { return nil }
+                        if let recURL = record.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !recURL.isEmpty,
+                           !UpstreamRunner.isEpisodeMediaScheme(recURL),
+                           (item.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                            item.workDetailURL = recURL
+                        }
+                        if let recSID = record.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !recSID.isEmpty,
+                           (item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                            item.seriesID = recSID
+                        }
+                        return item
+                    }()
                     let coverURL = app.downloads.localCoverURL(sourceID: record.sourceID, itemID: record.itemID)?.absoluteString
                         ?? resolvedItem?.coverURL
                     let isOffline = app.downloads.isDownloaded(sourceID: record.sourceID, itemID: record.itemID)
@@ -7259,9 +7273,7 @@ struct VaultView: View {
                             SourceDownloadContextMenuItems(sourceID: record.sourceID, item: resolvedItem, work: resolvedWork)
                         }
                         Button(role: .destructive) {
-                            if let resolvedItem {
-                                app.toggleVault(sourceID: record.sourceID, item: resolvedItem)
-                            }
+                            app.removeVaultRecord(record)
                         } label: {
                             Label("Bỏ lưu khỏi Thư viện", systemImage: "bookmark.slash")
                         }

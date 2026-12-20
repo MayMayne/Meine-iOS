@@ -321,8 +321,12 @@ struct ShortsFeedView: View {
     @State private var attemptedMirrorIndexByEntry: [String: Int] = [:]
     @State private var resolveTask: Task<Void, Never>?
     @State private var discoveryTask: Task<Void, Never>?
+    @State private var vaultSeriesHydrationTask: Task<Void, Never>?
     @State private var resolveGen: UInt64 = 0
     @State private var selectedSeriesEdition: String? = nil
+    @State private var preferredEditionBySeries: [String: String] = [:]
+    @State private var activeResolvedItemByEntryID: [String: CatalogItem] = [:]
+    @State private var pendingSeekAfterEditionSwitch: Double? = nil
 
     // Movie-Parity Subtitle, AI Translation, Live Audio STT, Hardsub OCR & TTS Dubbing Stack
     @State private var cues: [SubtitleCue] = []
@@ -451,6 +455,9 @@ struct ShortsFeedView: View {
                                     onOpenSeriesPlaylist: {
                                         activeModal = .seriesPlaylist
                                     },
+                                    onSelectEdition: { targetEd in
+                                        switchShortsEdition(to: targetEd, for: entry)
+                                    },
                                     onOpenSubtitleSettings: {
                                         activeModal = .subtitleSettings
                                     },
@@ -461,7 +468,7 @@ struct ShortsFeedView: View {
                                         app.showHUD(next ? "AI đang nghe thoại → phụ đề (\(liveSTT.language.title))…" : "Đã tắt AI nghe thoại")
                                     },
                                     onToggleVault: {
-                                        app.toggleVault(sourceID: entry.sourceID, item: entry.item)
+                                        app.toggleVault(sourceID: entry.sourceID, item: activeResolvedItemByEntryID[entry.id] ?? entry.item)
                                     },
                                     onDownload: {
                                         triggerDownload(for: entry)
@@ -568,6 +575,8 @@ struct ShortsFeedView: View {
             resolutionStore.cancelAllTasks()
             ShortsPreloader.cancelPrefetch(exceptKeys: [])
             discoveryTask?.cancel()
+            vaultSeriesHydrationTask?.cancel()
+            vaultSeriesHydrationTask = nil
             subtitleFetchTask?.cancel()
             ScrollMotionGate.shared.isScrolling = false
             PlaybackBandwidthGate.setActive(false)
@@ -624,6 +633,7 @@ struct ShortsFeedView: View {
         .sheet(item: $activeModal) { modal in
             switch modal {
             case .actionMenu:
+                let actionEdCtx = currentEntry.map { editionsAndActiveEpisode(for: $0) }
                 ShortsActionMenuSheet(
                     entry: currentEntry,
                     sourceName: app.source(byID: currentSourceID)?.name ?? "Nguồn Shorts",
@@ -631,15 +641,23 @@ struct ShortsFeedView: View {
                     autoScrollNext: autoScrollNext,
                     cleanMode: cleanMode,
                     isPiPActive: pool.isPiPActive,
-                    isSaved: currentEntry.map { app.inVault(sourceID: $0.sourceID, item: $0.item) } ?? false,
+                    isSaved: currentEntry.map { app.inVault(sourceID: $0.sourceID, item: activeResolvedItemByEntryID[$0.id] ?? $0.item) } ?? false,
                     hasActiveSubtitles: hasActiveSubtitleFeature,
                     isDiscovering: isDiscoveringMore,
                     canRandomize: lockedSeriesTitle == nil,
+                    availableEditions: actionEdCtx?.editions ?? [],
+                    activeEdition: actionEdCtx?.activeEdition,
                     accentHex: app.theme.darkFilledAccentHex,
                     onSelectRate: { rate in
                         playbackRate = rate
                         pool.setRate(rate)
                         HapticTap.selection()
+                    },
+                    onSelectEdition: { targetEd in
+                        if let e = currentEntry {
+                            activeModal = nil
+                            switchShortsEdition(to: targetEd, for: e)
+                        }
                     },
                     onOpenSubtitles: {
                         activeModal = .subtitleSettings
@@ -664,7 +682,7 @@ struct ShortsFeedView: View {
                     },
                     onToggleVault: {
                         if let e = currentEntry {
-                            app.toggleVault(sourceID: e.sourceID, item: e.item)
+                            app.toggleVault(sourceID: e.sourceID, item: activeResolvedItemByEntryID[e.id] ?? e.item)
                         }
                     },
                     onDownload: {
@@ -738,11 +756,13 @@ struct ShortsFeedView: View {
         let isCurrent = entry.id == activeEntryID
         if isCurrent { _ = activeCardRevision }
         let item = entry.item
-        let eps = seriesEpisodes(for: entry)
-        let showBottomPlaylistBar = eps.count > 1 || isVaxShortItem(item)
-        let sTitle = ShortsFeedBuilder.seriesDisplayTitle(for: item, episodes: eps)
-        let epNumber = item.episode ?? ((eps.firstIndex(where: { $0.id == item.id }) ?? 0) + 1)
-        let totalEps = max(item.episodeTotal ?? eps.count, eps.count)
+        let edCtx = editionsAndActiveEpisode(for: entry)
+        let eps = edCtx.editionEpisodes
+        let playingItem = edCtx.playingItem
+        let showBottomPlaylistBar = edCtx.allEpisodes.count > 1 || isVaxShortItem(item)
+        let sTitle = ShortsFeedBuilder.seriesDisplayTitle(for: playingItem, episodes: eps)
+        let epNumber = playingItem.episode ?? ((eps.firstIndex(where: { $0.id == playingItem.id }) ?? 0) + 1)
+        let totalEps = max(playingItem.episodeTotal ?? eps.count, eps.count)
         let resState = resolutionStatusByID[entry.id]
         let playableNow = hasPlayableStream(entry)
         let sourceName = app.source(byID: entry.sourceID)?.name
@@ -761,14 +781,16 @@ struct ShortsFeedView: View {
             isLiked: liked.contains(entry.id),
             likeCount: hearts[entry.id, default: 0],
             commentCount: commentsByItem[entry.id, default: []].count,
-            isSaved: app.inVault(sourceID: entry.sourceID, item: item),
-            downloadStatus: app.downloads.status(sourceID: entry.sourceID, itemID: item.id),
+            isSaved: app.inVault(sourceID: entry.sourceID, item: playingItem),
+            downloadStatus: app.downloads.status(sourceID: entry.sourceID, itemID: playingItem.id),
             episodesCount: eps.count,
             seriesTitle: sTitle,
             epNumber: epNumber,
             totalEps: totalEps,
+            availableEditions: edCtx.editions,
+            activeEdition: edCtx.activeEdition,
             showBottomPlaylistBar: showBottomPlaylistBar,
-            isResolvingDetail: (resState == .resolving) && eps.count <= 1,
+            isResolvingDetail: (resState == .resolving) && edCtx.allEpisodes.count <= 1,
             savedFraction: isCurrent ? 0 : (resolutionStore.savedFractionByEntryID[entry.id] ?? 0),
             accentHex: accentHex,
             sourceBadge: sourceName,
@@ -1331,19 +1353,22 @@ struct ShortsFeedView: View {
 
     private var seriesPlaylistSheet: some View {
         let activeEntry = currentEntry ?? feedEntries.first
-        let active = activeEntry?.item
+        let edCtx = activeEntry.map { editionsAndActiveEpisode(for: $0) }
+        let active = edCtx?.playingItem ?? activeEntry?.item
         let activeSrcID = activeEntry?.sourceID ?? sourceID
-        let allEpisodes = activeEntry.map { seriesEpisodes(for: $0) } ?? feedEntries.map(\.item)
-        let editions = AppModel.distinctEditions(in: allEpisodes)
+        let allEpisodes = edCtx?.allEpisodes ?? feedEntries.map(\.item)
+        let editions = edCtx?.editions ?? AppModel.distinctEditions(in: allEpisodes)
+        let playingEdition = edCtx?.activeEdition
         let activeEdition: String? = {
             guard editions.count > 1 else { return nil }
             if let chosen = selectedSeriesEdition, editions.contains(chosen) { return chosen }
-            if let curEd = active?.edition, editions.contains(curEd) { return curEd }
+            if let playingEdition, editions.contains(playingEdition) { return playingEdition }
+            if let curEd = active?.edition?.trimmingCharacters(in: .whitespacesAndNewlines), editions.contains(curEd) { return curEd }
             return editions.first
         }()
         let episodes: [CatalogItem] = {
             guard let activeEdition else { return allEpisodes }
-            let filtered = allEpisodes.filter { $0.edition == activeEdition }
+            let filtered = allEpisodes.filter { $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == activeEdition }
             return filtered.isEmpty ? allEpisodes : filtered
         }()
         let seriesTitle = active.map { ShortsFeedBuilder.seriesDisplayTitle(for: $0, episodes: episodes) } ?? "Danh sách phát"
@@ -1353,6 +1378,10 @@ struct ShortsFeedView: View {
             if let curID = activeEntryID,
                let hit = episodes.first(where: { ShortFeedEntry(sourceID: activeSrcID, item: $0).id == curID }) {
                 return hit.id
+            }
+            if let resolvedID = activeEntry.flatMap({ activeResolvedItemByEntryID[$0.id]?.id }),
+               episodes.contains(where: { $0.id == resolvedID }) {
+                return resolvedID
             }
             if let curItemID = active?.id, episodes.contains(where: { $0.id == curItemID }) {
                 return curItemID
@@ -1376,7 +1405,7 @@ struct ShortsFeedView: View {
                                 .font(.subheadline.weight(.bold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
-                            Text("\(episodes.count) tập · Đã xem \(watchedCount)/\(episodes.count)")
+                            Text("\(episodes.count) tập · Đã xem \(watchedCount)/\(episodes.count)\(activeEdition.map { " · \($0)" } ?? "")")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.72))
                             if let creator = active?.artist, !creator.isEmpty {
@@ -1394,19 +1423,33 @@ struct ShortsFeedView: View {
                             HStack(spacing: 8) {
                                 ForEach(editions, id: \.self) { ed in
                                     let sel = ed == activeEdition
+                                    let isPlayingEd = ed == playingEdition
                                     Button {
                                         HapticTap.selection()
                                         selectedSeriesEdition = ed
+                                        if let ae = activeEntry, ed != playingEdition {
+                                            let targetCount = allEpisodes.filter { $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == ed }.count
+                                            if targetCount == 1 {
+                                                activeModal = nil
+                                                switchShortsEdition(to: ed, for: ae)
+                                            }
+                                        }
                                     } label: {
-                                        Text(ed)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(sel ? app.theme.filledAccentInkColor : .white.opacity(0.86))
-                                            .padding(.horizontal, 12)
-                                            .frame(minHeight: 34)
-                                            .background(
-                                                sel ? app.theme.filledAccentColor : Color.white.opacity(0.10),
-                                                in: Capsule()
-                                            )
+                                        HStack(spacing: 5) {
+                                            if isPlayingEd {
+                                                Image(systemName: "speaker.wave.2.fill")
+                                                    .font(.system(size: 10, weight: .bold))
+                                            }
+                                            Text(ed)
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .foregroundStyle(sel ? app.theme.filledAccentInkColor : .white.opacity(0.86))
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 34)
+                                        .background(
+                                            sel ? app.theme.filledAccentColor : Color.white.opacity(0.10),
+                                            in: Capsule()
+                                        )
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -1416,15 +1459,34 @@ struct ShortsFeedView: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
+                            if editions.count > 1,
+                               let targetEd = activeEdition,
+                               targetEd != playingEdition,
+                               let ae = activeEntry {
+                                Button {
+                                    HapticTap.medium()
+                                    activeModal = nil
+                                    switchShortsEdition(to: targetEd, for: ae)
+                                } label: {
+                                    Label("Chuyển sang \(targetEd)", systemImage: "arrow.left.arrow.right")
+                                }
+                                .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
+                            }
+
                             if episodes.count > 1 {
                                 Button {
                                     HapticTap.medium()
+                                    if let ae = activeEntry, let activeEdition {
+                                        preferredEditionBySeries[seriesCacheKey(for: ae)] = activeEdition
+                                    }
                                     let targetID = episodes.contains(where: { $0.id == active?.id }) ? (active?.id ?? episodes[0].id) : episodes[0].id
                                     focusSeriesFeed(episodes: episodes, sourceID: activeSrcID, title: seriesTitle, startAtItemID: targetID)
                                     activeModal = nil
                                 } label: {
                                     Label(
-                                        lockedSeriesTitle == seriesTitle ? "Đang xem trọn bộ" : "Xem trọn bộ",
+                                        lockedSeriesTitle == seriesTitle && (activeEdition == nil || activeEdition == playingEdition)
+                                            ? "Đang xem trọn bộ"
+                                            : "Xem trọn bộ",
                                         systemImage: "play.rectangle.on.rectangle.fill"
                                     )
                                 }
@@ -1474,7 +1536,24 @@ struct ShortsFeedView: View {
 
                                 Button {
                                     HapticTap.selection()
-                                    if episodes.count > 1 && (lockedSeriesTitle != seriesTitle || !feedEntries.contains(where: { $0.id == rowEntryID })) {
+                                    if let ae = activeEntry, let activeEdition {
+                                        preferredEditionBySeries[seriesCacheKey(for: ae)] = activeEdition
+                                    }
+                                    if episodes.count == 1, let ae = activeEntry {
+                                        if let targetEd = row.edition?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                           !targetEd.isEmpty,
+                                           editions.count > 1 {
+                                            activeModal = nil
+                                            switchShortsEdition(to: targetEd, for: ae)
+                                            return
+                                        }
+                                        if !feedEntries.contains(where: { $0.id == rowEntryID }) {
+                                            focusSeriesFeed(episodes: episodes, sourceID: activeSrcID, title: seriesTitle, startAtItemID: row.id)
+                                        } else {
+                                            skipNextResumeOnAttach = true
+                                            activeEntryID = rowEntryID
+                                        }
+                                    } else if !feedEntries.contains(where: { $0.id == rowEntryID }) || (episodes.count > 1 && lockedSeriesTitle != seriesTitle) {
                                         focusSeriesFeed(episodes: episodes, sourceID: activeSrcID, title: seriesTitle, startAtItemID: row.id)
                                     } else {
                                         skipNextResumeOnAttach = true
@@ -1842,10 +1921,141 @@ struct ShortsFeedView: View {
                 return appHydrated
             }
         }
+        let appByItem = app.hydratedEpisodes(forSeriesID: entry.item.id, sourceID: entry.sourceID)
+        if !appByItem.isEmpty {
+            return appByItem
+        }
         let sourceCatalog = app.source(byID: entry.sourceID)?.catalog ?? []
         let sameSourceFeed = feedEntries.filter { $0.sourceID == entry.sourceID }.map(\.item)
         let merged = sourceCatalog.isEmpty ? sameSourceFeed : (sourceCatalog + sameSourceFeed)
         return ShortsFeedBuilder.seriesEpisodes(for: entry.item, in: merged)
+    }
+
+    private func editionsAndActiveEpisode(for entry: ShortFeedEntry) -> (
+        seriesKey: String,
+        allEpisodes: [CatalogItem],
+        editions: [String],
+        activeEdition: String?,
+        editionEpisodes: [CatalogItem],
+        playingItem: CatalogItem
+    ) {
+        let key = seriesCacheKey(for: entry)
+        let allEpisodes = seriesEpisodes(for: entry)
+        let editions = AppModel.distinctEditions(in: allEpisodes)
+        let playingItem = activeResolvedItemByEntryID[entry.id] ?? entry.item
+        let activeEdition: String? = {
+            if editions.count > 1 {
+                if let pref = preferredEditionBySeries[key], editions.contains(pref) {
+                    return pref
+                }
+                if let pEd = playingItem.edition?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !pEd.isEmpty, editions.contains(pEd) {
+                    return pEd
+                }
+                if let eEd = entry.item.edition?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !eEd.isEmpty, editions.contains(eEd) {
+                    return eEd
+                }
+                return editions.first
+            }
+            return editions.first
+        }()
+        let editionEpisodes: [CatalogItem] = {
+            guard editions.count > 1, let activeEdition else { return allEpisodes }
+            let filtered = allEpisodes.filter {
+                $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == activeEdition
+            }
+            return filtered.isEmpty ? allEpisodes : filtered
+        }()
+        return (key, allEpisodes, editions, activeEdition, editionEpisodes, playingItem)
+    }
+
+    private func switchShortsEdition(to targetEdition: String, for entry: ShortFeedEntry) {
+        let ctx = editionsAndActiveEpisode(for: entry)
+        guard ctx.editions.contains(targetEdition) else { return }
+        let targetEpisodes = ctx.allEpisodes.filter {
+            $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == targetEdition
+        }
+        guard !targetEpisodes.isEmpty else { return }
+
+        preferredEditionBySeries[ctx.seriesKey] = targetEdition
+        selectedSeriesEdition = targetEdition
+
+        let currentPlaying = ctx.playingItem
+        let targetEp: CatalogItem = {
+            if let epNum = currentPlaying.episode,
+               let byNum = targetEpisodes.first(where: {
+                   $0.episode == epNum && ($0.season == currentPlaying.season || $0.season == nil || currentPlaying.season == nil)
+               }) {
+                return byNum
+            }
+            if let ordIdx = ctx.editionEpisodes.firstIndex(where: { $0.id == currentPlaying.id }),
+               targetEpisodes.indices.contains(ordIdx) {
+                return targetEpisodes[ordIdx]
+            }
+            return targetEpisodes[0]
+        }()
+
+        let currentSec = (entry.id == activeEntryID) ? pool.currentTime() : 0
+        if currentSec > 1.5 {
+            pendingSeekAfterEditionSwitch = currentSec
+        } else {
+            pendingSeekAfterEditionSwitch = nil
+        }
+
+        let seriesTitle = ShortsFeedBuilder.seriesDisplayTitle(for: targetEp, episodes: targetEpisodes)
+
+        if targetEpisodes.count > 1 {
+            focusSeriesFeed(
+                episodes: targetEpisodes,
+                sourceID: entry.sourceID,
+                title: seriesTitle,
+                startAtItemID: targetEp.id,
+                silentHUD: true
+            )
+            let newEntryID = ShortFeedEntry(sourceID: entry.sourceID, item: targetEp).id
+            activeResolvedItemByEntryID[newEntryID] = targetEp
+            if let firstEntry = feedEntries.first {
+                let newKey = seriesCacheKey(for: firstEntry)
+                resolutionStore.hydratedSeriesByKey[newKey] = ctx.allEpisodes
+                preferredEditionBySeries[newKey] = targetEdition
+            }
+        } else {
+            let replacement = ShortFeedEntry(sourceID: entry.sourceID, item: targetEp)
+            let replKey = seriesCacheKey(for: replacement)
+            resolutionStore.hydratedSeriesByKey[replKey] = ctx.allEpisodes
+            if let firstSID = ctx.allEpisodes.first?.seriesID, !firstSID.isEmpty {
+                resolutionStore.hydratedSeriesByKey["\(entry.sourceID.rawValue)::\(firstSID)"] = ctx.allEpisodes
+            }
+            preferredEditionBySeries[replKey] = targetEdition
+            activeResolvedItemByEntryID[replacement.id] = targetEp
+
+            if let idx = feedEntries.firstIndex(where: { $0.id == entry.id }) {
+                feedEntries[idx] = replacement
+                if let bIdx = baseEntries.firstIndex(where: { $0.id == entry.id }) {
+                    baseEntries[bIdx] = replacement
+                }
+                refreshSavedFractions(for: [replacement])
+                recordPoolContext()
+                if replacement.id == entry.id {
+                    resolutionStore.invalidate(for: replacement.id)
+                    attach(replacement.id, resume: true, immediateLookahead: true, forceReload: true)
+                } else {
+                    skipNextResumeOnAttach = true
+                    activeEntryID = replacement.id
+                }
+            } else {
+                focusSeriesFeed(
+                    episodes: targetEpisodes,
+                    sourceID: entry.sourceID,
+                    title: seriesTitle,
+                    startAtItemID: targetEp.id,
+                    silentHUD: true
+                )
+            }
+        }
+        activeCardRevision &+= 1
+        app.showHUD("Đã chuyển sang bản \(targetEdition)")
     }
 
     private func isEpisodeCompleted(_ row: CatalogItem, sourceID sid: SourceID) -> Bool {
@@ -1854,7 +2064,13 @@ struct ShortsFeedView: View {
         return false
     }
 
-    private func focusSeriesFeed(episodes: [CatalogItem], sourceID sid: SourceID, title: String, startAtItemID: String) {
+    private func focusSeriesFeed(
+        episodes: [CatalogItem],
+        sourceID sid: SourceID,
+        title: String,
+        startAtItemID: String,
+        silentHUD: Bool = false
+    ) {
         guard !episodes.isEmpty else { return }
         let entries = episodes.map { ShortFeedEntry(sourceID: sid, item: $0) }
         let targetEntry = entries.first(where: { $0.item.id == startAtItemID }) ?? entries[0]
@@ -1868,13 +2084,20 @@ struct ShortsFeedView: View {
         pool.autoLoop = false
         recordPoolContext()
         if isSameClip {
-            scheduleLookahead(around: targetEntry.id, immediate: true)
+            if pendingSeekAfterEditionSwitch != nil {
+                resolutionStore.invalidate(for: targetEntry.id)
+                attach(targetEntry.id, resume: true, immediateLookahead: true, forceReload: true)
+            } else {
+                scheduleLookahead(around: targetEntry.id, immediate: true)
+            }
         } else {
             skipNextResumeOnAttach = true
             activeEntryID = targetEntry.id
             scheduleLookahead(around: targetEntry.id, immediate: true)
         }
-        app.showHUD("Đang xem trọn bộ: \(title)")
+        if !silentHUD {
+            app.showHUD("Đang xem trọn bộ: \(title)")
+        }
     }
 
     private func returnToContinuousFeed() {
@@ -2123,10 +2346,53 @@ struct ShortsFeedView: View {
         resolutionStatusByID[entryID] = .failed(reason.isEmpty ? "Không thể phát luồng video ngắn này." : reason)
     }
 
+    private func applyPlaybackStartPosition(for entry: ShortFeedEntry, resume: Bool) {
+        if let pendingSeek = pendingSeekAfterEditionSwitch {
+            pendingSeekAfterEditionSwitch = nil
+            if pendingSeek > 1.0 {
+                pool.seek(pendingSeek, force: true)
+                playbackClockState.seconds = pendingSeek
+                return
+            }
+        }
+        if resume {
+            applyResume(entry)
+        } else {
+            pool.seek(0, force: true)
+            playbackClockState.seconds = 0
+        }
+    }
+
+    private func scheduleVaultSeriesHydrationIfNeeded(for entry: ShortFeedEntry) {
+        let item = entry.item
+        guard UpstreamRunner.isEpisodeMediaScheme(item.detailURL),
+              seriesEpisodes(for: entry).count <= 1 else { return }
+        let key = seriesCacheKey(for: entry)
+        vaultSeriesHydrationTask?.cancel()
+        vaultSeriesHydrationTask = Task { @MainActor in
+            let hydrated = await app.ensureSeriesEpisodesHydrated(for: item, sourceID: entry.sourceID)
+            guard !Task.isCancelled, hydrated.count > 1 else { return }
+            let eps = hydrated.map { ep -> CatalogItem in
+                var copy = ep
+                copy.kind = .shorts
+                return copy
+            }
+            resolutionStore.hydratedSeriesByKey[key] = eps
+            if let firstSID = eps.first?.seriesID, !firstSID.isEmpty {
+                resolutionStore.hydratedSeriesByKey["\(entry.sourceID.rawValue)::\(firstSID)"] = eps
+            }
+            if activeEntryID == entry.id {
+                activeCardRevision &+= 1
+            }
+        }
+    }
+
     private func attach(_ entryID: String, resume: Bool, immediateLookahead: Bool = false, forceReload: Bool = false) {
         pausedIndicator = false
         resolveTask?.cancel()
         resolveTask = nil
+        vaultSeriesHydrationTask?.cancel()
+        vaultSeriesHydrationTask = nil
         resolutionStore.deferredLookaheadTask?.cancel()
         resolutionStore.deferredLookaheadTask = nil
         resolutionStore.lastInstantResumedEntryID = nil
@@ -2143,6 +2409,7 @@ struct ShortsFeedView: View {
             return
         }
         let entry = feedEntries[entryIdx]
+        scheduleVaultSeriesHydrationIfNeeded(for: entry)
 
         // 0) Check live ShortsPlayerPool (active or ready warm slot) BEFORE ShortsResolutionStore TTL
         // so swipe-back promotes/resumes instantaneously even if the resolved URL's TTL expired!
@@ -2153,12 +2420,7 @@ struct ShortsFeedView: View {
             applySubtitlesForActiveEntry(entry, tracks: tracks)
             let resumed = pool.instantResume(entryID: entry.id) {
                 playbackClockState.isBuffering = false
-                if resume {
-                    applyResume(entry)
-                } else {
-                    pool.seek(0, force: true)
-                    playbackClockState.seconds = 0
-                }
+                applyPlaybackStartPosition(for: entry, resume: resume)
                 pool.setRate(playbackRate)
                 pool.play()
                 if keepLiveSTTAcrossSwipes {
@@ -2191,12 +2453,7 @@ struct ShortsFeedView: View {
                 forceReload: forceReload
             ) {
                 playbackClockState.isBuffering = false
-                if resume {
-                    applyResume(entry)
-                } else {
-                    pool.seek(0, force: true)
-                    playbackClockState.seconds = 0
-                }
+                applyPlaybackStartPosition(for: entry, resume: resume)
                 pool.setRate(playbackRate)
                 pool.play()
                 if keepLiveSTTAcrossSwipes {
@@ -2251,12 +2508,7 @@ struct ShortsFeedView: View {
                 forceReload: forceReload
             ) {
                 playbackClockState.isBuffering = false
-                if resume {
-                    applyResume(entry)
-                } else {
-                    pool.seek(0, force: true)
-                    playbackClockState.seconds = 0
-                }
+                applyPlaybackStartPosition(for: entry, resume: resume)
                 pool.setRate(playbackRate)
                 pool.play()
                 if keepLiveSTTAcrossSwipes {
@@ -2325,9 +2577,14 @@ struct ShortsFeedView: View {
                     hydratedWork = nil
                 }
                 if let hydrated = hydratedWork, !hydrated.episodes.isEmpty {
+                    let workURL = hydrated.detailURL
                     let eps = hydrated.episodes.map { ep -> CatalogItem in
                         var copy = ep
                         copy.kind = .shorts
+                        if (copy.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                           let workURL, !UpstreamRunner.isEpisodeMediaScheme(workURL) {
+                            copy.workDetailURL = workURL
+                        }
                         return copy
                     }
                     if updateSeriesCache {
@@ -2335,7 +2592,13 @@ struct ShortsFeedView: View {
                         if let firstSID = eps.first?.seriesID, !firstSID.isEmpty {
                             resolutionStore.hydratedSeriesByKey["\(entry.sourceID.rawValue)::\(firstSID)"] = eps
                         }
-                        app.registerHydratedEpisodes(eps, sourceID: entry.sourceID, workID: hydrated.id)
+                        app.registerHydratedEpisodes(
+                            eps,
+                            sourceID: entry.sourceID,
+                            workID: hydrated.id,
+                            workDetailURL: workURL,
+                            aliasWorkID: entry.item.id
+                        )
                         if entry.id == activeEntryID {
                             activeCardRevision &+= 1
                         }
@@ -2345,15 +2608,28 @@ struct ShortsFeedView: View {
             }
 
             if let normalizedEpisodes, !normalizedEpisodes.isEmpty {
-                var resumeEp = normalizedEpisodes[0]
+                let editionPool: [CatalogItem] = {
+                    if let pref = preferredEditionBySeries[key], !pref.isEmpty {
+                        let matched = normalizedEpisodes.filter {
+                            $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == pref
+                        }
+                        if !matched.isEmpty { return matched }
+                    }
+                    return normalizedEpisodes
+                }()
+                var resumeEp = editionPool[0]
                 var latestDate: Date = .distantPast
-                for ep in normalizedEpisodes {
+                for ep in editionPool {
                     if let snap = app.progress(for: app.mediaRef(sourceID: entry.sourceID, item: ep)), snap.updatedAt > latestDate {
                         latestDate = snap.updatedAt
                         resumeEp = ep
                     }
                 }
                 workingItem = resumeEp
+                activeResolvedItemByEntryID[entry.id] = resumeEp
+                if entry.id == activeEntryID {
+                    activeCardRevision &+= 1
+                }
             } else {
                 return nil
             }
@@ -3075,6 +3351,8 @@ private struct ShortCardSnapshot {
     var seriesTitle: String
     var epNumber: Int
     var totalEps: Int
+    var availableEditions: [String]
+    var activeEdition: String?
     var showBottomPlaylistBar: Bool
     var isResolvingDetail: Bool
     var savedFraction: Double
@@ -3109,6 +3387,7 @@ private struct ShortCardView: View {
     var onToggleLike: () -> Void
     var onOpenComments: () -> Void
     var onOpenSeriesPlaylist: () -> Void
+    var onSelectEdition: (String) -> Void
     var onOpenSubtitleSettings: () -> Void
     var onToggleLiveSTTQuick: () -> Void
     var onToggleVault: () -> Void
@@ -3314,6 +3593,41 @@ private struct ShortCardView: View {
 
     private func bottomInfoBlock(accent: Color) -> some View {
         VStack(alignment: .leading, spacing: 5) {
+            if snapshot.availableEditions.count > 1 {
+                Menu {
+                    ForEach(snapshot.availableEditions, id: \.self) { ed in
+                        Button {
+                            HapticTap.selection()
+                            onSelectEdition(ed)
+                        } label: {
+                            if ed == snapshot.activeEdition {
+                                Label(ed, systemImage: "checkmark")
+                            } else {
+                                Text(ed)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "captions.bubble.fill")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(accent)
+                        Text(snapshot.activeEdition ?? snapshot.availableEditions[0])
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.78))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.46), in: Capsule())
+                    .overlay(Capsule().strokeBorder(accent.opacity(0.55), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+            }
+
             if !snapshot.showBottomPlaylistBar && snapshot.episodesCount > 1 {
                 Button {
                     HapticTap.light()
@@ -3456,8 +3770,13 @@ private struct ShortCardView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.72))
                         } else if snapshot.totalEps > 1 {
-                            Text("Tập \(snapshot.epNumber)/\(snapshot.totalEps)")
+                            Text("Tập \(snapshot.epNumber)/\(snapshot.totalEps)\(snapshot.activeEdition.map { " · \($0)" } ?? "")")
                                 .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.76))
+                                .lineLimit(1)
+                        } else if snapshot.availableEditions.count > 1, let ed = snapshot.activeEdition {
+                            Text("Bản \(ed) · \(snapshot.availableEditions.count) bản phát")
+                                .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.76))
                                 .lineLimit(1)
                         } else {
@@ -3666,9 +3985,12 @@ private struct ShortsActionMenuSheet: View {
     var hasActiveSubtitles: Bool
     var isDiscovering: Bool
     var canRandomize: Bool
+    var availableEditions: [String]
+    var activeEdition: String?
     var accentHex: String
 
     var onSelectRate: (Float) -> Void
+    var onSelectEdition: (String) -> Void
     var onOpenSubtitles: () -> Void
     var onTogglePiP: () -> Void
     var onOpenPlaylist: () -> Void
@@ -3696,6 +4018,39 @@ private struct ShortsActionMenuSheet: View {
                             Text(sourceName)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(accent)
+                        }
+                    }
+
+                    if availableEditions.count > 1 {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Bản phát (Thuyết minh / Vietsub)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.75))
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(availableEditions, id: \.self) { ed in
+                                        let selected = ed == activeEdition
+                                        Button {
+                                            HapticTap.selection()
+                                            onSelectEdition(ed)
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                if selected {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.caption2.weight(.bold))
+                                                }
+                                                Text(ed)
+                                                    .font(.caption.weight(.bold))
+                                            }
+                                            .foregroundStyle(selected ? .black : .white)
+                                            .padding(.horizontal, 14)
+                                            .frame(minHeight: 36)
+                                            .background(selected ? accent : Color.white.opacity(0.10), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
                         }
                     }
 

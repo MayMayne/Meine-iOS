@@ -14589,7 +14589,102 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(rewrittenReqURL.absoluteString, "https://supjav.to/category/popular")
         XCTAssertEqual(reg.rewriteHeaderValue("https://supjav.com/", forKey: "supjav"), "https://supjav.to/")
     }
+
+    func testV669ShortsEditionExpansionAndVaultWorkDetailRecovery() throws {
+        // 1) Named audio/subtitle edition detector & expansion (e.g. phimngan_plugin.js / xemshort_plugin.js ep.ids)
+        XCTAssertTrue(VaxUpstreamEngine.isNamedAudioSubtitleEdition("Thuyết Minh"))
+        XCTAssertTrue(VaxUpstreamEngine.isNamedAudioSubtitleEdition("Vietsub"))
+        XCTAssertTrue(VaxUpstreamEngine.isNamedAudioSubtitleEdition("Lồng Tiếng"))
+        XCTAssertTrue(VaxUpstreamEngine.isNamedAudioSubtitleEdition("Engsub"))
+        XCTAssertFalse(VaxUpstreamEngine.isNamedAudioSubtitleEdition("Server 1"))
+        XCTAssertFalse(VaxUpstreamEngine.isNamedAudioSubtitleEdition("VIP HLS"))
+
+        let phimNganSingleServer: [JSONValue] = [
+            .object([
+                "name": .string("Server"),
+                "episodes": .array([
+                    .object([
+                        "name": .string("Xem ngay"),
+                        "ids": .array([
+                            .object(["name": .string("Thuyết Minh"), "url": .string("https://phimngan.net/tong-tai?type=thuyet_minh")]),
+                            .object(["name": .string("Vietsub"), "url": .string("https://phimngan.net/tong-tai?type=vietsub")])
+                        ])
+                    ])
+                ])
+            ])
+        ]
+        let expanded = VaxUpstreamEngine.expandNamedEditionServers(phimNganSingleServer)
+        XCTAssertEqual(expanded.count, 2, "Single server with Thuyết Minh + Vietsub ep.ids must split into 2 selectable edition servers")
+        XCTAssertEqual(expanded[0].object?["name"]?.string, "Thuyết Minh")
+        XCTAssertEqual(expanded[1].object?["name"]?.string, "Vietsub")
+        let tmIds = expanded[0].object?["episodes"]?.array?.first?.object?["ids"]?.array ?? []
+        let vsIds = expanded[1].object?["episodes"]?.array?.first?.object?["ids"]?.array ?? []
+        XCTAssertEqual(tmIds.count, 1)
+        XCTAssertEqual(tmIds.first?.object?["url"]?.string, "https://phimngan.net/tong-tai?type=thuyet_minh")
+        XCTAssertEqual(vsIds.count, 1)
+        XCTAssertEqual(vsIds.first?.object?["url"]?.string, "https://phimngan.net/tong-tai?type=vietsub")
+
+        // Generic backup servers ("Server 1" / "Server 2") must NOT be split into fake editions
+        let genericMirrorServer: [JSONValue] = [
+            .object([
+                "name": .string("Server 1"),
+                "episodes": .array([
+                    .object([
+                        "name": .string("Tập 1"),
+                        "ids": .array([
+                            .object(["name": .string("VIP 1"), "url": .string("https://example.com/1")]),
+                            .object(["name": .string("VIP 2"), "url": .string("https://example.com/2")])
+                        ])
+                    ])
+                ])
+            ])
+        ]
+        let notSplit = VaxUpstreamEngine.expandNamedEditionServers(genericMirrorServer)
+        XCTAssertEqual(notSplit.count, 1)
+
+        // 2) CatalogItem.workDetailURL Codable round-trip + backward-compatible decoding of legacy Vault snapshots
+        let epItem = CatalogItem(
+            id: "hhpanda-ep-15",
+            title: "Tập 15",
+            subtitle: "Nghịch Thiên Tà Thần 3D",
+            kind: .cinema,
+            symbol: "film",
+            seriesID: "hhpanda-nttt",
+            seriesTitle: "Nghịch Thiên Tà Thần 3D",
+            episode: 15,
+            detailURL: "vax://video|hhpanda|https://hhpanda.com/xem-phim-tap-15",
+            workDetailURL: "vax://detail|hhpanda|https://hhpanda.com/phim/nghich-thien-ta-than-3d"
+        )
+        let encodedItem = try JSONEncoder().encode(epItem)
+        let decodedItem = try JSONDecoder().decode(CatalogItem.self, from: encodedItem)
+        XCTAssertEqual(decodedItem.workDetailURL, "vax://detail|hhpanda|https://hhpanda.com/phim/nghich-thien-ta-than-3d")
+        XCTAssertEqual(decodedItem.detailURL, "vax://video|hhpanda|https://hhpanda.com/xem-phim-tap-15")
+
+        // Legacy VaultRecord JSON (without seriesID / workDetailURL) must decode cleanly
+        let legacyVaultJSON = #"{"sourceID":"anime","itemID":"hhpanda-ep-15","title":"Nghịch Thiên Tà Thần 3D","kind":"cinema","symbol":"film"}"#
+        let decodedVault = try JSONDecoder().decode(VaultRecord.self, from: Data(legacyVaultJSON.utf8))
+        XCTAssertEqual(decodedVault.itemID, "hhpanda-ep-15")
+        XCTAssertNil(decodedVault.seriesID)
+        XCTAssertNil(decodedVault.workDetailURL)
+
+        // 3) CatalogWorkGrouper.buildWork must prefer workDetailURL over episode detailURL
+        let builtWork = CatalogWorkGrouper.buildWork(from: [epItem], sourceID: SourceID(rawValue: "anime"))
+        XCTAssertEqual(builtWork.detailURL, "vax://detail|hhpanda|https://hhpanda.com/phim/nghich-thien-ta-than-3d")
+        XCTAssertEqual(UpstreamRunner.resolvedWorkDetailURL(for: builtWork), "vax://detail|hhpanda|https://hhpanda.com/phim/nghich-thien-ta-than-3d")
+
+        // 4) Episode media scheme detection & legacy Vault title cleaner
+        XCTAssertTrue(UpstreamRunner.isEpisodeMediaScheme("vax://video|hhpanda|https://hhpanda.com/tap-15"))
+        XCTAssertTrue(UpstreamRunner.isEpisodeMediaScheme("vbook://chap|nettruyen|https://nettruyen.com/chap-1"))
+        XCTAssertTrue(UpstreamRunner.isEpisodeMediaScheme("hentaipark://video|hanime|123"))
+        XCTAssertFalse(UpstreamRunner.isEpisodeMediaScheme("vax://detail|hhpanda|https://hhpanda.com/phim/nttt"))
+        XCTAssertFalse(UpstreamRunner.isEpisodeMediaScheme("vbook://detail|nettruyen|https://nettruyen.com/truyen/abc"))
+        XCTAssertEqual(
+            UpstreamRunner.cleanWorkTitleForRecovery("Nghịch Thiên Tà Thần 3D - Xem Hoạt Hình VietSub | HHPANDA"),
+            "Nghịch Thiên Tà Thần 3D"
+        )
+    }
 }
+
 
 
 

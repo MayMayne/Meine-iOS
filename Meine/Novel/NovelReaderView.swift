@@ -2575,7 +2575,7 @@ struct NovelReaderView: View {
             }
         } else {
             // Check multi-chapter vBook / Hentai-Park / Meine / Web Scraper / Drive hydrated episodes for seamless Wattpad continuous scrolling!
-            let seriesEpisodes = app.hydratedEpisodes(forSeriesID: item.seriesID, sourceID: sourceID)
+            let seriesEpisodes = app.hydratedEpisodes(forSeriesID: item.seriesID ?? item.id, sourceID: sourceID)
             let remoteEpisodes = seriesEpisodes.filter { ep in
                 let d = ep.detailURL ?? ""
                 let s = ep.streamURL ?? ""
@@ -2587,13 +2587,59 @@ struct NovelReaderView: View {
                     let ref = (ep.detailURL?.isEmpty == false ? ep.detailURL : nil) ?? ep.streamURL
                     return TextChapter(id: ep.id, title: ep.title, body: "", archiveEntryPath: ref)
                 }
-                let startIdx = remoteEpisodes.firstIndex(where: { $0.id == item.id }) ?? 0
+                let startIdx = remoteEpisodes.firstIndex(where: { $0.id == item.id })
+                    ?? (item.episode.flatMap { epNum in remoteEpisodes.firstIndex(where: { $0.episode == epNum }) })
+                    ?? (item.detailURL.flatMap { d in remoteEpisodes.firstIndex(where: { $0.detailURL == d }) })
+                    ?? 0
                 applyRestoredChapters(mapped, overrideStartChapterIndex: startIdx)
                 return
             }
             if let detail = item.detailURL, (detail.hasPrefix("vbook://chap|") || detail.hasPrefix("hentaipark://novel|") || VaxUpstreamEngine.isNovelScheme(detail)) {
                 let single = [TextChapter(id: item.id, title: item.title, body: "", archiveEntryPath: detail)]
                 applyRestoredChapters(single, overrideStartChapterIndex: nil)
+                // Background-hydrate sibling chapters so opening a saved Vault / Continue Reading chapter unlocks the full TOC!
+                Task { @MainActor in
+                    let hydratedEps = await app.ensureSeriesEpisodesHydrated(for: item, sourceID: sourceID)
+                    let remoteHydrated = hydratedEps.filter { ep in
+                        let d = ep.detailURL ?? ""
+                        let s = ep.streamURL ?? ""
+                        return d.hasPrefix("vbook://chap|") || d.hasPrefix("hentaipark://novel|") || VaxUpstreamEngine.isNovelScheme(d) || d.hasPrefix("http://") || d.hasPrefix("https://")
+                            || s.hasPrefix("http://") || s.hasPrefix("https://")
+                    }
+                    guard remoteHydrated.count > 1, chapters.count <= 1 else { return }
+                    let mapped = remoteHydrated.map { ep in
+                        let ref = (ep.detailURL?.isEmpty == false ? ep.detailURL : nil) ?? ep.streamURL
+                        return TextChapter(id: ep.id, title: ep.title, body: "", archiveEntryPath: ref)
+                    }
+                    let matchedIdx = remoteHydrated.firstIndex(where: { $0.id == item.id })
+                        ?? (item.episode.flatMap { epNum in remoteHydrated.firstIndex(where: { $0.episode == epNum }) })
+                        ?? remoteHydrated.firstIndex(where: { $0.detailURL == detail })
+                        ?? 0
+                    let existingBody = bodies.first ?? ""
+                    let existingParagraphs = paragraphsByChapter[0]
+                    var nextBodies = mapped.map { ch -> String in
+                        let key = TranslationContinue.cacheKey(chapterID: ch.id, original: ch.body)
+                        if let hit = app.translatedChapterText(for: key) {
+                            app.translatedChapterIDs.insert(ch.id)
+                            return hit
+                        }
+                        return ch.body
+                    }
+                    if !existingBody.isEmpty, nextBodies.indices.contains(matchedIdx) {
+                        nextBodies[matchedIdx] = existingBody
+                    }
+                    chapters = mapped
+                    bodies = nextBodies
+                    chapterIndex = matchedIdx
+                    paragraphsByChapter.removeAll()
+                    if let existingParagraphs {
+                        paragraphsByChapter[matchedIdx] = existingParagraphs
+                    }
+                    loadedChapterIndices = [matchedIdx]
+                    if bodies.indices.contains(matchedIdx) && bodies[matchedIdx].isEmpty {
+                        inflateLazyChapterIfNeeded(index: matchedIdx)
+                    }
+                }
                 return
             }
             if let detail = item.detailURL,
@@ -2612,7 +2658,7 @@ struct NovelReaderView: View {
                         hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src)
                     }
                     if let hydrated, !hydrated.episodes.isEmpty {
-                        app.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id)
+                        app.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id, workDetailURL: hydrated.detailURL, aliasWorkID: item.id)
                         if hydrated.episodes.count == 1, !hydrated.primaryItem.chapters.isEmpty {
                             loadingRemoteNovel = false
                             applyRestoredChapters(hydrated.primaryItem.chapters, overrideStartChapterIndex: nil)

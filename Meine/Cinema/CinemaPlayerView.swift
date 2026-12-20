@@ -178,6 +178,7 @@ struct CinemaPlayerView: View {
     @State private var sleepEndOfEpisode = false
     @State private var hideWork: Task<Void, Never>?
     @State private var bootTask: Task<Void, Never>?
+    @State private var seriesHydrationTask: Task<Void, Never>?
     @State private var bootGeneration = 0
     @State private var cachedNextEpisode: CatalogItem? = nil
     @State private var cachedNextEpisodeSourceItemID: String? = nil
@@ -235,7 +236,35 @@ struct CinemaPlayerView: View {
             let eps = app.itemsForSeries(sid, sourceID: sourceID)
             if eps.count > 1 { return eps }
         }
+        let byItem = app.hydratedEpisodes(forSeriesID: target.id, sourceID: sourceID)
+        if byItem.count > 1 { return byItem }
         return []
+    }
+
+    private func episodeIndex(of target: CatalogItem, in rows: [CatalogItem]) -> Int? {
+        if let exact = rows.firstIndex(where: { $0.id == target.id }) {
+            return exact
+        }
+        if let epNum = target.episode {
+            if let ed = target.edition?.trimmingCharacters(in: .whitespacesAndNewlines), !ed.isEmpty,
+               let byEpAndEd = rows.firstIndex(where: {
+                   $0.episode == epNum
+                       && $0.edition?.trimmingCharacters(in: .whitespacesAndNewlines) == ed
+                       && ($0.season == target.season || $0.season == nil || target.season == nil)
+               }) {
+                return byEpAndEd
+            }
+            if let byEp = rows.firstIndex(where: {
+                $0.episode == epNum && ($0.season == target.season || $0.season == nil || target.season == nil)
+            }) {
+                return byEp
+            }
+        }
+        if let d = target.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty,
+           let byDetail = rows.firstIndex(where: { $0.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines) == d }) {
+            return byDetail
+        }
+        return nil
     }
 
     private var liveChannelPool: [CatalogItem] {
@@ -246,15 +275,15 @@ struct CinemaPlayerView: View {
     }
 
     private var previousChannelItem: CatalogItem? {
-        let pool = liveChannelPool
-        guard pool.count > 1, let idx = pool.firstIndex(where: { $0.id == activeItem.id }) else { return nil }
+        let pool = isLiveChannel ? liveChannelPool : AppModel.episodesInSameEdition(as: activeItem, in: liveChannelPool)
+        guard pool.count > 1, let idx = episodeIndex(of: activeItem, in: pool) else { return nil }
         let prevIdx = (idx - 1 + pool.count) % pool.count
         return pool[prevIdx]
     }
 
     private var nextChannelItem: CatalogItem? {
-        let pool = liveChannelPool
-        guard pool.count > 1, let idx = pool.firstIndex(where: { $0.id == activeItem.id }) else { return nil }
+        let pool = isLiveChannel ? liveChannelPool : AppModel.episodesInSameEdition(as: activeItem, in: liveChannelPool)
+        guard pool.count > 1, let idx = episodeIndex(of: activeItem, in: pool) else { return nil }
         let nextIdx = (idx + 1) % pool.count
         return pool[nextIdx]
     }
@@ -510,6 +539,8 @@ struct CinemaPlayerView: View {
             .onDisappear {
                 CinemaVolumeBridge.shared.onSystemVolumeChanged = nil
                 bootTask?.cancel()
+                seriesHydrationTask?.cancel()
+                seriesHydrationTask = nil
                 skipDetectTask?.cancel()
                 skipDetectTask = nil
                 torrStatsTask?.cancel()
@@ -5554,17 +5585,20 @@ struct CinemaPlayerView: View {
         if cachedNextEpisodeSourceItemID == activeItem.id {
             return cachedNextEpisode
         }
-        guard let series = activeItem.seriesID, !series.isEmpty else { return nil }
-        let rows = AppModel.episodesInSameEdition(as: activeItem, in: app.itemsForSeries(series, sourceID: sourceID))
-        guard let idx = rows.firstIndex(where: { $0.id == activeItem.id }) else { return nil }
-        let next = idx + 1
-        return rows.indices.contains(next) ? rows[next] : nil
+        return computeNextEpisode(for: activeItem)
     }
 
     private func computeNextEpisode(for target: CatalogItem) -> CatalogItem? {
-        guard let series = target.seriesID, !series.isEmpty else { return nil }
-        let rows = AppModel.episodesInSameEdition(as: target, in: app.itemsForSeries(series, sourceID: sourceID))
-        guard let idx = rows.firstIndex(where: { $0.id == target.id }) else { return nil }
+        let allEpisodes: [CatalogItem] = {
+            if let series = target.seriesID, !series.isEmpty {
+                let bySeries = app.itemsForSeries(series, sourceID: sourceID)
+                if bySeries.count > 1 { return bySeries }
+            }
+            return app.hydratedEpisodes(forSeriesID: target.id, sourceID: sourceID)
+        }()
+        guard allEpisodes.count > 1 else { return nil }
+        let rows = AppModel.episodesInSameEdition(as: target, in: allEpisodes)
+        guard let idx = episodeIndex(of: target, in: rows) else { return nil }
         let next = idx + 1
         return rows.indices.contains(next) ? rows[next] : nil
     }
@@ -6263,6 +6297,31 @@ struct CinemaPlayerView: View {
         cachedNextEpisode = computeNextEpisode(for: target)
         cachedLiveChannelPoolItemID = target.id
         cachedLiveChannelPool = computeLiveChannelPool(for: target, targetIsLive: targetIsLive)
+        seriesHydrationTask?.cancel()
+        seriesHydrationTask = nil
+        if !targetIsLive && cachedLiveChannelPool.count <= 1 {
+            let hydrateTarget = target
+            seriesHydrationTask = Task { @MainActor in
+                let hydratedEps = await app.ensureSeriesEpisodesHydrated(for: hydrateTarget, sourceID: sourceID)
+                guard !Task.isCancelled, hydratedEps.count > 1, activeItem.id == hydrateTarget.id else { return }
+                cachedLiveChannelPoolItemID = activeItem.id
+                cachedLiveChannelPool = hydratedEps
+                if let matchedIdx = episodeIndex(of: activeItem, in: hydratedEps) {
+                    let matched = hydratedEps[matchedIdx]
+                    if activeItem.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                        activeItem.seriesID = matched.seriesID
+                    }
+                    if activeItem.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                        activeItem.workDetailURL = matched.workDetailURL
+                    }
+                    if activeItem.edition == nil, let ed = matched.edition {
+                        activeItem.edition = ed
+                    }
+                }
+                cachedNextEpisodeSourceItemID = activeItem.id
+                cachedNextEpisode = computeNextEpisode(for: activeItem)
+            }
+        }
         cachedResolvedPlayURLItemID = target.id
         if forceReload {
             cachedResolvedPlayURL = nil
@@ -6817,11 +6876,13 @@ struct CinemaPlayerView: View {
                    let hydrated = await VaxUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
                    let firstEp = hydrated.episodes.first {
                     guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
-                    app.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id)
+                    app.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id, workDetailURL: hydrated.detailURL, aliasWorkID: targetID)
                     activeItem = firstEp
                     targetID = firstEp.id
                     cachedNextEpisodeSourceItemID = firstEp.id
                     cachedNextEpisode = computeNextEpisode(for: firstEp)
+                    cachedLiveChannelPoolItemID = firstEp.id
+                    cachedLiveChannelPool = computeLiveChannelPool(for: firstEp, targetIsLive: false)
                     _ = app.cinemaSession.beginOrResumeSession(sourceID: sourceID, item: firstEp)
                     if firstEp.introEnd != nil || firstEp.outroStart != nil {
                         applySourceSkipMarkerSpan(SourceSkipMarkerSpan(
@@ -6928,11 +6989,13 @@ struct CinemaPlayerView: View {
                     return
                 }
                 guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { return }
-                app.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id)
+                app.registerHydratedEpisodes(hydrated.episodes, sourceID: sourceID, workID: hydrated.id, workDetailURL: hydrated.detailURL, aliasWorkID: targetID)
                 activeItem = firstEp
                 targetID = firstEp.id
                 cachedNextEpisodeSourceItemID = firstEp.id
                 cachedNextEpisode = computeNextEpisode(for: firstEp)
+                cachedLiveChannelPoolItemID = firstEp.id
+                cachedLiveChannelPool = computeLiveChannelPool(for: firstEp, targetIsLive: false)
                 _ = app.cinemaSession.beginOrResumeSession(sourceID: sourceID, item: firstEp)
                 if firstEp.introEnd != nil || firstEp.outroStart != nil {
                     applySourceSkipMarkerSpan(SourceSkipMarkerSpan(

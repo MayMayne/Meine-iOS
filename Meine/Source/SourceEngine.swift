@@ -2962,7 +2962,8 @@ enum CatalogWorkGrouper {
         let status = sorted.compactMap(\.status).first(where: { !$0.isEmpty })
         let director = sorted.compactMap(\.director).first(where: { !$0.isEmpty })
         let author = sorted.compactMap(\.author).first(where: { !$0.isEmpty })
-        let detailURL = sorted.compactMap(\.detailURL).first(where: { !$0.isEmpty })
+        let detailURL = sorted.compactMap(\.workDetailURL).first(where: { !$0.isEmpty })
+            ?? sorted.compactMap(\.detailURL).first(where: { !$0.isEmpty })
 
         let ratings = sorted.compactMap(\.rating)
         let avgRating = ratings.isEmpty ? nil : (ratings.reduce(0, +) / Double(ratings.count))
@@ -11959,15 +11960,295 @@ enum UpstreamRunner {
         }
     }
 
+    /// Returns `true` when `rawURL` is an episode/chapter media scheme rather than a work/series detail scheme.
+    static func isEpisodeMediaScheme(_ rawURL: String?) -> Bool {
+        guard let d = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty else { return false }
+        return VaxUpstreamEngine.isVideoScheme(d)
+            || VaxUpstreamEngine.isNovelScheme(d)
+            || d.hasPrefix("vbook://chap|")
+            || d.hasPrefix("hentaipark://video|")
+            || d.hasPrefix("hentaipark://comic|")
+            || d.hasPrefix("hentaipark://novel|")
+            || d.hasPrefix("wpmanga://chapter|")
+            || d.hasPrefix("mangadex://chapter/")
+            || d.hasPrefix("cuutruyen://chapter/")
+            || d.hasPrefix("otruyen://chapter/")
+            || d.hasPrefix("comick://chapter|")
+            || d.hasPrefix("cotruyenday://chapter|")
+            || d.hasPrefix("cotruyenday-api://chapter/")
+            || d.hasPrefix("stremio://stream|")
+    }
+
+    /// Resolves the canonical work/series-level detail URL for `work`, never returning an episode-only media scheme.
+    static func resolvedWorkDetailURL(for work: CatalogWork) -> String? {
+        for ep in work.episodes {
+            if let wd = ep.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !wd.isEmpty,
+               !isEpisodeMediaScheme(wd) {
+                return wd
+            }
+        }
+        if let d = work.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !d.isEmpty,
+           !isEpisodeMediaScheme(d) {
+            return d
+        }
+        for ep in work.episodes {
+            if let d = ep.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !d.isEmpty,
+               !isEpisodeMediaScheme(d) {
+                return d
+            }
+        }
+        return nil
+    }
+
+    /// Strips SEO/site suffixes (`| HHPANDA`, `- Xem Hoạt Hình VietSub`, `- Tập 15`) for clean legacy Vault recovery search.
+    static func cleanWorkTitleForRecovery(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        for sep in [" | ", "｜", " || "] {
+            if let r = s.range(of: sep) {
+                let prefix = String(s[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if prefix.count >= 2 { s = prefix }
+            }
+        }
+        let seoPatterns = [
+            #"(?i)\s*[-–—·:]\s*(?:xem\s+(?:phim|hoạt\s*hình|hoat\s*hinh|anime|truyện|truyen)|full\s*hd|vietsub|thuyết\s*minh|thuyet\s*minh|lồng\s*tiếng|long\s*tieng).*$"#,
+            #"(?i)\s*[\(\[]\s*(?:vietsub|thuyết\s*minh|thuyet\s*minh|lồng\s*tiếng|long\s*tieng|full(?:\s*hd)?|hd|4k|raw|engsub)[^\)\]]*[\)\]]\s*$"#
+        ]
+        for pat in seoPatterns {
+            if let rx = try? NSRegularExpression(pattern: pat) {
+                let next = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if next.count >= 2 { s = next }
+            }
+        }
+        let normalized = CatalogWorkGrouper.normalizeSeriesTitle(s)
+        return normalized.isEmpty ? s : normalized
+    }
+
+    private static func scoreRecoveredCandidate(
+        _ candidate: CatalogItem,
+        targetTitle: String,
+        episodeURLHint: String?
+    ) -> Double {
+        func fold(_ raw: String) -> String {
+            raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
+                .replacingOccurrences(of: "đ", with: "d")
+                .replacingOccurrences(of: #"[^a-z0-9\s]"#, with: " ", options: .regularExpression)
+                .split(separator: " ")
+                .joined(separator: " ")
+        }
+        let want = fold(targetTitle)
+        let cand = fold(cleanWorkTitleForRecovery(candidate.seriesTitle ?? candidate.title))
+        guard !want.isEmpty, !cand.isEmpty else { return 0 }
+        var score: Double = 0
+        if cand == want {
+            score += 100
+        } else if cand.contains(want) || want.contains(cand) {
+            score += 65
+        } else {
+            let wTokens = Set(want.split(separator: " ").filter { $0.count >= 2 })
+            let cTokens = Set(cand.split(separator: " ").filter { $0.count >= 2 })
+            if !wTokens.isEmpty {
+                let overlap = Double(wTokens.intersection(cTokens).count) / Double(wTokens.count)
+                score += overlap * 55
+            }
+        }
+        if let hint = episodeURLHint?.lowercased(), !hint.isEmpty,
+           let candDetail = (candidate.workDetailURL ?? candidate.detailURL)?.lowercased() {
+            let slugTokens = cand.split(separator: " ").filter { $0.count >= 3 }.map(String.init)
+            if !slugTokens.isEmpty && slugTokens.allSatisfy({ hint.contains($0) }) && slugTokens.contains(where: { candDetail.contains($0) }) {
+                score += 20
+            }
+        }
+        return score
+    }
+
+    /// Automatically recovers full work detail & episode list for legacy Vault/Library items saved before v6.66 (build 669)
+    /// that only retained an episode/chapter media scheme (`vax://video|...`, `vbook://chap|...`, `hentaipark://video|...`, etc.).
+    private static func recoverWorkDetailFromEpisodeScheme(
+        source: SourceManifest,
+        work: CatalogWork,
+        rawScheme: String,
+        forceRefresh: Bool
+    ) async -> CatalogWork? {
+        func rebindSeriesID(_ enriched: CatalogWork) -> CatalogWork {
+            var copy = enriched
+            let canonicalID = work.id
+            copy.id = canonicalID
+            let canonicalDetail = (!isEpisodeMediaScheme(enriched.detailURL) ? enriched.detailURL : nil) ?? enriched.detailURL
+            copy.detailURL = canonicalDetail
+            copy.episodes = enriched.episodes.map { ep in
+                var e = ep
+                if e.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false || e.seriesID == enriched.id {
+                    e.seriesID = canonicalID
+                }
+                if e.seriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                    e.seriesTitle = enriched.title
+                }
+                if let canonicalDetail, !canonicalDetail.isEmpty {
+                    e.workDetailURL = canonicalDetail
+                }
+                return e
+            }
+            return copy
+        }
+
+        // 1) Hentai-Park: episode scheme ALREADY embeds `workID` -> instant 0ms reconstruction!
+        if let hp = HentaiParkUpstreamEngine.parseScheme(rawScheme),
+           !hp.sourceKey.isEmpty, !hp.workID.isEmpty {
+            let reconstructedDetail = "hentaipark://detail|\(hp.sourceKey)|\(hp.workID)|\(hp.scriptURL)"
+            var targetWork = work
+            targetWork.detailURL = reconstructedDetail
+            if let enriched = await HentaiParkUpstreamEngine.fetchWorkDetail(work: targetWork, detailSchemeURL: reconstructedDetail, source: source) {
+                return rebindSeriesID(enriched)
+            }
+        }
+
+        let rawTitle = work.primaryItem.seriesTitle ?? work.title
+        let cleanQuery = cleanWorkTitleForRecovery(rawTitle)
+        guard !cleanQuery.isEmpty else { return nil }
+        var recoveryQueries: [String] = [cleanQuery]
+        let trimmedNo3D = cleanQuery.replacingOccurrences(of: #"(?i)\s+(?:3d|2d|season\s*\d+|phần\s*\d+|phan\s*\d+)$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedNo3D.count >= 3 && trimmedNo3D.caseInsensitiveCompare(cleanQuery) != .orderedSame {
+            recoveryQueries.append(trimmedNo3D)
+        }
+
+        // 2) Vax / Meine JS Plugin recovery (`vax://video|key|episodeURL|scriptURL|...` or `vax://novel|...`)
+        if let vaxParsed = VaxUpstreamEngine.parseMediaScheme(rawScheme) {
+            let owningUp = source.upstreams.first { up in
+                up.kind == .vaxJS && (
+                    up.config["key"]?.string?.caseInsensitiveCompare(vaxParsed.key) == .orderedSame
+                    || work.primaryItem.tags.contains("up:\(up.id)")
+                )
+            }
+            let upID = owningUp?.id ?? "vax.\(vaxParsed.key)"
+            let cfg: JSONValue = owningUp?.config ?? .object([
+                "key": .string(vaxParsed.key),
+                "scriptURL": .string(vaxParsed.scriptURL),
+                "name": .string(vaxParsed.key)
+            ])
+            for q in recoveryQueries {
+                let res = await VaxUpstreamEngine.search(upstreamID: upID, config: cfg, query: q, page: 1)
+                let candidates = res.items.filter { VaxUpstreamEngine.isDetailScheme($0.detailURL) }
+                if let best = candidates
+                    .map({ (item: $0, score: scoreRecoveredCandidate($0, targetTitle: cleanQuery, episodeURLHint: vaxParsed.urlOrID)) })
+                    .filter({ $0.score >= 30 })
+                    .sorted(by: { $0.score > $1.score })
+                    .first?.item,
+                   let bestDetail = best.detailURL {
+                    var targetWork = work
+                    targetWork.detailURL = bestDetail
+                    if let enriched = await VaxUpstreamEngine.fetchWorkDetail(work: targetWork, detailSchemeURL: bestDetail, source: source) {
+                        return rebindSeriesID(enriched)
+                    }
+                }
+            }
+            return nil
+        }
+
+        // 3) VBook JS Extension recovery (`vbook://chap|<zipURL>|<chapURL>`)
+        if rawScheme.hasPrefix("vbook://chap|") {
+            let parts = String(rawScheme.dropFirst("vbook://chap|".count)).split(separator: "|", maxSplits: 1).map(String.init)
+            let zipHint = parts.first ?? ""
+            let owningUp = source.upstreams.first { up in
+                up.kind == .vbookJS && (
+                    work.primaryItem.tags.contains("up:\(up.id)")
+                    || (!zipHint.isEmpty && (up.config["pluginZipURL"]?.string == zipHint || up.config["url"]?.string == zipHint))
+                )
+            } ?? source.upstreams.first(where: { $0.kind == .vbookJS })
+            if let owningUp {
+                for q in recoveryQueries {
+                    let res = await VBookUpstreamEngine.search(upstreamID: owningUp.id, config: owningUp.config, query: q, page: 1)
+                    let candidates = res.items.filter { $0.detailURL?.hasPrefix("vbook://detail|") == true }
+                    if let best = candidates
+                        .map({ (item: $0, score: scoreRecoveredCandidate($0, targetTitle: cleanQuery, episodeURLHint: parts.last)) })
+                        .filter({ $0.score >= 30 })
+                        .sorted(by: { $0.score > $1.score })
+                        .first?.item,
+                       let bestDetail = best.detailURL {
+                        var targetWork = work
+                        targetWork.detailURL = bestDetail
+                        if let enriched = await VBookUpstreamEngine.fetchWorkDetail(work: targetWork, detailSchemeURL: bestDetail, source: source) {
+                            return rebindSeriesID(enriched)
+                        }
+                    }
+                }
+            }
+            return nil
+        }
+
+        // 4) Native Manga chapter scheme recovery (`wpmanga://chapter|`, `mangadex://chapter/`, `otruyen://chapter/`, `cuutruyen://chapter/`, `comick://chapter|`, `cotruyenday://chapter|`)
+        let mangaOwningID: String? = work.primaryItem.tags
+            .first(where: { $0.hasPrefix("up:") })
+            .map { String($0.dropFirst(3)) }
+        for q in recoveryQueries {
+            let res = await UpstreamRunner.search(
+                source: source,
+                query: q,
+                page: 1,
+                includeNSFW: true,
+                upstreamID: mangaOwningID
+            )
+            let candidates = res.items.filter { cand in
+                guard let d = cand.detailURL, !d.isEmpty, !isEpisodeMediaScheme(d) else { return false }
+                return cand.kind == work.kind
+            }
+            if let best = candidates
+                .map({ (item: $0, score: scoreRecoveredCandidate($0, targetTitle: cleanQuery, episodeURLHint: rawScheme)) })
+                .filter({ $0.score >= 35 })
+                .sorted(by: { $0.score > $1.score })
+                .first?.item,
+               let bestDetail = best.detailURL {
+                var targetWork = work
+                targetWork.detailURL = bestDetail
+                if let enriched = await fetchWorkDetailUncached(source: source, work: targetWork, forceRefresh: forceRefresh) {
+                    return rebindSeriesID(enriched)
+                }
+            }
+        }
+        return nil
+    }
+
     static func workDetailCacheKey(sourceID: SourceID, work: CatalogWork) -> String {
-        "\(sourceID.rawValue)|\(work.detailURL ?? work.id)"
+        "\(sourceID.rawValue)|\(resolvedWorkDetailURL(for: work) ?? work.detailURL ?? work.id)"
     }
 
     /// Resolves rich work metadata (synopsis, cast, director, episodes/chapters) from Manga engines, vBook JS, Xtream Codes, Stremio, Suwayomi, Web CSS Scrapers, or dynamic REST `detailURL`.
     static func fetchWorkDetail(source: SourceManifest, work: CatalogWork, forceRefresh: Bool = false) async -> CatalogWork? {
-        let cacheKey = workDetailCacheKey(sourceID: source.id, work: work)
+        var normalizedWork = work
+        if let canonicalWorkURL = resolvedWorkDetailURL(for: work) {
+            normalizedWork.detailURL = canonicalWorkURL
+        }
+        let cacheKey = workDetailCacheKey(sourceID: source.id, work: normalizedWork)
         return await WorkDetailCache.shared.resolveOrJoin(cacheKey, forceRefresh: forceRefresh) {
-            await fetchWorkDetailUncached(source: source, work: work, forceRefresh: forceRefresh)
+            guard var enriched = await fetchWorkDetailUncached(source: source, work: normalizedWork, forceRefresh: forceRefresh) else {
+                return nil
+            }
+            let canonicalDetail = (!isEpisodeMediaScheme(enriched.detailURL) ? enriched.detailURL : nil)
+                ?? resolvedWorkDetailURL(for: normalizedWork)
+            if let canonicalDetail, !canonicalDetail.isEmpty {
+                enriched.detailURL = canonicalDetail
+            }
+            let workID = enriched.id
+            let workTitle = enriched.title
+            enriched.episodes = enriched.episodes.map { ep in
+                var stamped = ep
+                if let canonicalDetail, !canonicalDetail.isEmpty {
+                    stamped.workDetailURL = canonicalDetail
+                }
+                if stamped.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                    stamped.seriesID = workID
+                }
+                if stamped.seriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                    stamped.seriesTitle = workTitle
+                }
+                return stamped
+            }
+            return enriched
         }
     }
 
@@ -11977,6 +12258,14 @@ enum UpstreamRunner {
         func nonNull(_ v: JSONValue?) -> JSONValue? {
             guard let v, v != .null else { return nil }
             return v
+        }
+
+        // Legacy Vault / Saved-Episode Recovery: if `work.detailURL` is an episode/chapter media scheme
+        // instead of a work detail URL, recover the parent work detail automatically!
+        if let rawDetail = work.detailURL, isEpisodeMediaScheme(rawDetail) {
+            if let recovered = await recoverWorkDetailFromEpisodeScheme(source: source, work: work, rawScheme: rawDetail, forceRefresh: forceRefresh) {
+                return recovered
+            }
         }
 
         // 0) vBook JS Extension detail (`vbook://detail|<zipURL>|<bookURL>`)
@@ -12001,6 +12290,7 @@ enum UpstreamRunner {
         }
         // 1) Native Manga Engines (`mangadex://`, `otruyen://`, `cuutruyen://`, `comick://`, `cotruyenday://`, `cotruyenday-api://`, `wpmanga://`)
         if let detail = work.detailURL,
+           !isEpisodeMediaScheme(detail),
            (detail.hasPrefix("mangadex://") || detail.hasPrefix("otruyen://") || detail.hasPrefix("cuutruyen://") || detail.hasPrefix("comick://") || detail.hasPrefix("cotruyenday://") || detail.hasPrefix("cotruyenday-api://") || detail.hasPrefix("wpmanga://")) {
             return await LiveMangaSourceEngine.fetchWorkDetail(work: work, detailSchemeURL: detail, source: source)
         }
@@ -12074,11 +12364,16 @@ enum UpstreamRunner {
         }
 
         func stripUpstreamPrefix(_ raw: String, upstreamID: String?) -> String {
-            guard let upstreamID, !upstreamID.isEmpty else { return raw }
-            if raw.hasPrefix("\(upstreamID)::") { return String(raw.dropFirst(upstreamID.count + 2)) }
-            if raw.hasPrefix("\(upstreamID)-") { return String(raw.dropFirst(upstreamID.count + 1)) }
-            if raw.hasPrefix("\(upstreamID):") { return String(raw.dropFirst(upstreamID.count + 1)) }
-            return raw
+            var s = raw
+            if let upstreamID, !upstreamID.isEmpty {
+                if s.hasPrefix("\(upstreamID)::") { s = String(s.dropFirst(upstreamID.count + 2)) }
+                else if s.hasPrefix("\(upstreamID)-") { s = String(s.dropFirst(upstreamID.count + 1)) }
+                else if s.hasPrefix("\(upstreamID):") { s = String(s.dropFirst(upstreamID.count + 1)) }
+            }
+            if let epRange = s.range(of: #"::(?:s\d+e\d+|ch::\d+|ep\d+).*$"#, options: .regularExpression) {
+                s = String(s[..<epRange.lowerBound])
+            }
+            return s
         }
 
         var targetURL: URL?
@@ -13614,7 +13909,7 @@ enum UpstreamRunner {
 
     /// Resolves a real `https://` web URL for opening a specific work (manga, movie, or novel) in the in-app `WKWebView`.
     static func webURL(forWork work: CatalogWork, in source: SourceManifest?) -> URL? {
-        if let detail = work.detailURL {
+        if let detail = resolvedWorkDetailURL(for: work) ?? work.detailURL {
             if detail.hasPrefix("http://") || detail.hasPrefix("https://"),
                let u = URL(string: detail), !isNonWebManifestURL(u) {
                 return u
