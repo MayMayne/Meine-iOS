@@ -3181,7 +3181,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(app.textCapableAIProviders.contains(where: { $0.id == eleven.id }))
         XCTAssertEqual(
             Set(app.ttsCapableAIProviders.map(\.id)),
-            Set([openAI.id, gemini.id, eleven.id, AppModel.builtInLocalTTSProviderID])
+            Set([openAI.id, gemini.id, eleven.id, AppModel.builtInLocalMeineVoicesProviderID, AppModel.builtInLocalTTSProviderID])
         )
 
         // 3) Gemini native TTS raw PCM -> valid 44-byte RIFF/WAVE header wrapping
