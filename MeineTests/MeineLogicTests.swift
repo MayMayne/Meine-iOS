@@ -15083,7 +15083,7 @@ final class MeineLogicTests: XCTestCase {
         // Canonical neural TTS provider routing — must NEVER silently map neural voices to system iPhone TTS
         XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "meine:nang"), "localai.meine-voices")
         XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "meine:mua"), "localai.meine-voices")
-        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "korva:vi-female"), "localai.korva")
+        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "korva:ngoc_huyen"), "localai.korva")
         XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "Binh"), "localai.vieneu")
         XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "vi_VN-vais1000-medium"), "localai.ttsvn")
 
@@ -15150,8 +15150,9 @@ final class MeineLogicTests: XCTestCase {
             let m = manifests[0]
             XCTAssertEqual(m.name, "Bilu Cinema Local")
             XCTAssertEqual(m.upstreams.first?.config["defaultKind"]?.string, "cinema")
-            XCTAssertEqual(m.upstreams.first?.config["baseURL"]?.string, "https://biluphim.example.com")
-            XCTAssertTrue(m.upstreams.first?.config["pluginURL"]?.string?.hasPrefix("meine-local-vbook://") == true)
+            XCTAssertEqual(m.upstreams.first?.config["sourceURL"]?.string, "https://biluphim.example.com")
+            XCTAssertEqual(m.upstreams.first?.config["locale"]?.string, "zh_CN")
+            XCTAssertFalse((m.upstreams.first?.config["pluginZipURL"]?.string ?? "").isEmpty)
         } else {
             XCTFail("Expected .manifests for single vBook plugin.json ZIP, got \(classified)")
         }
@@ -15232,7 +15233,7 @@ final class MeineLogicTests: XCTestCase {
 
     func testV666SourceLanguageInferenceAndVisualGenreStyles() {
         let zhSource = SourceManifest(
-            id: SourceID("test.zh.biquge"),
+            id: SourceID(rawValue: "test.zh.biquge"),
             name: "Biquge 笔趣阁",
             upstreams: [UpstreamDescriptor(id: "u1", kind: .vbookJS, config: .object(["locale": .string("zh-CN")]))],
             catalog: []
@@ -15242,7 +15243,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(SourceLanguage.infer(for: zhSource, runtimeOverride: "vi"), .vi)
 
         let viSource = SourceManifest(
-            id: SourceID("test.vi.ophim"),
+            id: SourceID(rawValue: "test.vi.ophim"),
             name: "OPhim Vietsub",
             upstreams: [UpstreamDescriptor(id: "u1", kind: .rest, config: .object(["baseURL": .string("https://ophim1.com")]))],
             catalog: []
@@ -15250,7 +15251,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(SourceLanguage.infer(for: viSource), .vi)
 
         let multiSource = SourceManifest(
-            id: SourceID("test.mangadex"),
+            id: SourceID(rawValue: "test.mangadex"),
             name: "MangaDex",
             upstreams: [],
             catalog: []
