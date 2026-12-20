@@ -809,14 +809,56 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
         guard instance.vendor == .localOnDevice else {
             return presets(for: instance.vendor)
         }
+        let lowerModel = instance.selectedSpeechModel.lowercased()
+        let lowerBase = instance.baseURL.lowercased()
+
+        let isMeineVoices = instance.id == "localai.meine-voices"
+            || lowerModel.contains("meine-clone")
+            || lowerModel.contains("meine-voices")
+            || lowerBase.contains("meine-voices")
+        if isMeineVoices {
+            let allPacks = LocalAIModelCatalog.allVoicePacksIncludingDisk()
+            var installedRows: [AIVoicePreset] = []
+            var downloadableRows: [AIVoicePreset] = []
+            for pack in allPacks {
+                let token = LocalAIModelCatalog.meineVoiceToken(for: pack.id)
+                let genderTag = pack.gender == "female" ? "Nữ" : (pack.gender == "male" ? "Nam" : "Tùy chỉnh")
+                if LocalAIModelManager.isVoicePackInstalledOnDisk(pack.id) {
+                    installedRows.append(AIVoicePreset(id: token, name: pack.displayName, subtitle: "Đã tải · \(genderTag) · Giọng Meine"))
+                } else {
+                    downloadableRows.append(AIVoicePreset(id: token, name: pack.displayName, subtitle: "Tải rời \(pack.formattedSize) · \(genderTag)"))
+                }
+            }
+            return installedRows + downloadableRows
+        }
+
+        let isKorva = instance.id == "localai.korva"
+            || lowerModel.contains("korva")
+            || lowerBase.contains("korva")
+        if isKorva {
+            var installedRows: [AIVoicePreset] = []
+            var downloadableRows: [AIVoicePreset] = []
+            for v in LocalAIModelCatalog.korvaVoices {
+                let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+                let token = "korva:\(v.id)"
+                if LocalAIModelManager.isKorvaVoiceInstalledOnDisk(v.id) {
+                    installedRows.append(AIVoicePreset(id: token, name: shortName, subtitle: "Đã tải · KorvaTTS 44.1kHz"))
+                } else {
+                    downloadableRows.append(AIVoicePreset(id: token, name: shortName, subtitle: "Tải rời · KorvaTTS"))
+                }
+            }
+            return installedRows + downloadableRows
+        }
+
         let isVieNeu = instance.id == "localai.vieneu"
-            || instance.selectedSpeechModel.lowercased().contains("vieneu")
-            || instance.baseURL.lowercased().contains("vieneu")
+            || lowerModel.contains("vieneu")
+            || lowerBase.contains("vieneu")
         if isVieNeu {
             return LocalAIModelCatalog.vieNeuNanoVoices.map { name in
                 AIVoicePreset(id: name, name: name, subtitle: "VieNeu-TTS v3 · 24kHz Offline")
             }
         }
+
         // Surface all 17 authentic TTSVN Vietnamese voices (installed ones first, downloadable ones clearly badged)
         var installedRows: [AIVoicePreset] = []
         var downloadableRows: [AIVoicePreset] = []
@@ -835,6 +877,21 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
         switch vendor {
         case .localOnDevice:
             var list: [AIVoicePreset] = []
+            for pack in LocalAIModelCatalog.allVoicePacksIncludingDisk() {
+                let installed = LocalAIModelManager.isVoicePackInstalledOnDisk(pack.id)
+                list.append(AIVoicePreset(
+                    id: LocalAIModelCatalog.meineVoiceToken(for: pack.id),
+                    name: pack.displayName,
+                    subtitle: installed ? "Đã tải · Giọng Meine" : "Tải rời \(pack.formattedSize) · Giọng Meine"
+                ))
+            }
+            let korvaDir = LocalAIModelManager.packDirectory(for: "korva-tts-onnx")
+            if FileManager.default.fileExists(atPath: korvaDir.appendingPathComponent("duration_predictor.onnx").path) {
+                for v in LocalAIModelCatalog.korvaVoices where LocalAIModelManager.isKorvaVoiceInstalledOnDisk(v.id) {
+                    let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+                    list.append(AIVoicePreset(id: "korva:\(v.id)", name: shortName, subtitle: "Đã tải · KorvaTTS 44.1kHz"))
+                }
+            }
             for v in LocalAIModelCatalog.ttsvnVoices {
                 let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
                 let installed = LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(v.id)

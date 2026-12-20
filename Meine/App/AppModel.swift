@@ -850,10 +850,24 @@ final class AppModel {
     var musicWidgets: [MusicWidgetConfig] = MusicWidgetConfig.defaultPair
     let downloads = OfflineDownloadManager()
     var activeAudioArtwork: UIImage? = nil
+    var activeMediaPlayerTokens: Set<UUID> = []
     var mediaPlayerActiveCount: Int = 0
     var isInMediaPlayer: Bool {
-        get { mediaPlayerActiveCount > 0 }
-        set { mediaPlayerActiveCount = newValue ? max(1, mediaPlayerActiveCount) : 0 }
+        get { !activeMediaPlayerTokens.isEmpty || mediaPlayerActiveCount > 0 }
+        set {
+            if !newValue {
+                activeMediaPlayerTokens.removeAll()
+                mediaPlayerActiveCount = 0
+            } else if activeMediaPlayerTokens.isEmpty && mediaPlayerActiveCount == 0 {
+                mediaPlayerActiveCount = 1
+            }
+        }
+    }
+    func enterMediaPlayer(token: UUID) {
+        activeMediaPlayerTokens.insert(token)
+    }
+    func leaveMediaPlayer(token: UUID) {
+        activeMediaPlayerTokens.remove(token)
     }
     func enterMediaPlayer() {
         mediaPlayerActiveCount += 1
@@ -9565,11 +9579,17 @@ final class AppModel {
     // MARK: - Multi-Provider AI Manager (Open Minis Architecture)
 
     nonisolated static let builtInLocalTextProviderID = "localai.text.offline"
+    nonisolated static let builtInLocalMeineVoicesProviderID = "localai.meine-voices"
+    nonisolated static let builtInLocalKorvaProviderID = "localai.korva"
     nonisolated static let builtInLocalTTSProviderID = "localai.ttsvn"
     nonisolated static let builtInLocalVieNeuProviderID = "localai.vieneu"
 
     nonisolated static func isSyntheticBuiltInLocalProviderID(_ id: String) -> Bool {
-        id == builtInLocalTextProviderID || id == builtInLocalTTSProviderID || id == builtInLocalVieNeuProviderID
+        id == builtInLocalTextProviderID
+            || id == builtInLocalMeineVoicesProviderID
+            || id == builtInLocalKorvaProviderID
+            || id == builtInLocalTTSProviderID
+            || id == builtInLocalVieNeuProviderID
     }
 
     func upsertAIProvider(_ instance: AIProviderInstance, setActiveIfFirst: Bool) {
@@ -9776,7 +9796,7 @@ final class AppModel {
         return out
     }
 
-    /// Model-first: any enabled provider exposing at least one speech/audio model — ALWAYS surfacing On-Device Local AI TTS (`IMG_5363.png`)!
+    /// Model-first: any enabled provider exposing at least one speech/audio model — ALWAYS surfacing downloaded On-Device Local AI TTS models & Giọng Meine!
     var ttsCapableAIProviders: [AIProviderInstance] {
         var out = aiProviders.filter {
             $0.isEnabled && $0.hasSpeechCapability && !Self.isSyntheticBuiltInLocalProviderID($0.id)
@@ -9785,46 +9805,123 @@ final class AppModel {
         let preferredVoice = localMgr.preferredLocalTTSVoice
         let hasTTSVN = localMgr.hasAnyInstalledTTSVNVoice
         let hasVieNeu = localMgr.installedPackIDs.contains("vieneu-tts-v3-nano")
+        let hasKorva = localMgr.installedPackIDs.contains("korva-tts-onnx") || localMgr.hasAnyInstalledKorvaVoice
+        let hasMeineVoices = localMgr.hasAnyInstalledVoicePack
 
-        if !out.contains(where: { $0.id == Self.builtInLocalTTSProviderID }) {
-            let labelText: String
-            if hasTTSVN {
-                labelText = "AI Cục bộ — TTSVN Offline"
-            } else if hasVieNeu {
-                labelText = "AI Cục bộ — TTSVN (Chưa tải giọng lẻ)"
-            } else {
-                labelText = "AI Cục bộ — Giọng Việt Offline"
+        let defaultMeineVoiceID: String = {
+            if let canonical = LocalAIModelCatalog.canonicalMeineVoicePackID(
+                for: preferredVoice,
+                extraPacks: localMgr.userImportedVoicePacks
+            ), localMgr.installedVoicePackIDs.contains(canonical) {
+                return LocalAIModelCatalog.meineVoiceToken(for: canonical)
             }
-            out.append(
-                AIProviderInstance(
-                    id: Self.builtInLocalTTSProviderID,
-                    label: labelText,
-                    vendor: .localOnDevice,
-                    authMode: .keyless,
-                    isEnabled: true,
-                    baseURL: "localai://ttsvn",
-                    appendV1Suffix: false,
-                    selectedModel: "ttsvn-vits",
-                    selectedSpeechModel: "ttsvn-vits",
-                    ttsVoiceID: preferredVoice
-                )
-            )
+            if let sel = localMgr.selectedCustomVoicePackID, localMgr.installedVoicePackIDs.contains(sel) {
+                return LocalAIModelCatalog.meineVoiceToken(for: sel)
+            }
+            if let firstInstalled = localMgr.allAvailableVoicePacks.first(where: { localMgr.installedVoicePackIDs.contains($0.id) }) {
+                return LocalAIModelCatalog.meineVoiceToken(for: firstInstalled.id)
+            }
+            return LocalAIModelCatalog.meineVoiceToken(for: "voice-tiktok-vi")
+        }()
+
+        let defaultKorvaVoiceID: String = {
+            if let canonical = LocalAIModelCatalog.canonicalKorvaVoiceID(for: preferredVoice),
+               localMgr.installedKorvaVoiceIDs.contains(canonical) {
+                return "korva:\(canonical)"
+            }
+            if localMgr.installedKorvaVoiceIDs.contains("ngoc_huyen") {
+                return "korva:ngoc_huyen"
+            }
+            let first = localMgr.installedKorvaVoiceIDs.sorted().first ?? "ngoc_huyen"
+            return "korva:\(first)"
+        }()
+
+        let meineVoicesInstance = AIProviderInstance(
+            id: Self.builtInLocalMeineVoicesProviderID,
+            label: hasMeineVoices ? "Giọng Meine (Nắng · Mưa · Offline)" : "Giọng Meine (Nắng · Mưa · Tải rời)",
+            vendor: .localOnDevice,
+            authMode: .keyless,
+            isEnabled: true,
+            baseURL: "localai://meine-voices",
+            appendV1Suffix: false,
+            selectedModel: "meine-clone-tts",
+            selectedSpeechModel: "meine-clone-tts",
+            ttsVoiceID: defaultMeineVoiceID
+        )
+
+        let korvaInstance = AIProviderInstance(
+            id: Self.builtInLocalKorvaProviderID,
+            label: "AI Cục bộ — KorvaTTS (44.1kHz Offline)",
+            vendor: .localOnDevice,
+            authMode: .keyless,
+            isEnabled: true,
+            baseURL: "localai://korva",
+            appendV1Suffix: false,
+            selectedModel: "korva-tts",
+            selectedSpeechModel: "korva-tts",
+            ttsVoiceID: defaultKorvaVoiceID
+        )
+
+        let vieNeuInstance = AIProviderInstance(
+            id: Self.builtInLocalVieNeuProviderID,
+            label: "AI Cục bộ — VieNeu-TTS v3 (24kHz Offline)",
+            vendor: .localOnDevice,
+            authMode: .keyless,
+            isEnabled: true,
+            baseURL: "localai://vieneu",
+            appendV1Suffix: false,
+            selectedModel: "vieneu-v3-nano",
+            selectedSpeechModel: "vieneu-v3-nano",
+            ttsVoiceID: LocalAIModelCatalog.canonicalVieNeuVoiceName(for: preferredVoice) ?? LocalAIModelCatalog.vieNeuNanoVoices[0]
+        )
+
+        let ttsvnLabel: String
+        if hasTTSVN {
+            ttsvnLabel = "AI Cục bộ — TTSVN Offline"
+        } else if hasMeineVoices || hasKorva || hasVieNeu {
+            ttsvnLabel = "AI Cục bộ — TTSVN (Tải giọng lẻ)"
+        } else {
+            ttsvnLabel = "AI Cục bộ — TTSVN Offline"
         }
-        if hasVieNeu && !out.contains(where: { $0.id == Self.builtInLocalVieNeuProviderID }) {
-            out.append(
-                AIProviderInstance(
-                    id: Self.builtInLocalVieNeuProviderID,
-                    label: "AI Cục bộ — VieNeu-TTS v3 (24kHz Offline)",
-                    vendor: .localOnDevice,
-                    authMode: .keyless,
-                    isEnabled: true,
-                    baseURL: "localai://vieneu",
-                    appendV1Suffix: false,
-                    selectedModel: "vieneu-v3-nano",
-                    selectedSpeechModel: "vieneu-v3-nano",
-                    ttsVoiceID: preferredVoice
-                )
-            )
+        let ttsvnInstance = AIProviderInstance(
+            id: Self.builtInLocalTTSProviderID,
+            label: ttsvnLabel,
+            vendor: .localOnDevice,
+            authMode: .keyless,
+            isEnabled: true,
+            baseURL: "localai://ttsvn",
+            appendV1Suffix: false,
+            selectedModel: "ttsvn-vits",
+            selectedSpeechModel: "ttsvn-vits",
+            ttsVoiceID: LocalAIModelCatalog.canonicalTTSVNVoiceID(for: preferredVoice) ?? "viet_thao"
+        )
+
+        // Prioritize installed local engines first so newly downloaded models/voices become ready immediately,
+        // while keeping "Giọng Meine" cleanly separated as its own dedicated TTS group.
+        var installedLocal: [AIProviderInstance] = []
+        var downloadableLocal: [AIProviderInstance] = []
+
+        if hasMeineVoices {
+            installedLocal.append(meineVoicesInstance)
+        } else {
+            downloadableLocal.append(meineVoicesInstance)
+        }
+        if hasKorva {
+            installedLocal.append(korvaInstance)
+        }
+        if hasVieNeu {
+            installedLocal.append(vieNeuInstance)
+        }
+        if hasTTSVN {
+            installedLocal.append(ttsvnInstance)
+        } else {
+            downloadableLocal.append(ttsvnInstance)
+        }
+
+        for candidate in installedLocal + downloadableLocal {
+            if !out.contains(where: { $0.id == candidate.id }) {
+                out.append(candidate)
+            }
         }
         return out
     }
@@ -9851,7 +9948,12 @@ final class AppModel {
         if !explicit.isEmpty {
             if cfg.provider == .localOnDevice {
                 // Only apply override when it belongs to an authentic Local AI voice (auto-ignore stale OpenAI "nova"/"alloy")
-                if LocalAIModelCatalog.canonicalTTSVNVoiceID(for: explicit) != nil
+                let userPacks = LocalAIModelManager.shared.userImportedVoicePacks
+                if let meineID = LocalAIModelCatalog.canonicalMeineVoicePackID(for: explicit, extraPacks: userPacks) {
+                    cfg.ttsVoiceID = LocalAIModelCatalog.meineVoiceToken(for: meineID)
+                } else if let korvaID = LocalAIModelCatalog.canonicalKorvaVoiceID(for: explicit) {
+                    cfg.ttsVoiceID = "korva:\(korvaID)"
+                } else if LocalAIModelCatalog.canonicalTTSVNVoiceID(for: explicit) != nil
                     || LocalAIModelCatalog.canonicalVieNeuVoiceName(for: explicit) != nil {
                     cfg.ttsVoiceID = explicit
                 }

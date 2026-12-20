@@ -122,25 +122,12 @@ enum LocalAIModelCatalog {
     static let voicePacksCDNBaseURL = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/ai-voices"
     static let voicePacksRawFallbackBaseURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/ai-voices"
 
-    /// Strictly on-demand downloadable cloned voice packs hosted outside the IPA.
+    /// Strictly on-demand downloadable cloned voice packs hosted outside the IPA (Giọng Meine).
     static let downloadableVoicePacks: [LocalAIVoicePack] = [
         LocalAIVoicePack(
-            id: "voice-nomadland-vi",
-            displayName: "Giọng Nomadland (Clone)",
-            subtitle: "Giọng tự sự trầm ấm tiếng Việt · đã tách nền sạch",
-            language: "vi",
-            gender: "male",
-            refText: "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình",
-            refAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/ref.wav",
-            previewAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/preview.wav",
-            metadataURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/voice.json",
-            totalKB: 429,
-            isUserImported: false
-        ),
-        LocalAIVoicePack(
             id: "voice-tiktok-vi",
-            displayName: "Giọng Review Tiếng Việt (Clone)",
-            subtitle: "Giọng đọc sáng, rõ nét tiếng Việt · đã tách nền sạch",
+            displayName: "Nắng",
+            subtitle: "Giọng nữ sáng rõ tiếng Việt · Giọng Meine (Clone)",
             language: "vi",
             gender: "female",
             refText: "Xin chào mọi người, hôm nay chúng ta cùng khám phá một câu chuyện rất thú vị.",
@@ -148,6 +135,19 @@ enum LocalAIModelCatalog {
             previewAudioURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/preview.wav",
             metadataURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/voice.json",
             totalKB: 388,
+            isUserImported: false
+        ),
+        LocalAIVoicePack(
+            id: "voice-nomadland-vi",
+            displayName: "Mưa",
+            subtitle: "Giọng nam trầm ấm tự sự tiếng Việt · Giọng Meine (Clone)",
+            language: "vi",
+            gender: "male",
+            refText: "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình",
+            refAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/ref.wav",
+            previewAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/preview.wav",
+            metadataURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/voice.json",
+            totalKB: 429,
             isUserImported: false
         )
     ]
@@ -407,6 +407,89 @@ enum LocalAIModelCatalog {
         }
         return nil
     }
+
+    nonisolated static func meineVoiceToken(for packID: String) -> String {
+        let trimmed = packID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("meine:") {
+            return trimmed
+        }
+        return "meine:\(trimmed)"
+    }
+
+    /// Maps a Giọng Meine voice ID (`"meine:voice-tiktok-vi"`, `"voice-tiktok-vi"`, `"Nắng"`, `"Mưa"`, or any imported pack) to its canonical pack ID.
+    nonisolated static func canonicalMeineVoicePackID(
+        for raw: String,
+        extraPacks: [LocalAIVoicePack] = []
+    ) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased().hasPrefix("meine:") {
+            trimmed = String(trimmed.dropFirst("meine:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !trimmed.isEmpty else { return nil }
+        let folded = trimmed.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
+        if folded == "nang" || folded == "giong nang" || folded == "voice-tiktok-vi" {
+            return "voice-tiktok-vi"
+        }
+        if folded == "mua" || folded == "giong mua" || folded == "voice-nomadland-vi" {
+            return "voice-nomadland-vi"
+        }
+        let candidates = downloadableVoicePacks + extraPacks
+        for pack in candidates {
+            if pack.id.caseInsensitiveCompare(trimmed) == .orderedSame
+                || pack.displayName.caseInsensitiveCompare(trimmed) == .orderedSame {
+                return pack.id
+            }
+            let packFolded = pack.displayName.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
+            if packFolded == folded {
+                return pack.id
+            }
+        }
+        return nil
+    }
+
+    /// Thread-safe snapshot of built-in Giọng Meine packs (`Nắng`, `Mưa`) plus any user-imported voice packs on disk.
+    nonisolated static func allVoicePacksIncludingDisk() -> [LocalAIVoicePack] {
+        var result = downloadableVoicePacks
+        let builtInIDs = Set(downloadableVoicePacks.map(\.id))
+        let fm = FileManager.default
+        if let subdirs = try? fm.contentsOfDirectory(
+            at: LocalAIModelManager.customVoicePacksRootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            var imported: [LocalAIVoicePack] = []
+            for dirURL in subdirs {
+                let vid = dirURL.lastPathComponent
+                guard !builtInIDs.contains(vid), LocalAIModelManager.isVoicePackInstalledOnDisk(vid) else { continue }
+                let metaURL = dirURL.appendingPathComponent("voice.json")
+                if let data = try? Data(contentsOf: metaURL),
+                   let decoded = try? JSONDecoder().decode(LocalAIVoicePack.self, from: data) {
+                    imported.append(decoded)
+                } else if let audioURL = LocalAIModelManager.voicePackAudioURL(for: vid, preferPreview: false) {
+                    let sz = (try? fm.attributesOfItem(atPath: audioURL.path)[.size] as? NSNumber)?.int64Value ?? 1024
+                    imported.append(
+                        LocalAIVoicePack(
+                            id: vid,
+                            displayName: vid,
+                            subtitle: "Giọng tùy chỉnh · Giọng Meine",
+                            language: "vi",
+                            gender: "custom",
+                            refText: "",
+                            refAudioURL: audioURL.absoluteString,
+                            previewAudioURL: audioURL.absoluteString,
+                            metadataURL: metaURL.absoluteString,
+                            totalKB: max(1, Int(sz / 1024)),
+                            isUserImported: true
+                        )
+                    )
+                }
+            }
+            imported.sort { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+            result.append(contentsOf: imported)
+        }
+        return result
+    }
 }
 
 // MARK: - Resumable Local AI Model Manager
@@ -450,6 +533,9 @@ final class LocalAIModelManager {
 
     var preferredLocalTTSVoice: String = {
         let saved = UserDefaults.standard.string(forKey: "meine.localai.ttsVoice") ?? "viet_thao"
+        if saved.lowercased().hasPrefix("meine:") || saved.lowercased().hasPrefix("korva:") {
+            return saved
+        }
         if let canonical = LocalAIModelCatalog.canonicalTTSVNVoiceID(for: saved) {
             return canonical
         }
@@ -487,6 +573,17 @@ final class LocalAIModelManager {
 
     var hasAnyInstalledKorvaVoice: Bool {
         !installedKorvaVoiceIDs.isEmpty
+    }
+
+    var hasAnyInstalledVoicePack: Bool {
+        !installedVoicePackIDs.isEmpty
+    }
+
+    var hasAnyInstalledLocalTTSModel: Bool {
+        hasAnyInstalledTTSVNVoice
+            || installedPackIDs.contains("vieneu-tts-v3-nano")
+            || installedPackIDs.contains("korva-tts-onnx")
+            || hasAnyInstalledVoicePack
     }
 
     var allAvailableVoicePacks: [LocalAIVoicePack] {
@@ -965,6 +1062,9 @@ final class LocalAIModelManager {
                 }
                 activeVoicePackDownloads[pack.id] = nil
                 selectedCustomVoicePackID = pack.id
+                if !hasAnyInstalledTTSVNVoice || preferredLocalTTSVoice == "viet_thao" {
+                    preferredLocalTTSVoice = LocalAIModelCatalog.meineVoiceToken(for: pack.id)
+                }
                 refreshInstalledState()
                 HapticTap.success()
             } catch {
@@ -1472,6 +1572,14 @@ struct LocalAIModelsView: View {
 
             Section("Giọng thuyết minh mặc định & Nghe thử") {
                 Picker("Giọng AI Cục bộ", selection: $manager.preferredLocalTTSVoice) {
+                    Section("Giọng Meine (Clone)") {
+                        ForEach(manager.allAvailableVoicePacks) { vp in
+                            let suffix = manager.installedVoicePackIDs.contains(vp.id) ? " ✓" : ""
+                            let genderTag = vp.gender == "female" ? "Nữ" : (vp.gender == "male" ? "Nam" : "Clone")
+                            Text("\(vp.displayName) (\(genderTag) · Giọng Meine)\(suffix)")
+                                .tag(LocalAIModelCatalog.meineVoiceToken(for: vp.id))
+                        }
+                    }
                     if manager.installedPackIDs.contains("korva-tts-onnx") || manager.hasAnyInstalledKorvaVoice {
                         Section("KorvaTTS Việt-Anh (44.1 kHz)") {
                             ForEach(LocalAIModelCatalog.korvaVoices, id: \.id) { v in
@@ -1495,9 +1603,7 @@ struct LocalAIModelsView: View {
                     }
                 }
 
-                let canRunLocalTTS = manager.hasAnyInstalledTTSVNVoice
-                    || manager.installedPackIDs.contains("vieneu-tts-v3-nano")
-                    || manager.installedPackIDs.contains("korva-tts-onnx")
+                let canRunLocalTTS = manager.hasAnyInstalledLocalTTSModel
                 Button {
                     playLiveLocalTTSDemo(voiceOverride: nil)
                 } label: {
@@ -1689,14 +1795,16 @@ struct LocalAIModelsView: View {
     @ViewBuilder
     private func customVoicePacksSection(_ manager: LocalAIModelManager) -> some View {
         let allPacks = manager.allAvailableVoicePacks
-        Section("Kho giọng đọc tải rời (Voice Packs & Clone)") {
+        Section("Giọng Meine (Clone · Tải rời)") {
             DisclosureGroup(
-                "Quản lý giọng Clone & tùy chỉnh (\(manager.installedVoicePackIDs.count)/\(allPacks.count) đã cài)",
+                "Quản lý Giọng Meine — Nắng, Mưa & giọng nhập (\(manager.installedVoicePackIDs.count)/\(allPacks.count) đã cài)",
                 isExpanded: $showCustomVoicePacks
             ) {
                 ForEach(allPacks) { vp in
                     let installed = manager.installedVoicePackIDs.contains(vp.id)
+                    let token = LocalAIModelCatalog.meineVoiceToken(for: vp.id)
                     let isSelected = manager.selectedCustomVoicePackID == vp.id
+                        || manager.preferredLocalTTSVoice.caseInsensitiveCompare(token) == .orderedSame
                     let vpProg = manager.activeVoicePackDownloads[vp.id]
                     let isPlayingPreview = manager.activePreviewVoicePackID == vp.id
 
@@ -1718,7 +1826,7 @@ struct LocalAIModelsView: View {
                                 if let err = manager.lastErrorByVoicePack[vp.id] {
                                     Text(err).font(.caption2).foregroundStyle(.red)
                                 } else {
-                                    Text(installed ? "Đã cài · \(vp.formattedSize)" : "\(vp.formattedSize) · Tải rời khi cần")
+                                    Text(installed ? "Đã cài · Sẵn sàng làm giọng TTS · \(vp.formattedSize)" : "\(vp.formattedSize) · Tải rời khi cần")
                                         .font(.caption2)
                                         .foregroundStyle(installed ? app.theme.successColor : .secondary)
                                 }
@@ -1747,9 +1855,14 @@ struct LocalAIModelsView: View {
 
                                 Button {
                                     HapticTap.selection()
-                                    manager.selectedCustomVoicePackID = isSelected ? nil : vp.id
+                                    manager.selectedCustomVoicePackID = vp.id
+                                    manager.preferredLocalTTSVoice = token
+                                    app.activeTTSProviderID = AppModel.builtInLocalMeineVoicesProviderID
+                                    app.novelAIVoiceOverride = token
+                                    app.persistSoon()
+                                    app.showHUD("Đã chọn Giọng Meine — \(vp.displayName)")
                                 } label: {
-                                    Text(isSelected ? "Đang chọn" : "Chọn")
+                                    Text(isSelected ? "Đang dùng" : "Dùng ngay")
                                         .font(.caption2.weight(.semibold))
                                 }
                                 .buttonStyle(.bordered)
@@ -1882,7 +1995,15 @@ struct LocalAIModelsView: View {
     private func playLiveLocalTTSDemo(voiceOverride: String?) {
         let manager = LocalAIModelManager.shared
         let targetVoice = voiceOverride ?? manager.preferredLocalTTSVoice
-        let preferVieNeu = LocalAIModelCatalog.canonicalVieNeuVoiceName(for: targetVoice) != nil
+        let preferMeineClone = LocalAIModelCatalog.canonicalMeineVoicePackID(
+            for: targetVoice,
+            extraPacks: manager.userImportedVoicePacks
+        ) != nil
+        let preferKorva = !preferMeineClone
+            && LocalAIModelCatalog.canonicalKorvaVoiceID(for: targetVoice) != nil
+            && manager.installedPackIDs.contains("korva-tts-onnx")
+        let preferVieNeu = !preferMeineClone && !preferKorva
+            && LocalAIModelCatalog.canonicalVieNeuVoiceName(for: targetVoice) != nil
             && manager.installedPackIDs.contains("vieneu-tts-v3-nano")
         isSynthesizingDemo = true
         demoStatusMessage = nil
@@ -1893,7 +2014,9 @@ struct LocalAIModelsView: View {
                     text: "Xin chào, đây là giọng đọc trí tuệ nhân tạo cục bộ chạy hoàn toàn trên thiết bị của bạn.",
                     voiceID: targetVoice,
                     preferVieNeu: preferVieNeu,
-                    speed: 1.0
+                    speed: 1.0,
+                    preferKorva: preferKorva,
+                    preferMeineClone: preferMeineClone
                 )
                 AudioSessionCoordinator.shared.applySynchronously(.ttsDuckedMusic, owner: .system)
                 let player = try AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue)

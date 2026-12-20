@@ -14933,6 +14933,10 @@ final class MeineLogicTests: XCTestCase {
 
         // 5) Real UIHostingController Frame-0 Launch Render Test with ALL 8 Real Catalog Sources!
         let app = AppModel()
+        // Mark persisted state loaded BEFORE seeding the 8 test sources so RootTabView's .task
+        // (ClipboardAutoImportCoordinator -> app.loadPersisted()) cannot overwrite test sources from disk.
+        app.loadPersisted()
+
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -14941,7 +14945,8 @@ final class MeineLogicTests: XCTestCase {
         if let files = try? FileManager.default.contentsOfDirectory(at: catalogDir, includingPropertiesForKeys: nil) {
             for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "json" {
                 if let raw = try? String(contentsOf: file, encoding: .utf8),
-                   let parsed = try? SourceImporter.importRawJSON(raw) {
+                   var parsed = try? SourceImporter.importRawJSON(raw) {
+                    parsed.passwordProtected = false
                     loadedManifests.append(parsed)
                 }
             }
@@ -14952,6 +14957,7 @@ final class MeineLogicTests: XCTestCase {
                 var copy = sample
                 copy.id = SourceID(rawValue: "test.source.\(idx)")
                 copy.name = "Nguồn thử \(idx)"
+                copy.passwordProtected = false
                 loadedManifests.append(copy)
             }
         }
@@ -14986,6 +14992,89 @@ final class MeineLogicTests: XCTestCase {
         }
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(app.visibleSources.count, loadedManifests.count)
+    }
+
+    @MainActor
+    func testV671GiongMeineNangMuaTTSProvidersPlayerTokensAndVisualizer() {
+        // 1) Verify cloned voice packs are cleanly named Nắng (female) and Mưa (male)
+        let packs = LocalAIModelCatalog.downloadableVoicePacks
+        XCTAssertEqual(packs.count, 2)
+        XCTAssertEqual(packs.first(where: { $0.id == "voice-tiktok-vi" })?.displayName, "Nắng")
+        XCTAssertEqual(packs.first(where: { $0.id == "voice-nomadland-vi" })?.displayName, "Mưa")
+
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Nắng"), "voice-tiktok-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "nang"), "voice-tiktok-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "meine:voice-tiktok-vi"), "voice-tiktok-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Mưa"), "voice-nomadland-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "mua"), "voice-nomadland-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "meine:voice-nomadland-vi"), "voice-nomadland-vi")
+
+        // 2) Verify Giọng Meine is exposed as its own dedicated TTS provider separate from TTSVN
+        let app = AppModel()
+        let providers = app.ttsCapableAIProviders
+        let meineProv = providers.first(where: { $0.id == AppModel.builtInLocalMeineVoicesProviderID })
+        let ttsvnProv = providers.first(where: { $0.id == AppModel.builtInLocalTTSProviderID })
+        XCTAssertNotNil(meineProv, "Giọng Meine must appear as its own separate TTS provider")
+        XCTAssertNotNil(ttsvnProv, "TTSVN must remain a separate TTS provider")
+        XCTAssertTrue(meineProv?.label.contains("Giọng Meine") == true)
+
+        if let meineProv {
+            let presets = AIVoicePreset.presets(forInstance: meineProv)
+            XCTAssertTrue(presets.contains(where: { $0.name == "Nắng" && $0.id == "meine:voice-tiktok-vi" }))
+            XCTAssertTrue(presets.contains(where: { $0.name == "Mưa" && $0.id == "meine:voice-nomadland-vi" }))
+        }
+
+        // Verify KorvaTTS voice preset mapping
+        let korvaStub = AIProviderInstance(
+            id: AppModel.builtInLocalKorvaProviderID,
+            label: "AI Cục bộ — KorvaTTS (44.1kHz Offline)",
+            vendor: .localOnDevice,
+            authMode: .keyless,
+            isEnabled: true,
+            baseURL: "localai://korva",
+            appendV1Suffix: false,
+            selectedModel: "korva-tts",
+            selectedSpeechModel: "korva-tts",
+            ttsVoiceID: "korva:ngoc_huyen"
+        )
+        let korvaPresets = AIVoicePreset.presets(forInstance: korvaStub)
+        XCTAssertEqual(korvaPresets.count, LocalAIModelCatalog.korvaVoices.count)
+
+        // 3) Verify activeTTSGatewayConfig accepts Giọng Meine & KorvaTTS overrides cleanly
+        app.activeTTSProviderID = AppModel.builtInLocalMeineVoicesProviderID
+        let cfgNang = app.activeTTSGatewayConfig(voiceOverride: "Nắng")
+        XCTAssertEqual(cfgNang.provider, .localOnDevice)
+        XCTAssertEqual(cfgNang.ttsVoiceID, "meine:voice-tiktok-vi")
+        let cfgMua = app.activeTTSGatewayConfig(voiceOverride: "Mưa")
+        XCTAssertEqual(cfgMua.ttsVoiceID, "meine:voice-nomadland-vi")
+
+        // 4) Verify UUID-token deduplicated enterMediaPlayer/leaveMediaPlayer prevents TabBar menu from getting stuck hidden
+        let token = UUID()
+        XCTAssertFalse(app.isInMediaPlayer)
+        app.enterMediaPlayer(token: token)
+        app.enterMediaPlayer(token: token) // Duplicate SwiftUI onAppear must NOT double-increment!
+        XCTAssertTrue(app.isInMediaPlayer)
+        app.leaveMediaPlayer(token: token) // Single onDisappear MUST immediately restore TabBar!
+        XCTAssertFalse(app.isInMediaPlayer)
+
+        // 5) Verify all 24 Music Visualizer presets & 8 palettes render cleanly inside UIHostingController without crash
+        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 24)
+        for palette in AudioVisualizerPalette.allCases {
+            let resolved = palette.resolve(accentColors: [.cyan, .purple, .pink])
+            _ = resolved.interpolatedColor(at: 0.0)
+            _ = resolved.interpolatedColor(at: 0.5)
+            _ = resolved.interpolatedColor(at: 1.0)
+            _ = resolved.warmSpectrumColor(at: 0.33)
+        }
+        let vizWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        for preset in [AudioVisualizerPreset.blackHole, .audioTunnel, .prismBars, .mirrorHorizon, .neonSkyline, .liquidEQ, .floatingCapsules, .lissajousCurve] {
+            let host = UIHostingController(rootView: AudioVisualizerPresetThumbnail(preset: preset, palette: preset.defaultPalette))
+            vizWindow.rootViewController = host
+            vizWindow.makeKeyAndVisible()
+            host.view.frame = vizWindow.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
     }
 }
 

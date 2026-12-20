@@ -7858,6 +7858,8 @@ struct PlayerHost: View {
     var item: CatalogItem
     var initialChapterIndex: Int? = nil
     @Environment(AppModel.self) private var app
+    @Environment(TabBarChromeState.self) private var tabBarChrome: TabBarChromeState?
+    @State private var mediaPlayerToken = UUID()
 
     var body: some View {
         Group {
@@ -7876,8 +7878,11 @@ struct PlayerHost: View {
             }
         }
         .toolbar(.hidden, for: .tabBar)
-        .onAppear { app.enterMediaPlayer() }
-        .onDisappear { app.leaveMediaPlayer() }
+        .onAppear { app.enterMediaPlayer(token: mediaPlayerToken) }
+        .onDisappear {
+            app.leaveMediaPlayer(token: mediaPlayerToken)
+            tabBarChrome?.resetScroll()
+        }
     }
 
     private var shorts: [CatalogItem] {
@@ -8510,9 +8515,11 @@ struct VaultView: View {
 
 struct CollectionDetailView: View {
     @Environment(AppModel.self) private var app
+    @Environment(TabBarChromeState.self) private var tabBarChrome: TabBarChromeState?
     var collection: VaultCollection
     @State private var showShare = false
     @State private var presentShortsPlaylist = false
+    @State private var shortsPlayerToken = UUID()
 
     private var liveCollection: VaultCollection {
         app.visibleCollections.first(where: { $0.id == collection.id }) ?? collection
@@ -8751,9 +8758,12 @@ struct CollectionDetailView: View {
                 )
                 .onAppear {
                     ShortsSessionGate.shared.hasActivatedShorts = true
-                    app.enterMediaPlayer()
+                    app.enterMediaPlayer(token: shortsPlayerToken)
                 }
-                .onDisappear { app.leaveMediaPlayer() }
+                .onDisappear {
+                    app.leaveMediaPlayer(token: shortsPlayerToken)
+                    tabBarChrome?.resetScroll()
+                }
             }
         }
     }

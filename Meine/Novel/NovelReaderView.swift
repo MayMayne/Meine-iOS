@@ -2601,37 +2601,98 @@ struct NovelReaderView: View {
 
                             if activeProv.vendor == .localOnDevice {
                                 let localMgr = LocalAIModelManager.shared
-                                let hasAnyLocalVoice = localMgr.hasAnyInstalledTTSVNVoice || localMgr.installedPackIDs.contains("vieneu-tts-v3-nano")
-                                if !hasAnyLocalVoice {
-                                    let dlProg = localMgr.activeVoiceDownloads["viet_thao"]
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "arrow.down.circle.fill")
-                                            .foregroundStyle(app.theme.filledAccentColor)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(dlProg != nil ? "Đang tải giọng Việt Thảo (\(Int((dlProg ?? 0) * 100))%)…" : "Chưa tải giọng đọc AI Cục bộ")
-                                                .font(.caption.weight(.semibold))
-                                            Text("~64 MB · Offline")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        if dlProg == nil {
-                                            Button("Tải ngay") {
-                                                HapticTap.light()
-                                                localMgr.downloadTTSVNVoice(id: "viet_thao")
+                                let isMeineProvider = activeProv.id == AppModel.builtInLocalMeineVoicesProviderID
+                                    || activeProv.selectedSpeechModel.lowercased().contains("meine")
+                                let isKorvaProvider = activeProv.id == AppModel.builtInLocalKorvaProviderID
+                                    || activeProv.selectedSpeechModel.lowercased().contains("korva")
+                                let isVieNeuProvider = activeProv.id == AppModel.builtInLocalVieNeuProviderID
+                                    || activeProv.selectedSpeechModel.lowercased().contains("vieneu")
+
+                                let needsBanner: Bool = {
+                                    if isMeineProvider { return !localMgr.hasAnyInstalledVoicePack }
+                                    if isKorvaProvider { return !localMgr.installedPackIDs.contains("korva-tts-onnx") }
+                                    if isVieNeuProvider { return !localMgr.installedPackIDs.contains("vieneu-tts-v3-nano") }
+                                    return !localMgr.hasAnyInstalledLocalTTSModel
+                                }()
+
+                                if needsBanner {
+                                    if isMeineProvider {
+                                        let nangPack = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-tiktok-vi" })
+                                        let dlProg = localMgr.activeVoicePackDownloads["voice-tiktok-vi"]
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "sparkles")
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(dlProg != nil ? "Đang tải Giọng Meine — Nắng (\(Int((dlProg ?? 0) * 100))%)…" : "Chưa tải Giọng Meine (Nắng / Mưa)")
+                                                    .font(.caption.weight(.semibold))
+                                                Text("Nhẹ ~388 KB · Offline ngay lập tức")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
                                             }
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(app.theme.filledAccentInkColor)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 7)
-                                            .background(app.theme.filledAccentColor, in: Capsule())
-                                        } else {
-                                            ProgressView()
-                                                .controlSize(.small)
+                                            Spacer()
+                                            if dlProg == nil, let nangPack {
+                                                Button("Tải Nắng") {
+                                                    HapticTap.light()
+                                                    localMgr.downloadVoicePack(nangPack)
+                                                }
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(app.theme.filledAccentInkColor)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 7)
+                                                .background(app.theme.filledAccentColor, in: Capsule())
+                                            } else {
+                                                ProgressView()
+                                                    .controlSize(.small)
+                                            }
                                         }
+                                        .padding(10)
+                                        .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                                    } else if isKorvaProvider {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "waveform.badge.mic")
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("Chưa tải bộ mô hình KorvaTTS (44.1kHz)")
+                                                    .font(.caption.weight(.semibold))
+                                                Text("Vào Cài đặt → AI Cục bộ để tải KorvaTTS")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                        }
+                                        .padding(10)
+                                        .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                                    } else {
+                                        let dlProg = localMgr.activeVoiceDownloads["viet_thao"]
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "arrow.down.circle.fill")
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(dlProg != nil ? "Đang tải giọng Việt Thảo (\(Int((dlProg ?? 0) * 100))%)…" : "Chưa tải giọng đọc AI Cục bộ")
+                                                    .font(.caption.weight(.semibold))
+                                                Text("~64 MB · Offline (hoặc chọn Giọng Meine nhẹ 388 KB)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            if dlProg == nil {
+                                                Button("Tải ngay") {
+                                                    HapticTap.light()
+                                                    localMgr.downloadTTSVNVoice(id: "viet_thao")
+                                                }
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(app.theme.filledAccentInkColor)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 7)
+                                                .background(app.theme.filledAccentColor, in: Capsule())
+                                            } else {
+                                                ProgressView()
+                                                    .controlSize(.small)
+                                            }
+                                        }
+                                        .padding(10)
+                                        .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                                     }
-                                    .padding(10)
-                                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                                 }
                             }
 
@@ -2651,23 +2712,56 @@ struct NovelReaderView: View {
                                 HStack(spacing: 8) {
                                     ForEach(presets) { preset in
                                         let selected = effectiveVoice.caseInsensitiveCompare(preset.id) == .orderedSame
-                                        let voiceDownloading = activeProv.vendor == .localOnDevice
-                                            ? LocalAIModelManager.shared.activeVoiceDownloads[preset.id]
-                                            : nil
+                                        let localMgr = LocalAIModelManager.shared
+                                        let voiceDownloading: Double? = {
+                                            guard activeProv.vendor == .localOnDevice else { return nil }
+                                            if let meineID = LocalAIModelCatalog.canonicalMeineVoicePackID(
+                                                for: preset.id,
+                                                extraPacks: localMgr.userImportedVoicePacks
+                                            ) {
+                                                return localMgr.activeVoicePackDownloads[meineID]
+                                            }
+                                            if let korvaID = LocalAIModelCatalog.canonicalKorvaVoiceID(for: preset.id) {
+                                                return localMgr.activeKorvaVoiceDownloads[korvaID]
+                                            }
+                                            return localMgr.activeVoiceDownloads[preset.id]
+                                        }()
                                         Button {
                                             HapticTap.selection()
-                                            if activeProv.vendor == .localOnDevice,
-                                               LocalAIModelCatalog.canonicalTTSVNVoiceID(for: preset.id) != nil,
-                                               !LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(preset.id) {
-                                                app.novelAIVoiceOverride = preset.id
-                                                LocalAIModelManager.shared.preferredLocalTTSVoice = preset.id
-                                                LocalAIModelManager.shared.downloadTTSVNVoice(id: preset.id)
-                                                app.showHUD("Đang tải giọng \(preset.name) (~64 MB)…")
-                                                return
+                                            if activeProv.vendor == .localOnDevice {
+                                                if let meineID = LocalAIModelCatalog.canonicalMeineVoicePackID(
+                                                    for: preset.id,
+                                                    extraPacks: localMgr.userImportedVoicePacks
+                                                ) {
+                                                    let token = LocalAIModelCatalog.meineVoiceToken(for: meineID)
+                                                    if !LocalAIModelManager.isVoicePackInstalledOnDisk(meineID),
+                                                       let pack = localMgr.allAvailableVoicePacks.first(where: { $0.id == meineID }) {
+                                                        app.novelAIVoiceOverride = token
+                                                        localMgr.preferredLocalTTSVoice = token
+                                                        localMgr.downloadVoicePack(pack)
+                                                        app.showHUD("Đang tải Giọng Meine — \(pack.displayName) (\(pack.formattedSize))…")
+                                                        return
+                                                    }
+                                                    localMgr.selectedCustomVoicePackID = meineID
+                                                } else if let korvaID = LocalAIModelCatalog.canonicalKorvaVoiceID(for: preset.id),
+                                                          !LocalAIModelManager.isKorvaVoiceInstalledOnDisk(korvaID) {
+                                                    app.novelAIVoiceOverride = "korva:\(korvaID)"
+                                                    localMgr.preferredLocalTTSVoice = "korva:\(korvaID)"
+                                                    localMgr.downloadKorvaVoice(id: korvaID)
+                                                    app.showHUD("Đang tải giọng KorvaTTS — \(preset.name)…")
+                                                    return
+                                                } else if LocalAIModelCatalog.canonicalTTSVNVoiceID(for: preset.id) != nil,
+                                                          !LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(preset.id) {
+                                                    app.novelAIVoiceOverride = preset.id
+                                                    localMgr.preferredLocalTTSVoice = preset.id
+                                                    localMgr.downloadTTSVNVoice(id: preset.id)
+                                                    app.showHUD("Đang tải giọng \(preset.name) (~64 MB)…")
+                                                    return
+                                                }
                                             }
                                             app.novelAIVoiceOverride = preset.id
                                             if activeProv.vendor == .localOnDevice {
-                                                LocalAIModelManager.shared.preferredLocalTTSVoice = preset.id
+                                                localMgr.preferredLocalTTSVoice = preset.id
                                             }
                                             app.persistSoon()
                                             if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
@@ -4739,7 +4833,11 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         }
         localLookaheadTask?.cancel()
         let cfg = gatewayConfig
-        let preferVieNeu = cfg.model.lowercased().contains("vieneu") || cfg.baseURL.lowercased().contains("vieneu")
+        let lowerModel = cfg.model.lowercased()
+        let lowerBase = cfg.baseURL.lowercased()
+        let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices") || lowerBase.contains("meine-voices")
+        let preferKorva = lowerModel.contains("korva") || lowerBase.contains("korva")
+        let preferVieNeu = lowerModel.contains("vieneu") || lowerBase.contains("vieneu")
         let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
         let voiceArg: String? = rawVoice.isEmpty ? nil : rawVoice
         let spd = speed
@@ -4775,7 +4873,9 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                         preferVieNeu: preferVieNeu,
                         speed: spd,
                         pitch: ptc,
-                        highPriority: false
+                        highPriority: false,
+                        preferKorva: preferKorva,
+                        preferMeineClone: preferMeineClone
                     )
                     for try await chunk in stream {
                         guard !Task.isCancelled, self.isSpeaking else { return }
@@ -4853,7 +4953,11 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                 localLookaheadTask?.cancel()
                 localLookaheadTask = nil
 
-                let preferVieNeu = cfg.model.lowercased().contains("vieneu") || cfg.baseURL.lowercased().contains("vieneu")
+                let lowerModel = cfg.model.lowercased()
+                let lowerBase = cfg.baseURL.lowercased()
+                let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices") || lowerBase.contains("meine-voices")
+                let preferKorva = lowerModel.contains("korva") || lowerBase.contains("korva")
+                let preferVieNeu = lowerModel.contains("vieneu") || lowerBase.contains("vieneu")
                 let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
                 let voiceArg: String? = rawVoice.isEmpty ? nil : rawVoice
                 let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: phoneticRules)
@@ -4881,7 +4985,9 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                             preferVieNeu: preferVieNeu,
                             speed: spd,
                             pitch: ptc,
-                            highPriority: true
+                            highPriority: true,
+                            preferKorva: preferKorva,
+                            preferMeineClone: preferMeineClone
                         )
                         for try await chunk in stream {
                             guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }

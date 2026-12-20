@@ -2065,6 +2065,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
     private let cacheLock = NSLock()
     private var ttsvnConfigCache: [String: TTSVNVoiceConfig] = [:]
+    private var referenceVoiceSignatureCache: [String: ReferenceVoiceSignature] = [:]
     private var senseVoiceTokensCache: [Int: String]?
     private var senseVoiceCMVNCache: (negMean: [Float], invStddev: [Float])?
     private var ppocrCharDictCache: [String]?
@@ -2079,10 +2080,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         let phonemeIDMap: [String: [Int]]
     }
 
+    private struct ReferenceVoiceSignature: Sendable {
+        let medianF0Hz: Double
+        let lowEnergyRatio: Double
+        let highEnergyRatio: Double
+    }
+
     private enum ResolvedLocalTTSEngine: Sendable {
         case vieNeu(voiceName: String)
         case ttsvn(voiceID: String, config: TTSVNVoiceConfig)
         case korva(voice: String)
+        case meineClone(pack: LocalAIVoicePack)
     }
 
     private init() {
@@ -2128,7 +2136,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         await LocalONNXRuntimeBridge.shared.pingResponsive(timeoutMs: timeoutMs)
     }
 
-    // MARK: 1. On-Device Vietnamese TTS (`TTSVN` VITS 22.05kHz, `VieNeu-TTS v3 Nano` 24kHz & `KorvaTTS` 44.1kHz)
+    // MARK: 1. On-Device Vietnamese TTS (`Giọng Meine`, `TTSVN` VITS 22.05kHz, `VieNeu-TTS v3 Nano` 24kHz & `KorvaTTS` 44.1kHz)
 
     func synthesizeTTS(
         text: String,
@@ -2138,6 +2146,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         highPriority: Bool = true
     ) async throws -> Data {
         let lowerModel = modelID.lowercased()
+        let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices")
         let preferVieNeu = lowerModel.contains("vieneu")
         let preferKorva = lowerModel.contains("korva")
         return try await synthesizeTTS(
@@ -2147,7 +2156,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             speed: speed,
             pitch: 1.0,
             highPriority: highPriority,
-            preferKorva: preferKorva
+            preferKorva: preferKorva,
+            preferMeineClone: preferMeineClone
         )
     }
 
@@ -2158,7 +2168,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         speed: Double = 1.0,
         pitch: Double = 1.0,
         highPriority: Bool = true,
-        preferKorva: Bool = false
+        preferKorva: Bool = false,
+        preferMeineClone: Bool = false
     ) async throws -> Data {
         let clauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(
             text,
@@ -2172,7 +2183,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         let target = try await resolveLocalTTSEngine(
             voiceID: voiceID,
             preferVieNeu: preferVieNeu,
-            preferKorva: preferKorva
+            preferKorva: preferKorva,
+            preferMeineClone: preferMeineClone
         )
         let clampedSpeed = max(0.5, min(2.0, speed))
 
@@ -2277,6 +2289,37 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 throw LocalAIRuntimeError.bridgeExecutionFailed("KorvaTTS không tạo ra dữ liệu âm thanh.")
             }
             return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: sampleRate)
+
+        case .meineClone(let pack):
+            let signature = referenceVoiceSignature(for: pack)
+            var combinedPCM = Data()
+            var outputSampleRate = 24_000
+            for (idx, item) in clauses.enumerated() {
+                try Task.checkCancellation()
+                let base = try await synthesizeBaseClauseForMeineClone(
+                    clause: item.clause,
+                    pack: pack,
+                    speed: clampedSpeed,
+                    highPriority: highPriority && idx == 0
+                )
+                outputSampleRate = base.sampleRate
+                let styled = Self.applyMeineCloneTimbre(
+                    samples: base.samples,
+                    sampleRate: base.sampleRate,
+                    pack: pack,
+                    signature: signature,
+                    pitchMultiplier: pitch
+                )
+                combinedPCM.append(Self.floatSamplesToPCM16Data(styled))
+                if idx < clauses.count - 1 && item.pauseMs > 0 {
+                    let silenceSamples = (outputSampleRate * item.pauseMs) / 1_000
+                    combinedPCM.append(Data(count: silenceSamples * 2))
+                }
+            }
+            guard !combinedPCM.isEmpty else {
+                throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Meine (\(pack.displayName)) không tạo ra dữ liệu âm thanh.")
+            }
+            return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: outputSampleRate)
         }
     }
 
@@ -2289,6 +2332,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         highPriority: Bool = true
     ) -> AsyncThrowingStream<LocalTTSPCMClauseChunk, Error> {
         let lowerModel = modelID.lowercased()
+        let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices")
         let preferVieNeu = lowerModel.contains("vieneu")
         let preferKorva = lowerModel.contains("korva")
         return synthesizeTTSClauseStream(
@@ -2298,7 +2342,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             speed: speed,
             pitch: 1.0,
             highPriority: highPriority,
-            preferKorva: preferKorva
+            preferKorva: preferKorva,
+            preferMeineClone: preferMeineClone
         )
     }
 
@@ -2309,9 +2354,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         speed: Double = 1.0,
         pitch: Double = 1.0,
         highPriority: Bool = true,
-        preferKorva: Bool = false
+        preferKorva: Bool = false,
+        preferMeineClone: Bool = false
     ) -> AsyncThrowingStream<LocalTTSPCMClauseChunk, Error> {
-        _ = pitch
         return AsyncThrowingStream { continuation in
             let worker = Task {
                 do {
@@ -2327,7 +2372,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                     let target = try await self.resolveLocalTTSEngine(
                         voiceID: voiceID,
                         preferVieNeu: preferVieNeu,
-                        preferKorva: preferKorva
+                        preferKorva: preferKorva,
+                        preferMeineClone: preferMeineClone
                     )
                     let clampedSpeed = max(0.5, min(2.0, speed))
 
@@ -2475,6 +2521,38 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             ))
                         }
                         continuation.finish()
+
+                    case .meineClone(let pack):
+                        let signature = self.referenceVoiceSignature(for: pack)
+                        let total = rawClauses.count
+                        for (idx, item) in rawClauses.enumerated() {
+                            try Task.checkCancellation()
+                            let base = try await self.synthesizeBaseClauseForMeineClone(
+                                clause: item.clause,
+                                pack: pack,
+                                speed: clampedSpeed,
+                                highPriority: highPriority && idx == 0
+                            )
+                            try Task.checkCancellation()
+                            var styled = Self.applyMeineCloneTimbre(
+                                samples: base.samples,
+                                sampleRate: base.sampleRate,
+                                pack: pack,
+                                signature: signature,
+                                pitchMultiplier: pitch
+                            )
+                            if idx < total - 1 && item.pauseMs > 0 {
+                                let silenceSamples = (base.sampleRate * item.pauseMs) / 1_000
+                                styled.append(contentsOf: repeatElement(Float(0), count: silenceSamples))
+                            }
+                            continuation.yield(LocalTTSPCMClauseChunk(
+                                pcmSamples: styled,
+                                sampleRate: base.sampleRate,
+                                clauseIndex: idx,
+                                totalClauses: total
+                            ))
+                        }
+                        continuation.finish()
                     }
                 } catch {
                     continuation.finish(throwing: error)
@@ -2489,7 +2567,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
     private func resolveLocalTTSEngine(
         voiceID: String?,
         preferVieNeu: Bool,
-        preferKorva: Bool = false
+        preferKorva: Bool = false,
+        preferMeineClone: Bool = false
     ) async throws -> ResolvedLocalTTSEngine {
         let snapshot = await MainActor.run {
             let mgr = LocalAIModelManager.shared
@@ -2498,6 +2577,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 korvaInstalled: mgr.installedPackIDs.contains("korva-tts-onnx"),
                 installedKorvaVoices: mgr.installedKorvaVoiceIDs,
                 installedTTSVN: mgr.installedTTSVNVoiceIDs,
+                installedVoicePacks: mgr.installedVoicePackIDs,
+                selectedVoicePackID: mgr.selectedCustomVoicePackID,
+                allVoicePacks: mgr.allAvailableVoicePacks,
                 defaultVoice: mgr.preferredLocalTTSVoice
             )
         }
@@ -2505,6 +2587,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         let korvaInstalled = snapshot.korvaInstalled
         let installedKorvaVoices = snapshot.installedKorvaVoices
         let installedTTSVN = snapshot.installedTTSVN
+        let installedVoicePacks = snapshot.installedVoicePacks
+        let allVoicePacks = snapshot.allVoicePacks
         let defaultVoice = snapshot.defaultVoice
 
         let requestedRaw: String = {
@@ -2513,6 +2597,35 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             }
             return defaultVoice
         }()
+
+        // 1. Giọng Meine (Nắng, Mưa, or user-imported cloned voice packs)
+        let requestedMeineID = LocalAIModelCatalog.canonicalMeineVoicePackID(
+            for: requestedRaw,
+            extraPacks: allVoicePacks
+        )
+        let resolvedMeinePack: LocalAIVoicePack? = {
+            if let reqID = requestedMeineID,
+               installedVoicePacks.contains(reqID) || LocalAIModelManager.isVoicePackInstalledOnDisk(reqID),
+               let pack = allVoicePacks.first(where: { $0.id == reqID }) {
+                return pack
+            }
+            if preferMeineClone {
+                if let selID = snapshot.selectedVoicePackID,
+                   installedVoicePacks.contains(selID) || LocalAIModelManager.isVoicePackInstalledOnDisk(selID),
+                   let pack = allVoicePacks.first(where: { $0.id == selID }) {
+                    return pack
+                }
+                if let firstInstalled = allVoicePacks.first(where: {
+                    installedVoicePacks.contains($0.id) || LocalAIModelManager.isVoicePackInstalledOnDisk($0.id)
+                }) {
+                    return firstInstalled
+                }
+            }
+            return nil
+        }()
+        if let pack = resolvedMeinePack, (preferMeineClone || requestedMeineID != nil) {
+            return .meineClone(pack: pack)
+        }
 
         let senseVoiceRecentlyActive: Bool = {
             cacheLock.lock()
@@ -2580,11 +2693,513 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             return installedTTSVN.sorted().first ?? ""
         }()
 
-        guard !resolvedTTSVNID.isEmpty else {
-            throw LocalAIRuntimeError.modelNotInstalled("KorvaTTS, TTSVN hoặc VieNeu-TTS v3 Nano")
+        if !resolvedTTSVNID.isEmpty {
+            let cfg = try loadTTSVNConfig(voiceID: resolvedTTSVNID)
+            return .ttsvn(voiceID: resolvedTTSVNID, config: cfg)
         }
-        let cfg = try loadTTSVNConfig(voiceID: resolvedTTSVNID)
-        return .ttsvn(voiceID: resolvedTTSVNID, config: cfg)
+
+        // Last resort: if user installed ANY Giọng Meine pack (Nắng / Mưa / custom), use it immediately!
+        if let fallbackPack = allVoicePacks.first(where: {
+            installedVoicePacks.contains($0.id) || LocalAIModelManager.isVoicePackInstalledOnDisk($0.id)
+        }) {
+            return .meineClone(pack: fallbackPack)
+        }
+
+        throw LocalAIRuntimeError.modelNotInstalled("Giọng Meine (Nắng/Mưa), KorvaTTS, TTSVN hoặc VieNeu-TTS v3")
+    }
+
+    // MARK: - Giọng Meine Reference Signature & Offline Timbre-Matched Synthesis
+
+    private func referenceVoiceSignature(for pack: LocalAIVoicePack) -> ReferenceVoiceSignature {
+        cacheLock.lock()
+        if let cached = referenceVoiceSignatureCache[pack.id] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let defaultSig: ReferenceVoiceSignature = {
+            switch pack.gender.lowercased() {
+            case "female":
+                return ReferenceVoiceSignature(medianF0Hz: 228.0, lowEnergyRatio: 0.24, highEnergyRatio: 0.34)
+            case "male":
+                return ReferenceVoiceSignature(medianF0Hz: 122.0, lowEnergyRatio: 0.44, highEnergyRatio: 0.16)
+            default:
+                return ReferenceVoiceSignature(medianF0Hz: 175.0, lowEnergyRatio: 0.32, highEnergyRatio: 0.24)
+            }
+        }()
+
+        guard let refURL = LocalAIModelManager.voicePackAudioURL(for: pack.id, preferPreview: false),
+              let audioFile = try? AVAudioFile(forReading: refURL) else {
+            return defaultSig
+        }
+        let sampleRate = Int(audioFile.processingFormat.sampleRate)
+        let frameCap = min(AVAudioFrameCount(audioFile.length), AVAudioFrameCount(max(sampleRate * 6, 16_000)))
+        guard frameCap > 1024,
+              let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1),
+              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCap) else {
+            return defaultSig
+        }
+        do {
+            try audioFile.read(into: buf, frameCount: frameCap)
+        } catch {
+            return defaultSig
+        }
+        let count = Int(buf.frameLength)
+        guard count > 1024, let ch = buf.floatChannelData?[0] else {
+            return defaultSig
+        }
+        let samples = Array(UnsafeBufferPointer(start: ch, count: count))
+        let f0 = Self.estimateVoicedF0(samples: samples, sampleRate: sampleRate) ?? defaultSig.medianF0Hz
+        let tilt = Self.estimateSpectralTilt(samples: samples, sampleRate: sampleRate)
+        let sig = ReferenceVoiceSignature(
+            medianF0Hz: max(85.0, min(310.0, f0)),
+            lowEnergyRatio: tilt.lowRatio,
+            highEnergyRatio: tilt.highRatio
+        )
+        cacheLock.lock()
+        referenceVoiceSignatureCache[pack.id] = sig
+        cacheLock.unlock()
+        return sig
+    }
+
+    private func synthesizeBaseClauseForMeineClone(
+        clause: String,
+        pack: LocalAIVoicePack,
+        speed: Double,
+        highPriority: Bool
+    ) async throws -> (samples: [Float], sampleRate: Int) {
+        let isMale = pack.gender.lowercased() == "male"
+        let snapshot = await MainActor.run {
+            let mgr = LocalAIModelManager.shared
+            return (
+                korvaInstalled: mgr.installedPackIDs.contains("korva-tts-onnx"),
+                korvaVoices: mgr.installedKorvaVoiceIDs,
+                vieNeuInstalled: mgr.installedPackIDs.contains("vieneu-tts-v3-nano"),
+                ttsvnVoices: mgr.installedTTSVNVoiceIDs
+            )
+        }
+        let priority = highPriority ? 2 : 1
+
+        // 1. Prefer KorvaTTS 44.1kHz neural backbone when installed
+        if snapshot.korvaInstalled {
+            let preferredCandidates = isMale
+                ? ["hoang_nam", "thanh_phong", "gia_bao", "quang_huy", "huu_dat"]
+                : ["ngoc_huyen", "khanh_vy", "bao_kim", "phuong_linh", "quynh_nhu"]
+            let voice = preferredCandidates.first(where: { snapshot.korvaVoices.contains($0) })
+                ?? snapshot.korvaVoices.sorted().first
+                ?? (isMale ? "hoang_nam" : "ngoc_huyen")
+            if let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
+                "runKorvaTTS",
+                payload: [
+                    "text": clause,
+                    "voice": voice,
+                    "lang": "vi",
+                    "speed": speed,
+                    "totalSteps": 10
+                ],
+                priority: priority
+            ),
+               let b64 = resp["pcm16Base64"] as? String,
+               let pcmData = Data(base64Encoded: b64),
+               pcmData.count >= 2 {
+                let sr = ((resp["sampleRate"] as? NSNumber)?.intValue).flatMap { $0 > 8_000 ? $0 : nil } ?? 44_100
+                return (Self.pcm16DataToFloatSamples(pcmData), sr)
+            }
+        }
+
+        // 2. Next prefer VieNeu-TTS v3 Nano 24kHz neural backbone when installed
+        if snapshot.vieNeuInstalled {
+            let voiceName = isMale ? "Đức Trí" : "Mỹ Duyên"
+            let ipa = VietnameseIPAEngine.shared.phonemize(clause)
+            let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
+            if ids.count > 2,
+               let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
+                "runVieNeu",
+                payload: [
+                    "voice": voiceName,
+                    "ids": ids,
+                    "speed": speed,
+                    "steps": 6,
+                    "cfg": 2.8
+                ],
+                priority: priority
+               ),
+               let b64 = resp["pcm16Base64"] as? String,
+               let pcmData = Data(base64Encoded: b64),
+               pcmData.count >= 2 {
+                return (Self.pcm16DataToFloatSamples(pcmData), 24_000)
+            }
+        }
+
+        // 3. Next prefer installed TTSVN VITS 22.05kHz voice matching gender
+        if !snapshot.ttsvnVoices.isEmpty {
+            let malePreferred = ["viet_thao", "ngoc_ngan", "minh_quang", "manh_dung", "minh_khang", "tran_thanh", "duy_oryx", "lac_phi", "tai_an", "thien_tam"]
+            let femalePreferred = ["ngoc_huyen_new", "ban_mai", "mai_phuong", "my_tam", "thanh_phuong", "phuong_trang", "chieu_thanh"]
+            let chosenID = (isMale ? malePreferred : femalePreferred).first(where: { snapshot.ttsvnVoices.contains($0) })
+                ?? snapshot.ttsvnVoices.sorted().first
+            if let chosenID, let voiceCfg = try? loadTTSVNConfig(voiceID: chosenID) {
+                let ipa = VietnameseIPAEngine.shared.phonemize(clause)
+                let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
+                if ids.count > 3,
+                   let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
+                    "runTTSVN",
+                    payload: [
+                        "voiceID": chosenID,
+                        "ids": ids,
+                        "noiseScale": voiceCfg.noiseScale,
+                        "lengthScale": voiceCfg.lengthScale / speed,
+                        "noiseW": voiceCfg.noiseW
+                    ],
+                    priority: priority
+                   ),
+                   let b64 = resp["pcm16Base64"] as? String,
+                   let pcmData = Data(base64Encoded: b64),
+                   pcmData.count >= 2 {
+                    return (Self.pcm16DataToFloatSamples(pcmData), voiceCfg.sampleRate)
+                }
+            }
+        }
+
+        // 4. Zero-weight offline iOS AVSpeechSynthesizer buffer synthesis (works right away with just ~400 KB Nắng / Mưa!)
+        return try await Self.synthesizeOfflineSystemVietnamesePCM(
+            text: clause,
+            preferMale: isMale,
+            speed: speed
+        )
+    }
+
+    private final class OfflineSpeechBufferCapture: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+        let synthesizer = AVSpeechSynthesizer()
+        private let lock = NSLock()
+        private var samples: [Float] = []
+        private var sampleRate: Int = 22_050
+        private var resumed = false
+        private var continuation: CheckedContinuation<([Float], Int), Error>?
+        private var selfRetain: OfflineSpeechBufferCapture?
+
+        func start(
+            utterance: AVSpeechUtterance,
+            continuation: CheckedContinuation<([Float], Int), Error>
+        ) {
+            self.continuation = continuation
+            self.selfRetain = self
+            synthesizer.delegate = self
+            synthesizer.write(utterance) { [weak self] buffer in
+                guard let self else { return }
+                guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+                let count = Int(pcm.frameLength)
+                if count == 0 {
+                    self.finishIfNeeded()
+                    return
+                }
+                let sr = Int(pcm.format.sampleRate)
+                var chunk = [Float](repeating: 0, count: count)
+                if let f32 = pcm.floatChannelData?[0] {
+                    for i in 0..<count { chunk[i] = f32[i] }
+                } else if let i16 = pcm.int16ChannelData?[0] {
+                    let scale: Float = 1.0 / 32768.0
+                    for i in 0..<count { chunk[i] = Float(i16[i]) * scale }
+                }
+                self.lock.lock()
+                if sr > 8_000 { self.sampleRate = sr }
+                self.samples.append(contentsOf: chunk)
+                self.lock.unlock()
+            }
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+            finishIfNeeded()
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+            finishIfNeeded()
+        }
+
+        private func finishIfNeeded() {
+            lock.lock()
+            guard !resumed else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            let outSamples = samples
+            let outSR = sampleRate
+            let cont = continuation
+            continuation = nil
+            let retained = selfRetain
+            selfRetain = nil
+            lock.unlock()
+            _ = retained
+
+            if outSamples.isEmpty {
+                cont?.resume(throwing: LocalAIRuntimeError.bridgeExecutionFailed("Thiết bị chưa có giọng đọc nền Tiếng Việt. Hãy tải thêm KorvaTTS, VieNeu-TTS hoặc TTSVN trong AI Cục bộ."))
+            } else {
+                cont?.resume(returning: (outSamples, outSR))
+            }
+        }
+    }
+
+    private static func synthesizeOfflineSystemVietnamesePCM(
+        text: String,
+        preferMale: Bool,
+        speed: Double
+    ) async throws -> (samples: [Float], sampleRate: Int) {
+        let utterance = AVSpeechUtterance(string: text)
+        let viVoices = AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.lowercased().hasPrefix("vi") }
+        let chosenVoice: AVSpeechSynthesisVoice? = {
+            let ranked = viVoices.sorted { a, b in
+                let aGenderMatch = preferMale ? (a.gender == .male) : (a.gender == .female)
+                let bGenderMatch = preferMale ? (b.gender == .male) : (b.gender == .female)
+                if aGenderMatch != bGenderMatch { return aGenderMatch }
+                return a.quality.rawValue > b.quality.rawValue
+            }
+            return ranked.first ?? AVSpeechSynthesisVoice(language: "vi-VN")
+        }()
+        utterance.voice = chosenVoice
+        let baseRate = Float(AVSpeechUtteranceDefaultSpeechRate)
+        utterance.rate = max(
+            AVSpeechUtteranceMinimumSpeechRate,
+            min(AVSpeechUtteranceMaximumSpeechRate, baseRate * Float(max(0.65, min(1.55, speed))))
+        )
+        utterance.pitchMultiplier = preferMale ? 0.88 : 1.06
+
+        let capture = OfflineSpeechBufferCapture()
+        return try await withCheckedThrowingContinuation { cont in
+            capture.start(utterance: utterance, continuation: cont)
+        }
+    }
+
+    private static func estimateVoicedF0(samples: [Float], sampleRate: Int) -> Double? {
+        guard sampleRate >= 8_000, samples.count >= sampleRate / 10 else { return nil }
+        let frameSize = max(512, Int(Double(sampleRate) * 0.032))
+        let hopSize = max(256, frameSize / 2)
+        let minLag = max(20, sampleRate / 340)
+        let maxLag = min(frameSize / 2, sampleRate / 78)
+        guard maxLag > minLag else { return nil }
+
+        var estimates: [Double] = []
+        estimates.reserveCapacity(64)
+        var offset = 0
+        let maxScan = min(samples.count - frameSize, sampleRate * 4)
+        while offset < maxScan {
+            var energy: Float = 0
+            for i in 0..<frameSize {
+                let s = samples[offset + i]
+                energy += s * s
+            }
+            let rms = sqrt(energy / Float(frameSize))
+            if rms > 0.025 {
+                var bestLag = 0
+                var bestCorr: Float = 0
+                var lag = minLag
+                while lag <= maxLag {
+                    var sum: Float = 0
+                    var normA: Float = 0
+                    var normB: Float = 0
+                    let limit = frameSize - lag
+                    var k = 0
+                    while k < limit {
+                        let a = samples[offset + k]
+                        let b = samples[offset + k + lag]
+                        sum += a * b
+                        normA += a * a
+                        normB += b * b
+                        k += 2
+                    }
+                    let denom = sqrt(normA * normB) + 1e-6
+                    let corr = sum / denom
+                    if corr > bestCorr {
+                        bestCorr = corr
+                        bestLag = lag
+                    }
+                    lag += 1
+                }
+                if bestLag > 0 && bestCorr > 0.42 {
+                    estimates.append(Double(sampleRate) / Double(bestLag))
+                }
+            }
+            offset += hopSize
+        }
+        guard !estimates.isEmpty else { return nil }
+        estimates.sort()
+        return estimates[estimates.count / 2]
+    }
+
+    private static func estimateSpectralTilt(samples: [Float], sampleRate: Int) -> (lowRatio: Double, highRatio: Double) {
+        guard samples.count > 512, sampleRate >= 8_000 else { return (0.30, 0.24) }
+        // Fast one-pole low-pass (<350Hz) and high-pass (>2200Hz) energy ratio estimate
+        let dt = 1.0 / Double(sampleRate)
+        let lowRC = 1.0 / (2.0 * .pi * 350.0)
+        let lowAlpha = Float(dt / (lowRC + dt))
+        let highRC = 1.0 / (2.0 * .pi * 2200.0)
+        let highAlpha = Float(highRC / (highRC + dt))
+
+        var lp: Float = 0
+        var hp: Float = 0
+        var prevX: Float = 0
+        var totalE: Double = 1e-9
+        var lowE: Double = 0
+        var highE: Double = 0
+
+        let limit = min(samples.count, sampleRate * 4)
+        for i in 0..<limit {
+            let x = samples[i]
+            lp = lp + lowAlpha * (x - lp)
+            hp = highAlpha * (hp + x - prevX)
+            prevX = x
+            totalE += Double(x * x)
+            lowE += Double(lp * lp)
+            highE += Double(hp * hp)
+        }
+        return (min(0.85, max(0.05, lowE / totalE)), min(0.85, max(0.05, highE / totalE)))
+    }
+
+    private static func applyMeineCloneTimbre(
+        samples: [Float],
+        sampleRate: Int,
+        pack: LocalAIVoicePack,
+        signature: ReferenceVoiceSignature,
+        pitchMultiplier: Double
+    ) -> [Float] {
+        guard samples.count > 256,
+              let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1),
+              let inputBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let dst = inputBuffer.floatChannelData?[0] else {
+            return samples
+        }
+        inputBuffer.frameLength = AVAudioFrameCount(samples.count)
+        for i in 0..<samples.count {
+            dst[i] = samples[i]
+        }
+
+        let sourceF0 = estimateVoicedF0(samples: samples, sampleRate: sampleRate)
+            ?? (pack.gender.lowercased() == "male" ? 135.0 : 210.0)
+        let f0Ratio = max(0.68, min(1.42, signature.medianF0Hz / max(80.0, min(320.0, sourceF0))))
+        let userPitchCents = 1200.0 * log2(max(0.75, min(1.35, pitchMultiplier)))
+        let pitchCents = Float(max(-460.0, min(420.0, 1200.0 * log2(f0Ratio) * 0.72 + userPitchCents)))
+
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let timePitch = AVAudioUnitTimePitch()
+        let eq = AVAudioUnitEQ(numberOfBands: 3)
+
+        timePitch.pitch = pitchCents
+        timePitch.rate = 1.0
+
+        // 3-band formant / tonal signature shaping tailored to Nắng, Mưa, or measured custom ref.wav
+        let lowBand = eq.bands[0]
+        lowBand.filterType = .lowShelf
+        lowBand.frequency = 190
+        lowBand.bypass = false
+
+        let midBand = eq.bands[1]
+        midBand.filterType = .parametric
+        midBand.bandwidth = 1.1
+        midBand.bypass = false
+
+        let highBand = eq.bands[2]
+        highBand.filterType = .highShelf
+        highBand.frequency = 3200
+        highBand.bypass = false
+
+        if pack.id == "voice-tiktok-vi" {
+            // Nắng: crisp, airy, bright feminine articulation
+            lowBand.gain = -1.4
+            midBand.frequency = 2350
+            midBand.gain = 1.8
+            highBand.gain = 2.4
+        } else if pack.id == "voice-nomadland-vi" {
+            // Mưa: warm, deep, intimate narrative baritone
+            lowBand.gain = 3.2
+            midBand.frequency = 420
+            midBand.gain = 1.5
+            highBand.gain = -1.8
+        } else {
+            // User-imported custom voice: derive warmth & air directly from ref.wav spectral tilt
+            lowBand.gain = Float(max(-3.5, min(4.0, (signature.lowEnergyRatio - 0.30) * 14.0)))
+            midBand.frequency = 1200
+            midBand.gain = 0.8
+            highBand.gain = Float(max(-3.5, min(4.0, (signature.highEnergyRatio - 0.24) * 14.0)))
+        }
+
+        engine.attach(player)
+        engine.attach(timePitch)
+        engine.attach(eq)
+        engine.connect(player, to: timePitch, format: format)
+        engine.connect(timePitch, to: eq, format: format)
+        engine.connect(eq, to: engine.mainMixerNode, format: format)
+
+        let maxBlock: AVAudioFrameCount = 4096
+        do {
+            try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: maxBlock)
+            try engine.start()
+        } catch {
+            return samples
+        }
+
+        player.scheduleBuffer(inputBuffer, at: nil, options: [], completionHandler: nil)
+        player.play()
+
+        let tailFrames = Int(Double(sampleRate) * 0.05)
+        let targetTotal = samples.count + tailFrames
+        var output: [Float] = []
+        output.reserveCapacity(targetTotal)
+
+        guard let renderBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: maxBlock) else {
+            engine.stop()
+            return samples
+        }
+
+        while output.count < targetTotal {
+            let remaining = targetTotal - output.count
+            let toRender = AVAudioFrameCount(min(Int(maxBlock), remaining))
+            do {
+                let status = try engine.renderOffline(toRender, to: renderBuffer)
+                if status == .success, let ptr = renderBuffer.floatChannelData?[0] {
+                    let n = Int(renderBuffer.frameLength)
+                    if n == 0 { break }
+                    for i in 0..<n { output.append(ptr[i]) }
+                } else if status == .insufficientDataFromInputNode {
+                    break
+                } else {
+                    break
+                }
+            } catch {
+                break
+            }
+        }
+        player.stop()
+        engine.stop()
+
+        guard !output.isEmpty else { return samples }
+        // Gentle peak normalization preventing digital clipping
+        var peak: Float = 0.001
+        for s in output {
+            let a = abs(s)
+            if a > peak { peak = a }
+        }
+        if peak > 0.92 {
+            let scale = 0.92 / peak
+            for i in output.indices { output[i] *= scale }
+        }
+        return output
+    }
+
+    private static func floatSamplesToPCM16Data(_ samples: [Float]) -> Data {
+        var data = Data(count: samples.count * 2)
+        data.withUnsafeMutableBytes { rawBuf in
+            guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<samples.count {
+                let clamped = max(-1.0, min(1.0, samples[i]))
+                let val = Int16(clamped * 32767.0)
+                let u = UInt16(bitPattern: val)
+                ptr[i * 2] = UInt8(u & 0xFF)
+                ptr[i * 2 + 1] = UInt8((u >> 8) & 0xFF)
+            }
+        }
+        return data
     }
 
     private static func pcm16DataToFloatSamples(

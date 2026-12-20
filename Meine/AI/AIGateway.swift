@@ -1649,7 +1649,11 @@ actor AIGatewayClient {
     ) async throws -> Data {
         let cfg = overrideConfig ?? config
         if cfg.provider == .localOnDevice {
-            let preferVieNeu = cfg.model.lowercased().contains("vieneu") || cfg.baseURL.lowercased().contains("vieneu")
+            let lowerModel = cfg.model.lowercased()
+            let lowerBase = cfg.baseURL.lowercased()
+            let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices") || lowerBase.contains("meine-voices")
+            let preferKorva = lowerModel.contains("korva") || lowerBase.contains("korva")
+            let preferVieNeu = lowerModel.contains("vieneu") || lowerBase.contains("vieneu")
             let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
             do {
                 return try await LocalAIRuntimeEngine.shared.synthesizeTTS(
@@ -1658,7 +1662,9 @@ actor AIGatewayClient {
                     preferVieNeu: preferVieNeu,
                     speed: speed,
                     pitch: pitch,
-                    highPriority: highPriority
+                    highPriority: highPriority,
+                    preferKorva: preferKorva,
+                    preferMeineClone: preferMeineClone
                 )
             } catch is CancellationError {
                 throw CancellationError()

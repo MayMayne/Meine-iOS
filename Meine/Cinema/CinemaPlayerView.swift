@@ -67,7 +67,6 @@ struct CinemaPlayerView: View {
     @State private var playbackRate: Float = 1.0
     @State private var isHoldSpeedActive: Bool = false
     @State private var preHoldPlaybackRate: Float? = nil
-    @GestureState private var holdSpeedGestureActive: Bool = false
     @State private var smartSkipEnabled = true
 
     // Smooth Per-Series Intro/Outro Auto-Skip & Undo
@@ -568,13 +567,6 @@ struct CinemaPlayerView: View {
             }
             .onChange(of: host.isPlaying) { _, isPlaying in
                 liveSTT.setPlaybackActive(isPlaying)
-            }
-            .onChange(of: holdSpeedGestureActive) { _, holding in
-                if holding {
-                    activateHoldToSpeed()
-                } else {
-                    deactivateHoldToSpeedIfNeeded()
-                }
             }
             .onDisappear {
                 deactivateHoldToSpeedIfNeeded()
@@ -1694,6 +1686,9 @@ struct CinemaPlayerView: View {
                 HStack(spacing: 6) {
                     IconButton(systemName: "chevron.backward", tooltip: "Quay lại", hierarchical: false, activeColor: hudCyan) {
                         persist()
+                        if isFullScreenCover {
+                            app.cinemaSession.isFullscreenPresented = false
+                        }
                         if !app.cinemaSession.isPiPActive && !app.cinemaSession.pendingPiPStart {
                             app.cinemaSession.dismissCompletely()
                         }
@@ -3585,6 +3580,22 @@ struct CinemaPlayerView: View {
 
     private func installedCinemaLocalAIVoicePresets(for activeTTS: AIProviderInstance) -> [AIVoicePreset] {
         let localMgr = LocalAIModelManager.shared
+        var meineInstalled: [AIVoicePreset] = []
+        for pack in localMgr.allAvailableVoicePacks {
+            if localMgr.installedVoicePackIDs.contains(pack.id) || LocalAIModelManager.isVoicePackInstalledOnDisk(pack.id) {
+                let token = LocalAIModelCatalog.meineVoiceToken(for: pack.id)
+                meineInstalled.append(AIVoicePreset(id: token, name: "\(pack.displayName) (Giọng Meine)", subtitle: "Giọng Meine · Offline"))
+            }
+        }
+        var korvaInstalled: [AIVoicePreset] = []
+        if localMgr.installedPackIDs.contains("korva-tts-onnx") {
+            for v in LocalAIModelCatalog.korvaVoices {
+                if localMgr.installedKorvaVoiceIDs.contains(v.id) || LocalAIModelManager.isKorvaVoiceInstalledOnDisk(v.id) {
+                    let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+                    korvaInstalled.append(AIVoicePreset(id: "korva:\(v.id)", name: "\(shortName) (KorvaTTS)", subtitle: "KorvaTTS · 44.1kHz"))
+                }
+            }
+        }
         var ttsvnInstalled: [AIVoicePreset] = []
         for v in LocalAIModelCatalog.ttsvnVoices {
             if localMgr.installedTTSVNVoiceIDs.contains(v.id) || LocalAIModelManager.isTTSVNVoiceInstalledOnDisk(v.id) {
@@ -3597,9 +3608,17 @@ struct CinemaPlayerView: View {
                 vieNeuInstalled.append(AIVoicePreset(id: name, name: "\(name) (VieNeu v3)", subtitle: "VieNeu v3 Nano · Offline"))
             }
         }
-        let prefersVieNeu = activeTTS.id == "localai.vieneu"
-            || activeTTS.selectedSpeechModel.lowercased().contains("vieneu")
-        return prefersVieNeu ? (vieNeuInstalled + ttsvnInstalled) : (ttsvnInstalled + vieNeuInstalled)
+        let lowerModel = activeTTS.selectedSpeechModel.lowercased()
+        if activeTTS.id == AppModel.builtInLocalMeineVoicesProviderID || lowerModel.contains("meine") {
+            return meineInstalled + korvaInstalled + vieNeuInstalled + ttsvnInstalled
+        }
+        if activeTTS.id == AppModel.builtInLocalKorvaProviderID || lowerModel.contains("korva") {
+            return korvaInstalled + meineInstalled + vieNeuInstalled + ttsvnInstalled
+        }
+        if activeTTS.id == AppModel.builtInLocalVieNeuProviderID || lowerModel.contains("vieneu") {
+            return vieNeuInstalled + meineInstalled + korvaInstalled + ttsvnInstalled
+        }
+        return ttsvnInstalled + meineInstalled + korvaInstalled + vieNeuInstalled
     }
 
     private func sanitizeCinemaLocalAIVoiceOverrideIfNeeded(for instance: AIProviderInstance) {
@@ -3607,8 +3626,11 @@ struct CinemaPlayerView: View {
         let installed = installedCinemaLocalAIVoicePresets(for: instance)
         let cur = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
         if installed.isEmpty {
-            let isKnownLocal = LocalAIModelCatalog.ttsvnVoices.contains { $0.id.caseInsensitiveCompare(cur) == .orderedSame }
-                || LocalAIModelCatalog.vieNeuNanoVoices.contains { $0.caseInsensitiveCompare(cur) == .orderedSame }
+            let userPacks = LocalAIModelManager.shared.userImportedVoicePacks
+            let isKnownLocal = LocalAIModelCatalog.canonicalMeineVoicePackID(for: cur, extraPacks: userPacks) != nil
+                || LocalAIModelCatalog.canonicalKorvaVoiceID(for: cur) != nil
+                || LocalAIModelCatalog.canonicalTTSVNVoiceID(for: cur) != nil
+                || LocalAIModelCatalog.canonicalVieNeuVoiceName(for: cur) != nil
             if !cur.isEmpty && !isKnownLocal {
                 app.cinemaDefaults.subtitleDubbingAIVoiceOverride = ""
                 app.persistSoon()
@@ -5519,97 +5541,106 @@ struct CinemaPlayerView: View {
     // MARK: - Gestures (True 24pt Edge Passthrough + >60° Vertical Lock + Non-Cumulative Drag)
 
     private func gestureCatcher(in size: CGSize) -> some View {
-        let holdToSpeedGesture = LongPressGesture(minimumDuration: 0.35, maximumDistance: 12)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .updating($holdSpeedGestureActive) { value, state, _ in
-                switch value {
-                case .second(true, _):
-                    state = true
-                default:
-                    break
+        CinemaTouchGestureSurface(
+            edgeDeadzone: EdgeDeadzone.margin,
+            bottomDeadzone: 96,
+            onSingleTap: {
+                if isHoldSpeedActive {
+                    deactivateHoldToSpeedIfNeeded()
+                    return
                 }
-            }
-
-        return Color.clear
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 12)
-                    .onChanged { value in
-                        guard !isHoldSpeedActive && !holdSpeedGestureActive else { return }
-                        let globalX = value.startLocation.x + EdgeDeadzone.margin
-                        guard globalX >= EdgeDeadzone.margin,
-                              globalX <= size.width - EdgeDeadzone.margin,
-                              value.startLocation.y <= size.height - 96 else { return }
-                        let dx = value.translation.width
-                        let dy = value.translation.height
-                        if EdgeDeadzone.isVerticalLock(dx: dx, dy: dy) {
-                            if EdgeDeadzone.brightnessZone(width: size.width).contains(globalX) {
-                                if dragStartBrightness == nil {
-                                    let current = UIApplication.shared.connectedScenes
-                                        .compactMap { $0 as? UIWindowScene }
-                                        .first
-                                        .map { Double($0.screen.brightness) } ?? brightnessLevel
-                                    dragStartBrightness = current
-                                }
-                                adjustBrightness(from: dragStartBrightness ?? brightnessLevel, dy: dy, height: size.height)
-                            } else if EdgeDeadzone.volumeZone(width: size.width).contains(globalX) {
-                                if dragStartVolume == nil {
-                                    dragStartVolume = volume
-                                }
-                                adjustVolume(from: dragStartVolume ?? volume, dy: dy, height: size.height)
-                            }
-                        } else if !isLiveChannel && abs(dx) >= abs(dy) {
-                            if dragStartSeconds == nil {
-                                dragStartSeconds = clock.seconds
-                                hideWork?.cancel()
-                                hideWork = nil
-                            }
-                            let base = dragStartSeconds ?? clock.seconds
-                            let span = max(clock.length, 30)
-                            let preview = min(max(base + Double(dx / max(size.width, 1)) * span * 0.4, 0), max(clock.length, 0))
-                            scrubOverlay.target = preview
-                            scrubOverlay.label = TimeCodes.format(preview)
-                            requestThumbnail(at: preview)
-                        }
-                    }
-                    .onEnded { value in
-                        gestureMeter = nil
-                        dragStartBrightness = nil
-                        dragStartVolume = nil
-                        dragStartSeconds = nil
-                        if isHoldSpeedActive || holdSpeedGestureActive {
-                            clearScrub()
-                            return
-                        }
-                        let globalX = value.startLocation.x + EdgeDeadzone.margin
-                        guard globalX >= EdgeDeadzone.margin,
-                              globalX <= size.width - EdgeDeadzone.margin,
-                              value.startLocation.y <= size.height - 96 else {
-                            clearScrub()
-                            return
-                        }
-                        if !isLiveChannel, let target = scrubOverlay.target {
-                            quickSeekDebounceTask?.cancel()
-                            quickSeekDebounceTask = nil
-                            handleManualSeekForSkipFlags(target: target)
-                            app.cinemaSession.pendingSeekTarget = target
-                            app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(3.5)
-                            host.seek(to: target)
-                            clock.seconds = target
-                            subtitleTTS.handleSeek()
-                        }
-                        clearScrub()
-                    }
-            )
-            .simultaneousGesture(holdToSpeedGesture)
-            .onTapGesture {
-                guard !isHoldSpeedActive else { return }
+                if scrubOverlay.label != nil || gestureMeter != nil {
+                    clearScrub()
+                    gestureMeter = nil
+                }
                 HapticTap.light()
-                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { chrome.toggle() }
-                if chrome { armHide() }
+                let nextVisible = !chrome
+                hideWork?.cancel()
+                hideWork = nil
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                    chrome = nextVisible
+                }
+                if nextVisible {
+                    armHide()
+                }
+            },
+            onHoldSpeedChanged: { holding in
+                if holding {
+                    activateHoldToSpeed()
+                } else {
+                    deactivateHoldToSpeedIfNeeded()
+                }
+            },
+            onPanChanged: { startLocation, translation in
+                guard hasActivePlaybackSurface, !isHoldSpeedActive else { return }
+                let globalX = startLocation.x
+                guard globalX >= EdgeDeadzone.margin,
+                      globalX <= size.width - EdgeDeadzone.margin,
+                      startLocation.y <= size.height - 96 else { return }
+                let dx = translation.x
+                let dy = translation.y
+                if EdgeDeadzone.isVerticalLock(dx: dx, dy: dy) {
+                    if EdgeDeadzone.brightnessZone(width: size.width).contains(globalX) {
+                        if dragStartBrightness == nil {
+                            let current = UIApplication.shared.connectedScenes
+                                .compactMap { $0 as? UIWindowScene }
+                                .first
+                                .map { Double($0.screen.brightness) } ?? brightnessLevel
+                            dragStartBrightness = current
+                        }
+                        adjustBrightness(from: dragStartBrightness ?? brightnessLevel, dy: dy, height: size.height)
+                    } else if EdgeDeadzone.volumeZone(width: size.width).contains(globalX) {
+                        if dragStartVolume == nil {
+                            dragStartVolume = volume
+                        }
+                        adjustVolume(from: dragStartVolume ?? volume, dy: dy, height: size.height)
+                    }
+                } else if !isLiveChannel && abs(dx) >= abs(dy) {
+                    if dragStartSeconds == nil {
+                        dragStartSeconds = clock.seconds
+                        hideWork?.cancel()
+                        hideWork = nil
+                    }
+                    let base = dragStartSeconds ?? clock.seconds
+                    let span = max(clock.length, 30)
+                    let preview = min(max(base + Double(dx / max(size.width, 1)) * span * 0.4, 0), max(clock.length, 0))
+                    scrubOverlay.target = preview
+                    scrubOverlay.label = TimeCodes.format(preview)
+                    requestThumbnail(at: preview)
+                }
+            },
+            onPanEnded: { startLocation in
+                gestureMeter = nil
+                dragStartBrightness = nil
+                dragStartVolume = nil
+                dragStartSeconds = nil
+                if isHoldSpeedActive {
+                    clearScrub()
+                    return
+                }
+                let globalX = startLocation.x
+                guard hasActivePlaybackSurface,
+                      globalX >= EdgeDeadzone.margin,
+                      globalX <= size.width - EdgeDeadzone.margin,
+                      startLocation.y <= size.height - 96 else {
+                    clearScrub()
+                    return
+                }
+                if !isLiveChannel, let target = scrubOverlay.target {
+                    quickSeekDebounceTask?.cancel()
+                    quickSeekDebounceTask = nil
+                    handleManualSeekForSkipFlags(target: target)
+                    app.cinemaSession.pendingSeekTarget = target
+                    app.cinemaSession.pendingSeekDeadline = Date().addingTimeInterval(3.5)
+                    host.seek(to: target)
+                    clock.seconds = target
+                    subtitleTTS.handleSeek()
+                }
+                clearScrub()
             }
-            .padding(.horizontal, EdgeDeadzone.margin)
-            .allowsHitTesting(hasActivePlaybackSurface && playbackErrorMessage == nil)
+        )
+        .frame(width: size.width, height: size.height)
+        .allowsHitTesting(playbackErrorMessage == nil)
     }
 
     private func activateHoldToSpeed() {
@@ -10753,6 +10784,144 @@ struct CinemaPlayerView: View {
                 guard playbackErrorMessage == nil, !clock.isSliderScrubbing, scrubOverlay.label == nil else { return }
                 withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { chrome = false }
             }
+        }
+    }
+}
+
+/// Native UIKit touch surface for CinemaPlayerView.
+/// Replaces stacked SwiftUI DragGesture + LongPress.sequenced(Drag(0)) + onTapGesture,
+/// which could swallow single taps after hiding HUD chrome on iOS 26/27.
+private struct CinemaTouchGestureSurface: UIViewRepresentable {
+    var edgeDeadzone: CGFloat
+    var bottomDeadzone: CGFloat
+    var onSingleTap: () -> Void
+    var onHoldSpeedChanged: (Bool) -> Void
+    var onPanChanged: (_ startLocation: CGPoint, _ translation: CGPoint) -> Void
+    var onPanEnded: (_ startLocation: CGPoint) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+        view.isMultipleTouchEnabled = false
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.numberOfTapsRequired = 1
+        tap.numberOfTouchesRequired = 1
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        tap.delegate = context.coordinator
+
+        let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.35
+        longPress.allowableMovement = 18
+        longPress.cancelsTouchesInView = false
+        longPress.delegate = context.coordinator
+
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = false
+        pan.delegate = context.coordinator
+
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(pan)
+
+        context.coordinator.tapRecognizer = tap
+        context.coordinator.longPressRecognizer = longPress
+        context.coordinator.panRecognizer = pan
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: CinemaTouchGestureSurface
+        weak var tapRecognizer: UITapGestureRecognizer?
+        weak var longPressRecognizer: UILongPressGestureRecognizer?
+        weak var panRecognizer: UIPanGestureRecognizer?
+
+        private var isHoldingSpeed = false
+        private var lastHoldEndMediaTime: CFTimeInterval = 0
+        private var panStartLocation: CGPoint = .zero
+
+        init(parent: CinemaTouchGestureSurface) {
+            self.parent = parent
+        }
+
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended else { return }
+            guard !isHoldingSpeed, (CACurrentMediaTime() - lastHoldEndMediaTime) > 0.25 else { return }
+            parent.onSingleTap()
+        }
+
+        @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                isHoldingSpeed = true
+                parent.onHoldSpeedChanged(true)
+            case .ended, .cancelled, .failed:
+                if isHoldingSpeed {
+                    isHoldingSpeed = false
+                    lastHoldEndMediaTime = CACurrentMediaTime()
+                    parent.onHoldSpeedChanged(false)
+                }
+            default:
+                break
+            }
+        }
+
+        @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            switch recognizer.state {
+            case .began:
+                panStartLocation = recognizer.location(in: view)
+                let translation = recognizer.translation(in: view)
+                parent.onPanChanged(panStartLocation, translation)
+            case .changed:
+                let translation = recognizer.translation(in: view)
+                parent.onPanChanged(panStartLocation, translation)
+            case .ended, .cancelled, .failed:
+                parent.onPanEnded(panStartLocation)
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let view = gestureRecognizer.view else { return true }
+            let loc = gestureRecognizer.location(in: view)
+            let bounds = view.bounds
+            // Keep screen-edge interactive swipe-back and bottom scrubber bar 100% native
+            if gestureRecognizer === panRecognizer || gestureRecognizer === longPressRecognizer {
+                guard loc.x >= parent.edgeDeadzone,
+                      loc.x <= bounds.width - parent.edgeDeadzone,
+                      loc.y <= bounds.height - parent.bottomDeadzone else {
+                    return false
+                }
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Never let our own tap/longPress/pan fire simultaneously with each other.
+            let ours: [UIGestureRecognizer?] = [tapRecognizer, longPressRecognizer, panRecognizer]
+            if ours.contains(where: { $0 === otherGestureRecognizer }) {
+                return false
+            }
+            // Allow system edge-pop / scroll views outside our surface to coexist peacefully.
+            return false
         }
     }
 }
