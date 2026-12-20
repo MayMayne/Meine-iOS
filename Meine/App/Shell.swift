@@ -27,12 +27,13 @@ private final class BGTaskCompletionOnce: @unchecked Sendable {
 
 @main
 struct MeineApp: App {
-    @State private var app = AppModel()
+    @State private var app: AppModel
     @AppStorage("meine.security.privacyShield") private var privacyShieldEnabled: Bool = true
 
     init() {
         MeineSecurityHardening.activateReleaseProtections()
         MeineNetworkRoutingManager.shared.apply(clearDeadHosts: false)
+        _app = State(initialValue: AppModel())
         _ = MeineWidgetIntentRegistry.registerAll()
         BackgroundTranslateScheduler.registerIfNeeded { task in
             let once = BGTaskCompletionOnce(task)
@@ -1124,11 +1125,22 @@ enum HomeSearchScopeMode: String, Equatable {
     case allSources
 }
 
+private struct HomeSourceActions {
+    let applySiteSelection: (SourceManifest, Set<String>) -> Void
+    let removeSelectedUpstream: (String, SourceManifest, [UpstreamDescriptor]) -> Void
+    let clearGenreFilters: (SourceManifest, Set<String>, Bool) -> Void
+    let removeSelectedGenre: (String, SourceManifest, Set<String>, Bool) -> Void
+    let toggleGenreMatchMode: (SourceManifest, Set<String>, Bool) -> Void
+    let presentDomainSwap: (SourceID, UpstreamDescriptor) -> Void
+    let playEditorialMusicQueue: (SourceManifest, [CatalogItem], Int, Bool) -> Void
+    let openRoute: (Route) -> Void
+    let openSheet: (HomeSheet) -> Void
+    let filteredWorks: ([CatalogWork]) -> [CatalogWork]
+}
+
 struct HomeView: View {
     @Environment(AppModel.self) private var app
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var homePillNS
     @State private var searchExpanded = false
     @State private var searchScopeMode: HomeSearchScopeMode = .currentSite
     @State private var selectedUpstreamIDs: Set<String> = []
@@ -1164,7 +1176,7 @@ struct HomeView: View {
         return app.selectedHomeSource?.name ?? "Meine"
     }
 
-    private func adaptiveColumns(for width: CGFloat, base: Int = 2) -> Int {
+    static func adaptiveColumns(for width: CGFloat, base: Int = 2) -> Int {
         if width >= 740 { return max(base, 4) }
         if width >= 500 { return max(base, 3) }
         return max(2, base)
@@ -1190,1354 +1202,6 @@ struct HomeView: View {
         }
     }
 
-    @ViewBuilder
-    private func homeSheetContent(for sheet: HomeSheet) -> some View {
-        switch sheet {
-        case .addSource:
-            SourceImportSheet()
-        case .designStudio(let src):
-            SourceDesignStudioSheet(source: app.source(byID: src.id) ?? src)
-        case .manageSource(let sid):
-            NavigationStack {
-                SourceDetailManagementView(sourceID: sid, isPresentedInSheet: true)
-            }
-        case .mergedConfig:
-            MergedHubConfigSheet()
-        case .createPlaylist:
-            CreateCollectionSheet()
-        case .addToPlaylist(let sid, let item):
-            AddToPlaylistSheet(sourceID: sid, item: item)
-        case .theme:
-            DrawerChrome { homeThemeDrawer }
-                .presentationDetents([.medium, .large])
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
-        case .sitePicker(let sid):
-            let currentUps = app.source(byID: sid).map { src in
-                let valid = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
-                let inter = selectedUpstreamIDs.intersection(valid)
-                return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
-            } ?? selectedUpstreamIDs
-            SourceSitePickerSheet(
-                sourceID: sid,
-                initialUpstreamIDs: currentUps,
-                onOpenWebView: { webURL, title in
-                    activeSheet = nil
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(220))
-                        activeSheet = .webView(webURL, title, sid)
-                    }
-                }
-            ) { committedIDs in
-                if let src = app.source(byID: sid) {
-                    applySiteSelection(for: src, upstreamIDs: committedIDs)
-                }
-            }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-            .meineSheetPresentation()
-        case .genrePicker(let sid):
-            if let src = app.source(byID: sid) {
-                let valid = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
-                let activeIDs = {
-                    let inter = selectedUpstreamIDs.intersection(valid)
-                    return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
-                }()
-                let liveGenres = currentSelectedGenres(for: src, activeUpstreamIDs: activeIDs)
-                SourceGenrePickerSheet(
-                    sourceID: sid,
-                    activeUpstreamIDs: activeIDs,
-                    initialSelectedGenres: liveGenres,
-                    initialMatchAll: genreMatchAll
-                ) { committedGenres, matchAll in
-                    applyGenreSelection(for: src, activeUpstreamIDs: activeIDs, genres: committedGenres, matchAll: matchAll)
-                }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
-            }
-        case .webView(let url, let title, let sid):
-            SourceWebViewSheet(url: url, title: title) {
-                Task {
-                    SharedDeadHostCache.shared.clearAll()
-                    ParkJSRuntimeHost.shared.clearTransientResponseCache()
-                    await BrowsePageCache.shared.clear(sourceID: sid.rawValue)
-                    await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
-                    let effectiveUps: Set<String> = {
-                        guard let src = app.source(byID: sid) else { return selectedUpstreamIDs }
-                        let valid = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
-                        let scoped = selectedUpstreamIDs.intersection(valid)
-                        return scoped.isEmpty ? app.effectiveUpstreamIDs(for: src) : scoped
-                    }()
-                    if let src = app.source(byID: sid),
-                       UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id), upstreamIDs: effectiveUps) {
-                        await app.loadBrowseTabAndWait(sourceID: sid, upstreamIDs: effectiveUps, reset: true, forceNetworkRefresh: true)
-                    } else {
-                        await app.rehydrateSource(sid, force: true, upstreamIDs: effectiveUps)
-                    }
-                }
-            }
-        case .keiyoushiBrowser(let repo, let targetSourceID):
-            KeiyoushiRepoBrowserSheet(
-                repo: repo,
-                targetMergeSourceID: targetSourceID ?? app.defaultKeiyoushiMergeTargetID()
-            ) { shouldCloseAll in
-                if shouldCloseAll {
-                    activeSheet = nil
-                }
-            }
-        case .liveTVHub:
-            LiveTVHubView { sid, channel in
-                activeSheet = nil
-                Task { @MainActor in
-                    await Task.yield()
-                    homePath.append(Route.item(sid.rawValue, channel.id, nil))
-                }
-            }
-        case .reverseImageSearch:
-            ReverseImageSearchView()
-        case .personalSourceEditor(let sid):
-            PersonalSourceBuilderSheet(existingSourceID: sid)
-        case .musicWidgetStudio(let editing):
-            MusicWidgetStudioSheet(editingWidget: editing)
-        case .toolsHub:
-            NavigationStack {
-                MeineToolsHubBuilder.makeView(embedInNavigationStack: false)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Đóng") { activeSheet = nil }
-                        }
-                    }
-            }
-            .presentationDragIndicator(.visible)
-        }
-    }
-
-    var body: some View {
-        let resolvedScheme = app.effectiveColorScheme
-        let activeSource = app.selectedHomeSource
-        let homeReloadKey: String = {
-            guard let src = activeSource else { return "none" }
-            let incNSFW = app.effectiveShowNSFW(for: src.id)
-            let activeUpSig = src.browsableUpstreams(includeNSFW: incNSFW)
-                .map { "\($0.id)::\($0.primaryEndpointURL ?? "")" }
-                .joined(separator: ",")
-            return "\(src.id.rawValue)|\(incNSFW ? 1 : 0)|\(activeUpSig)"
-        }()
-        let effectiveHomeUpstreamIDs: Set<String> = {
-            guard !app.isMergedHome, let src = activeSource else { return [] }
-            let activeUps = src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id))
-            guard activeUps.count > 1 else { return [] }
-            let valid = Set(activeUps.map(\.id))
-            let inter = selectedUpstreamIDs.intersection(valid)
-            return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
-        }()
-        let activeSiteName: String? = {
-            guard !app.isMergedHome, let src = activeSource, !effectiveHomeUpstreamIDs.isEmpty else { return nil }
-            let activeUps = src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id))
-            let valid = activeUps.filter { effectiveHomeUpstreamIDs.contains($0.id) }
-            if valid.count == 1 { return valid[0].displayTitle }
-            if valid.count > 1 { return "\(valid.count) trang đã chọn" }
-            return nil
-        }()
-        let hPad: CGFloat = viewportWidth >= 700 ? 24 : 18
-        NavigationStack(path: $homePath) {
-            ScrollView {
-                // Single-level vertical virtualization: keep outer container non-lazy so inner LazyVGrid/LazyVStack containers never lose _ScrollLayoutVisibleRect!
-                VStack(alignment: .leading, spacing: 0) {
-                    if app.visibleSources.count > 1 || app.isMergedHome || !app.allLiveTVChannels.isEmpty {
-                        sourceSwitcherStrip
-                            .padding(.bottom, 18)
-                    }
-
-                    if searchExpanded {
-                        SourceSearchOverlayView(
-                            scopeMode: $searchScopeMode,
-                            currentSourceID: activeSource?.id,
-                            currentSourceName: activeSource?.name,
-                            mergedSourceIDs: app.isMergedHome ? Set(app.effectiveMergedSources.map(\.id.rawValue)) : nil,
-                            currentUpstreamIDs: app.isMergedHome ? [] : effectiveHomeUpstreamIDs,
-                            currentUpstreamName: activeSiteName,
-                            isMergedHome: app.isMergedHome,
-                            onOpenReverseImageSearch: {
-                                activeSheet = .reverseImageSearch
-                            },
-                            onClose: {
-                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
-                                    searchExpanded = false
-                                }
-                            }
-                        )
-                        .padding(.bottom, 18)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
-                    } else if app.isMergedHome {
-                        mergedHubBody(viewportWidth: viewportWidth)
-                    } else if let activeSource {
-                        isolatedSourceBody(activeSource, viewportWidth: viewportWidth)
-                    } else {
-                        emptyHomeState
-                            .padding(.bottom, 18)
-                    }
-                }
-                .padding(.horizontal, hPad)
-                .padding(.top, 6)
-                .padding(.bottom, 24)
-            }
-            .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { _, newWidth in
-                if newWidth > 0 && abs(newWidth - viewportWidth) > 1 {
-                    viewportWidth = newWidth
-                }
-            }
-            .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
-            .trackTabBarScroll()
-            .refreshable {
-                await app.syncDocumentsLibrarySources(force: false)
-                if let active = app.selectedHomeSource {
-                    let activeUps = active.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: active.id))
-                    let validUps = Set(activeUps.map(\.id))
-                    let scoped = selectedUpstreamIDs.intersection(validUps)
-                    let effectiveUps = scoped.isEmpty ? app.effectiveUpstreamIDs(for: active) : scoped
-                    if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id), upstreamIDs: effectiveUps) {
-                        await BrowsePageCache.shared.clear(sourceID: active.id.rawValue)
-                        await SourceGenreCache.shared.clear(sourceID: active.id.rawValue)
-                        await app.loadBrowseTabAndWait(sourceID: active.id, upstreamIDs: effectiveUps, reset: true, forceNetworkRefresh: true)
-                    } else if active.hasDynamicUpstream {
-                        await BrowsePageCache.shared.clear(sourceID: active.id.rawValue)
-                        await app.rehydrateSource(active.id, force: true, upstreamIDs: effectiveUps)
-                    } else if app.localBookmarks.contains(where: { $0.sourceIDRaw == active.id.rawValue }) {
-                        _ = await app.rescanLocalSource(active.id)
-                    }
-                }
-            }
-            .onScrollPhaseChange { _, phase in
-                ScrollMotionGate.shared.isScrolling = phase.isScrolling
-            }
-            .onDisappear {
-                ScrollMotionGate.shared.isScrolling = false
-            }
-            .background(Color.clear)
-            .meineTransparentNavigation()
-            .environment(\.colorScheme, resolvedScheme)
-            .toolbarColorScheme(resolvedScheme, for: .navigationBar)
-            .navigationTitle(navTitleText)
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    IconButton(
-                        systemName: searchExpanded ? "xmark" : "magnifyingglass",
-                        tooltip: searchExpanded ? "Đóng tìm kiếm" : "Tìm kiếm",
-                        isActive: searchExpanded,
-                        onLongPress: {
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
-                                searchScopeMode = .allSources
-                                searchExpanded = true
-                            }
-                            app.showHUD("Tìm toàn bộ nguồn")
-                        }
-                    ) {
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
-                            if searchExpanded {
-                                searchExpanded = false
-                            } else {
-                                searchScopeMode = app.isMergedHome ? .allSources : .currentSite
-                                searchExpanded = true
-                            }
-                        }
-                    }
-                    IconButton(systemName: "plus", tooltip: "Thêm nguồn") {
-                        activeSheet = .addSource
-                    }
-                    homeOptionsMenu(source: app.isMergedHome ? nil : activeSource)
-                }
-            }
-            .navigationDestination(for: Route.self) { routeDestination($0) }
-            .sheet(item: $activeSheet) { sheet in
-                homeSheetContent(for: sheet)
-            }
-            .alert("Đổi link trang web", isPresented: $showLinkSwapAlert) {
-                TextField("https://tenmienmoi.com", text: $swapURLDraft)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("Lưu & Tải lại") {
-                    if let sid = swapSourceID, let up = swapUpstream {
-                        app.updateUpstreamURL(sourceID: sid, upstreamID: up.id, newURL: swapURLDraft)
-                    }
-                }
-                if swapUpstream?.hasUserDomainOverride == true {
-                    Button("Khôi phục link gốc") {
-                        if let sid = swapSourceID, let up = swapUpstream {
-                            app.resetUpstreamURL(sourceID: sid, upstreamID: up.id)
-                        }
-                    }
-                }
-                Button("Huỷ", role: .cancel) {}
-            } message: {
-                Text("Nhập tên miền hoặc URL mới cho \(swapUpstream?.displayTitle ?? "nguồn này").")
-            }
-            .task { await app.refreshSourceETags() }
-            .task(id: homeReloadKey) {
-                activeFilterTags.removeAll()
-                genreMatchAll = true
-                visibleSiteLimit = 8
-                if let active = app.selectedHomeSource {
-                    let initialUps = app.effectiveUpstreamIDs(for: active)
-                    selectedUpstreamIDs = initialUps
-                    app.prefetchLeadingCovers(for: active, limit: 12)
-                    let includeNSFW = app.effectiveShowNSFW(for: active.id)
-                    let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: includeNSFW, upstreamIDs: initialUps)
-                    let hasJSBrowsePlugin = active.upstreams.contains { up in
-                        (initialUps.isEmpty || initialUps.contains(up.id)) && (up.kind == .vbookJS || up.kind == .vaxJS)
-                    }
-                    if supportsBrowse && !hasJSBrowsePlugin {
-                        app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: initialUps)
-                    }
-                    let byUp = app.worksByUpstream(for: active).byUpstream
-                    let anySelectedEmpty = initialUps.isEmpty
-                        ? active.catalog.isEmpty
-                        : initialUps.contains { (byUp[$0]?.isEmpty ?? true) }
-                    if anySelectedEmpty,
-                       active.hasDynamicUpstream,
-                       !app.loadingSplitCatalogIDs.contains(active.id.rawValue) {
-                        if supportsBrowse {
-                            let existingBrowse = app.browseState(for: active.id, upstreamIDs: initialUps)
-                            let hasLiveTask = app.hasActiveBrowseTask(forSource: active.id, upstreamIDs: initialUps)
-                            if existingBrowse.items.isEmpty && (!existingBrowse.isLoading || !hasLiveTask) {
-                                await app.loadBrowseTabAndWait(sourceID: active.id, upstreamIDs: initialUps, reset: true)
-                            }
-                        } else {
-                            await app.rehydrateSource(active.id, force: false, upstreamIDs: initialUps)
-                        }
-                    } else if active.catalog.contains(where: { $0.kind == .music }) {
-                        app.harvestMetadataForSource(active.id)
-                    }
-                    if supportsBrowse && hasJSBrowsePlugin && !Task.isCancelled {
-                        app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: initialUps)
-                    }
-                } else {
-                    selectedUpstreamIDs.removeAll()
-                }
-            }
-            .onChange(of: app.autoFailoverGeneration) { _, _ in
-                if let active = app.selectedHomeSource,
-                   (app.activeUpstreamIDsBySource[active.id.rawValue] ?? []).isEmpty {
-                    let nextUps = app.effectiveUpstreamIDs(for: active)
-                    if !nextUps.isEmpty && nextUps != selectedUpstreamIDs {
-                        selectedUpstreamIDs = nextUps
-                    }
-                }
-            }
-            .onChange(of: app.pendingCrossSourceSearch, initial: true) { _, pendingQuery in
-                guard let pendingQuery = pendingQuery?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !pendingQuery.isEmpty else { return }
-                activeSheet = nil
-                if !homePath.isEmpty {
-                    homePath = NavigationPath()
-                }
-                searchScopeMode = .allSources
-                if !searchExpanded {
-                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
-                        searchExpanded = true
-                    }
-                }
-            }
-            .onChange(of: app.pendingMihonRepoURL) { _, pendingURL in
-                guard let pendingURL, !pendingURL.isEmpty else { return }
-                app.pendingMihonRepoURL = nil
-                openKeiyoushiRepoBrowser(for: app.defaultKeiyoushiMergeTargetID(), repoURL: pendingURL)
-            }
-            .onChange(of: app.activeUpstreamIDsBySource[app.selectedHomeSource?.id.rawValue ?? ""]) { _, newIDs in
-                guard let active = app.selectedHomeSource, let newIDs, !newIDs.isEmpty else { return }
-                let nextSet = Set(newIDs)
-                if nextSet != selectedUpstreamIDs {
-                    selectedUpstreamIDs = nextSet
-                    app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: nextSet)
-                }
-            }
-        }
-        .toolbar(.hidden, for: .tabBar)
-    }
-
-    // MARK: - Independent Source Switcher vs User-Opted Merged Mode
-
-    private var sourceSwitcherStrip: some View {
-        let pillShape = app.theme.pillShape()
-        let dark = app.effectiveCanvasIsDark
-        let unselectedFill: Color = dark ? Color.white.opacity(0.11) : Color.black.opacity(0.065)
-        let unselectedBorder: Color = dark ? Color.white.opacity(0.20) : Color.black.opacity(0.12)
-        let unselectedInk: Color = dark ? Color.white.opacity(0.90) : Color(hex: "#1C1E26")
-
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(app.visibleSources, id: \.id) { src in
-                    let isSelected = !app.isMergedHome && app.selectedHomeSource?.id == src.id
-                    let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
-                    let selectedInk = src.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
-                    let sym = src.design?.iconSymbol ?? (src.catalog.first?.symbol ?? "antenna.radiowaves.left.and.right")
-                    Button {
-                        HapticTap.selection()
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                            app.isMergedHome = false
-                            app.setActiveHomeSource(src.id.rawValue)
-                            selectedCategory = "Tất cả"
-                            selectedUpstreamIDs = app.effectiveUpstreamIDs(for: src)
-                            activeFilterTags.removeAll()
-                            genreMatchAll = true
-                            visibleSiteLimit = 8
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: sym)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(isSelected ? selectedInk : accent)
-                            Text(src.name)
-                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(isSelected ? .bold : .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(isSelected ? selectedInk : unselectedInk)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .frame(minHeight: 44)
-                        .background {
-                            if isSelected {
-                                if reduceMotion {
-                                    pillShape.fill(accent)
-                                } else {
-                                    pillShape.fill(accent)
-                                        .matchedGeometryEffect(id: "homeActivePill", in: homePillNS)
-                                }
-                            } else {
-                                pillShape
-                                    .fill(unselectedFill)
-                                    .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
-                            }
-                        }
-                    }
-                    .buttonStyle(TactileCardButtonStyle())
-                    .contextMenu {
-                        Button {
-                            HapticTap.light()
-                            activeSheet = .designStudio(src)
-                        } label: {
-                            Label("Bố cục & Sắp xếp UI", systemImage: "rectangle.3.group")
-                        }
-                        Button {
-                            HapticTap.light()
-                            activeSheet = .manageSource(src.id)
-                        } label: {
-                            Label("Quản lý & cập nhật nguồn", systemImage: "slider.horizontal.3")
-                        }
-                    }
-                    .accessibilityLabel("Nguồn \(src.name)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-
-                ForEach(app.customMergeGroups) { group in
-                    let isGroupSelected = app.isMergedHome && app.activeMergeGroupID == group.id
-                    Button {
-                        HapticTap.selection()
-                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                            app.activateMergeGroup(group)
-                            app.isMergedHome = true
-                            selectedCategory = "Tất cả"
-                            selectedUpstreamIDs.removeAll()
-                            activeFilterTags.removeAll()
-                            genreMatchAll = true
-                            visibleSiteLimit = 8
-                        }
-                        app.persistSoon()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "square.stack.3d.up")
-                                .font(.caption.weight(.semibold))
-                            Text(group.name)
-                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(isGroupSelected ? .bold : .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(isGroupSelected ? app.theme.filledAccentInkColor : unselectedInk)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .frame(minHeight: 44)
-                        .background {
-                            if isGroupSelected {
-                                if reduceMotion {
-                                    pillShape.fill(app.theme.filledAccentColor)
-                                } else {
-                                    pillShape.fill(app.theme.filledAccentColor)
-                                        .matchedGeometryEffect(id: "homeActivePill", in: homePillNS)
-                                }
-                            } else {
-                                pillShape
-                                    .fill(unselectedFill)
-                                    .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
-                            }
-                        }
-                    }
-                    .buttonStyle(TactileCardButtonStyle())
-                    .accessibilityLabel("Nhóm gộp \(group.name)")
-                    .accessibilityAddTraits(isGroupSelected ? .isSelected : [])
-                }
-
-                if app.visibleSources.count >= 2 || app.isMergedHome {
-                    let hasActiveGroup = app.activeMergeGroupID != nil && app.customMergeGroups.contains(where: { $0.id == app.activeMergeGroupID })
-                    let on = app.isMergedHome && !hasActiveGroup
-                    Button {
-                        let hasExplicitConfig = !app.mergedSourceIDs.isEmpty || !app.customMergeGroups.isEmpty
-                        if on || (!hasExplicitConfig && !app.isMergedHome) {
-                            HapticTap.light()
-                            activeSheet = .mergedConfig
-                        } else {
-                            HapticTap.selection()
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                                app.activeMergeGroupID = nil
-                                app.isMergedHome = true
-                            }
-                            app.persistSoon()
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "square.stack.3d.up.fill")
-                                .font(.caption.weight(.semibold))
-                            Text("Gộp")
-                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(on ? .bold : .medium))
-                        }
-                        .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .frame(minHeight: 44)
-                        .background {
-                            if on {
-                                if reduceMotion {
-                                    pillShape.fill(app.theme.filledAccentColor)
-                                } else {
-                                    pillShape.fill(app.theme.filledAccentColor)
-                                        .matchedGeometryEffect(id: "homeActivePill", in: homePillNS)
-                                }
-                            } else {
-                                pillShape
-                                    .fill(unselectedFill)
-                                    .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
-                            }
-                        }
-                    }
-                    .buttonStyle(TactileCardButtonStyle())
-                    .contextMenu {
-                        Button {
-                            HapticTap.light()
-                            activeSheet = .mergedConfig
-                        } label: {
-                            Label("Tuỳ chọn nhóm gộp", systemImage: "slider.horizontal.3")
-                        }
-                    }
-                    .accessibilityLabel("Gộp nhiều nguồn")
-                    .accessibilityAddTraits(on ? .isSelected : [])
-                }
-
-                if !app.allLiveTVChannels.isEmpty {
-                    Button {
-                        HapticTap.light()
-                        activeSheet = .liveTVHub
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "tv")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentColor)
-                            Text("Truyền hình")
-                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
-                        }
-                        .foregroundStyle(unselectedInk)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .frame(minHeight: 44)
-                        .background {
-                            pillShape
-                                .fill(unselectedFill)
-                                .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
-                        }
-                    }
-                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
-                    .accessibilityLabel("Mở Truyền hình Trực tuyến")
-                }
-            }
-            .padding(.vertical, 2)
-        }
-    }
-
-    // MARK: - Isolated Per-Source Space (100% Creative Source-Owner Layouts, Zero Duplication)
-
-    @ViewBuilder
-    private func isolatedSourceBody(_ source: SourceManifest, viewportWidth: CGFloat) -> some View {
-        let includeNSFW = app.effectiveShowNSFW(for: source.id)
-        let activeUps = source.browsableUpstreams(includeNSFW: includeNSFW)
-        let validUpIDs = Set(activeUps.map(\.id))
-        let activeUpstreamIDs: Set<String> = {
-            guard activeUps.count > 1 else { return [] }
-            let inter = selectedUpstreamIDs.intersection(validUpIDs)
-            return inter.isEmpty ? app.effectiveUpstreamIDs(for: source) : inter
-        }()
-        let singleSelectedUpstreamID: String? = (activeUpstreamIDs.count == 1) ? activeUpstreamIDs.first : nil
-        let activeSiteName: String? = {
-            if activeUpstreamIDs.count == 1, let uid = singleSelectedUpstreamID {
-                return activeUps.first(where: { $0.id == uid })?.displayTitle
-            }
-            if activeUpstreamIDs.count > 1 {
-                return "\(activeUpstreamIDs.count) trang đã chọn"
-            }
-            return nil
-        }()
-        let accent = source.design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
-        let preferredLayout = source.design?.defaultLayout ?? "auto"
-        let headerStyle = source.design?.headerStyle ?? "floating"
-
-        let upstreamIndex = app.worksByUpstream(for: source)
-        let scopedAllWorks: [CatalogWork] = {
-            if activeUpstreamIDs.isEmpty {
-                return app.groupedWorks(for: source)
-            }
-            if let uid = singleSelectedUpstreamID {
-                return upstreamIndex.byUpstream[uid] ?? []
-            }
-            var out: [CatalogWork] = []
-            var seen = Set<String>()
-            for up in activeUps where activeUpstreamIDs.contains(up.id) {
-                for w in (upstreamIndex.byUpstream[up.id] ?? []) where seen.insert(w.id).inserted {
-                    out.append(w)
-                }
-            }
-            return out
-        }()
-        let scopedCatalogCount: Int = activeUpstreamIDs.isEmpty ? source.catalog.count : scopedAllWorks.count
-
-        let metrics = app.homeMetrics(for: source)
-        let musicItems: [CatalogItem] = {
-            guard !activeUpstreamIDs.isEmpty else { return metrics.musicItems }
-            return metrics.musicItems.filter { item in
-                activeUpstreamIDs.contains { uid in AppModel.itemMatchesUpstream(item, upstreamID: uid) }
-            }
-        }()
-        let isMusicFocused = !musicItems.isEmpty && Double(musicItems.count) / Double(max(scopedCatalogCount, 1)) >= 0.6
-        let isDefaultSingleSite = activeUps.count <= 1 || (activeUps.first.map { activeUpstreamIDs == Set([$0.id]) } ?? false)
-        let usesSDUI = isDefaultSingleSite && source.home != nil && (preferredLayout == "auto" || preferredLayout == "sdui")
-        let hasHeroBanner = (source.design?.heroBannerURL?.isEmpty == false) && headerStyle == "heroBanner"
-        let showExternalHeroBanner = hasHeroBanner && !(usesSDUI && metrics.sduiHasHero) && isDefaultSingleSite
-        let showExternalContinue = !(usesSDUI && metrics.sduiHasContinueRail)
-        let heroBannerURL = showExternalHeroBanner ? source.design?.heroBannerURL : nil
-        let workByItemID = app.workByItemID(for: source)
-        let foldedFilterTags = Set(activeFilterTags.map { GenreSlugHelper.canonicalKey($0) }.filter { !$0.isEmpty })
-        let shortsItems: [CatalogItem] = metrics.shortsItems.filter { item in
-            if !activeUpstreamIDs.isEmpty, !activeUpstreamIDs.contains(where: { uid in AppModel.itemMatchesUpstream(item, upstreamID: uid) }) {
-                return false
-            }
-            if let w = workByItemID[item.id], metrics.featuredWorkIDs.contains(w.id) { return false }
-            if let heroBannerURL, !heroBannerURL.isEmpty, item.coverURL == heroBannerURL { return false }
-            if !foldedFilterTags.isEmpty {
-                let itemKeys = Set((item.tags + item.genres).map { GenreSlugHelper.canonicalKey($0) })
-                if genreMatchAll {
-                    if !foldedFilterTags.isSubset(of: itemKeys) { return false }
-                } else if foldedFilterTags.isDisjoint(with: itemKeys) {
-                    return false
-                }
-            }
-            return true
-        }
-        let showExternalShorts = !shortsItems.isEmpty && !(usesSDUI && metrics.sduiHasShorts) && (selectedCategory == "Tất cả" || selectedCategory == "Shorts")
-
-        let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: activeUpstreamIDs)
-        let browseState = supportsBrowse ? app.browseState(for: source.id, upstreamIDs: activeUpstreamIDs) : SourceBrowseState()
-        let firstSelectedUpstreamID = singleSelectedUpstreamID ?? activeUps.first(where: { activeUpstreamIDs.contains($0.id) })?.id
-        let siteWebURL = UpstreamRunner.webURL(forSource: source, upstreamID: firstSelectedUpstreamID)
-        let localGenres = isMusicFocused ? [] : app.availableGenres(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
-        let isMangaSourceBar: Bool = source.id.rawValue == "meine.manga.verified-bundle"
-            || source.id.rawValue == "keiyoushi.meine.manga"
-            || source.upstreams.contains(where: {
-                ($0.kind == .wpManga || $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .otruyen)
-                    && ($0.config["isAnime"]?.bool != true && $0.config["defaultKind"]?.string != "cinema")
-            })
-        let showUnifiedBar = activeUps.count > 1 || supportsBrowse || isMangaSourceBar || localGenres.count >= 2 || !activeFilterTags.isEmpty || !activeUpstreamIDs.isEmpty
-
-        if showUnifiedBar {
-            unifiedSourceControlBar(
-                source: source,
-                upstreams: activeUps,
-                activeUpstreamIDs: activeUpstreamIDs,
-                browseState: browseState,
-                supportsBrowse: supportsBrowse,
-                siteName: activeSiteName,
-                webURL: siteWebURL,
-                accent: accent
-            )
-            .padding(.bottom, 14)
-        }
-
-        // Personal Multi-Type Source bar: 1-tap category filter + "+ Thêm nguồn / thể loại" wizard!
-        let combinedKinds: Set<MediaKind> = {
-            var set = Set(scopedAllWorks.map(\.kind))
-            for w in browseState.works { set.insert(w.kind) }
-            return set
-        }()
-        if source.isPersonal || combinedKinds.count >= 2 {
-            let catPairs: [(label: String, symbol: String)] = {
-                var out: [(String, String)] = [("Tất cả", "square.grid.2x2.fill")]
-                if combinedKinds.contains(.cinema) || combinedKinds.contains(.shortFilm) { out.append(("Phim", "film.fill")) }
-                if combinedKinds.contains(.shorts) { out.append(("Shorts", "play.rectangle.on.rectangle.fill")) }
-                if combinedKinds.contains(.manga) { out.append(("Truyện tranh", "book.pages.fill")) }
-                if combinedKinds.contains(.novel) { out.append(("Tiểu thuyết", "text.book.closed.fill")) }
-                if combinedKinds.contains(.music) { out.append(("Nhạc", "music.note")) }
-                return out
-            }()
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if source.isPersonal {
-                        Button {
-                            HapticTap.light()
-                            activeSheet = .personalSourceEditor(source.id)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "plus.circle.fill")
-                                    .font(.caption.weight(.bold))
-                                Text("Thêm nguồn")
-                                    .font(.caption.weight(.bold))
-                            }
-                            .foregroundStyle(app.theme.filledAccentInkColor)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 36)
-                            .background(accent, in: app.theme.pillShape())
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    ForEach(catPairs, id: \.label) { entry in
-                        let picked = selectedCategory == entry.label
-                        Button {
-                            HapticTap.selection()
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                selectedCategory = entry.label
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: entry.symbol)
-                                    .font(.caption2.weight(.semibold))
-                                Text(entry.label)
-                                    .font(.caption.weight(picked ? .bold : .medium))
-                            }
-                            .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.inkColor)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 36)
-                            .background(
-                                picked ? AnyShapeStyle(accent) : AnyShapeStyle(app.theme.chipUnselectedFill),
-                                in: app.theme.pillShape()
-                            )
-                            .overlay(
-                                app.theme.pillShape()
-                                    .strokeBorder(picked ? Color.clear : app.theme.chipBorderColor, lineWidth: 0.7)
-                            )
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .padding(.bottom, 14)
-        }
-
-        // Customizable Music Widgets Shelf (Loại 1: Thẻ nhạc CD/Vinyl/Cassette/DAP · Loại 2: Lời đồng bộ) — flat on canvas, zero nested cards!
-        let scopedActiveUpstreams: [UpstreamDescriptor] = source.activeUpstreams(includeNSFW: includeNSFW).filter { up in
-            activeUpstreamIDs.isEmpty || activeUpstreamIDs.contains(up.id)
-        }
-        let detectedDomain = SourceDomainDetector.detect(
-            source: source,
-            activeUpstreams: scopedActiveUpstreams.isEmpty ? nil : scopedActiveUpstreams
-        )
-        let isSpokenAudioSource = detectedDomain == .spokenAudio
-            || source.defaultAudioMode?.lowercased() == "spokenword"
-        let isMusicSourceShelf = !isSpokenAudioSource && (
-            detectedDomain == .music
-                || isMusicFocused
-                || scopedActiveUpstreams.contains(where: { $0.kind == .meineMusic })
-                || selectedCategory == "Nhạc"
-        )
-        if isMusicSourceShelf {
-            let fallbackTrack = musicItems.first
-                ?? browseState.items.first(where: { $0.kind == .music })
-                ?? scopedAllWorks.first(where: { $0.kind == .music })?.primaryItem
-            MusicWidgetHomeShelfView(
-                fallbackSourceID: source.id,
-                fallbackItem: fallbackTrack,
-                accent: accent,
-                onOpenStudio: { editing in
-                    activeSheet = .musicWidgetStudio(editing)
-                }
-            )
-            .padding(.bottom, 16)
-        }
-
-        // 1-tap TikTok-style continuous vertical Shorts feed launcher whenever Shorts items exist!
-        let quickShortLaunchItem: CatalogItem? = shortsItems.first
-            ?? browseState.items.first(where: { $0.kind == .shorts })
-            ?? scopedAllWorks.first(where: { $0.kind == .shorts })?.primaryItem
-        if let firstShort = quickShortLaunchItem,
-           (selectedCategory == "Tất cả" || selectedCategory == "Shorts") {
-            Button {
-                HapticTap.medium()
-                homePath.append(Route.item(source.id.rawValue, firstShort.id, nil))
-            } label: {
-                HStack(spacing: 10) {
-                    ZStack {
-                        Circle()
-                            .fill(accent.opacity(0.18))
-                            .frame(width: 36, height: 36)
-                        Image(systemName: "play.rectangle.on.rectangle.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(accent)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Lướt Shorts ngay")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(app.theme.inkColor)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(accent)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius + 4, border: accent.opacity(0.35))
-            }
-            .buttonStyle(TactileCardButtonStyle(pressScale: 0.98))
-            .padding(.bottom, 16)
-        }
-
-        let usingLiveBrowse = supportsBrowse && (
-            !browseState.items.isEmpty
-                || browseState.isLoading
-                || browseState.errorMessage != nil
-                || !browseState.selectedGenres.isEmpty
-        )
-        let rawBrowseWorks = browseState.works
-        let browseWorks: [CatalogWork] = {
-            guard selectedCategory != "Tất cả" else { return rawBrowseWorks }
-            switch selectedCategory {
-            case "Phim":
-                return rawBrowseWorks.filter { $0.kind == .cinema || $0.kind == .shortFilm }
-            case "Shorts":
-                return rawBrowseWorks.filter { $0.kind == .shorts }
-            case "Truyện tranh":
-                return rawBrowseWorks.filter { $0.kind == .manga }
-            case "Tiểu thuyết":
-                return rawBrowseWorks.filter { $0.kind == .novel }
-            case "Nhạc":
-                return rawBrowseWorks.filter { $0.kind == .music }
-            default:
-                return rawBrowseWorks
-            }
-        }()
-        let isFocusedLiveFilter = selectedCategory != "Tất cả"
-            || !browseState.selectedGenres.isEmpty
-            || !activeFilterTags.isEmpty
-        let hasFilter = (selectedCategory != "Tất cả") || !activeFilterTags.isEmpty
-        let isMultiSiteStaticOverview = activeUps.count > 1 && (activeUpstreamIDs.isEmpty || activeUpstreamIDs.count >= 2)
-        let excludeInlineShorts = showExternalShorts && selectedCategory == "Tất cả" && isMultiSiteStaticOverview
-        let baseStaticWorks = excludeInlineShorts
-            ? scopedAllWorks.filter { $0.kind != .shorts }
-            : scopedAllWorks
-        let groupedWorks = hasFilter ? filteredWorks(from: baseStaticWorks) : baseStaticWorks
-        let usesCustomHomeSDUI = (source.home != nil) && usesSDUI && activeFilterTags.isEmpty && selectedCategory == "Tất cả"
-        let editorialHandlesLive = usingLiveBrowse && !(browseState.errorMessage != nil && browseState.items.isEmpty) && !browseWorks.isEmpty
-        let editorialHandlesStatic = !usingLiveBrowse && !usesCustomHomeSDUI && !scopedAllWorks.isEmpty && !groupedWorks.isEmpty && !isMultiSiteStaticOverview && preferredLayout != "editorial"
-        let editorialHandlesContinue = editorialHandlesLive || editorialHandlesStatic
-        let upstreamSig = activeUpstreamIDs.sorted().joined(separator: ",")
-
-        if showExternalHeroBanner, let bannerURL = source.design?.heroBannerURL {
-            sourceHeroBanner(source: source, urlString: bannerURL, workCount: scopedAllWorks.count, accent: accent)
-                .padding(.bottom, 18)
-        }
-
-        if showExternalContinue && !editorialHandlesContinue {
-            ContinueRibbonSection(allowedIDs: [source.id], accent: accent)
-                .padding(.bottom, 18)
-        }
-
-        if showExternalShorts && !(editorialHandlesContinue && detectedDomain == .shorts) {
-            shortsPosterStrip(source: source, items: shortsItems, accent: accent)
-                .padding(.bottom, 18)
-        }
-
-        if !usingLiveBrowse {
-            SourceHydratingBanner(
-                sourceID: source.id.rawValue,
-                isCatalogEmpty: scopedCatalogCount == 0 && browseState.items.isEmpty,
-                isBrowseLoading: browseState.isLoading,
-                activeUpstreamIDs: activeUpstreamIDs,
-                accent: accent,
-                onOpenWebView: siteWebURL.map { url in
-                    { activeSheet = .webView(url, activeSiteName ?? source.name, source.id) }
-                }
-            )
-            .padding(.bottom, 18)
-        }
-
-        if usingLiveBrowse {
-            if let err = browseState.errorMessage, browseState.items.isEmpty {
-                let activeUpsAll = source.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: source.id))
-                let siblingSites = activeUpsAll.filter { !activeUpstreamIDs.contains($0.id) }
-                let selectedErrorUps = activeUpsAll.filter { activeUpstreamIDs.contains($0.id) }
-                let primaryErrorUpstream: UpstreamDescriptor? = {
-                    if selectedErrorUps.count == 1, let u = selectedErrorUps.first, u.kind != .local { return u }
-                    if activeUpsAll.count == 1, let u = activeUpsAll.first, u.kind != .local { return u }
-                    return nil
-                }()
-                VStack(spacing: 14) {
-                    VStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.orange)
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        HStack(spacing: 8) {
-                            MeineActionButton(title: "Thử lại", systemImage: "arrow.clockwise", prominent: true) {
-                                Task {
-                                    SharedDeadHostCache.shared.clearAll()
-                                    ParkJSRuntimeHost.shared.clearTransientResponseCache()
-                                    VaxJSRuntime.shared.clearScriptCache()
-                                    VaxUpstreamEngine.clearDeadHosts()
-                                    MusicFreeJSRuntime.shared.clearScriptCache()
-                                    await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
-                                    await SourceGenreCache.shared.clear(sourceID: source.id.rawValue)
-                                    await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true, forceNetworkRefresh: true)
-                                }
-                            }
-                            if let siteWebURL {
-                                MeineActionButton(title: "Mở Web", systemImage: "globe", prominent: false) {
-                                    activeSheet = .webView(siteWebURL, activeSiteName ?? source.name, source.id)
-                                }
-                            }
-                            if let targetUp = primaryErrorUpstream {
-                                MeineActionButton(title: "Đổi link", systemImage: "link", prominent: false) {
-                                    presentDomainSwap(sourceID: source.id, upstream: targetUp)
-                                }
-                            }
-                        }
-                    }
-
-                    if !siblingSites.isEmpty {
-                        Divider()
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(siblingSites, id: \.id) { site in
-                                let siteURL = UpstreamRunner.webURL(forSource: source, upstreamID: site.id)
-                                HStack(spacing: 10) {
-                                    Button {
-                                        HapticTap.selection()
-                                        applySiteSelection(for: source, upstreamIDs: Set([site.id]))
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: site.kind == .wpManga ? "globe.asia.australia.fill" : "bolt.horizontal.circle.fill")
-                                                .font(.subheadline)
-                                                .foregroundStyle(accent)
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text(site.displayTitle)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                Text(site.kind.displayName)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            Spacer()
-                                            Text("Mở nguồn")
-                                                .font(.caption2.weight(.bold))
-                                                .foregroundStyle(accent)
-                                        }
-                                        .frame(minHeight: 44)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    if let siteURL {
-                                        Button {
-                                            HapticTap.light()
-                                            activeSheet = .webView(siteURL, site.displayTitle, source.id)
-                                        } label: {
-                                            Image(systemName: "safari")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                                .frame(width: 36, height: 36)
-                                                .background(app.theme.chipUnselectedFill, in: Circle())
-                                                .frame(width: 44, height: 44)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("Mở web \(site.displayTitle)")
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(16)
-                .meineSurface(.card, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
-                .padding(.bottom, 18)
-            } else {
-                if let err = browseState.errorMessage {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(.orange)
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                        Spacer(minLength: 4)
-                        Button {
-                            Task {
-                                SharedDeadHostCache.shared.clearAll()
-                                ParkJSRuntimeHost.shared.clearTransientResponseCache()
-                                VaxJSRuntime.shared.clearScriptCache()
-                                VaxUpstreamEngine.clearDeadHosts()
-                                await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
-                                await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true, forceNetworkRefresh: true)
-                            }
-                        } label: {
-                            Label("Thử lại", systemImage: "arrow.clockwise")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(accent)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(accent.opacity(0.14), in: Capsule())
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        if let siteWebURL {
-                            Button {
-                                activeSheet = .webView(siteWebURL, activeSiteName ?? source.name, source.id)
-                            } label: {
-                                Image(systemName: "globe")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 32, height: 32)
-                                    .background(app.theme.chipUnselectedFill, in: Circle())
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Mở trang gốc trong WebView")
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: Color.orange.opacity(0.35))
-                    .padding(.bottom, 12)
-                }
-
-                if !browseWorks.isEmpty {
-                    SourceEditorialComposerView(
-                        source: source,
-                        works: browseWorks,
-                        viewportWidth: viewportWidth,
-                        accent: accent,
-                        isFocusedFilterActive: isFocusedLiveFilter,
-                        sort: browseState.sort,
-                        currentPage: max(1, browseState.currentPage),
-                        isLoading: browseState.isLoading,
-                        isStreamingPartial: browseState.isStreamingPartial,
-                        hasNextPage: browseState.hasNextPage,
-                        upstreamSignature: upstreamSig,
-                        showContinueRail: showExternalContinue,
-                        onRenderContinueRail: {
-                            AnyView(ContinueRibbonSection(allowedIDs: [source.id], accent: accent))
-                        },
-                        onOpenRoute: { route in
-                            homePath.append(route)
-                        },
-                        onPlayMusicQueue: { queue, startIdx, shuffle in
-                            playEditorialMusicQueue(for: source, queue: queue, startIndex: startIdx, shuffle: shuffle)
-                        },
-                        onAddToPlaylist: { sid, item in
-                            activeSheet = .addToPlaylist(sid, item)
-                        },
-                        onPrefetchIndex: browseState.hasNextPage ? { idx, total in
-                            app.prefetchNextBrowsePageIfNeeded(
-                                sourceID: source.id,
-                                upstreamIDs: activeUpstreamIDs,
-                                currentIndex: idx,
-                                totalCount: total
-                            )
-                        } : nil,
-                        onNearEnd: browseState.hasNextPage ? {
-                            app.loadNextBrowsePage(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
-                        } : nil
-                    )
-                    .padding(.bottom, 18)
-                }
-
-                if browseState.isLoading {
-                    HStack(spacing: 8) {
-                        ProgressView().tint(accent)
-                        Text("Đang tải trang \(browseState.items.isEmpty ? 1 : browseState.currentPage + 1)…")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                } else if browseState.hasNextPage {
-                    Button {
-                        app.loadNextBrowsePage(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
-                    } label: {
-                        Label("Tải thêm trang \(browseState.currentPage + 1)", systemImage: "arrow.down.circle")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(accent)
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 44)
-                            .background(accent.opacity(0.12), in: app.theme.pillShape())
-                    }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                }
-            }
-        } else if let home = source.home, usesSDUI && activeFilterTags.isEmpty && selectedCategory == "Tất cả" {
-            if !source.catalog.isEmpty {
-                SDUIView(
-                    node: home,
-                    source: source,
-                    containerWidth: viewportWidth,
-                    selectedCategory: $selectedCategory,
-                    activeFilterTags: $activeFilterTags,
-                    onOpenFilter: { _ in
-                        app.loadGenresIfNeeded(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
-                        activeSheet = .genrePicker(source.id)
-                    },
-                    onAddToPlaylist: { sid, item in
-                        activeSheet = .addToPlaylist(sid, item)
-                    }
-                )
-                .padding(.bottom, 18)
-            }
-        } else if !scopedAllWorks.isEmpty {
-            if !editorialHandlesStatic {
-                if isDefaultSingleSite && !showExternalHeroBanner && headerStyle != "minimal" {
-                    isolatedSourceHeader(source, metrics: metrics, accent: accent, groupedCount: scopedAllWorks.count, headerStyle: headerStyle)
-                        .padding(.bottom, 18)
-                } else if let firstSong = musicItems.first {
-                    musicPlaybackActionRow(source: source, musicItems: musicItems, firstSong: firstSong, accent: accent)
-                        .padding(.bottom, 18)
-                }
-            }
-
-            let customCols = source.design?.gridColumns
-
-            if groupedWorks.isEmpty && !showExternalShorts {
-                VStack(spacing: 10) {
-                    Image(systemName: "tray")
-                        .font(.system(size: 34, weight: .ultraLight))
-                        .foregroundStyle(.secondary)
-                    Text("Không có mục phù hợp")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 36)
-            } else if !groupedWorks.isEmpty {
-                // Single-level LazyVStack for paginated site carousels (zero nested vertical lazy containers!)
-                if isMultiSiteStaticOverview {
-                    let targetUps = activeUpstreamIDs.isEmpty
-                        ? activeUps
-                        : activeUps.filter { activeUpstreamIDs.contains($0.id) }
-                    let displayedUps = activeUpstreamIDs.isEmpty
-                        ? Array(targetUps.prefix(visibleSiteLimit))
-                        : targetUps
-
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(displayedUps, id: \.id) { up in
-                            let rawSiteWorks = upstreamIndex.byUpstream[up.id] ?? []
-                            let noShortsSite = excludeInlineShorts ? rawSiteWorks.filter { $0.kind != .shorts } : rawSiteWorks
-                            let siteWorks = hasFilter ? filteredWorks(from: noShortsSite) : noShortsSite
-                            if !siteWorks.isEmpty {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    HStack(spacing: 8) {
-                                        Text(up.displayTitle)
-                                            .font(.headline.weight(.bold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        if up.isNSFW {
-                                            Text("18+")
-                                                .font(.caption2.weight(.bold))
-                                                .foregroundStyle(.red)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(Color.red.opacity(0.14), in: Capsule())
-                                        }
-                                        Text("\(siteWorks.count)")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        Button {
-                                            HapticTap.selection()
-                                            applySiteSelection(for: source, upstreamIDs: [up.id])
-                                        } label: {
-                                            HStack(spacing: 3) {
-                                                Text("Xem riêng")
-                                                Image(systemName: "chevron.right")
-                                            }
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(accent)
-                                            .frame(minHeight: 44)
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-
-                                    if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
-                                        VStack(spacing: 9) {
-                                            ForEach(Array(siteWorks.prefix(6).enumerated()), id: \.element.id) { tIdx, work in
-                                                NavigationLink(value: Route.entry(for: work)) {
-                                                    TrackRowView(
-                                                        index: tIdx + 1,
-                                                        sourceID: source.id,
-                                                        item: work.primaryItem,
-                                                        accent: accent,
-                                                        sourceNameBadge: nil,
-                                                        workOverride: work
-                                                    )
-                                                }
-                                                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985) {
-                                                    if work.shouldOpenDetailView {
-                                                        WorkDetailPrefetchCoordinator.shared.preflightOnTouchDown(source: source, work: work)
-                                                    }
-                                                })
-                                                .contextMenu {
-                                                    trackContextMenu(sourceID: source.id, item: work.primaryItem, work: work)
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        ScrollView(.horizontal, showsIndicators: false) {
-                                            LazyHStack(spacing: 12) {
-                                                ForEach(Array(siteWorks.prefix(10))) { work in
-                                                    NavigationLink(value: Route.entry(for: work)) {
-                                                        MediaCard(
-                                                            sourceID: source.id,
-                                                            item: work.primaryItem,
-                                                            design: source.design,
-                                                            sourceNameBadge: nil,
-                                                            workOverride: work
-                                                        )
-                                                        .frame(width: 146)
-                                                    }
-                                                    .buttonStyle(TactileCardButtonStyle {
-                                                        if work.shouldOpenDetailView {
-                                                            WorkDetailPrefetchCoordinator.shared.preflightOnTouchDown(source: source, work: work)
-                                                        }
-                                                    })
-                                                    .contextMenu {
-                                                        trackContextMenu(sourceID: source.id, item: work.primaryItem, work: work)
-                                                    }
-                                                }
-                                            }
-                                            .padding(.vertical, 5)
-                                        }
-                                    }
-                                }
-                                .padding(.bottom, 16)
-                            }
-                        }
-                    }
-
-                    if activeUpstreamIDs.isEmpty && targetUps.count > visibleSiteLimit {
-                        Button {
-                            HapticTap.selection()
-                            visibleSiteLimit += 8
-                        } label: {
-                            Label(
-                                "Hiển thị thêm trang (còn \(targetUps.count - visibleSiteLimit))",
-                                systemImage: "chevron.down.circle.fill"
-                            )
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(accent)
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 44)
-                            .background(accent.opacity(0.12), in: app.theme.pillShape())
-                        }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                        .padding(.bottom, 12)
-                    }
-
-                    if activeUpstreamIDs.isEmpty {
-                        let baseUntagged = excludeInlineShorts ? upstreamIndex.untagged.filter { $0.kind != .shorts } : upstreamIndex.untagged
-                        let untaggedWorks = hasFilter ? filteredWorks(from: baseUntagged) : baseUntagged
-                        if !untaggedWorks.isEmpty {
-                            let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Mục khác")
-                                    .font(.headline.weight(.bold))
-                                sourceWorkGrid(source: source, works: untaggedWorks, columns: adaptiveColumns(for: viewportWidth, base: baseCols))
-                            }
-                            .padding(.bottom, 18)
-                        }
-                    }
-                } else if preferredLayout == "editorial" {
-                    let featured = Array(groupedWorks.prefix(6))
-                    let remainder = Array(groupedWorks.dropFirst(6))
-                    VStack(alignment: .leading, spacing: 18) {
-                        XyrisCardDeck(
-                            entries: featured.map { (source, $0.primaryItem) },
-                            showSourceBadge: false
-                        )
-                        if !remainder.isEmpty {
-                            XyrisSectionHeader(
-                                title: "Danh mục khác",
-                                subtitle: nil,
-                                accent: accent,
-                                ink: .primary,
-                                secondaryInk: .secondary
-                            )
-                            sourceWorkGrid(source: source, works: remainder, columns: adaptiveColumns(for: viewportWidth, base: customCols ?? 2))
-                        }
-                    }
-                    .padding(.bottom, 18)
-                } else {
-                    SourceEditorialComposerView(
-                        source: source,
-                        works: groupedWorks,
-                        viewportWidth: viewportWidth,
-                        accent: accent,
-                        isFocusedFilterActive: hasFilter,
-                        sort: .popular,
-                        currentPage: 1,
-                        isLoading: false,
-                        hasNextPage: false,
-                        upstreamSignature: upstreamSig,
-                        showContinueRail: showExternalContinue,
-                        onRenderContinueRail: {
-                            AnyView(ContinueRibbonSection(allowedIDs: [source.id], accent: accent))
-                        },
-                        onOpenRoute: { route in
-                            homePath.append(route)
-                        },
-                        onPlayMusicQueue: { queue, startIdx, shuffle in
-                            playEditorialMusicQueue(for: source, queue: queue, startIndex: startIdx, shuffle: shuffle)
-                        },
-                        onAddToPlaylist: { sid, item in
-                            activeSheet = .addToPlaylist(sid, item)
-                        }
-                    )
-                    .padding(.bottom, 18)
-                }
-            }
-        }
-    }
-
     private func playEditorialMusicQueue(for source: SourceManifest, queue: [CatalogItem], startIndex: Int, shuffle: Bool) {
         guard !queue.isEmpty else { return }
         let safeIdx = min(max(0, startIndex), queue.count - 1)
@@ -2552,356 +1216,6 @@ struct HomeView: View {
         app.activeAudioQueueIndex = safeIdx
         app.forceResumeOnPlayerOpen = true
         app.presentMiniPlayer = true
-    }
-
-    // MARK: - Unified Multi-Site & Multi-Genre Control Bar
-
-    @ViewBuilder
-    private func unifiedSourceControlBar(
-        source: SourceManifest,
-        upstreams: [UpstreamDescriptor],
-        activeUpstreamIDs: Set<String>,
-        browseState: SourceBrowseState,
-        supportsBrowse: Bool,
-        siteName: String?,
-        webURL: URL?,
-        accent: Color
-    ) -> some View {
-        let pillShape = app.theme.pillShape()
-        let selectedInk = source.design?.usableAccentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
-        let hasLiveBrowse = !browseState.items.isEmpty || browseState.isLoading || !browseState.selectedGenres.isEmpty
-        let selectedUpstreamsList = upstreams.filter { activeUpstreamIDs.contains($0.id) }
-        let selectedGenreNames: [String] = {
-            if supportsBrowse && !browseState.selectedGenres.isEmpty {
-                return browseState.selectedGenres.map(\.name)
-            }
-            if !activeFilterTags.isEmpty {
-                return Array(activeFilterTags).sorted()
-            }
-            return []
-        }()
-        let isMangaSource: Bool = source.id.rawValue == "meine.manga.verified-bundle"
-            || source.id.rawValue == "keiyoushi.meine.manga"
-            || source.upstreams.contains(where: {
-                ($0.kind == .wpManga || $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .otruyen)
-                    && ($0.config["isAnime"]?.bool != true && $0.config["defaultKind"]?.string != "cinema")
-            })
-        let quickSites: [UpstreamDescriptor] = {
-            let selectedFirst = upstreams.filter { activeUpstreamIDs.contains($0.id) }
-            let unselected = upstreams.filter { !activeUpstreamIDs.contains($0.id) }
-            return Array((selectedFirst + unselected).prefix(8))
-        }()
-
-        VStack(alignment: .leading, spacing: 8) {
-            if isMangaSource {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 7) {
-                        if upstreams.count > 1 {
-                            ForEach(quickSites, id: \.id) { up in
-                                let picked = activeUpstreamIDs.contains(up.id)
-                                Button {
-                                    HapticTap.selection()
-                                    applySiteSelection(for: source, upstreamIDs: Set([up.id]))
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: up.kind == .wpManga ? "globe" : "bolt.horizontal.circle.fill")
-                                            .font(.caption2.weight(.semibold))
-                                        Text(up.displayTitle)
-                                            .font(.caption.weight(.semibold))
-                                            .lineLimit(1)
-                                    }
-                                    .foregroundStyle(picked ? selectedInk : .primary)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 38)
-                                    .background(picked ? accent : app.theme.chipUnselectedFill, in: pillShape)
-                                    .overlay(pillShape.strokeBorder(picked ? accent.opacity(0.65) : app.theme.chipBorderColor, lineWidth: 0.7))
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            if upstreams.count > 2 {
-                                Button {
-                                    HapticTap.selection()
-                                    activeSheet = .sitePicker(source.id)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text("Tất cả (\(upstreams.count))")
-                                            .font(.caption.weight(.semibold))
-                                        Image(systemName: "chevron.down")
-                                            .font(.caption2.weight(.bold))
-                                    }
-                                    .foregroundStyle(.primary)
-                                    .padding(.horizontal, 11)
-                                    .frame(minHeight: 38)
-                                    .background(app.theme.chipUnselectedFill, in: pillShape)
-                                    .overlay(pillShape.strokeBorder(app.theme.chipBorderColor, lineWidth: 0.7))
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if upstreams.count > 1 {
-                        let multiSites = selectedUpstreamsList.count > 1
-                        let sitePillLabel: String = {
-                            if selectedUpstreamsList.count > 1 {
-                                return "\(selectedUpstreamsList.count) trang"
-                            }
-                            return selectedUpstreamsList.first?.displayTitle ?? "Chọn trang"
-                        }()
-                        Button {
-                            HapticTap.selection()
-                            activeSheet = .sitePicker(source.id)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "globe")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(multiSites ? selectedInk : accent)
-                                Text(sitePillLabel)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.down")
-                                    .font(.caption2.weight(.bold))
-                            }
-                            .foregroundStyle(multiSites ? selectedInk : .primary)
-                            .padding(.horizontal, 13)
-                            .frame(minHeight: 44)
-                            .background(multiSites ? accent : app.theme.chipUnselectedFill, in: pillShape)
-                            .overlay(pillShape.strokeBorder(multiSites ? accent.opacity(0.65) : accent.opacity(0.45), lineWidth: 0.7))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Chọn trang web hoặc API đang hiển thị")
-                    }
-
-                    let hasGenresSelected = !selectedGenreNames.isEmpty
-                    Button {
-                        HapticTap.selection()
-                        app.loadGenresIfNeeded(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
-                        activeSheet = .genrePicker(source.id)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: hasGenresSelected ? "line.3.horizontal.decrease.circle.fill" : "tag")
-                                .font(.caption.weight(.semibold))
-                            Text(hasGenresSelected ? "Thể loại (\(selectedGenreNames.count))" : "Thể loại")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.caption2.weight(.bold))
-                        }
-                        .foregroundStyle(hasGenresSelected ? selectedInk : .primary)
-                        .padding(.horizontal, 13)
-                        .frame(minHeight: 44)
-                        .background(hasGenresSelected ? accent : app.theme.chipUnselectedFill, in: pillShape)
-                        .overlay(pillShape.strokeBorder(hasGenresSelected ? accent.opacity(0.65) : app.theme.chipBorderColor, lineWidth: 0.7))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Lọc theo thể loại")
-
-                    if supportsBrowse {
-                        browsePill(
-                            title: "Phổ biến",
-                            symbol: "flame.fill",
-                            isSelected: hasLiveBrowse && browseState.sort == .popular && browseState.selectedGenres.isEmpty,
-                            accent: accent,
-                            selectedInk: selectedInk,
-                            shape: pillShape
-                        ) {
-                            HapticTap.selection()
-                            activeFilterTags.removeAll()
-                            if !(browseState.isLoading && browseState.sort == .popular && browseState.selectedGenres.isEmpty) {
-                                app.loadBrowseTab(sourceID: source.id, upstreamIDs: activeUpstreamIDs, sort: .popular, clearGenres: true, reset: true)
-                            }
-                        }
-
-                        browsePill(
-                            title: "Mới nhất",
-                            symbol: "clock.fill",
-                            isSelected: hasLiveBrowse && browseState.sort == .latest && browseState.selectedGenres.isEmpty,
-                            accent: accent,
-                            selectedInk: selectedInk,
-                            shape: pillShape
-                        ) {
-                            HapticTap.selection()
-                            activeFilterTags.removeAll()
-                            if !(browseState.isLoading && browseState.sort == .latest && browseState.selectedGenres.isEmpty) {
-                                app.loadBrowseTab(sourceID: source.id, upstreamIDs: activeUpstreamIDs, sort: .latest, clearGenres: true, reset: true)
-                            }
-                        }
-                    }
-
-                    if let webURL {
-                        Button {
-                            HapticTap.light()
-                            activeSheet = .webView(webURL, siteName ?? source.name, source.id)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "safari")
-                                    .font(.caption.weight(.semibold))
-                                Text("WebView")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                            .background(Color.primary.opacity(0.08), in: pillShape)
-                            .overlay(pillShape.strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Mở trang nguồn trong WebView")
-                    }
-
-                    let singleEditableUpstream: UpstreamDescriptor? = {
-                        if selectedUpstreamsList.count == 1, let u = selectedUpstreamsList.first, u.kind != .local {
-                            return u
-                        }
-                        if upstreams.count == 1, let u = upstreams.first, u.kind != .local {
-                            return u
-                        }
-                        return nil
-                    }()
-                    if let editableUp = singleEditableUpstream {
-                        let isOverridden = editableUp.hasUserDomainOverride
-                        Button {
-                            HapticTap.light()
-                            presentDomainSwap(sourceID: source.id, upstream: editableUp)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "link")
-                                    .font(.caption.weight(.semibold))
-                                Text(isOverridden ? "Đã đổi link" : "Đổi link")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .foregroundStyle(isOverridden ? accent : .primary)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                            .background(isOverridden ? accent.opacity(0.14) : Color.primary.opacity(0.08), in: pillShape)
-                            .overlay(pillShape.strokeBorder(isOverridden ? accent.opacity(0.45) : app.theme.hairlineBorderColor, lineWidth: 0.7))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Đổi tên miền hoặc URL của \(editableUp.displayTitle)")
-                    }
-
-                    Button {
-                        HapticTap.light()
-                        activeSheet = .designStudio(source)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "rectangle.3.group")
-                                .font(.caption.weight(.semibold))
-                            Text("Bố cục")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(app.theme.chipUnselectedFill, in: pillShape)
-                        .overlay(pillShape.strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Sắp xếp bố cục & thiết kế nguồn \(source.name)")
-                }
-            }
-
-            if selectedUpstreamsList.count > 1 || !selectedGenreNames.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 7) {
-                        if !selectedGenreNames.isEmpty {
-                            Button {
-                                HapticTap.selection()
-                                clearGenreFilters(for: source, activeUpstreamIDs: activeUpstreamIDs, supportsBrowse: supportsBrowse)
-                            } label: {
-                                Label("Xoá thể loại", systemImage: "xmark.circle.fill")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 10)
-                                    .frame(minHeight: 36)
-                                    .background(app.theme.chipUnselectedFill, in: pillShape)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if selectedUpstreamsList.count > 1 {
-                            ForEach(selectedUpstreamsList, id: \.id) { up in
-                                Button {
-                                    HapticTap.selection()
-                                    removeSelectedUpstream(up.id, for: source, activeUpstreams: upstreams)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(up.displayTitle)
-                                            .font(.caption2.weight(.semibold))
-                                            .lineLimit(1)
-                                        Image(systemName: "xmark")
-                                            .font(.caption2.weight(.bold))
-                                            .imageScale(.small)
-                                    }
-                                    .foregroundStyle(selectedInk)
-                                    .padding(.horizontal, 10)
-                                    .frame(minHeight: 36)
-                                    .background(accent, in: pillShape)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        if selectedGenreNames.count >= 2 {
-                            Button {
-                                HapticTap.selection()
-                                toggleGenreMatchMode(for: source, activeUpstreamIDs: activeUpstreamIDs, supportsBrowse: supportsBrowse)
-                            } label: {
-                                Text(genreMatchAll ? "VÀ (tất cả)" : "HOẶC (1+)")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(accent)
-                                    .padding(.horizontal, 10)
-                                    .frame(minHeight: 36)
-                                    .background(accent.opacity(0.14), in: pillShape)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        let uniqueSelectedGenres: [String] = {
-                            var seen = Set<String>()
-                            return selectedGenreNames.filter { seen.insert($0).inserted }
-                        }()
-                        ForEach(uniqueSelectedGenres, id: \.self) { gName in
-                            Button {
-                                HapticTap.selection()
-                                removeSelectedGenre(gName, for: source, activeUpstreamIDs: activeUpstreamIDs, supportsBrowse: supportsBrowse)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(gName)
-                                        .font(.caption2.weight(.semibold))
-                                        .lineLimit(1)
-                                    Image(systemName: "xmark")
-                                        .font(.caption2.weight(.bold))
-                                        .imageScale(.small)
-                                }
-                                .foregroundStyle(.primary)
-                                .padding(.horizontal, 10)
-                                .frame(minHeight: 36)
-                                .background(app.theme.chipUnselectedFill, in: pillShape)
-                                .overlay(pillShape.strokeBorder(accent.opacity(0.5), lineWidth: 0.7))
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private func currentSelectedGenres(for source: SourceManifest, activeUpstreamIDs: Set<String>) -> [SourceGenre] {
@@ -3055,38 +1369,841 @@ struct HomeView: View {
         }
     }
 
-    private func browsePill(
-        title: String,
-        symbol: String,
-        isSelected: Bool,
-        accent: Color,
-        selectedInk: Color,
-        shape: MeineThemeShape,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: symbol)
-                    .font(.caption.weight(.semibold))
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(isSelected ? selectedInk : .primary)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .background(isSelected ? accent : app.theme.chipUnselectedFill, in: shape)
-            .overlay(shape.strokeBorder(isSelected ? accent.opacity(0.6) : app.theme.chipBorderColor, lineWidth: 0.7))
+    private func filteredWorks(from works: [CatalogWork]) -> [CatalogWork] {
+        if selectedCategory == "Tất cả" && activeFilterTags.isEmpty {
+            return works
         }
-        .buttonStyle(.plain)
+        return works.filter { work in
+            let item = work.primaryItem
+            let catMatch = selectedCategory == "Tất cả" || work.kind.accessibilityName == selectedCategory
+            let tagMatch: Bool
+            if activeFilterTags.isEmpty {
+                tagMatch = true
+            } else {
+                let candidates = work.genres + item.tags
+                if genreMatchAll {
+                    tagMatch = activeFilterTags.allSatisfy { filterTag in
+                        candidates.contains { GenreSlugHelper.matches($0, query: filterTag) }
+                    }
+                } else {
+                    tagMatch = activeFilterTags.contains { filterTag in
+                        candidates.contains { GenreSlugHelper.matches($0, query: filterTag) }
+                    }
+                }
+            }
+            return catMatch && tagMatch
+        }
     }
 
-    @ViewBuilder
-    private func homeOptionsMenu(source: SourceManifest?) -> some View {
+    private var sourceActions: HomeSourceActions {
+        HomeSourceActions(
+            applySiteSelection: { src, ids in applySiteSelection(for: src, upstreamIDs: ids) },
+            removeSelectedUpstream: { uid, src, ups in removeSelectedUpstream(uid, for: src, activeUpstreams: ups) },
+            clearGenreFilters: { src, ids, browse in clearGenreFilters(for: src, activeUpstreamIDs: ids, supportsBrowse: browse) },
+            removeSelectedGenre: { name, src, ids, browse in removeSelectedGenre(name, for: src, activeUpstreamIDs: ids, supportsBrowse: browse) },
+            toggleGenreMatchMode: { src, ids, browse in toggleGenreMatchMode(for: src, activeUpstreamIDs: ids, supportsBrowse: browse) },
+            presentDomainSwap: { sid, up in presentDomainSwap(sourceID: sid, upstream: up) },
+            playEditorialMusicQueue: { src, q, idx, shuf in playEditorialMusicQueue(for: src, queue: q, startIndex: idx, shuffle: shuf) },
+            openRoute: { route in homePath.append(route) },
+            openSheet: { sheet in activeSheet = sheet },
+            filteredWorks: { works in filteredWorks(from: works) }
+        )
+    }
+
+    var body: some View {
+        let resolvedScheme = app.effectiveColorScheme
+        let activeSource = app.selectedHomeSource
+        let homeReloadKey: String = {
+            guard let src = activeSource else { return "none" }
+            let incNSFW = app.effectiveShowNSFW(for: src.id)
+            let activeUpSig = src.browsableUpstreams(includeNSFW: incNSFW)
+                .map { "\($0.id)::\($0.primaryEndpointURL ?? "")" }
+                .joined(separator: ",")
+            return "\(src.id.rawValue)|\(incNSFW ? 1 : 0)|\(activeUpSig)"
+        }()
+        let effectiveHomeUpstreamIDs: Set<String> = {
+            guard !app.isMergedHome, let src = activeSource else { return [] }
+            let activeUps = src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id))
+            guard activeUps.count > 1 else { return [] }
+            let valid = Set(activeUps.map(\.id))
+            let inter = selectedUpstreamIDs.intersection(valid)
+            return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
+        }()
+        let activeSiteName: String? = {
+            guard !app.isMergedHome, let src = activeSource, !effectiveHomeUpstreamIDs.isEmpty else { return nil }
+            let activeUps = src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id))
+            let valid = activeUps.filter { effectiveHomeUpstreamIDs.contains($0.id) }
+            if valid.count == 1 { return valid[0].displayTitle }
+            if valid.count > 1 { return "\(valid.count) trang đã chọn" }
+            return nil
+        }()
+        NavigationStack(path: $homePath) {
+            HomeScrollContentView(
+                activeSource: activeSource,
+                effectiveHomeUpstreamIDs: effectiveHomeUpstreamIDs,
+                activeSiteName: activeSiteName,
+                viewportWidth: $viewportWidth,
+                searchExpanded: $searchExpanded,
+                searchScopeMode: $searchScopeMode,
+                selectedUpstreamIDs: $selectedUpstreamIDs,
+                selectedCategory: $selectedCategory,
+                activeFilterTags: $activeFilterTags,
+                genreMatchAll: $genreMatchAll,
+                visibleSiteLimit: $visibleSiteLimit,
+                mergedKindFilter: $mergedKindFilter,
+                activeSheet: $activeSheet,
+                actions: sourceActions
+            )
+            .background(Color.clear)
+            .meineTransparentNavigation()
+            .environment(\.colorScheme, resolvedScheme)
+            .toolbarColorScheme(resolvedScheme, for: .navigationBar)
+            .navigationTitle(navTitleText)
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    IconButton(
+                        systemName: searchExpanded ? "xmark" : "magnifyingglass",
+                        tooltip: searchExpanded ? "Đóng tìm kiếm" : "Tìm kiếm",
+                        isActive: searchExpanded,
+                        onLongPress: {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+                                searchScopeMode = .allSources
+                                searchExpanded = true
+                            }
+                            app.showHUD("Tìm toàn bộ nguồn")
+                        }
+                    ) {
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+                            if searchExpanded {
+                                searchExpanded = false
+                            } else {
+                                searchScopeMode = app.isMergedHome ? .allSources : .currentSite
+                                searchExpanded = true
+                            }
+                        }
+                    }
+                    IconButton(systemName: "plus", tooltip: "Thêm nguồn") {
+                        activeSheet = .addSource
+                    }
+                    HomeOptionsMenuView(
+                        source: app.isMergedHome ? nil : activeSource,
+                        selectedUpstreamIDs: selectedUpstreamIDs,
+                        refreshingSourceID: $refreshingSourceID,
+                        activeSheet: $activeSheet
+                    )
+                }
+            }
+            .navigationDestination(for: Route.self) { route in
+                HomeRouteDestinationView(
+                    route: route,
+                    homePath: $homePath,
+                    selectedUpstreamIDs: selectedUpstreamIDs
+                )
+            }
+            .sheet(item: $activeSheet) { sheet in
+                HomeSheetRouterView(
+                    sheet: sheet,
+                    activeSheet: $activeSheet,
+                    homePath: $homePath,
+                    selectedUpstreamIDs: selectedUpstreamIDs,
+                    genreMatchAll: genreMatchAll,
+                    currentSelectedGenres: { src, ids in currentSelectedGenres(for: src, activeUpstreamIDs: ids) },
+                    onApplySiteSelection: { src, ids in applySiteSelection(for: src, upstreamIDs: ids) },
+                    onApplyGenreSelection: { src, ids, genres, matchAll in
+                        applyGenreSelection(for: src, activeUpstreamIDs: ids, genres: genres, matchAll: matchAll)
+                    }
+                )
+            }
+            .alert("Đổi link trang web", isPresented: $showLinkSwapAlert) {
+                TextField("https://tenmienmoi.com", text: $swapURLDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Lưu & Tải lại") {
+                    if let sid = swapSourceID, let up = swapUpstream {
+                        app.updateUpstreamURL(sourceID: sid, upstreamID: up.id, newURL: swapURLDraft)
+                    }
+                }
+                if swapUpstream?.hasUserDomainOverride == true {
+                    Button("Khôi phục link gốc") {
+                        if let sid = swapSourceID, let up = swapUpstream {
+                            app.resetUpstreamURL(sourceID: sid, upstreamID: up.id)
+                        }
+                    }
+                }
+                Button("Huỷ", role: .cancel) {}
+            } message: {
+                Text("Nhập tên miền hoặc URL mới cho \(swapUpstream?.displayTitle ?? "nguồn này").")
+            }
+            .modifier(
+                HomeLifecycleModifier(
+                    homeReloadKey: homeReloadKey,
+                    selectedUpstreamIDs: $selectedUpstreamIDs,
+                    activeFilterTags: $activeFilterTags,
+                    genreMatchAll: $genreMatchAll,
+                    visibleSiteLimit: $visibleSiteLimit,
+                    activeSheet: $activeSheet,
+                    homePath: $homePath,
+                    searchScopeMode: $searchScopeMode,
+                    searchExpanded: $searchExpanded,
+                    onOpenKeiyoushiRepo: { url in
+                        openKeiyoushiRepoBrowser(for: app.defaultKeiyoushiMergeTargetID(), repoURL: url)
+                    }
+                )
+            )
+        }
+        .toolbar(.hidden, for: .tabBar)
+    }
+}
+
+private struct HomeLifecycleModifier: ViewModifier {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let homeReloadKey: String
+    @Binding var selectedUpstreamIDs: Set<String>
+    @Binding var activeFilterTags: Set<String>
+    @Binding var genreMatchAll: Bool
+    @Binding var visibleSiteLimit: Int
+    @Binding var activeSheet: HomeSheet?
+    @Binding var homePath: NavigationPath
+    @Binding var searchScopeMode: HomeSearchScopeMode
+    @Binding var searchExpanded: Bool
+    let onOpenKeiyoushiRepo: (String) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .task { await app.refreshSourceETags() }
+            .task(id: homeReloadKey) {
+                activeFilterTags.removeAll()
+                genreMatchAll = true
+                visibleSiteLimit = 8
+                if let active = app.selectedHomeSource {
+                    let initialUps = app.effectiveUpstreamIDs(for: active)
+                    selectedUpstreamIDs = initialUps
+                    app.prefetchLeadingCovers(for: active, limit: 12)
+                    let includeNSFW = app.effectiveShowNSFW(for: active.id)
+                    let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: includeNSFW, upstreamIDs: initialUps)
+                    let hasJSBrowsePlugin = active.upstreams.contains { up in
+                        (initialUps.isEmpty || initialUps.contains(up.id)) && (up.kind == .vbookJS || up.kind == .vaxJS)
+                    }
+                    if supportsBrowse && !hasJSBrowsePlugin {
+                        app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: initialUps)
+                    }
+                    let byUp = app.worksByUpstream(for: active).byUpstream
+                    let anySelectedEmpty = initialUps.isEmpty
+                        ? active.catalog.isEmpty
+                        : initialUps.contains { (byUp[$0]?.isEmpty ?? true) }
+                    if anySelectedEmpty,
+                       active.hasDynamicUpstream,
+                       !app.loadingSplitCatalogIDs.contains(active.id.rawValue) {
+                        if supportsBrowse {
+                            let existingBrowse = app.browseState(for: active.id, upstreamIDs: initialUps)
+                            let hasLiveTask = app.hasActiveBrowseTask(forSource: active.id, upstreamIDs: initialUps)
+                            if existingBrowse.items.isEmpty && (!existingBrowse.isLoading || !hasLiveTask) {
+                                await app.loadBrowseTabAndWait(sourceID: active.id, upstreamIDs: initialUps, reset: true)
+                            }
+                        } else {
+                            await app.rehydrateSource(active.id, force: false, upstreamIDs: initialUps)
+                        }
+                    } else if active.catalog.contains(where: { $0.kind == .music }) {
+                        app.harvestMetadataForSource(active.id)
+                    }
+                    if supportsBrowse && hasJSBrowsePlugin && !Task.isCancelled {
+                        app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: initialUps)
+                    }
+                } else {
+                    selectedUpstreamIDs.removeAll()
+                }
+            }
+            .onChange(of: app.autoFailoverGeneration) { _, _ in
+                if let active = app.selectedHomeSource,
+                   (app.activeUpstreamIDsBySource[active.id.rawValue] ?? []).isEmpty {
+                    let nextUps = app.effectiveUpstreamIDs(for: active)
+                    if !nextUps.isEmpty && nextUps != selectedUpstreamIDs {
+                        selectedUpstreamIDs = nextUps
+                    }
+                }
+            }
+            .onChange(of: app.pendingCrossSourceSearch, initial: true) { _, pendingQuery in
+                guard let pendingQuery = pendingQuery?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !pendingQuery.isEmpty else { return }
+                activeSheet = nil
+                if !homePath.isEmpty {
+                    homePath = NavigationPath()
+                }
+                searchScopeMode = .allSources
+                if !searchExpanded {
+                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+                        searchExpanded = true
+                    }
+                }
+            }
+            .onChange(of: app.pendingMihonRepoURL) { _, pendingURL in
+                guard let pendingURL, !pendingURL.isEmpty else { return }
+                app.pendingMihonRepoURL = nil
+                onOpenKeiyoushiRepo(pendingURL)
+            }
+            .onChange(of: app.activeUpstreamIDsBySource[app.selectedHomeSource?.id.rawValue ?? ""]) { _, newIDs in
+                guard let active = app.selectedHomeSource, let newIDs, !newIDs.isEmpty else { return }
+                let nextSet = Set(newIDs)
+                if nextSet != selectedUpstreamIDs {
+                    selectedUpstreamIDs = nextSet
+                    app.loadGenresIfNeeded(sourceID: active.id, upstreamIDs: nextSet)
+                }
+            }
+    }
+}
+
+private struct HomeScrollContentView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let activeSource: SourceManifest?
+    let effectiveHomeUpstreamIDs: Set<String>
+    let activeSiteName: String?
+    @Binding var viewportWidth: CGFloat
+    @Binding var searchExpanded: Bool
+    @Binding var searchScopeMode: HomeSearchScopeMode
+    @Binding var selectedUpstreamIDs: Set<String>
+    @Binding var selectedCategory: String
+    @Binding var activeFilterTags: Set<String>
+    @Binding var genreMatchAll: Bool
+    @Binding var visibleSiteLimit: Int
+    @Binding var mergedKindFilter: MediaKind?
+    @Binding var activeSheet: HomeSheet?
+    let actions: HomeSourceActions
+
+    var body: some View {
+        let hPad: CGFloat = viewportWidth >= 700 ? 24 : 18
+        ScrollView {
+            // Single-level vertical virtualization: keep outer container non-lazy so inner LazyVGrid/LazyVStack containers never lose _ScrollLayoutVisibleRect!
+            VStack(alignment: .leading, spacing: 0) {
+                if app.visibleSources.count > 1 || app.isMergedHome || !app.allLiveTVChannels.isEmpty {
+                    HomeSourceSwitcherStripView(
+                        selectedCategory: $selectedCategory,
+                        selectedUpstreamIDs: $selectedUpstreamIDs,
+                        activeFilterTags: $activeFilterTags,
+                        genreMatchAll: $genreMatchAll,
+                        visibleSiteLimit: $visibleSiteLimit,
+                        activeSheet: $activeSheet
+                    )
+                    .padding(.bottom, 18)
+                }
+
+                if searchExpanded {
+                    SourceSearchOverlayView(
+                        scopeMode: $searchScopeMode,
+                        currentSourceID: activeSource?.id,
+                        currentSourceName: activeSource?.name,
+                        mergedSourceIDs: app.isMergedHome ? Set(app.effectiveMergedSources.map(\.id.rawValue)) : nil,
+                        currentUpstreamIDs: app.isMergedHome ? [] : effectiveHomeUpstreamIDs,
+                        currentUpstreamName: activeSiteName,
+                        isMergedHome: app.isMergedHome,
+                        onOpenReverseImageSearch: {
+                            activeSheet = .reverseImageSearch
+                        },
+                        onClose: {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+                                searchExpanded = false
+                            }
+                        }
+                    )
+                    .padding(.bottom, 18)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                } else if app.isMergedHome {
+                    HomeMergedHubView(
+                        viewportWidth: viewportWidth,
+                        mergedKindFilter: $mergedKindFilter,
+                        activeSheet: $activeSheet
+                    )
+                } else if let activeSource {
+                    HomeIsolatedSourceView(
+                        source: activeSource,
+                        viewportWidth: viewportWidth,
+                        selectedUpstreamIDs: $selectedUpstreamIDs,
+                        selectedCategory: $selectedCategory,
+                        activeFilterTags: $activeFilterTags,
+                        genreMatchAll: genreMatchAll,
+                        visibleSiteLimit: $visibleSiteLimit,
+                        actions: actions
+                    )
+                } else {
+                    HomeEmptyStateView(activeSheet: $activeSheet)
+                        .padding(.bottom, 18)
+                }
+            }
+            .padding(.horizontal, hPad)
+            .padding(.top, 6)
+            .padding(.bottom, 24)
+        }
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { _, newWidth in
+            if newWidth > 0 && abs(newWidth - viewportWidth) > 1 {
+                viewportWidth = newWidth
+            }
+        }
+        .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
+        .trackTabBarScroll()
+        .refreshable {
+            await app.syncDocumentsLibrarySources(force: false)
+            if let active = app.selectedHomeSource {
+                let activeUps = active.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: active.id))
+                let validUps = Set(activeUps.map(\.id))
+                let scoped = selectedUpstreamIDs.intersection(validUps)
+                let effectiveUps = scoped.isEmpty ? app.effectiveUpstreamIDs(for: active) : scoped
+                if UpstreamRunner.supportsBrowseTabs(for: active, includeNSFW: app.effectiveShowNSFW(for: active.id), upstreamIDs: effectiveUps) {
+                    await BrowsePageCache.shared.clear(sourceID: active.id.rawValue)
+                    await SourceGenreCache.shared.clear(sourceID: active.id.rawValue)
+                    await app.loadBrowseTabAndWait(sourceID: active.id, upstreamIDs: effectiveUps, reset: true, forceNetworkRefresh: true)
+                } else if active.hasDynamicUpstream {
+                    await BrowsePageCache.shared.clear(sourceID: active.id.rawValue)
+                    await app.rehydrateSource(active.id, force: true, upstreamIDs: effectiveUps)
+                } else if app.localBookmarks.contains(where: { $0.sourceIDRaw == active.id.rawValue }) {
+                    _ = await app.rescanLocalSource(active.id)
+                }
+            }
+        }
+        .onScrollPhaseChange { _, phase in
+            ScrollMotionGate.shared.isScrolling = phase.isScrolling
+        }
+        .onDisappear {
+            ScrollMotionGate.shared.isScrolling = false
+        }
+    }
+}
+
+// MARK: - Independent Source Switcher vs User-Opted Merged Mode
+
+private struct HomeSourceSwitcherStripView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var homePillNS
+    @Binding var selectedCategory: String
+    @Binding var selectedUpstreamIDs: Set<String>
+    @Binding var activeFilterTags: Set<String>
+    @Binding var genreMatchAll: Bool
+    @Binding var visibleSiteLimit: Int
+    @Binding var activeSheet: HomeSheet?
+
+    var body: some View {
+        let pillShape = app.theme.pillShape()
+        let dark = app.effectiveCanvasIsDark
+        let unselectedFill: Color = dark ? Color.white.opacity(0.11) : Color.black.opacity(0.065)
+        let unselectedBorder: Color = dark ? Color.white.opacity(0.20) : Color.black.opacity(0.12)
+        let unselectedInk: Color = dark ? Color.white.opacity(0.90) : Color(hex: "#1C1E26")
+
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(app.visibleSources, id: \.id) { src in
+                    HomeSourceSwitcherPillButton(
+                        src: src,
+                        pillShape: pillShape,
+                        unselectedFill: unselectedFill,
+                        unselectedBorder: unselectedBorder,
+                        unselectedInk: unselectedInk,
+                        homePillNS: homePillNS,
+                        onSelect: {
+                            HapticTap.selection()
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
+                                app.isMergedHome = false
+                                app.setActiveHomeSource(src.id.rawValue)
+                                selectedCategory = "Tất cả"
+                                selectedUpstreamIDs = app.effectiveUpstreamIDs(for: src)
+                                activeFilterTags.removeAll()
+                                genreMatchAll = true
+                                visibleSiteLimit = 8
+                            }
+                        },
+                        onOpenSheet: { activeSheet = $0 }
+                    )
+                }
+
+                ForEach(app.customMergeGroups) { group in
+                    HomeMergeGroupSwitcherPillButton(
+                        group: group,
+                        pillShape: pillShape,
+                        unselectedFill: unselectedFill,
+                        unselectedBorder: unselectedBorder,
+                        unselectedInk: unselectedInk,
+                        homePillNS: homePillNS,
+                        onSelect: {
+                            HapticTap.selection()
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
+                                app.activateMergeGroup(group)
+                                app.isMergedHome = true
+                                selectedCategory = "Tất cả"
+                                selectedUpstreamIDs.removeAll()
+                                activeFilterTags.removeAll()
+                                genreMatchAll = true
+                                visibleSiteLimit = 8
+                            }
+                            app.persistSoon()
+                        }
+                    )
+                }
+
+                if app.visibleSources.count >= 2 || app.isMergedHome {
+                    HomeMergeTogglePillButton(
+                        pillShape: pillShape,
+                        unselectedFill: unselectedFill,
+                        unselectedBorder: unselectedBorder,
+                        homePillNS: homePillNS,
+                        onOpenMergedConfig: { activeSheet = .mergedConfig }
+                    )
+                }
+
+                if !app.allLiveTVChannels.isEmpty {
+                    Button {
+                        HapticTap.light()
+                        activeSheet = .liveTVHub
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "tv")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                            Text("Truyền hình")
+                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
+                        }
+                        .foregroundStyle(unselectedInk)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 44)
+                        .background {
+                            pillShape
+                                .fill(unselectedFill)
+                                .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
+                        }
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                    .accessibilityLabel("Mở Truyền hình Trực tuyến")
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+private struct HomeSourceSwitcherPillButton: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let src: SourceManifest
+    let pillShape: MeineThemeShape
+    let unselectedFill: Color
+    let unselectedBorder: Color
+    let unselectedInk: Color
+    let homePillNS: Namespace.ID
+    let onSelect: () -> Void
+    let onOpenSheet: (HomeSheet) -> Void
+
+    var body: some View {
+        let isSelected = !app.isMergedHome && app.selectedHomeSource?.id == src.id
+        let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+        let selectedInk = src.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
+        let sym = src.design?.iconSymbol ?? (src.catalog.first?.symbol ?? "antenna.radiowaves.left.and.right")
+        Button(action: onSelect) {
+            HStack(spacing: 6) {
+                Image(systemName: sym)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isSelected ? selectedInk : accent)
+                Text(src.name)
+                    .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(isSelected ? .bold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isSelected ? selectedInk : unselectedInk)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .frame(minHeight: 44)
+            .background {
+                if isSelected {
+                    if reduceMotion {
+                        pillShape.fill(accent)
+                    } else {
+                        pillShape.fill(accent)
+                            .matchedGeometryEffect(id: "homeActivePill", in: homePillNS)
+                    }
+                } else {
+                    pillShape
+                        .fill(unselectedFill)
+                        .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
+                }
+            }
+        }
+        .buttonStyle(TactileCardButtonStyle())
+        .contextMenu {
+            Button {
+                HapticTap.light()
+                onOpenSheet(.designStudio(src))
+            } label: {
+                Label("Bố cục & Sắp xếp UI", systemImage: "rectangle.3.group")
+            }
+            Button {
+                HapticTap.light()
+                onOpenSheet(.manageSource(src.id))
+            } label: {
+                Label("Quản lý & cập nhật nguồn", systemImage: "slider.horizontal.3")
+            }
+        }
+        .accessibilityLabel("Nguồn \(src.name)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct HomeMergeGroupSwitcherPillButton: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let group: CustomSourceMergeGroup
+    let pillShape: MeineThemeShape
+    let unselectedFill: Color
+    let unselectedBorder: Color
+    let unselectedInk: Color
+    let homePillNS: Namespace.ID
+    let onSelect: () -> Void
+
+    var body: some View {
+        let isGroupSelected = app.isMergedHome && app.activeMergeGroupID == group.id
+        Button(action: onSelect) {
+            HStack(spacing: 6) {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.caption.weight(.semibold))
+                Text(group.name)
+                    .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(isGroupSelected ? .bold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isGroupSelected ? app.theme.filledAccentInkColor : unselectedInk)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .frame(minHeight: 44)
+            .background {
+                if isGroupSelected {
+                    if reduceMotion {
+                        pillShape.fill(app.theme.filledAccentColor)
+                    } else {
+                        pillShape.fill(app.theme.filledAccentColor)
+                            .matchedGeometryEffect(id: "homeActivePill", in: homePillNS)
+                    }
+                } else {
+                    pillShape
+                        .fill(unselectedFill)
+                        .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
+                }
+            }
+        }
+        .buttonStyle(TactileCardButtonStyle())
+        .accessibilityLabel("Nhóm gộp \(group.name)")
+        .accessibilityAddTraits(isGroupSelected ? .isSelected : [])
+    }
+}
+
+private struct HomeMergeTogglePillButton: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let pillShape: MeineThemeShape
+    let unselectedFill: Color
+    let unselectedBorder: Color
+    let homePillNS: Namespace.ID
+    let onOpenMergedConfig: () -> Void
+
+    var body: some View {
+        let hasActiveGroup = app.activeMergeGroupID != nil && app.customMergeGroups.contains(where: { $0.id == app.activeMergeGroupID })
+        let on = app.isMergedHome && !hasActiveGroup
+        Button {
+            let hasExplicitConfig = !app.mergedSourceIDs.isEmpty || !app.customMergeGroups.isEmpty
+            if on || (!hasExplicitConfig && !app.isMergedHome) {
+                HapticTap.light()
+                onOpenMergedConfig()
+            } else {
+                HapticTap.selection()
+                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
+                    app.activeMergeGroupID = nil
+                    app.isMergedHome = true
+                }
+                app.persistSoon()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.caption.weight(.semibold))
+                Text("Gộp")
+                    .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(on ? .bold : .medium))
+            }
+            .foregroundStyle(on ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .frame(minHeight: 44)
+            .background {
+                if on {
+                    if reduceMotion {
+                        pillShape.fill(app.theme.filledAccentColor)
+                    } else {
+                        pillShape.fill(app.theme.filledAccentColor)
+                            .matchedGeometryEffect(id: "homeActivePill", in: homePillNS)
+                    }
+                } else {
+                    pillShape
+                        .fill(unselectedFill)
+                        .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.75))
+                }
+            }
+        }
+        .buttonStyle(TactileCardButtonStyle())
+        .contextMenu {
+            Button {
+                HapticTap.light()
+                onOpenMergedConfig()
+            } label: {
+                Label("Tuỳ chọn nhóm gộp", systemImage: "slider.horizontal.3")
+            }
+        }
+        .accessibilityLabel("Gộp nhiều nguồn")
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+private struct HomeSheetRouterView: View {
+    @Environment(AppModel.self) private var app
+    let sheet: HomeSheet
+    @Binding var activeSheet: HomeSheet?
+    @Binding var homePath: NavigationPath
+    let selectedUpstreamIDs: Set<String>
+    let genreMatchAll: Bool
+    let currentSelectedGenres: (SourceManifest, Set<String>) -> [SourceGenre]
+    let onApplySiteSelection: (SourceManifest, Set<String>) -> Void
+    let onApplyGenreSelection: (SourceManifest, Set<String>, [SourceGenre], Bool) -> Void
+
+    var body: some View {
+        switch sheet {
+        case .addSource:
+            SourceImportSheet()
+        case .designStudio(let src):
+            SourceDesignStudioSheet(source: app.source(byID: src.id) ?? src)
+        case .manageSource(let sid):
+            NavigationStack {
+                SourceDetailManagementView(sourceID: sid, isPresentedInSheet: true)
+            }
+        case .mergedConfig:
+            MergedHubConfigSheet()
+        case .createPlaylist:
+            CreateCollectionSheet()
+        case .addToPlaylist(let sid, let item):
+            AddToPlaylistSheet(sourceID: sid, item: item)
+        case .theme:
+            DrawerChrome { MeineAppearanceStudioView(showTitleHeader: true) }
+                .presentationDetents([.medium, .large])
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+        case .sitePicker(let sid):
+            let currentUps = app.source(byID: sid).map { src in
+                let valid = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
+                let inter = selectedUpstreamIDs.intersection(valid)
+                return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
+            } ?? selectedUpstreamIDs
+            SourceSitePickerSheet(
+                sourceID: sid,
+                initialUpstreamIDs: currentUps,
+                onOpenWebView: { webURL, title in
+                    activeSheet = nil
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        activeSheet = .webView(webURL, title, sid)
+                    }
+                }
+            ) { committedIDs in
+                if let src = app.source(byID: sid) {
+                    onApplySiteSelection(src, committedIDs)
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .meineSheetPresentation()
+        case .genrePicker(let sid):
+            if let src = app.source(byID: sid) {
+                let valid = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
+                let activeIDs = {
+                    let inter = selectedUpstreamIDs.intersection(valid)
+                    return inter.isEmpty ? app.effectiveUpstreamIDs(for: src) : inter
+                }()
+                let liveGenres = currentSelectedGenres(src, activeIDs)
+                SourceGenrePickerSheet(
+                    sourceID: sid,
+                    activeUpstreamIDs: activeIDs,
+                    initialSelectedGenres: liveGenres,
+                    initialMatchAll: genreMatchAll
+                ) { committedGenres, matchAll in
+                    onApplyGenreSelection(src, activeIDs, committedGenres, matchAll)
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+            }
+        case .webView(let url, let title, let sid):
+            SourceWebViewSheet(url: url, title: title) {
+                Task {
+                    SharedDeadHostCache.shared.clearAll()
+                    ParkJSRuntimeHost.shared.clearTransientResponseCache()
+                    await BrowsePageCache.shared.clear(sourceID: sid.rawValue)
+                    await SourceGenreCache.shared.clear(sourceID: sid.rawValue)
+                    let effectiveUps: Set<String> = {
+                        guard let src = app.source(byID: sid) else { return selectedUpstreamIDs }
+                        let valid = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid)).map(\.id))
+                        let scoped = selectedUpstreamIDs.intersection(valid)
+                        return scoped.isEmpty ? app.effectiveUpstreamIDs(for: src) : scoped
+                    }()
+                    if let src = app.source(byID: sid),
+                       UpstreamRunner.supportsBrowseTabs(for: src, includeNSFW: app.effectiveShowNSFW(for: src.id), upstreamIDs: effectiveUps) {
+                        await app.loadBrowseTabAndWait(sourceID: sid, upstreamIDs: effectiveUps, reset: true, forceNetworkRefresh: true)
+                    } else {
+                        await app.rehydrateSource(sid, force: true, upstreamIDs: effectiveUps)
+                    }
+                }
+            }
+        case .keiyoushiBrowser(let repo, let targetSourceID):
+            KeiyoushiRepoBrowserSheet(
+                repo: repo,
+                targetMergeSourceID: targetSourceID ?? app.defaultKeiyoushiMergeTargetID()
+            ) { shouldCloseAll in
+                if shouldCloseAll {
+                    activeSheet = nil
+                }
+            }
+        case .liveTVHub:
+            LiveTVHubView { sid, channel in
+                activeSheet = nil
+                Task { @MainActor in
+                    await Task.yield()
+                    homePath.append(Route.item(sid.rawValue, channel.id, nil))
+                }
+            }
+        case .reverseImageSearch:
+            ReverseImageSearchView()
+        case .personalSourceEditor(let sid):
+            PersonalSourceBuilderSheet(existingSourceID: sid)
+        case .musicWidgetStudio(let editing):
+            MusicWidgetStudioSheet(editingWidget: editing)
+        case .toolsHub:
+            NavigationStack {
+                MeineToolsHubBuilder.makeView(embedInNavigationStack: false)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Đóng") { activeSheet = nil }
+                        }
+                    }
+            }
+            .presentationDragIndicator(.visible)
+        }
+    }
+}
+
+private struct HomeOptionsMenuView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let source: SourceManifest?
+    let selectedUpstreamIDs: Set<String>
+    @Binding var refreshingSourceID: SourceID?
+    @Binding var activeSheet: HomeSheet?
+
+    var body: some View {
         Menu {
             if let source {
                 let includeNSFW = app.effectiveShowNSFW(for: source.id)
-                let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: selectedUpstreamIDs)
                 let siteName: String = {
                     if selectedUpstreamIDs.count == 1, let uid = selectedUpstreamIDs.first {
                         return source.browsableUpstreams(includeNSFW: includeNSFW).first(where: { $0.id == uid })?.displayTitle ?? source.name
@@ -3226,10 +2343,1672 @@ struct HomeView: View {
         }
         .accessibilityLabel(source.map { "Tùy chọn nguồn \($0.name)" } ?? "Tùy chọn giao diện & nguồn")
     }
+}
 
-    private func sourceHeroBanner(source: SourceManifest, urlString: String, workCount: Int, accent: Color) -> some View {
+private struct HomeRouteDestinationView: View {
+    @Environment(AppModel.self) private var app
+    let route: Route
+    @Binding var homePath: NavigationPath
+    let selectedUpstreamIDs: Set<String>
+
+    var body: some View {
+        switch route {
+        case .item(let source, let item, let chapterIdx):
+            let sid = SourceID(rawValue: source)
+            if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID || app.downloads.isDownloaded(sourceID: sid, itemID: item)),
+               let found = app.item(sourceID: sid, itemID: item) {
+                PlayerHost(sourceID: sid, item: found, initialChapterIndex: chapterIdx)
+            } else {
+                MissingView()
+            }
+        case .work(let source, let workID):
+            if let sid = app.sources.first(where: { $0.id.rawValue == source })?.id {
+                WorkDetailView(sourceID: sid, workID: workID) { s, it, chIdx in
+                    homePath.append(Route.item(s.rawValue, it.id, chIdx))
+                }
+            } else {
+                MissingView()
+            }
+        case .collection(let collectionID):
+            if let col = app.visibleCollections.first(where: { $0.id == collectionID }) {
+                CollectionDetailView(collection: col)
+            } else {
+                MissingView()
+            }
+        case .genre(let name, let kind, let sourceIDRaw):
+            let sid = sourceIDRaw.map(SourceID.init(rawValue:))
+            let scopedUps: Set<String> = {
+                guard let sid, sid == app.selectedHomeSource?.id else { return [] }
+                return selectedUpstreamIDs
+            }()
+            GenreExploreView(
+                genreName: name,
+                initialKind: kind,
+                initialSourceID: sid,
+                initialUpstreamIDs: scopedUps
+            )
+        }
+    }
+}
+
+private struct HomeEmptyStateView: View {
+    @Environment(AppModel.self) private var app
+    @Binding var activeSheet: HomeSheet?
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "antenna.radiowaves.left.and.right")
+                .font(.system(size: 42, weight: .ultraLight))
+                .foregroundStyle(app.theme.secondaryInkColor)
+            Text("Chưa có nguồn nào")
+                .font(.headline)
+                .foregroundStyle(app.theme.inkColor)
+            HStack(spacing: 10) {
+                MeineActionButton(title: "Thêm nguồn", systemImage: "plus", prominent: true) {
+                    activeSheet = .addSource
+                }
+                MeineActionButton(title: "Dán từ bộ nhớ tạm", systemImage: "doc.on.clipboard", prominent: false) {
+                    Task {
+                        await ClipboardAutoImportCoordinator.shared.pasteAndImportManually(app: app)
+                    }
+                }
+            }
+            .frame(maxWidth: 360)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 48)
+    }
+}
+
+private struct HomeTrackContextMenuView: View {
+    @Environment(AppModel.self) private var app
+    let sourceID: SourceID
+    let item: CatalogItem
+    var work: CatalogWork? = nil
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        SourceDownloadContextMenuItems(sourceID: sourceID, item: item, work: work)
+        if item.kind == .music {
+            Button {
+                onAddToPlaylist(sourceID, item)
+            } label: {
+                Label("Thêm vào Playlist", systemImage: "text.badge.plus")
+            }
+        }
+        Button {
+            app.toggleVault(sourceID: sourceID, item: item)
+        } label: {
+            Label(
+                app.inVault(sourceID: sourceID, item: item) ? "Bỏ lưu" : "Lưu",
+                systemImage: app.inVault(sourceID: sourceID, item: item) ? "bookmark.slash" : "bookmark"
+            )
+        }
+    }
+}
+
+// MARK: - Isolated Per-Source Space (100% Creative Source-Owner Layouts, Zero Duplication)
+
+private struct HomeIsolatedSourceView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let viewportWidth: CGFloat
+    @Binding var selectedUpstreamIDs: Set<String>
+    @Binding var selectedCategory: String
+    @Binding var activeFilterTags: Set<String>
+    let genreMatchAll: Bool
+    @Binding var visibleSiteLimit: Int
+    let actions: HomeSourceActions
+
+    var body: some View {
+        let includeNSFW = app.effectiveShowNSFW(for: source.id)
+        let activeUps = source.browsableUpstreams(includeNSFW: includeNSFW)
+        let validUpIDs = Set(activeUps.map(\.id))
+        let activeUpstreamIDs: Set<String> = {
+            guard activeUps.count > 1 else { return [] }
+            let inter = selectedUpstreamIDs.intersection(validUpIDs)
+            return inter.isEmpty ? app.effectiveUpstreamIDs(for: source) : inter
+        }()
+        let singleSelectedUpstreamID: String? = (activeUpstreamIDs.count == 1) ? activeUpstreamIDs.first : nil
+        let activeSiteName: String? = {
+            if activeUpstreamIDs.count == 1, let uid = singleSelectedUpstreamID {
+                return activeUps.first(where: { $0.id == uid })?.displayTitle
+            }
+            if activeUpstreamIDs.count > 1 {
+                return "\(activeUpstreamIDs.count) trang đã chọn"
+            }
+            return nil
+        }()
+        let accent = source.design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+        let preferredLayout = source.design?.defaultLayout ?? "auto"
+        let headerStyle = source.design?.headerStyle ?? "floating"
+
+        let upstreamIndex = app.worksByUpstream(for: source)
+        let scopedAllWorks: [CatalogWork] = {
+            if activeUpstreamIDs.isEmpty {
+                return app.groupedWorks(for: source)
+            }
+            if let uid = singleSelectedUpstreamID {
+                return upstreamIndex.byUpstream[uid] ?? []
+            }
+            var out: [CatalogWork] = []
+            var seen = Set<String>()
+            for up in activeUps where activeUpstreamIDs.contains(up.id) {
+                for w in (upstreamIndex.byUpstream[up.id] ?? []) where seen.insert(w.id).inserted {
+                    out.append(w)
+                }
+            }
+            return out
+        }()
+        let scopedCatalogCount: Int = activeUpstreamIDs.isEmpty ? source.catalog.count : scopedAllWorks.count
+
+        let metrics = app.homeMetrics(for: source)
+        let musicItems: [CatalogItem] = {
+            guard !activeUpstreamIDs.isEmpty else { return metrics.musicItems }
+            return metrics.musicItems.filter { item in
+                activeUpstreamIDs.contains { uid in AppModel.itemMatchesUpstream(item, upstreamID: uid) }
+            }
+        }()
+        let isMusicFocused = !musicItems.isEmpty && Double(musicItems.count) / Double(max(scopedCatalogCount, 1)) >= 0.6
+        let isDefaultSingleSite = activeUps.count <= 1 || (activeUps.first.map { activeUpstreamIDs == Set([$0.id]) } ?? false)
+        let usesSDUI = isDefaultSingleSite && source.home != nil && (preferredLayout == "auto" || preferredLayout == "sdui")
+        let hasHeroBanner = (source.design?.heroBannerURL?.isEmpty == false) && headerStyle == "heroBanner"
+        let showExternalHeroBanner = hasHeroBanner && !(usesSDUI && metrics.sduiHasHero) && isDefaultSingleSite
+        let showExternalContinue = !(usesSDUI && metrics.sduiHasContinueRail)
+        let heroBannerURL = showExternalHeroBanner ? source.design?.heroBannerURL : nil
+        let workByItemID = app.workByItemID(for: source)
+        let foldedFilterTags = Set(activeFilterTags.map { GenreSlugHelper.canonicalKey($0) }.filter { !$0.isEmpty })
+        let shortsItems: [CatalogItem] = metrics.shortsItems.filter { item in
+            if !activeUpstreamIDs.isEmpty, !activeUpstreamIDs.contains(where: { uid in AppModel.itemMatchesUpstream(item, upstreamID: uid) }) {
+                return false
+            }
+            if let w = workByItemID[item.id], metrics.featuredWorkIDs.contains(w.id) { return false }
+            if let heroBannerURL, !heroBannerURL.isEmpty, item.coverURL == heroBannerURL { return false }
+            if !foldedFilterTags.isEmpty {
+                let itemKeys = Set((item.tags + item.genres).map { GenreSlugHelper.canonicalKey($0) })
+                if genreMatchAll {
+                    if !foldedFilterTags.isSubset(of: itemKeys) { return false }
+                } else if foldedFilterTags.isDisjoint(with: itemKeys) {
+                    return false
+                }
+            }
+            return true
+        }
+        let showExternalShorts = !shortsItems.isEmpty && !(usesSDUI && metrics.sduiHasShorts) && (selectedCategory == "Tất cả" || selectedCategory == "Shorts")
+
+        let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: activeUpstreamIDs)
+        let browseState = supportsBrowse ? app.browseState(for: source.id, upstreamIDs: activeUpstreamIDs) : SourceBrowseState()
+        let firstSelectedUpstreamID = singleSelectedUpstreamID ?? activeUps.first(where: { activeUpstreamIDs.contains($0.id) })?.id
+        let siteWebURL = UpstreamRunner.webURL(forSource: source, upstreamID: firstSelectedUpstreamID)
+        let localGenres = isMusicFocused ? [] : app.availableGenres(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
+        let isMangaSourceBar: Bool = source.id.rawValue == "meine.manga.verified-bundle"
+            || source.id.rawValue == "keiyoushi.meine.manga"
+            || source.upstreams.contains(where: {
+                ($0.kind == .wpManga || $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .otruyen)
+                    && ($0.config["isAnime"]?.bool != true && $0.config["defaultKind"]?.string != "cinema")
+            })
+        let showUnifiedBar = activeUps.count > 1 || supportsBrowse || isMangaSourceBar || localGenres.count >= 2 || !activeFilterTags.isEmpty || !activeUpstreamIDs.isEmpty
+
+        let combinedKinds: Set<MediaKind> = {
+            var set = Set(scopedAllWorks.map(\.kind))
+            for w in browseState.works { set.insert(w.kind) }
+            return set
+        }()
+        let scopedActiveUpstreams: [UpstreamDescriptor] = source.activeUpstreams(includeNSFW: includeNSFW).filter { up in
+            activeUpstreamIDs.isEmpty || activeUpstreamIDs.contains(up.id)
+        }
+        let detectedDomain = SourceDomainDetector.detect(
+            source: source,
+            activeUpstreams: scopedActiveUpstreams.isEmpty ? nil : scopedActiveUpstreams
+        )
+        let isSpokenAudioSource = detectedDomain == .spokenAudio
+            || source.defaultAudioMode?.lowercased() == "spokenword"
+        let isMusicSourceShelf = !isSpokenAudioSource && (
+            detectedDomain == .music
+                || isMusicFocused
+                || scopedActiveUpstreams.contains(where: { $0.kind == .meineMusic })
+                || selectedCategory == "Nhạc"
+        )
+        let quickShortLaunchItem: CatalogItem? = shortsItems.first
+            ?? browseState.items.first(where: { $0.kind == .shorts })
+            ?? scopedAllWorks.first(where: { $0.kind == .shorts })?.primaryItem
+
+        let usingLiveBrowse = supportsBrowse && (
+            !browseState.items.isEmpty
+                || browseState.isLoading
+                || browseState.errorMessage != nil
+                || !browseState.selectedGenres.isEmpty
+        )
+        let rawBrowseWorks = browseState.works
+        let browseWorks: [CatalogWork] = {
+            guard selectedCategory != "Tất cả" else { return rawBrowseWorks }
+            switch selectedCategory {
+            case "Phim":
+                return rawBrowseWorks.filter { $0.kind == .cinema || $0.kind == .shortFilm }
+            case "Shorts":
+                return rawBrowseWorks.filter { $0.kind == .shorts }
+            case "Truyện tranh":
+                return rawBrowseWorks.filter { $0.kind == .manga }
+            case "Tiểu thuyết":
+                return rawBrowseWorks.filter { $0.kind == .novel }
+            case "Nhạc":
+                return rawBrowseWorks.filter { $0.kind == .music }
+            default:
+                return rawBrowseWorks
+            }
+        }()
+        let isFocusedLiveFilter = selectedCategory != "Tất cả"
+            || !browseState.selectedGenres.isEmpty
+            || !activeFilterTags.isEmpty
+        let hasFilter = (selectedCategory != "Tất cả") || !activeFilterTags.isEmpty
+        let isMultiSiteStaticOverview = activeUps.count > 1 && (activeUpstreamIDs.isEmpty || activeUpstreamIDs.count >= 2)
+        let excludeInlineShorts = showExternalShorts && selectedCategory == "Tất cả" && isMultiSiteStaticOverview
+        let baseStaticWorks = excludeInlineShorts
+            ? scopedAllWorks.filter { $0.kind != .shorts }
+            : scopedAllWorks
+        let groupedWorks = hasFilter ? actions.filteredWorks(baseStaticWorks) : baseStaticWorks
+        let usesCustomHomeSDUI = (source.home != nil) && usesSDUI && activeFilterTags.isEmpty && selectedCategory == "Tất cả"
+        let editorialHandlesLive = usingLiveBrowse && !(browseState.errorMessage != nil && browseState.items.isEmpty) && !browseWorks.isEmpty
+        let editorialHandlesStatic = !usingLiveBrowse && !usesCustomHomeSDUI && !scopedAllWorks.isEmpty && !groupedWorks.isEmpty && !isMultiSiteStaticOverview && preferredLayout != "editorial"
+        let editorialHandlesContinue = editorialHandlesLive || editorialHandlesStatic
+        let upstreamSig = activeUpstreamIDs.sorted().joined(separator: ",")
+
+        VStack(alignment: .leading, spacing: 0) {
+            if showUnifiedBar {
+                HomeUnifiedSourceControlBarView(
+                    source: source,
+                    upstreams: activeUps,
+                    activeUpstreamIDs: activeUpstreamIDs,
+                    browseState: browseState,
+                    supportsBrowse: supportsBrowse,
+                    siteName: activeSiteName,
+                    webURL: siteWebURL,
+                    accent: accent,
+                    activeFilterTags: $activeFilterTags,
+                    genreMatchAll: genreMatchAll,
+                    actions: actions
+                )
+                .padding(.bottom, 14)
+            }
+
+            if source.isPersonal || combinedKinds.count >= 2 {
+                HomePersonalCategoryBarView(
+                    source: source,
+                    combinedKinds: combinedKinds,
+                    accent: accent,
+                    selectedCategory: $selectedCategory,
+                    onEditPersonalSource: { actions.openSheet(.personalSourceEditor(source.id)) }
+                )
+                .padding(.bottom, 14)
+            }
+
+            if isMusicSourceShelf {
+                let fallbackTrack = musicItems.first
+                    ?? browseState.items.first(where: { $0.kind == .music })
+                    ?? scopedAllWorks.first(where: { $0.kind == .music })?.primaryItem
+                MusicWidgetHomeShelfView(
+                    fallbackSourceID: source.id,
+                    fallbackItem: fallbackTrack,
+                    accent: accent,
+                    onOpenStudio: { editing in
+                        actions.openSheet(.musicWidgetStudio(editing))
+                    }
+                )
+                .padding(.bottom, 16)
+            }
+
+            if let firstShort = quickShortLaunchItem,
+               (selectedCategory == "Tất cả" || selectedCategory == "Shorts") {
+                HomeQuickShortsLaunchButtonView(accent: accent) {
+                    actions.openRoute(Route.item(source.id.rawValue, firstShort.id, nil))
+                }
+                .padding(.bottom, 16)
+            }
+
+            if showExternalHeroBanner, let bannerURL = source.design?.heroBannerURL {
+                HomeSourceHeroBannerView(source: source, urlString: bannerURL, workCount: scopedAllWorks.count, accent: accent)
+                    .padding(.bottom, 18)
+            }
+
+            if showExternalContinue && !editorialHandlesContinue {
+                ContinueRibbonSection(allowedIDs: [source.id], accent: accent)
+                    .padding(.bottom, 18)
+            }
+
+            if showExternalShorts && !(editorialHandlesContinue && detectedDomain == .shorts) {
+                HomeShortsPosterStripView(
+                    source: source,
+                    items: shortsItems,
+                    accent: accent,
+                    onAddToPlaylist: { sid, it in actions.openSheet(.addToPlaylist(sid, it)) }
+                )
+                .padding(.bottom, 18)
+            }
+
+            if !usingLiveBrowse {
+                SourceHydratingBanner(
+                    sourceID: source.id.rawValue,
+                    isCatalogEmpty: scopedCatalogCount == 0 && browseState.items.isEmpty,
+                    isBrowseLoading: browseState.isLoading,
+                    activeUpstreamIDs: activeUpstreamIDs,
+                    accent: accent,
+                    onOpenWebView: siteWebURL.map { url in
+                        { actions.openSheet(.webView(url, activeSiteName ?? source.name, source.id)) }
+                    }
+                )
+                .padding(.bottom, 18)
+            }
+
+            if usingLiveBrowse {
+                HomeLiveBrowseSectionView(
+                    source: source,
+                    activeUpstreamIDs: activeUpstreamIDs,
+                    activeSiteName: activeSiteName,
+                    siteWebURL: siteWebURL,
+                    browseState: browseState,
+                    browseWorks: browseWorks,
+                    viewportWidth: viewportWidth,
+                    accent: accent,
+                    isFocusedLiveFilter: isFocusedLiveFilter,
+                    upstreamSig: upstreamSig,
+                    showExternalContinue: showExternalContinue,
+                    actions: actions
+                )
+            } else if let home = source.home, usesSDUI && activeFilterTags.isEmpty && selectedCategory == "Tất cả" {
+                if !source.catalog.isEmpty {
+                    SDUIView(
+                        node: home,
+                        source: source,
+                        containerWidth: viewportWidth,
+                        selectedCategory: $selectedCategory,
+                        activeFilterTags: $activeFilterTags,
+                        onOpenFilter: { _ in
+                            app.loadGenresIfNeeded(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
+                            actions.openSheet(.genrePicker(source.id))
+                        },
+                        onAddToPlaylist: { sid, item in
+                            actions.openSheet(.addToPlaylist(sid, item))
+                        }
+                    )
+                    .padding(.bottom, 18)
+                }
+            } else if !scopedAllWorks.isEmpty {
+                HomeStaticSourceSectionView(
+                    source: source,
+                    activeUps: activeUps,
+                    activeUpstreamIDs: activeUpstreamIDs,
+                    upstreamIndex: upstreamIndex,
+                    scopedAllWorks: scopedAllWorks,
+                    groupedWorks: groupedWorks,
+                    metrics: metrics,
+                    musicItems: musicItems,
+                    isMusicFocused: isMusicFocused,
+                    isDefaultSingleSite: isDefaultSingleSite,
+                    showExternalHeroBanner: showExternalHeroBanner,
+                    showExternalShorts: showExternalShorts,
+                    showExternalContinue: showExternalContinue,
+                    editorialHandlesStatic: editorialHandlesStatic,
+                    isMultiSiteStaticOverview: isMultiSiteStaticOverview,
+                    excludeInlineShorts: excludeInlineShorts,
+                    hasFilter: hasFilter,
+                    preferredLayout: preferredLayout,
+                    headerStyle: headerStyle,
+                    upstreamSig: upstreamSig,
+                    viewportWidth: viewportWidth,
+                    accent: accent,
+                    visibleSiteLimit: $visibleSiteLimit,
+                    actions: actions
+                )
+            }
+        }
+    }
+}
+
+private struct HomePersonalCategoryBarView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let source: SourceManifest
+    let combinedKinds: Set<MediaKind>
+    let accent: Color
+    @Binding var selectedCategory: String
+    let onEditPersonalSource: () -> Void
+
+    var body: some View {
+        let catPairs: [(label: String, symbol: String)] = {
+            var out: [(String, String)] = [("Tất cả", "square.grid.2x2.fill")]
+            if combinedKinds.contains(.cinema) || combinedKinds.contains(.shortFilm) { out.append(("Phim", "film.fill")) }
+            if combinedKinds.contains(.shorts) { out.append(("Shorts", "play.rectangle.on.rectangle.fill")) }
+            if combinedKinds.contains(.manga) { out.append(("Truyện tranh", "book.pages.fill")) }
+            if combinedKinds.contains(.novel) { out.append(("Tiểu thuyết", "text.book.closed.fill")) }
+            if combinedKinds.contains(.music) { out.append(("Nhạc", "music.note")) }
+            return out
+        }()
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if source.isPersonal {
+                    Button {
+                        HapticTap.light()
+                        onEditPersonalSource()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.caption.weight(.bold))
+                            Text("Thêm nguồn")
+                                .font(.caption.weight(.bold))
+                        }
+                        .foregroundStyle(app.theme.filledAccentInkColor)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .background(accent, in: app.theme.pillShape())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                ForEach(catPairs, id: \.label) { entry in
+                    let picked = selectedCategory == entry.label
+                    Button {
+                        HapticTap.selection()
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                            selectedCategory = entry.label
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: entry.symbol)
+                                .font(.caption2.weight(.semibold))
+                            Text(entry.label)
+                                .font(.caption.weight(picked ? .bold : .medium))
+                        }
+                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .background(
+                            picked ? AnyShapeStyle(accent) : AnyShapeStyle(app.theme.chipUnselectedFill),
+                            in: app.theme.pillShape()
+                        )
+                        .overlay(
+                            app.theme.pillShape()
+                                .strokeBorder(picked ? Color.clear : app.theme.chipBorderColor, lineWidth: 0.7)
+                        )
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
+private struct HomeQuickShortsLaunchButtonView: View {
+    @Environment(AppModel.self) private var app
+    let accent: Color
+    let onLaunch: () -> Void
+
+    var body: some View {
+        Button {
+            HapticTap.medium()
+            onLaunch()
+        } label: {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(accent.opacity(0.18))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "play.rectangle.on.rectangle.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(accent)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Lướt Shorts ngay")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(app.theme.inkColor)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accent)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius + 4, border: accent.opacity(0.35))
+        }
+        .buttonStyle(TactileCardButtonStyle(pressScale: 0.98))
+    }
+}
+
+private struct HomeLiveBrowseSectionView: View {
+    let source: SourceManifest
+    let activeUpstreamIDs: Set<String>
+    let activeSiteName: String?
+    let siteWebURL: URL?
+    let browseState: SourceBrowseState
+    let browseWorks: [CatalogWork]
+    let viewportWidth: CGFloat
+    let accent: Color
+    let isFocusedLiveFilter: Bool
+    let upstreamSig: String
+    let showExternalContinue: Bool
+    let actions: HomeSourceActions
+
+    var body: some View {
+        if let err = browseState.errorMessage, browseState.items.isEmpty {
+            HomeLiveBrowseErrorCardView(
+                source: source,
+                errorMessage: err,
+                activeUpstreamIDs: activeUpstreamIDs,
+                activeSiteName: activeSiteName,
+                siteWebURL: siteWebURL,
+                accent: accent,
+                actions: actions
+            )
+            .padding(.bottom, 18)
+        } else {
+            HomeLiveBrowseResultsView(
+                source: source,
+                activeUpstreamIDs: activeUpstreamIDs,
+                activeSiteName: activeSiteName,
+                siteWebURL: siteWebURL,
+                browseState: browseState,
+                browseWorks: browseWorks,
+                viewportWidth: viewportWidth,
+                accent: accent,
+                isFocusedLiveFilter: isFocusedLiveFilter,
+                upstreamSig: upstreamSig,
+                showExternalContinue: showExternalContinue,
+                actions: actions
+            )
+        }
+    }
+}
+
+private struct HomeLiveBrowseErrorCardView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let errorMessage: String
+    let activeUpstreamIDs: Set<String>
+    let activeSiteName: String?
+    let siteWebURL: URL?
+    let accent: Color
+    let actions: HomeSourceActions
+
+    var body: some View {
+        let activeUpsAll = source.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: source.id))
+        let siblingSites = activeUpsAll.filter { !activeUpstreamIDs.contains($0.id) }
+        let selectedErrorUps = activeUpsAll.filter { activeUpstreamIDs.contains($0.id) }
+        let primaryErrorUpstream: UpstreamDescriptor? = {
+            if selectedErrorUps.count == 1, let u = selectedErrorUps.first, u.kind != .local { return u }
+            if activeUpsAll.count == 1, let u = activeUpsAll.first, u.kind != .local { return u }
+            return nil
+        }()
+        VStack(spacing: 14) {
+            VStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 8) {
+                    MeineActionButton(title: "Thử lại", systemImage: "arrow.clockwise", prominent: true) {
+                        Task {
+                            SharedDeadHostCache.shared.clearAll()
+                            ParkJSRuntimeHost.shared.clearTransientResponseCache()
+                            VaxJSRuntime.shared.clearScriptCache()
+                            VaxUpstreamEngine.clearDeadHosts()
+                            MusicFreeJSRuntime.shared.clearScriptCache()
+                            await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
+                            await SourceGenreCache.shared.clear(sourceID: source.id.rawValue)
+                            await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true, forceNetworkRefresh: true)
+                        }
+                    }
+                    if let siteWebURL {
+                        MeineActionButton(title: "Mở Web", systemImage: "globe", prominent: false) {
+                            actions.openSheet(.webView(siteWebURL, activeSiteName ?? source.name, source.id))
+                        }
+                    }
+                    if let targetUp = primaryErrorUpstream {
+                        MeineActionButton(title: "Đổi link", systemImage: "link", prominent: false) {
+                            actions.presentDomainSwap(source.id, targetUp)
+                        }
+                    }
+                }
+            }
+
+            if !siblingSites.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(siblingSites, id: \.id) { site in
+                        let siteURL = UpstreamRunner.webURL(forSource: source, upstreamID: site.id)
+                        HStack(spacing: 10) {
+                            Button {
+                                HapticTap.selection()
+                                actions.applySiteSelection(source, Set([site.id]))
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: site.kind == .wpManga ? "globe.asia.australia.fill" : "bolt.horizontal.circle.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(accent)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(site.displayTitle)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(site.kind.displayName)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text("Mở nguồn")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(accent)
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if let siteURL {
+                                Button {
+                                    HapticTap.light()
+                                    actions.openSheet(.webView(siteURL, site.displayTitle, source.id))
+                                } label: {
+                                    Image(systemName: "safari")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .frame(width: 36, height: 36)
+                                        .background(app.theme.chipUnselectedFill, in: Circle())
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Mở web \(site.displayTitle)")
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(16)
+        .meineSurface(.card, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+    }
+}
+
+private struct HomeLiveBrowseResultsView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let activeUpstreamIDs: Set<String>
+    let activeSiteName: String?
+    let siteWebURL: URL?
+    let browseState: SourceBrowseState
+    let browseWorks: [CatalogWork]
+    let viewportWidth: CGFloat
+    let accent: Color
+    let isFocusedLiveFilter: Bool
+    let upstreamSig: String
+    let showExternalContinue: Bool
+    let actions: HomeSourceActions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let err = browseState.errorMessage {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        Task {
+                            SharedDeadHostCache.shared.clearAll()
+                            ParkJSRuntimeHost.shared.clearTransientResponseCache()
+                            VaxJSRuntime.shared.clearScriptCache()
+                            VaxUpstreamEngine.clearDeadHosts()
+                            await BrowsePageCache.shared.clear(sourceID: source.id.rawValue)
+                            await app.loadBrowseTabAndWait(sourceID: source.id, upstreamIDs: activeUpstreamIDs, reset: true, forceNetworkRefresh: true)
+                        }
+                    } label: {
+                        Label("Thử lại", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(accent.opacity(0.14), in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if let siteWebURL {
+                        Button {
+                            actions.openSheet(.webView(siteWebURL, activeSiteName ?? source.name, source.id))
+                        } label: {
+                            Image(systemName: "globe")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 32, height: 32)
+                                .background(app.theme.chipUnselectedFill, in: Circle())
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Mở trang gốc trong WebView")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .meineSurface(.card, cornerRadius: app.theme.controlCornerRadius, border: Color.orange.opacity(0.35))
+                .padding(.bottom, 12)
+            }
+
+            if !browseWorks.isEmpty {
+                SourceEditorialComposerView(
+                    source: source,
+                    works: browseWorks,
+                    viewportWidth: viewportWidth,
+                    accent: accent,
+                    isFocusedFilterActive: isFocusedLiveFilter,
+                    sort: browseState.sort,
+                    currentPage: max(1, browseState.currentPage),
+                    isLoading: browseState.isLoading,
+                    isStreamingPartial: browseState.isStreamingPartial,
+                    hasNextPage: browseState.hasNextPage,
+                    upstreamSignature: upstreamSig,
+                    showContinueRail: showExternalContinue,
+                    onRenderContinueRail: {
+                        AnyView(ContinueRibbonSection(allowedIDs: [source.id], accent: accent))
+                    },
+                    onOpenRoute: { route in
+                        actions.openRoute(route)
+                    },
+                    onPlayMusicQueue: { queue, startIdx, shuffle in
+                        actions.playEditorialMusicQueue(source, queue, startIdx, shuffle)
+                    },
+                    onAddToPlaylist: { sid, item in
+                        actions.openSheet(.addToPlaylist(sid, item))
+                    },
+                    onPrefetchIndex: browseState.hasNextPage ? { idx, total in
+                        app.prefetchNextBrowsePageIfNeeded(
+                            sourceID: source.id,
+                            upstreamIDs: activeUpstreamIDs,
+                            currentIndex: idx,
+                            totalCount: total
+                        )
+                    } : nil,
+                    onNearEnd: browseState.hasNextPage ? {
+                        app.loadNextBrowsePage(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
+                    } : nil
+                )
+                .padding(.bottom, 18)
+            }
+
+            if browseState.isLoading {
+                HStack(spacing: 8) {
+                    ProgressView().tint(accent)
+                    Text("Đang tải trang \(browseState.items.isEmpty ? 1 : browseState.currentPage + 1)…")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+            } else if browseState.hasNextPage {
+                Button {
+                    app.loadNextBrowsePage(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
+                } label: {
+                    Label("Tải thêm trang \(browseState.currentPage + 1)", systemImage: "arrow.down.circle")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(accent.opacity(0.12), in: app.theme.pillShape())
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+            }
+        }
+    }
+}
+
+private struct HomeStaticSourceSectionView: View {
+    let source: SourceManifest
+    let activeUps: [UpstreamDescriptor]
+    let activeUpstreamIDs: Set<String>
+    let upstreamIndex: (byUpstream: [String: [CatalogWork]], untagged: [CatalogWork])
+    let scopedAllWorks: [CatalogWork]
+    let groupedWorks: [CatalogWork]
+    let metrics: AppModel.SourceHomeMetrics
+    let musicItems: [CatalogItem]
+    let isMusicFocused: Bool
+    let isDefaultSingleSite: Bool
+    let showExternalHeroBanner: Bool
+    let showExternalShorts: Bool
+    let showExternalContinue: Bool
+    let editorialHandlesStatic: Bool
+    let isMultiSiteStaticOverview: Bool
+    let excludeInlineShorts: Bool
+    let hasFilter: Bool
+    let preferredLayout: String
+    let headerStyle: String
+    let upstreamSig: String
+    let viewportWidth: CGFloat
+    let accent: Color
+    @Binding var visibleSiteLimit: Int
+    let actions: HomeSourceActions
+
+    var body: some View {
+        let customCols = source.design?.gridColumns
+        VStack(alignment: .leading, spacing: 0) {
+            if !editorialHandlesStatic {
+                if isDefaultSingleSite && !showExternalHeroBanner && headerStyle != "minimal" {
+                    HomeIsolatedSourceHeaderView(
+                        source: source,
+                        metrics: metrics,
+                        accent: accent,
+                        groupedCount: scopedAllWorks.count,
+                        headerStyle: headerStyle,
+                        onOpenRoute: actions.openRoute
+                    )
+                    .padding(.bottom, 18)
+                } else if let firstSong = musicItems.first {
+                    HomeMusicPlaybackActionRowView(
+                        source: source,
+                        musicItems: musicItems,
+                        firstSong: firstSong,
+                        accent: accent,
+                        onOpenRoute: actions.openRoute
+                    )
+                    .padding(.bottom, 18)
+                }
+            }
+
+            if groupedWorks.isEmpty && !showExternalShorts {
+                VStack(spacing: 10) {
+                    Image(systemName: "tray")
+                        .font(.system(size: 34, weight: .ultraLight))
+                        .foregroundStyle(.secondary)
+                    Text("Không có mục phù hợp")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 36)
+            } else if !groupedWorks.isEmpty {
+                if isMultiSiteStaticOverview {
+                    HomeMultiSiteStaticOverviewView(
+                        source: source,
+                        activeUps: activeUps,
+                        activeUpstreamIDs: activeUpstreamIDs,
+                        upstreamIndex: upstreamIndex,
+                        excludeInlineShorts: excludeInlineShorts,
+                        hasFilter: hasFilter,
+                        preferredLayout: preferredLayout,
+                        isMusicFocused: isMusicFocused,
+                        customCols: customCols,
+                        viewportWidth: viewportWidth,
+                        accent: accent,
+                        visibleSiteLimit: $visibleSiteLimit,
+                        actions: actions
+                    )
+                } else if preferredLayout == "editorial" {
+                    HomeEditorialDeckStaticView(
+                        source: source,
+                        groupedWorks: groupedWorks,
+                        customCols: customCols,
+                        viewportWidth: viewportWidth,
+                        accent: accent,
+                        onAddToPlaylist: { sid, it in actions.openSheet(.addToPlaylist(sid, it)) }
+                    )
+                    .padding(.bottom, 18)
+                } else {
+                    SourceEditorialComposerView(
+                        source: source,
+                        works: groupedWorks,
+                        viewportWidth: viewportWidth,
+                        accent: accent,
+                        isFocusedFilterActive: hasFilter,
+                        sort: .popular,
+                        currentPage: 1,
+                        isLoading: false,
+                        hasNextPage: false,
+                        upstreamSignature: upstreamSig,
+                        showContinueRail: showExternalContinue,
+                        onRenderContinueRail: {
+                            AnyView(ContinueRibbonSection(allowedIDs: [source.id], accent: accent))
+                        },
+                        onOpenRoute: { route in
+                            actions.openRoute(route)
+                        },
+                        onPlayMusicQueue: { queue, startIdx, shuffle in
+                            actions.playEditorialMusicQueue(source, queue, startIdx, shuffle)
+                        },
+                        onAddToPlaylist: { sid, item in
+                            actions.openSheet(.addToPlaylist(sid, item))
+                        }
+                    )
+                    .padding(.bottom, 18)
+                }
+            }
+        }
+    }
+}
+
+private struct HomeMultiSiteStaticOverviewView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let activeUps: [UpstreamDescriptor]
+    let activeUpstreamIDs: Set<String>
+    let upstreamIndex: (byUpstream: [String: [CatalogWork]], untagged: [CatalogWork])
+    let excludeInlineShorts: Bool
+    let hasFilter: Bool
+    let preferredLayout: String
+    let isMusicFocused: Bool
+    let customCols: Int?
+    let viewportWidth: CGFloat
+    let accent: Color
+    @Binding var visibleSiteLimit: Int
+    let actions: HomeSourceActions
+
+    var body: some View {
+        let targetUps = activeUpstreamIDs.isEmpty
+            ? activeUps
+            : activeUps.filter { activeUpstreamIDs.contains($0.id) }
+        let displayedUps = activeUpstreamIDs.isEmpty
+            ? Array(targetUps.prefix(visibleSiteLimit))
+            : targetUps
+
+        VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(displayedUps, id: \.id) { up in
+                    let rawSiteWorks = upstreamIndex.byUpstream[up.id] ?? []
+                    let noShortsSite = excludeInlineShorts ? rawSiteWorks.filter { $0.kind != .shorts } : rawSiteWorks
+                    let siteWorks = hasFilter ? actions.filteredWorks(noShortsSite) : noShortsSite
+                    if !siteWorks.isEmpty {
+                        HomeMultiSiteSectionRowView(
+                            source: source,
+                            upstream: up,
+                            siteWorks: siteWorks,
+                            preferredLayout: preferredLayout,
+                            isMusicFocused: isMusicFocused,
+                            accent: accent,
+                            onSelectSite: { actions.applySiteSelection(source, [up.id]) },
+                            onAddToPlaylist: { sid, it in actions.openSheet(.addToPlaylist(sid, it)) }
+                        )
+                        .padding(.bottom, 16)
+                    }
+                }
+            }
+
+            if activeUpstreamIDs.isEmpty && targetUps.count > visibleSiteLimit {
+                Button {
+                    HapticTap.selection()
+                    visibleSiteLimit += 8
+                } label: {
+                    Label(
+                        "Hiển thị thêm trang (còn \(targetUps.count - visibleSiteLimit))",
+                        systemImage: "chevron.down.circle.fill"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                    .background(accent.opacity(0.12), in: app.theme.pillShape())
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .padding(.bottom, 12)
+            }
+
+            if activeUpstreamIDs.isEmpty {
+                let baseUntagged = excludeInlineShorts ? upstreamIndex.untagged.filter { $0.kind != .shorts } : upstreamIndex.untagged
+                let untaggedWorks = hasFilter ? actions.filteredWorks(baseUntagged) : baseUntagged
+                if !untaggedWorks.isEmpty {
+                    let baseCols = customCols ?? (preferredLayout == "grid3" ? 3 : 2)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Mục khác")
+                            .font(.headline.weight(.bold))
+                        HomeSourceWorkGridView(
+                            source: source,
+                            works: untaggedWorks,
+                            columns: HomeView.adaptiveColumns(for: viewportWidth, base: baseCols),
+                            onAddToPlaylist: { sid, it in actions.openSheet(.addToPlaylist(sid, it)) }
+                        )
+                    }
+                    .padding(.bottom, 18)
+                }
+            }
+        }
+    }
+}
+
+private struct HomeMultiSiteSectionRowView: View {
+    let source: SourceManifest
+    let upstream: UpstreamDescriptor
+    let siteWorks: [CatalogWork]
+    let preferredLayout: String
+    let isMusicFocused: Bool
+    let accent: Color
+    let onSelectSite: () -> Void
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(upstream.displayTitle)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if upstream.isNSFW {
+                    Text("18+")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.red.opacity(0.14), in: Capsule())
+                }
+                Text("\(siteWorks.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    HapticTap.selection()
+                    onSelectSite()
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("Xem riêng")
+                        Image(systemName: "chevron.right")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
+                VStack(spacing: 9) {
+                    ForEach(Array(siteWorks.prefix(6).enumerated()), id: \.element.id) { tIdx, work in
+                        NavigationLink(value: Route.entry(for: work)) {
+                            TrackRowView(
+                                index: tIdx + 1,
+                                sourceID: source.id,
+                                item: work.primaryItem,
+                                accent: accent,
+                                sourceNameBadge: nil,
+                                workOverride: work
+                            )
+                        }
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.985) {
+                            if work.shouldOpenDetailView {
+                                WorkDetailPrefetchCoordinator.shared.preflightOnTouchDown(source: source, work: work)
+                            }
+                        })
+                        .contextMenu {
+                            HomeTrackContextMenuView(sourceID: source.id, item: work.primaryItem, work: work, onAddToPlaylist: onAddToPlaylist)
+                        }
+                    }
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(Array(siteWorks.prefix(10))) { work in
+                            NavigationLink(value: Route.entry(for: work)) {
+                                MediaCard(
+                                    sourceID: source.id,
+                                    item: work.primaryItem,
+                                    design: source.design,
+                                    sourceNameBadge: nil,
+                                    workOverride: work
+                                )
+                                .frame(width: 146)
+                            }
+                            .buttonStyle(TactileCardButtonStyle {
+                                if work.shouldOpenDetailView {
+                                    WorkDetailPrefetchCoordinator.shared.preflightOnTouchDown(source: source, work: work)
+                                }
+                            })
+                            .contextMenu {
+                                HomeTrackContextMenuView(sourceID: source.id, item: work.primaryItem, work: work, onAddToPlaylist: onAddToPlaylist)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 5)
+                }
+            }
+        }
+    }
+}
+
+private struct HomeEditorialDeckStaticView: View {
+    let source: SourceManifest
+    let groupedWorks: [CatalogWork]
+    let customCols: Int?
+    let viewportWidth: CGFloat
+    let accent: Color
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        let featured = Array(groupedWorks.prefix(6))
+        let remainder = Array(groupedWorks.dropFirst(6))
+        VStack(alignment: .leading, spacing: 18) {
+            XyrisCardDeck(
+                entries: featured.map { (source, $0.primaryItem) },
+                showSourceBadge: false
+            )
+            if !remainder.isEmpty {
+                XyrisSectionHeader(
+                    title: "Danh mục khác",
+                    subtitle: nil,
+                    accent: accent,
+                    ink: .primary,
+                    secondaryInk: .secondary
+                )
+                HomeSourceWorkGridView(
+                    source: source,
+                    works: remainder,
+                    columns: HomeView.adaptiveColumns(for: viewportWidth, base: customCols ?? 2),
+                    onAddToPlaylist: onAddToPlaylist
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Unified Multi-Site & Multi-Genre Control Bar
+
+private struct HomeUnifiedSourceControlBarView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let upstreams: [UpstreamDescriptor]
+    let activeUpstreamIDs: Set<String>
+    let browseState: SourceBrowseState
+    let supportsBrowse: Bool
+    let siteName: String?
+    let webURL: URL?
+    let accent: Color
+    @Binding var activeFilterTags: Set<String>
+    let genreMatchAll: Bool
+    let actions: HomeSourceActions
+
+    var body: some View {
+        let pillShape = app.theme.pillShape()
+        let selectedInk = source.design?.usableAccentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
+        let selectedUpstreamsList = upstreams.filter { activeUpstreamIDs.contains($0.id) }
+        let selectedGenreNames: [String] = {
+            if supportsBrowse && !browseState.selectedGenres.isEmpty {
+                return browseState.selectedGenres.map(\.name)
+            }
+            if !activeFilterTags.isEmpty {
+                return Array(activeFilterTags).sorted()
+            }
+            return []
+        }()
+        let isMangaSource: Bool = source.id.rawValue == "meine.manga.verified-bundle"
+            || source.id.rawValue == "keiyoushi.meine.manga"
+            || source.upstreams.contains(where: {
+                ($0.kind == .wpManga || $0.kind == .mangadex || $0.kind == .cuutruyen || $0.kind == .otruyen)
+                    && ($0.config["isAnime"]?.bool != true && $0.config["defaultKind"]?.string != "cinema")
+            })
+
+        VStack(alignment: .leading, spacing: 8) {
+            if isMangaSource && upstreams.count > 1 {
+                HomeMangaQuickSitesStripView(
+                    source: source,
+                    upstreams: upstreams,
+                    activeUpstreamIDs: activeUpstreamIDs,
+                    accent: accent,
+                    selectedInk: selectedInk,
+                    pillShape: pillShape,
+                    onSelectSite: { uid in actions.applySiteSelection(source, Set([uid])) },
+                    onOpenSitePicker: { actions.openSheet(.sitePicker(source.id)) }
+                )
+            }
+
+            HomeSourceControlActionsRowView(
+                source: source,
+                upstreams: upstreams,
+                activeUpstreamIDs: activeUpstreamIDs,
+                selectedUpstreamsList: selectedUpstreamsList,
+                selectedGenreNames: selectedGenreNames,
+                browseState: browseState,
+                supportsBrowse: supportsBrowse,
+                siteName: siteName,
+                webURL: webURL,
+                accent: accent,
+                selectedInk: selectedInk,
+                pillShape: pillShape,
+                activeFilterTags: $activeFilterTags,
+                actions: actions
+            )
+
+            if selectedUpstreamsList.count > 1 || !selectedGenreNames.isEmpty {
+                HomeActiveFilterChipsRowView(
+                    source: source,
+                    upstreams: upstreams,
+                    activeUpstreamIDs: activeUpstreamIDs,
+                    selectedUpstreamsList: selectedUpstreamsList,
+                    selectedGenreNames: selectedGenreNames,
+                    supportsBrowse: supportsBrowse,
+                    accent: accent,
+                    selectedInk: selectedInk,
+                    pillShape: pillShape,
+                    genreMatchAll: genreMatchAll,
+                    actions: actions
+                )
+            }
+        }
+    }
+}
+
+private struct HomeMangaQuickSitesStripView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let upstreams: [UpstreamDescriptor]
+    let activeUpstreamIDs: Set<String>
+    let accent: Color
+    let selectedInk: Color
+    let pillShape: MeineThemeShape
+    let onSelectSite: (String) -> Void
+    let onOpenSitePicker: () -> Void
+
+    var body: some View {
+        let quickSites: [UpstreamDescriptor] = {
+            let selectedFirst = upstreams.filter { activeUpstreamIDs.contains($0.id) }
+            let unselected = upstreams.filter { !activeUpstreamIDs.contains($0.id) }
+            return Array((selectedFirst + unselected).prefix(8))
+        }()
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                ForEach(quickSites, id: \.id) { up in
+                    let picked = activeUpstreamIDs.contains(up.id)
+                    Button {
+                        HapticTap.selection()
+                        onSelectSite(up.id)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: up.kind == .wpManga ? "globe" : "bolt.horizontal.circle.fill")
+                                .font(.caption2.weight(.semibold))
+                            Text(up.displayTitle)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(picked ? selectedInk : .primary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
+                        .background(picked ? accent : app.theme.chipUnselectedFill, in: pillShape)
+                        .overlay(pillShape.strokeBorder(picked ? accent.opacity(0.65) : app.theme.chipBorderColor, lineWidth: 0.7))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if upstreams.count > 2 {
+                    Button {
+                        HapticTap.selection()
+                        onOpenSitePicker()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Tất cả (\(upstreams.count))")
+                                .font(.caption.weight(.semibold))
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 38)
+                        .background(app.theme.chipUnselectedFill, in: pillShape)
+                        .overlay(pillShape.strokeBorder(app.theme.chipBorderColor, lineWidth: 0.7))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
+private struct HomeSourceControlActionsRowView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let upstreams: [UpstreamDescriptor]
+    let activeUpstreamIDs: Set<String>
+    let selectedUpstreamsList: [UpstreamDescriptor]
+    let selectedGenreNames: [String]
+    let browseState: SourceBrowseState
+    let supportsBrowse: Bool
+    let siteName: String?
+    let webURL: URL?
+    let accent: Color
+    let selectedInk: Color
+    let pillShape: MeineThemeShape
+    @Binding var activeFilterTags: Set<String>
+    let actions: HomeSourceActions
+
+    var body: some View {
+        let hasLiveBrowse = !browseState.items.isEmpty || browseState.isLoading || !browseState.selectedGenres.isEmpty
+        let hasGenresSelected = !selectedGenreNames.isEmpty
+        let singleEditableUpstream: UpstreamDescriptor? = {
+            if selectedUpstreamsList.count == 1, let u = selectedUpstreamsList.first, u.kind != .local {
+                return u
+            }
+            if upstreams.count == 1, let u = upstreams.first, u.kind != .local {
+                return u
+            }
+            return nil
+        }()
+
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if upstreams.count > 1 {
+                    let multiSites = selectedUpstreamsList.count > 1
+                    let sitePillLabel: String = {
+                        if selectedUpstreamsList.count > 1 {
+                            return "\(selectedUpstreamsList.count) trang"
+                        }
+                        return selectedUpstreamsList.first?.displayTitle ?? "Chọn trang"
+                    }()
+                    Button {
+                        HapticTap.selection()
+                        actions.openSheet(.sitePicker(source.id))
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "globe")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(multiSites ? selectedInk : accent)
+                            Text(sitePillLabel)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(multiSites ? selectedInk : .primary)
+                        .padding(.horizontal, 13)
+                        .frame(minHeight: 44)
+                        .background(multiSites ? accent : app.theme.chipUnselectedFill, in: pillShape)
+                        .overlay(pillShape.strokeBorder(multiSites ? accent.opacity(0.65) : accent.opacity(0.45), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Chọn trang web hoặc API đang hiển thị")
+                }
+
+                Button {
+                    HapticTap.selection()
+                    app.loadGenresIfNeeded(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
+                    actions.openSheet(.genrePicker(source.id))
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: hasGenresSelected ? "line.3.horizontal.decrease.circle.fill" : "tag")
+                            .font(.caption.weight(.semibold))
+                        Text(hasGenresSelected ? "Thể loại (\(selectedGenreNames.count))" : "Thể loại")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(hasGenresSelected ? selectedInk : .primary)
+                    .padding(.horizontal, 13)
+                    .frame(minHeight: 44)
+                    .background(hasGenresSelected ? accent : app.theme.chipUnselectedFill, in: pillShape)
+                    .overlay(pillShape.strokeBorder(hasGenresSelected ? accent.opacity(0.65) : app.theme.chipBorderColor, lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Lọc theo thể loại")
+
+                if supportsBrowse {
+                    HomeBrowsePillButton(
+                        title: "Phổ biến",
+                        symbol: "flame.fill",
+                        isSelected: hasLiveBrowse && browseState.sort == .popular && browseState.selectedGenres.isEmpty,
+                        accent: accent,
+                        selectedInk: selectedInk,
+                        shape: pillShape
+                    ) {
+                        HapticTap.selection()
+                        activeFilterTags.removeAll()
+                        if !(browseState.isLoading && browseState.sort == .popular && browseState.selectedGenres.isEmpty) {
+                            app.loadBrowseTab(sourceID: source.id, upstreamIDs: activeUpstreamIDs, sort: .popular, clearGenres: true, reset: true)
+                        }
+                    }
+
+                    HomeBrowsePillButton(
+                        title: "Mới nhất",
+                        symbol: "clock.fill",
+                        isSelected: hasLiveBrowse && browseState.sort == .latest && browseState.selectedGenres.isEmpty,
+                        accent: accent,
+                        selectedInk: selectedInk,
+                        shape: pillShape
+                    ) {
+                        HapticTap.selection()
+                        activeFilterTags.removeAll()
+                        if !(browseState.isLoading && browseState.sort == .latest && browseState.selectedGenres.isEmpty) {
+                            app.loadBrowseTab(sourceID: source.id, upstreamIDs: activeUpstreamIDs, sort: .latest, clearGenres: true, reset: true)
+                        }
+                    }
+                }
+
+                if let webURL {
+                    Button {
+                        HapticTap.light()
+                        actions.openSheet(.webView(webURL, siteName ?? source.name, source.id))
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "safari")
+                                .font(.caption.weight(.semibold))
+                            Text("WebView")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(Color.primary.opacity(0.08), in: pillShape)
+                        .overlay(pillShape.strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Mở trang nguồn trong WebView")
+                }
+
+                if let editableUp = singleEditableUpstream {
+                    let isOverridden = editableUp.hasUserDomainOverride
+                    Button {
+                        HapticTap.light()
+                        actions.presentDomainSwap(source.id, editableUp)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "link")
+                                .font(.caption.weight(.semibold))
+                            Text(isOverridden ? "Đã đổi link" : "Đổi link")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(isOverridden ? accent : .primary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(isOverridden ? accent.opacity(0.14) : Color.primary.opacity(0.08), in: pillShape)
+                        .overlay(pillShape.strokeBorder(isOverridden ? accent.opacity(0.45) : app.theme.hairlineBorderColor, lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Đổi tên miền hoặc URL của \(editableUp.displayTitle)")
+                }
+
+                Button {
+                    HapticTap.light()
+                    actions.openSheet(.designStudio(source))
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "rectangle.3.group")
+                            .font(.caption.weight(.semibold))
+                        Text("Bố cục")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(app.theme.chipUnselectedFill, in: pillShape)
+                    .overlay(pillShape.strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Sắp xếp bố cục & thiết kế nguồn \(source.name)")
+            }
+        }
+    }
+}
+
+private struct HomeActiveFilterChipsRowView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let upstreams: [UpstreamDescriptor]
+    let activeUpstreamIDs: Set<String>
+    let selectedUpstreamsList: [UpstreamDescriptor]
+    let selectedGenreNames: [String]
+    let supportsBrowse: Bool
+    let accent: Color
+    let selectedInk: Color
+    let pillShape: MeineThemeShape
+    let genreMatchAll: Bool
+    let actions: HomeSourceActions
+
+    var body: some View {
+        let uniqueSelectedGenres: [String] = {
+            var seen = Set<String>()
+            return selectedGenreNames.filter { seen.insert($0).inserted }
+        }()
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                if !selectedGenreNames.isEmpty {
+                    Button {
+                        HapticTap.selection()
+                        actions.clearGenreFilters(source, activeUpstreamIDs, supportsBrowse)
+                    } label: {
+                        Label("Xoá thể loại", systemImage: "xmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 36)
+                            .background(app.theme.chipUnselectedFill, in: pillShape)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if selectedUpstreamsList.count > 1 {
+                    ForEach(selectedUpstreamsList, id: \.id) { up in
+                        Button {
+                            HapticTap.selection()
+                            actions.removeSelectedUpstream(up.id, source, upstreams)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(up.displayTitle)
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.bold))
+                                    .imageScale(.small)
+                            }
+                            .foregroundStyle(selectedInk)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 36)
+                            .background(accent, in: pillShape)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if selectedGenreNames.count >= 2 {
+                    Button {
+                        HapticTap.selection()
+                        actions.toggleGenreMatchMode(source, activeUpstreamIDs, supportsBrowse)
+                    } label: {
+                        Text(genreMatchAll ? "VÀ (tất cả)" : "HOẶC (1+)")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 36)
+                            .background(accent.opacity(0.14), in: pillShape)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ForEach(uniqueSelectedGenres, id: \.self) { gName in
+                    Button {
+                        HapticTap.selection()
+                        actions.removeSelectedGenre(gName, source, activeUpstreamIDs, supportsBrowse)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(gName)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                                .imageScale(.small)
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 36)
+                        .background(app.theme.chipUnselectedFill, in: pillShape)
+                        .overlay(pillShape.strokeBorder(accent.opacity(0.5), lineWidth: 0.7))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
+private struct HomeBrowsePillButton: View {
+    @Environment(AppModel.self) private var app
+    let title: String
+    let symbol: String
+    let isSelected: Bool
+    let accent: Color
+    let selectedInk: Color
+    let shape: MeineThemeShape
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isSelected ? selectedInk : .primary)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(isSelected ? accent : app.theme.chipUnselectedFill, in: shape)
+            .overlay(shape.strokeBorder(isSelected ? accent.opacity(0.6) : app.theme.chipBorderColor, lineWidth: 0.7))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct HomeSourceHeroBannerView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let urlString: String
+    let workCount: Int
+    let accent: Color
+
+    var body: some View {
         let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
-        return ZStack(alignment: .bottomLeading) {
+        ZStack(alignment: .bottomLeading) {
             CachedCoverImage(urlString: urlString, fallbackSymbol: source.design?.iconSymbol ?? "sparkles", maxPixelSize: 720)
                 .frame(height: 184)
                 .frame(maxWidth: .infinity)
@@ -3257,30 +4036,18 @@ struct HomeView: View {
         .frame(height: 184)
         .meineMediaFrame(cornerRadius: corner)
     }
+}
 
-    @ViewBuilder
-    private func trackContextMenu(sourceID: SourceID, item: CatalogItem, work: CatalogWork? = nil) -> some View {
-        SourceDownloadContextMenuItems(sourceID: sourceID, item: item, work: work)
-        if item.kind == .music {
-            Button {
-                activeSheet = .addToPlaylist(sourceID, item)
-            } label: {
-                Label("Thêm vào Playlist", systemImage: "text.badge.plus")
-            }
-        }
-        Button {
-            app.toggleVault(sourceID: sourceID, item: item)
-        } label: {
-            Label(
-                app.inVault(sourceID: sourceID, item: item) ? "Bỏ lưu" : "Lưu",
-                systemImage: app.inVault(sourceID: sourceID, item: item) ? "bookmark.slash" : "bookmark"
-            )
-        }
-    }
+private struct HomeShortsPosterStripView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let items: [CatalogItem]
+    let accent: Color
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
 
-    private func shortsPosterStrip(source: SourceManifest, items: [CatalogItem], accent: Color) -> some View {
+    var body: some View {
         let shape = app.theme.cardShape()
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 HStack(spacing: 6) {
                     Image(systemName: "play.rectangle.fill")
@@ -3350,7 +4117,7 @@ struct HomeView: View {
                         }
                         .buttonStyle(TactileCardButtonStyle())
                         .contextMenu {
-                            trackContextMenu(sourceID: source.id, item: clip)
+                            HomeTrackContextMenuView(sourceID: source.id, item: clip, onAddToPlaylist: onAddToPlaylist)
                         }
                     }
                 }
@@ -3358,15 +4125,24 @@ struct HomeView: View {
             }
         }
     }
+}
 
-    private func musicPlaybackActionRow(source: SourceManifest, musicItems: [CatalogItem], firstSong: CatalogItem, accent: Color) -> some View {
+private struct HomeMusicPlaybackActionRowView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let musicItems: [CatalogItem]
+    let firstSong: CatalogItem
+    let accent: Color
+    let onOpenRoute: (Route) -> Void
+
+    var body: some View {
         let accentInk = source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
         let pillShape = app.theme.pillShape()
-        return HStack(spacing: 8) {
+        HStack(spacing: 8) {
             Button {
                 HapticTap.light()
                 app.activeAudioShuffle = false
-                homePath.append(Route.item(source.id.rawValue, firstSong.id))
+                onOpenRoute(Route.item(source.id.rawValue, firstSong.id))
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "play.fill")
@@ -3385,7 +4161,7 @@ struct HomeView: View {
                 HapticTap.light()
                 app.activeAudioShuffle = true
                 if let pick = musicItems.randomElement() {
-                    homePath.append(Route.item(source.id.rawValue, pick.id))
+                    onOpenRoute(Route.item(source.id.rawValue, pick.id))
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -3406,7 +4182,7 @@ struct HomeView: View {
                 app.audioAutomixEnabled = true
                 app.activeAudioShuffle = false
                 app.persistSoon()
-                homePath.append(Route.item(source.id.rawValue, firstSong.id))
+                onOpenRoute(Route.item(source.id.rawValue, firstSong.id))
             } label: {
                 Image(systemName: "infinity")
                     .font(.subheadline.weight(.bold))
@@ -3421,8 +4197,18 @@ struct HomeView: View {
             .accessibilityLabel("Phát với Automix")
         }
     }
+}
 
-    private func isolatedSourceHeader(_ source: SourceManifest, metrics: AppModel.SourceHomeMetrics, accent: Color, groupedCount: Int, headerStyle: String = "floating") -> some View {
+private struct HomeIsolatedSourceHeaderView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let metrics: AppModel.SourceHomeMetrics
+    let accent: Color
+    let groupedCount: Int
+    var headerStyle: String = "floating"
+    let onOpenRoute: (Route) -> Void
+
+    var body: some View {
         let musicItems = metrics.musicItems
         let lrcCount = metrics.lyricMusicCount
         let harvestedCovers = metrics.mosaicCovers
@@ -3432,10 +4218,10 @@ struct HomeView: View {
             ? "\(groupedCount) tác phẩm"
             : "\(musicItems.count) bài\(lrcCount > 0 ? " · \(lrcCount) có lời" : "")"
 
-        return VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 14) {
                 if headerStyle != "compact" {
-                    sourceCoverMosaic(
+                    HomeSourceCoverMosaicView(
                         covers: harvestedCovers,
                         accent: accent,
                         fallbackSymbol: source.design?.iconSymbol ?? (musicItems.isEmpty ? "square.stack.3d.up" : "music.note")
@@ -3462,15 +4248,27 @@ struct HomeView: View {
             }
 
             if let firstSong = musicItems.first {
-                musicPlaybackActionRow(source: source, musicItems: musicItems, firstSong: firstSong, accent: accent)
+                HomeMusicPlaybackActionRowView(
+                    source: source,
+                    musicItems: musicItems,
+                    firstSong: firstSong,
+                    accent: accent,
+                    onOpenRoute: onOpenRoute
+                )
             }
         }
         .padding(14)
         .meineSurface(.scrollCard, cornerRadius: corner, border: accent.opacity(0.24))
     }
+}
 
-    @ViewBuilder
-    private func sourceCoverMosaic(covers: [String], accent: Color, fallbackSymbol: String) -> some View {
+private struct HomeSourceCoverMosaicView: View {
+    @Environment(AppModel.self) private var app
+    let covers: [String]
+    let accent: Color
+    let fallbackSymbol: String
+
+    var body: some View {
         ZStack {
             app.theme.controlShape()
                 .fill(
@@ -3507,36 +4305,39 @@ struct HomeView: View {
         .frame(width: 58, height: 58)
         .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
     }
+}
 
-    private struct WorkBentoChunk: Identifiable {
-        let id: String
-        let startIndex: Int
-        let works: [CatalogWork]
-    }
+private struct HomeWorkBentoChunk: Identifiable {
+    let id: String
+    let startIndex: Int
+    let works: [CatalogWork]
 
-    private static func chunkBentoWorks(_ works: [CatalogWork]) -> [WorkBentoChunk] {
-        var out: [WorkBentoChunk] = []
+    static func chunk(_ works: [CatalogWork]) -> [HomeWorkBentoChunk] {
+        var out: [HomeWorkBentoChunk] = []
         out.reserveCapacity((works.count + 4) / 5)
         var i = 0
         while i < works.count {
             let end = min(works.count, i + 5)
             let slice = Array(works[i..<end])
             if let first = slice.first {
-                out.append(WorkBentoChunk(id: first.id, startIndex: i, works: slice))
+                out.append(HomeWorkBentoChunk(id: first.id, startIndex: i, works: slice))
             }
             i = end
         }
         return out
     }
+}
 
-    @ViewBuilder
-    private func bentoCardTile(
-        source: SourceManifest,
-        work: CatalogWork,
-        height: CGFloat,
-        isHero: Bool,
-        sourceBadge: String? = nil
-    ) -> some View {
+private struct HomeBentoCardTileView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let work: CatalogWork
+    let height: CGFloat
+    let isHero: Bool
+    var sourceBadge: String? = nil
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
         let item = work.primaryItem
         let accent = source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
         let cover = work.coverURL ?? item.coverURL
@@ -3587,7 +4388,7 @@ struct HomeView: View {
                     Text(work.title)
                         .font(.system(isHero ? .subheadline : .caption, design: app.theme.effectiveDisplayFontDesign).weight(.bold))
                         .foregroundStyle(.white)
-                        .lineLimit(isHero ? 2 : 2)
+                        .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     if isHero, !work.subtitle.isEmpty {
                         Text(work.subtitle)
@@ -3615,163 +4416,268 @@ struct HomeView: View {
         }
         .buttonStyle(TactileCardButtonStyle())
         .contextMenu {
-            trackContextMenu(sourceID: source.id, item: item, work: work)
+            HomeTrackContextMenuView(sourceID: source.id, item: item, work: work, onAddToPlaylist: onAddToPlaylist)
         }
     }
+}
 
-    @ViewBuilder
-    private func sourceWorkGrid(
-        source: SourceManifest,
-        works: [CatalogWork],
-        columns: Int,
-        onPrefetchIndex: ((Int, Int) -> Void)? = nil,
-        onNearEnd: (() -> Void)? = nil
-    ) -> some View {
-        let layoutMode = app.theme.uiStudio.homeCardLayout
-        let accent = source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
-        switch layoutMode {
+private struct HomeSourceWorkGridView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let works: [CatalogWork]
+    let columns: Int
+    var onPrefetchIndex: ((Int, Int) -> Void)? = nil
+    var onNearEnd: (() -> Void)? = nil
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        switch app.theme.uiStudio.homeCardLayout {
         case .bento:
-            let chunks = Self.chunkBentoWorks(works)
-            LazyVStack(spacing: 12) {
-                ForEach(Array(chunks.enumerated()), id: \.element.id) { cIdx, chunk in
-                    let items = chunk.works
-                    let flipHero = (cIdx % 2 == 1)
-                    let lastIdx = chunk.startIndex + items.count - 1
-                    Group {
-                        if items.count >= 3 {
-                            HStack(alignment: .top, spacing: 12) {
-                                if !flipHero {
-                                    bentoCardTile(source: source, work: items[0], height: 248, isHero: true)
-                                        .frame(maxWidth: .infinity)
-                                }
-                                VStack(spacing: 12) {
-                                    bentoCardTile(source: source, work: items[1], height: 118, isHero: false)
-                                    bentoCardTile(source: source, work: items[2], height: 118, isHero: false)
-                                }
-                                .frame(maxWidth: .infinity)
-                                if flipHero {
-                                    bentoCardTile(source: source, work: items[0], height: 248, isHero: true)
-                                        .frame(maxWidth: .infinity)
-                                }
-                            }
-                            if items.count == 5 {
-                                HStack(spacing: 12) {
-                                    bentoCardTile(source: source, work: items[3], height: 168, isHero: false)
-                                        .frame(maxWidth: .infinity)
-                                    bentoCardTile(source: source, work: items[4], height: 168, isHero: false)
-                                        .frame(maxWidth: .infinity)
-                                }
-                            } else if items.count == 4 {
-                                bentoCardTile(source: source, work: items[3], height: 164, isHero: true)
-                            }
-                        } else if items.count == 2 {
-                            HStack(spacing: 12) {
-                                bentoCardTile(source: source, work: items[0], height: 176, isHero: false)
-                                    .frame(maxWidth: .infinity)
-                                bentoCardTile(source: source, work: items[1], height: 176, isHero: false)
-                                    .frame(maxWidth: .infinity)
-                            }
-                        } else if let only = items.first {
-                            bentoCardTile(source: source, work: only, height: 184, isHero: true)
-                        }
-                    }
-                    .onAppear {
-                        let prefetchStart = lastIdx + 1
-                        let prefetchEnd = min(works.count, prefetchStart + 10)
-                        if prefetchStart < prefetchEnd {
-                            var heroCovers: [String] = []
-                            var regularCovers: [String] = []
-                            for idx in prefetchStart..<prefetchEnd {
-                                guard let cover = works[idx].coverURL ?? works[idx].primaryItem.coverURL, !cover.isEmpty else { continue }
-                                let chunkStart = (idx / 5) * 5
-                                let chunkLen = min(5, works.count - chunkStart)
-                                let posInChunk = idx - chunkStart
-                                let isHeroTile = (posInChunk == 0 && (chunkLen == 1 || chunkLen >= 3)) || (posInChunk == 3 && chunkLen == 4)
-                                if isHeroTile {
-                                    heroCovers.append(cover)
-                                } else {
-                                    regularCovers.append(cover)
-                                }
-                            }
-                            if !heroCovers.isEmpty {
-                                CoverImagePipeline.prefetch(urls: heroCovers, maxPixelSize: 520)
-                            }
-                            if !regularCovers.isEmpty {
-                                CoverImagePipeline.prefetch(urls: regularCovers, maxPixelSize: 340)
-                            }
-                        }
-                        if let onPrefetchIndex {
-                            onPrefetchIndex(lastIdx, works.count)
-                        }
-                        if let onNearEnd, works.count >= 4, lastIdx >= max(0, works.count - 8) {
-                            onNearEnd()
-                        }
-                    }
-                }
-            }
-
+            HomeBentoWorkGridView(
+                source: source,
+                works: works,
+                onPrefetchIndex: onPrefetchIndex,
+                onNearEnd: onNearEnd,
+                onAddToPlaylist: onAddToPlaylist
+            )
         case .compact:
-            LazyVStack(spacing: 9) {
-                ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
-                    NavigationLink(value: Route.entry(for: work)) {
-                        TrackRowView(
-                            index: idx + 1,
-                            sourceID: source.id,
-                            item: work.primaryItem,
-                            accent: accent,
-                            sourceNameBadge: nil,
-                            workOverride: work
-                        )
-                    }
-                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                    .contextMenu {
-                        trackContextMenu(sourceID: source.id, item: work.primaryItem, work: work)
-                    }
-                    .onAppear {
-                        if let onPrefetchIndex {
-                            onPrefetchIndex(idx, works.count)
-                        }
-                        if let onNearEnd, works.count >= 4, idx >= max(0, works.count - 8) {
-                            onNearEnd()
-                        }
-                    }
-                }
-            }
-
+            HomeCompactWorkListView(
+                source: source,
+                works: works,
+                onPrefetchIndex: onPrefetchIndex,
+                onNearEnd: onNearEnd,
+                onAddToPlaylist: onAddToPlaylist
+            )
         case .grid:
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
-                ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
-                    NavigationLink(value: Route.entry(for: work)) {
-                        MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, sourceNameBadge: nil, workOverride: work)
-                    }
-                    .buttonStyle(TactileCardButtonStyle())
-                    .contextMenu {
-                        trackContextMenu(sourceID: source.id, item: work.primaryItem, work: work)
-                    }
-                    .onAppear {
-                        if idx % 8 == 0 {
-                            let end = min(works.count, idx + 14)
-                            if idx + 1 < end {
-                                let nextCovers = works[(idx + 1)..<end].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
-                                CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
+            HomeRegularWorkGridView(
+                source: source,
+                works: works,
+                columns: columns,
+                onPrefetchIndex: onPrefetchIndex,
+                onNearEnd: onNearEnd,
+                onAddToPlaylist: onAddToPlaylist
+            )
+        }
+    }
+}
+
+private struct HomeBentoWorkGridView: View {
+    let source: SourceManifest
+    let works: [CatalogWork]
+    var onPrefetchIndex: ((Int, Int) -> Void)? = nil
+    var onNearEnd: (() -> Void)? = nil
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        let chunks = HomeWorkBentoChunk.chunk(works)
+        LazyVStack(spacing: 12) {
+            ForEach(Array(chunks.enumerated()), id: \.element.id) { cIdx, chunk in
+                let lastIdx = chunk.startIndex + chunk.works.count - 1
+                HomeBentoChunkRowView(
+                    source: source,
+                    items: chunk.works,
+                    flipHero: cIdx % 2 == 1,
+                    onAddToPlaylist: onAddToPlaylist
+                )
+                .onAppear {
+                    let prefetchStart = lastIdx + 1
+                    let prefetchEnd = min(works.count, prefetchStart + 10)
+                    if prefetchStart < prefetchEnd {
+                        var heroCovers: [String] = []
+                        var regularCovers: [String] = []
+                        for idx in prefetchStart..<prefetchEnd {
+                            guard let cover = works[idx].coverURL ?? works[idx].primaryItem.coverURL, !cover.isEmpty else { continue }
+                            let chunkStart = (idx / 5) * 5
+                            let chunkLen = min(5, works.count - chunkStart)
+                            let posInChunk = idx - chunkStart
+                            let isHeroTile = (posInChunk == 0 && (chunkLen == 1 || chunkLen >= 3)) || (posInChunk == 3 && chunkLen == 4)
+                            if isHeroTile {
+                                heroCovers.append(cover)
+                            } else {
+                                regularCovers.append(cover)
                             }
                         }
-                        if let onPrefetchIndex {
-                            onPrefetchIndex(idx, works.count)
+                        if !heroCovers.isEmpty {
+                            CoverImagePipeline.prefetch(urls: heroCovers, maxPixelSize: 520)
                         }
-                        if let onNearEnd, works.count >= 4, idx >= max(0, works.count - 8) {
-                            onNearEnd()
+                        if !regularCovers.isEmpty {
+                            CoverImagePipeline.prefetch(urls: regularCovers, maxPixelSize: 340)
                         }
+                    }
+                    if let onPrefetchIndex {
+                        onPrefetchIndex(lastIdx, works.count)
+                    }
+                    if let onNearEnd, works.count >= 4, lastIdx >= max(0, works.count - 8) {
+                        onNearEnd()
                     }
                 }
             }
         }
     }
+}
 
-    // MARK: - Opt-In Merged Hub with 4 Fixed Templates (O(1) Cached Works)
+private struct HomeBentoChunkRowView: View {
+    let source: SourceManifest
+    let items: [CatalogWork]
+    let flipHero: Bool
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
 
-    @ViewBuilder
-    private func mergedHubBody(viewportWidth: CGFloat) -> some View {
+    var body: some View {
+        if items.count >= 3 {
+            VStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    if !flipHero {
+                        HomeBentoCardTileView(source: source, work: items[0], height: 248, isHero: true, onAddToPlaylist: onAddToPlaylist)
+                            .frame(maxWidth: .infinity)
+                    }
+                    VStack(spacing: 12) {
+                        HomeBentoCardTileView(source: source, work: items[1], height: 118, isHero: false, onAddToPlaylist: onAddToPlaylist)
+                        HomeBentoCardTileView(source: source, work: items[2], height: 118, isHero: false, onAddToPlaylist: onAddToPlaylist)
+                    }
+                    .frame(maxWidth: .infinity)
+                    if flipHero {
+                        HomeBentoCardTileView(source: source, work: items[0], height: 248, isHero: true, onAddToPlaylist: onAddToPlaylist)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                if items.count == 5 {
+                    HStack(spacing: 12) {
+                        HomeBentoCardTileView(source: source, work: items[3], height: 168, isHero: false, onAddToPlaylist: onAddToPlaylist)
+                            .frame(maxWidth: .infinity)
+                        HomeBentoCardTileView(source: source, work: items[4], height: 168, isHero: false, onAddToPlaylist: onAddToPlaylist)
+                            .frame(maxWidth: .infinity)
+                    }
+                } else if items.count == 4 {
+                    HomeBentoCardTileView(source: source, work: items[3], height: 164, isHero: true, onAddToPlaylist: onAddToPlaylist)
+                }
+            }
+        } else if items.count == 2 {
+            HStack(spacing: 12) {
+                HomeBentoCardTileView(source: source, work: items[0], height: 176, isHero: false, onAddToPlaylist: onAddToPlaylist)
+                    .frame(maxWidth: .infinity)
+                HomeBentoCardTileView(source: source, work: items[1], height: 176, isHero: false, onAddToPlaylist: onAddToPlaylist)
+                    .frame(maxWidth: .infinity)
+            }
+        } else if let only = items.first {
+            HomeBentoCardTileView(source: source, work: only, height: 184, isHero: true, onAddToPlaylist: onAddToPlaylist)
+        }
+    }
+}
+
+private struct HomeCompactWorkListView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let works: [CatalogWork]
+    var onPrefetchIndex: ((Int, Int) -> Void)? = nil
+    var onNearEnd: (() -> Void)? = nil
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        let accent = source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+        LazyVStack(spacing: 9) {
+            ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
+                NavigationLink(value: Route.entry(for: work)) {
+                    TrackRowView(
+                        index: idx + 1,
+                        sourceID: source.id,
+                        item: work.primaryItem,
+                        accent: accent,
+                        sourceNameBadge: nil,
+                        workOverride: work
+                    )
+                }
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                .contextMenu {
+                    HomeTrackContextMenuView(sourceID: source.id, item: work.primaryItem, work: work, onAddToPlaylist: onAddToPlaylist)
+                }
+                .onAppear {
+                    if let onPrefetchIndex {
+                        onPrefetchIndex(idx, works.count)
+                    }
+                    if let onNearEnd, works.count >= 4, idx >= max(0, works.count - 8) {
+                        onNearEnd()
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct HomeRegularWorkGridView: View {
+    let source: SourceManifest
+    let works: [CatalogWork]
+    let columns: Int
+    var onPrefetchIndex: ((Int, Int) -> Void)? = nil
+    var onNearEnd: (() -> Void)? = nil
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
+            ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
+                NavigationLink(value: Route.entry(for: work)) {
+                    MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, sourceNameBadge: nil, workOverride: work)
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .contextMenu {
+                    HomeTrackContextMenuView(sourceID: source.id, item: work.primaryItem, work: work, onAddToPlaylist: onAddToPlaylist)
+                }
+                .onAppear {
+                    if idx % 8 == 0 {
+                        let end = min(works.count, idx + 14)
+                        if idx + 1 < end {
+                            let nextCovers = works[(idx + 1)..<end].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
+                            CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
+                        }
+                    }
+                    if let onPrefetchIndex {
+                        onPrefetchIndex(idx, works.count)
+                    }
+                    if let onNearEnd, works.count >= 4, idx >= max(0, works.count - 8) {
+                        onNearEnd()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Opt-In Merged Hub with 4 Fixed Templates (O(1) Cached Works)
+
+private struct HomeMergedEntry: Identifiable {
+    var id: String { key }
+    let key: String
+    let idx: Int
+    let source: SourceManifest
+    let work: CatalogWork
+}
+
+private struct HomeMergedBentoChunk: Identifiable {
+    let id: String
+    let items: [HomeMergedEntry]
+
+    static func chunk(_ entries: [HomeMergedEntry]) -> [HomeMergedBentoChunk] {
+        var out: [HomeMergedBentoChunk] = []
+        out.reserveCapacity((entries.count + 4) / 5)
+        var i = 0
+        while i < entries.count {
+            let end = min(entries.count, i + 5)
+            let slice = Array(entries[i..<end])
+            if let first = slice.first {
+                out.append(HomeMergedBentoChunk(id: first.key, items: slice))
+            }
+            i = end
+        }
+        return out
+    }
+}
+
+private struct HomeMergedHubView: View {
+    @Environment(AppModel.self) private var app
+    let viewportWidth: CGFloat
+    @Binding var mergedKindFilter: MediaKind?
+    @Binding var activeSheet: HomeSheet?
+
+    var body: some View {
         let sources = app.effectiveMergedSources
         let perSourceWorks: [(SourceManifest, [CatalogWork])] = sources.map { src in
             let catalogWorks = app.groupedWorks(for: src)
@@ -3790,20 +4696,57 @@ struct HomeView: View {
         let mergedWorks: [(SourceManifest, CatalogWork)] = perSourceWorks.flatMap { src, works in
             works.map { (src, $0) }
         }
-        let mergedEntries: [(key: String, idx: Int, source: SourceManifest, work: CatalogWork)] = mergedWorks.enumerated().map { idx, pair in
-            (key: "\(pair.0.id.rawValue)::\(pair.1.id)", idx: idx, source: pair.0, work: pair.1)
+        let mergedEntries: [HomeMergedEntry] = mergedWorks.enumerated().map { idx, pair in
+            HomeMergedEntry(key: "\(pair.0.id.rawValue)::\(pair.1.id)", idx: idx, source: pair.0, work: pair.1)
         }
-        let cols = adaptiveColumns(for: viewportWidth, base: 2)
+        let cols = HomeView.adaptiveColumns(for: viewportWidth, base: 2)
+        let onAddToPlaylist: (SourceID, CatalogItem) -> Void = { sid, item in
+            activeSheet = .addToPlaylist(sid, item)
+        }
 
+        VStack(alignment: .leading, spacing: 0) {
+            HomeMergedHubHeaderView(
+                sourceCount: sources.count,
+                workCount: mergedWorks.count,
+                mergedKindFilter: $mergedKindFilter,
+                onOpenConfig: { activeSheet = .mergedConfig }
+            )
+            .padding(.bottom, 16)
+
+            switch app.mergedTemplate {
+            case .shelf:
+                HomeMergedShelfView(perSourceWorks: perSourceWorks, onAddToPlaylist: onAddToPlaylist)
+            case .catalog:
+                HomeMergedCatalogView(entries: mergedEntries, onAddToPlaylist: onAddToPlaylist)
+            case .gallery:
+                HomeMergedGalleryView(entries: mergedEntries, cols: cols, kindFilterKey: mergedKindFilter?.rawValue ?? "all", onAddToPlaylist: onAddToPlaylist)
+            case .editorial:
+                HomeMergedEditorialView(entries: mergedEntries, cols: cols, kindFilterKey: mergedKindFilter?.rawValue ?? "all", onAddToPlaylist: onAddToPlaylist)
+            case .bento:
+                HomeMergedBentoView(entries: mergedEntries, kindFilterKey: mergedKindFilter?.rawValue ?? "all", onAddToPlaylist: onAddToPlaylist)
+            }
+        }
+    }
+}
+
+private struct HomeMergedHubHeaderView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let sourceCount: Int
+    let workCount: Int
+    @Binding var mergedKindFilter: MediaKind?
+    let onOpenConfig: () -> Void
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("\(sources.count) nguồn · \(mergedWorks.count) mục")
+                Text("\(sourceCount) nguồn · \(workCount) mục")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(app.theme.secondaryInkColor)
                 Spacer()
                 Button {
                     HapticTap.light()
-                    activeSheet = .mergedConfig
+                    onOpenConfig()
                 } label: {
                     Label("Chọn nguồn", systemImage: "checklist")
                         .font(.caption.weight(.semibold))
@@ -3852,357 +4795,265 @@ struct HomeView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    mergedKindPill(nil, "Tất cả")
+                    MeineChoiceChip(title: "Tất cả", isSelected: mergedKindFilter == nil) {
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { mergedKindFilter = nil }
+                    }
                     ForEach(MediaKind.allCases) { k in
-                        mergedKindPill(k, k.accessibilityName)
+                        MeineChoiceChip(title: k.accessibilityName, isSelected: mergedKindFilter == k) {
+                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { mergedKindFilter = k }
+                        }
                     }
                 }
             }
         }
-        .padding(.bottom, 16)
+    }
+}
 
-        switch app.mergedTemplate {
-        case .shelf:
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(perSourceWorks.enumerated()), id: \.element.0.id) { idx, entry in
-                    let src = entry.0
-                    let works = entry.1
-                    if !works.isEmpty {
-                        let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(alignment: .center) {
-                                XyrisSectionHeader(
-                                    title: src.name,
-                                    subtitle: nil,
-                                    accent: accent,
-                                    ink: app.theme.inkColor,
-                                    secondaryInk: app.theme.secondaryInkColor
-                                )
-                                Spacer()
-                                Button("Mở riêng") {
-                                    HapticTap.selection()
-                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                        app.activeHomeSourceID = src.id.rawValue
-                                        app.isMergedHome = false
-                                    }
-                                    app.persistSoon()
-                                }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(accent)
-                                .frame(minHeight: 44)
-                            }
+private struct HomeMergedShelfView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let perSourceWorks: [(SourceManifest, [CatalogWork])]
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
 
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 12) {
-                                    ForEach(works.prefix(20)) { work in
-                                        NavigationLink(value: Route.entry(for: work)) {
-                                            MediaCard(sourceID: src.id, item: work.primaryItem, design: nil, sourceNameBadge: nil, workOverride: work)
-                                                .frame(width: 162)
-                                        }
-                                        .buttonStyle(TactileCardButtonStyle())
-                                        .contextMenu {
-                                            trackContextMenu(sourceID: src.id, item: work.primaryItem, work: work)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .catalogReveal(index: idx, aboveFold: 4)
-                        .padding(.bottom, 16)
-                    }
-                }
-            }
-
-        case .catalog:
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(mergedEntries, id: \.key) { entry in
-                    NavigationLink(value: Route.entry(for: entry.work)) {
-                        TrackRowView(
-                            index: entry.idx + 1,
-                            sourceID: entry.source.id,
-                            item: entry.work.primaryItem,
-                            accent: entry.source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor,
-                            sourceNameBadge: entry.source.name,
-                            workOverride: entry.work
-                        )
-                    }
-                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                    .contextMenu {
-                        trackContextMenu(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work)
-                    }
-                    .catalogReveal(index: entry.idx, aboveFold: 6)
-                    .padding(.bottom, 9)
-                }
-            }
-
-        case .gallery:
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
-                ForEach(mergedEntries, id: \.key) { entry in
-                    NavigationLink(value: Route.entry(for: entry.work)) {
-                        MediaCard(sourceID: entry.source.id, item: entry.work.primaryItem, design: nil, sourceNameBadge: entry.source.name, workOverride: entry.work)
-                    }
-                    .buttonStyle(TactileCardButtonStyle())
-                    .contextMenu {
-                        trackContextMenu(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work)
-                    }
-                    .catalogReveal(index: entry.idx, aboveFold: 6)
-                }
-            }
-            .id("gallery-\(mergedKindFilter?.rawValue ?? "all")")
-            .padding(.bottom, 16)
-
-        case .editorial:
-            let featured = Array(mergedEntries.prefix(8))
-            let featuredKeys = Set(featured.map(\.key))
-            let remainder = mergedEntries.filter { !featuredKeys.contains($0.key) }
-            VStack(alignment: .leading, spacing: 18) {
-                if !featured.isEmpty {
-                    XyrisCardDeck(entries: featured.map { ($0.source, $0.work.primaryItem) }, showSourceBadge: true)
-                        .progressiveReveal(index: 1)
-                }
-                ForEach(Array(MediaKind.allCases.enumerated()), id: \.element.id) { idx, kind in
-                    let rows = remainder.filter { $0.work.kind == kind }
-                    if !rows.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(perSourceWorks.enumerated()), id: \.element.0.id) { idx, entry in
+                let src = entry.0
+                let works = entry.1
+                if !works.isEmpty {
+                    let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .center) {
                             XyrisSectionHeader(
-                                title: kind.accessibilityName,
+                                title: src.name,
                                 subtitle: nil,
-                                accent: app.theme.filledAccentColor,
+                                accent: accent,
                                 ink: app.theme.inkColor,
                                 secondaryInk: app.theme.secondaryInkColor
                             )
-                            if kind == .music {
-                                VStack(spacing: 8) {
-                                    ForEach(Array(rows.prefix(12).enumerated()), id: \.element.key) { rIdx, entry in
-                                        NavigationLink(value: Route.entry(for: entry.work)) {
-                                            TrackRowView(
-                                                index: rIdx + 1,
-                                                sourceID: entry.source.id,
-                                                item: entry.work.primaryItem,
-                                                accent: app.theme.filledAccentColor,
-                                                sourceNameBadge: entry.source.name,
-                                                workOverride: entry.work
-                                            )
-                                        }
-                                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                                        .contextMenu {
-                                            trackContextMenu(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work)
-                                        }
-                                    }
+                            Spacer()
+                            Button("Mở riêng") {
+                                HapticTap.selection()
+                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                    app.activeHomeSourceID = src.id.rawValue
+                                    app.isMergedHome = false
                                 }
-                            } else {
-                                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
-                                    ForEach(Array(rows.prefix(8)), id: \.key) { entry in
-                                        NavigationLink(value: Route.entry(for: entry.work)) {
-                                            MediaCard(sourceID: entry.source.id, item: entry.work.primaryItem, design: nil, sourceNameBadge: entry.source.name, workOverride: entry.work)
-                                        }
-                                        .buttonStyle(TactileCardButtonStyle())
-                                        .contextMenu {
-                                            trackContextMenu(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work)
-                                        }
+                                app.persistSoon()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                            .frame(minHeight: 44)
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 12) {
+                                ForEach(works.prefix(20)) { work in
+                                    NavigationLink(value: Route.entry(for: work)) {
+                                        MediaCard(sourceID: src.id, item: work.primaryItem, design: nil, sourceNameBadge: nil, workOverride: work)
+                                            .frame(width: 162)
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle())
+                                    .contextMenu {
+                                        HomeTrackContextMenuView(sourceID: src.id, item: work.primaryItem, work: work, onAddToPlaylist: onAddToPlaylist)
                                     }
                                 }
                             }
                         }
-                        .catalogReveal(index: idx + 1, aboveFold: 3)
                     }
+                    .catalogReveal(index: idx, aboveFold: 4)
+                    .padding(.bottom, 16)
                 }
             }
-            .id("editorial-\(mergedKindFilter?.rawValue ?? "all")")
-            .padding(.bottom, 16)
+        }
+    }
+}
 
-        case .bento:
-            let chunks = Self.chunkBentoEntries(mergedEntries)
-            LazyVStack(spacing: 12) {
-                ForEach(Array(chunks.enumerated()), id: \.element.id) { cIdx, chunk in
-                    let items = chunk.items
-                    let flipHero = (cIdx % 2 == 1)
-                    if items.count >= 3 {
-                        HStack(alignment: .top, spacing: 12) {
-                            if !flipHero {
-                                mergedBentoTile(entry: items[0], height: 248, isHero: true)
-                                    .frame(maxWidth: .infinity)
+private struct HomeMergedCatalogView: View {
+    @Environment(AppModel.self) private var app
+    let entries: [HomeMergedEntry]
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(entries) { entry in
+                NavigationLink(value: Route.entry(for: entry.work)) {
+                    TrackRowView(
+                        index: entry.idx + 1,
+                        sourceID: entry.source.id,
+                        item: entry.work.primaryItem,
+                        accent: entry.source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor,
+                        sourceNameBadge: entry.source.name,
+                        workOverride: entry.work
+                    )
+                }
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                .contextMenu {
+                    HomeTrackContextMenuView(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work, onAddToPlaylist: onAddToPlaylist)
+                }
+                .catalogReveal(index: entry.idx, aboveFold: 6)
+                .padding(.bottom, 9)
+            }
+        }
+    }
+}
+
+private struct HomeMergedGalleryView: View {
+    let entries: [HomeMergedEntry]
+    let cols: Int
+    let kindFilterKey: String
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
+            ForEach(entries) { entry in
+                NavigationLink(value: Route.entry(for: entry.work)) {
+                    MediaCard(sourceID: entry.source.id, item: entry.work.primaryItem, design: nil, sourceNameBadge: entry.source.name, workOverride: entry.work)
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .contextMenu {
+                    HomeTrackContextMenuView(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work, onAddToPlaylist: onAddToPlaylist)
+                }
+                .catalogReveal(index: entry.idx, aboveFold: 6)
+            }
+        }
+        .id("gallery-\(kindFilterKey)")
+        .padding(.bottom, 16)
+    }
+}
+
+private struct HomeMergedEditorialView: View {
+    @Environment(AppModel.self) private var app
+    let entries: [HomeMergedEntry]
+    let cols: Int
+    let kindFilterKey: String
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        let featured = Array(entries.prefix(8))
+        let featuredKeys = Set(featured.map(\.key))
+        let remainder = entries.filter { !featuredKeys.contains($0.key) }
+        VStack(alignment: .leading, spacing: 18) {
+            if !featured.isEmpty {
+                XyrisCardDeck(entries: featured.map { ($0.source, $0.work.primaryItem) }, showSourceBadge: true)
+                    .progressiveReveal(index: 1)
+            }
+            ForEach(Array(MediaKind.allCases.enumerated()), id: \.element.id) { idx, kind in
+                let rows = remainder.filter { $0.work.kind == kind }
+                if !rows.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        XyrisSectionHeader(
+                            title: kind.accessibilityName,
+                            subtitle: nil,
+                            accent: app.theme.filledAccentColor,
+                            ink: app.theme.inkColor,
+                            secondaryInk: app.theme.secondaryInkColor
+                        )
+                        if kind == .music {
+                            VStack(spacing: 8) {
+                                ForEach(Array(rows.prefix(12).enumerated()), id: \.element.key) { rIdx, entry in
+                                    NavigationLink(value: Route.entry(for: entry.work)) {
+                                        TrackRowView(
+                                            index: rIdx + 1,
+                                            sourceID: entry.source.id,
+                                            item: entry.work.primaryItem,
+                                            accent: app.theme.filledAccentColor,
+                                            sourceNameBadge: entry.source.name,
+                                            workOverride: entry.work
+                                        )
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                                    .contextMenu {
+                                        HomeTrackContextMenuView(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work, onAddToPlaylist: onAddToPlaylist)
+                                    }
+                                }
                             }
-                            VStack(spacing: 12) {
-                                mergedBentoTile(entry: items[1], height: 118, isHero: false)
-                                mergedBentoTile(entry: items[2], height: 118, isHero: false)
+                        } else {
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
+                                ForEach(Array(rows.prefix(8))) { entry in
+                                    NavigationLink(value: Route.entry(for: entry.work)) {
+                                        MediaCard(sourceID: entry.source.id, item: entry.work.primaryItem, design: nil, sourceNameBadge: entry.source.name, workOverride: entry.work)
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle())
+                                    .contextMenu {
+                                        HomeTrackContextMenuView(sourceID: entry.source.id, item: entry.work.primaryItem, work: entry.work, onAddToPlaylist: onAddToPlaylist)
+                                    }
+                                }
                             }
+                        }
+                    }
+                    .catalogReveal(index: idx + 1, aboveFold: 3)
+                }
+            }
+        }
+        .id("editorial-\(kindFilterKey)")
+        .padding(.bottom, 16)
+    }
+}
+
+private struct HomeMergedBentoView: View {
+    let entries: [HomeMergedEntry]
+    let kindFilterKey: String
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        let chunks = HomeMergedBentoChunk.chunk(entries)
+        LazyVStack(spacing: 12) {
+            ForEach(Array(chunks.enumerated()), id: \.element.id) { cIdx, chunk in
+                HomeMergedBentoChunkRowView(
+                    items: chunk.items,
+                    flipHero: cIdx % 2 == 1,
+                    onAddToPlaylist: onAddToPlaylist
+                )
+            }
+        }
+        .id("bento-\(kindFilterKey)")
+        .padding(.bottom, 16)
+    }
+}
+
+private struct HomeMergedBentoChunkRowView: View {
+    let items: [HomeMergedEntry]
+    let flipHero: Bool
+    let onAddToPlaylist: (SourceID, CatalogItem) -> Void
+
+    var body: some View {
+        if items.count >= 3 {
+            VStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    if !flipHero {
+                        HomeBentoCardTileView(source: items[0].source, work: items[0].work, height: 248, isHero: true, sourceBadge: items[0].source.name, onAddToPlaylist: onAddToPlaylist)
                             .frame(maxWidth: .infinity)
-                            if flipHero {
-                                mergedBentoTile(entry: items[0], height: 248, isHero: true)
-                                    .frame(maxWidth: .infinity)
-                            }
-                        }
-                        if items.count == 5 {
-                            HStack(spacing: 12) {
-                                mergedBentoTile(entry: items[3], height: 168, isHero: false)
-                                    .frame(maxWidth: .infinity)
-                                mergedBentoTile(entry: items[4], height: 168, isHero: false)
-                                    .frame(maxWidth: .infinity)
-                            }
-                        } else if items.count == 4 {
-                            mergedBentoTile(entry: items[3], height: 164, isHero: true)
-                        }
-                    } else if items.count == 2 {
-                        HStack(spacing: 12) {
-                            mergedBentoTile(entry: items[0], height: 176, isHero: false)
-                                .frame(maxWidth: .infinity)
-                            mergedBentoTile(entry: items[1], height: 176, isHero: false)
-                                .frame(maxWidth: .infinity)
-                        }
-                    } else if let only = items.first {
-                        mergedBentoTile(entry: only, height: 184, isHero: true)
+                    }
+                    VStack(spacing: 12) {
+                        HomeBentoCardTileView(source: items[1].source, work: items[1].work, height: 118, isHero: false, sourceBadge: items[1].source.name, onAddToPlaylist: onAddToPlaylist)
+                        HomeBentoCardTileView(source: items[2].source, work: items[2].work, height: 118, isHero: false, sourceBadge: items[2].source.name, onAddToPlaylist: onAddToPlaylist)
+                    }
+                    .frame(maxWidth: .infinity)
+                    if flipHero {
+                        HomeBentoCardTileView(source: items[0].source, work: items[0].work, height: 248, isHero: true, sourceBadge: items[0].source.name, onAddToPlaylist: onAddToPlaylist)
+                            .frame(maxWidth: .infinity)
                     }
                 }
-            }
-            .id("bento-\(mergedKindFilter?.rawValue ?? "all")")
-            .padding(.bottom, 16)
-        }
-    }
-
-    private struct MergedBentoChunk: Identifiable {
-        let id: String
-        let items: [(key: String, idx: Int, source: SourceManifest, work: CatalogWork)]
-    }
-
-    private static func chunkBentoEntries(
-        _ entries: [(key: String, idx: Int, source: SourceManifest, work: CatalogWork)]
-    ) -> [MergedBentoChunk] {
-        var out: [MergedBentoChunk] = []
-        out.reserveCapacity((entries.count + 4) / 5)
-        var i = 0
-        while i < entries.count {
-            let end = min(entries.count, i + 5)
-            let slice = Array(entries[i..<end])
-            if let first = slice.first {
-                out.append(MergedBentoChunk(id: first.key, items: slice))
-            }
-            i = end
-        }
-        return out
-    }
-
-    @ViewBuilder
-    private func mergedBentoTile(
-        entry: (key: String, idx: Int, source: SourceManifest, work: CatalogWork),
-        height: CGFloat,
-        isHero: Bool
-    ) -> some View {
-        bentoCardTile(
-            source: entry.source,
-            work: entry.work,
-            height: height,
-            isHero: isHero,
-            sourceBadge: entry.source.name
-        )
-    }
-
-    private func mergedKindPill(_ kind: MediaKind?, _ title: String) -> some View {
-        let on = mergedKindFilter == kind
-        return MeineChoiceChip(title: title, isSelected: on) {
-            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) { mergedKindFilter = kind }
-        }
-    }
-
-    private var emptyHomeState: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "antenna.radiowaves.left.and.right")
-                .font(.system(size: 42, weight: .ultraLight))
-                .foregroundStyle(app.theme.secondaryInkColor)
-            Text("Chưa có nguồn nào")
-                .font(.headline)
-                .foregroundStyle(app.theme.inkColor)
-            HStack(spacing: 10) {
-                MeineActionButton(title: "Thêm nguồn", systemImage: "plus", prominent: true) {
-                    activeSheet = .addSource
-                }
-                MeineActionButton(title: "Dán từ bộ nhớ tạm", systemImage: "doc.on.clipboard", prominent: false) {
-                    Task {
-                        await ClipboardAutoImportCoordinator.shared.pasteAndImportManually(app: app)
+                if items.count == 5 {
+                    HStack(spacing: 12) {
+                        HomeBentoCardTileView(source: items[3].source, work: items[3].work, height: 168, isHero: false, sourceBadge: items[3].source.name, onAddToPlaylist: onAddToPlaylist)
+                            .frame(maxWidth: .infinity)
+                        HomeBentoCardTileView(source: items[4].source, work: items[4].work, height: 168, isHero: false, sourceBadge: items[4].source.name, onAddToPlaylist: onAddToPlaylist)
+                            .frame(maxWidth: .infinity)
                     }
+                } else if items.count == 4 {
+                    HomeBentoCardTileView(source: items[3].source, work: items[3].work, height: 164, isHero: true, sourceBadge: items[3].source.name, onAddToPlaylist: onAddToPlaylist)
                 }
             }
-            .frame(maxWidth: 360)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 48)
-    }
-
-    private var currentSearchScope: Set<String>? {
-        app.isMergedHome
-            ? Set(app.effectiveMergedSources.map(\.id.rawValue))
-            : app.selectedHomeSource.map { Set([$0.id.rawValue]) }
-    }
-
-    private func filteredWorks(from works: [CatalogWork]) -> [CatalogWork] {
-        if selectedCategory == "Tất cả" && activeFilterTags.isEmpty {
-            return works
-        }
-        return works.filter { work in
-            let item = work.primaryItem
-            let catMatch = selectedCategory == "Tất cả" || work.kind.accessibilityName == selectedCategory
-            let tagMatch: Bool
-            if activeFilterTags.isEmpty {
-                tagMatch = true
-            } else {
-                let candidates = work.genres + item.tags
-                if genreMatchAll {
-                    tagMatch = activeFilterTags.allSatisfy { filterTag in
-                        candidates.contains { GenreSlugHelper.matches($0, query: filterTag) }
-                    }
-                } else {
-                    tagMatch = activeFilterTags.contains { filterTag in
-                        candidates.contains { GenreSlugHelper.matches($0, query: filterTag) }
-                    }
-                }
+        } else if items.count == 2 {
+            HStack(spacing: 12) {
+                HomeBentoCardTileView(source: items[0].source, work: items[0].work, height: 176, isHero: false, sourceBadge: items[0].source.name, onAddToPlaylist: onAddToPlaylist)
+                    .frame(maxWidth: .infinity)
+                HomeBentoCardTileView(source: items[1].source, work: items[1].work, height: 176, isHero: false, sourceBadge: items[1].source.name, onAddToPlaylist: onAddToPlaylist)
+                    .frame(maxWidth: .infinity)
             }
-            return catMatch && tagMatch
-        }
-    }
-
-    // MARK: - Home Screen Backdrop (Matrix / Hollow / Aurora / Personal Photo / Metallic) & UI Glass Tuning
-
-    private var homeThemeDrawer: some View {
-        MeineAppearanceStudioView(showTitleHeader: true)
-    }
-
-    @ViewBuilder
-    private func routeDestination(_ route: Route) -> some View {
-        switch route {
-        case .item(let source, let item, let chapterIdx):
-            let sid = SourceID(rawValue: source)
-            if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID || app.downloads.isDownloaded(sourceID: sid, itemID: item)),
-               let found = app.item(sourceID: sid, itemID: item) {
-                PlayerHost(sourceID: sid, item: found, initialChapterIndex: chapterIdx)
-            } else {
-                MissingView()
-            }
-        case .work(let source, let workID):
-            if let sid = app.sources.first(where: { $0.id.rawValue == source })?.id {
-                WorkDetailView(sourceID: sid, workID: workID) { s, it, chIdx in
-                    homePath.append(Route.item(s.rawValue, it.id, chIdx))
-                }
-            } else {
-                MissingView()
-            }
-        case .collection(let collectionID):
-            if let col = app.visibleCollections.first(where: { $0.id == collectionID }) {
-                CollectionDetailView(collection: col)
-            } else {
-                MissingView()
-            }
-        case .genre(let name, let kind, let sourceIDRaw):
-            let sid = sourceIDRaw.map(SourceID.init(rawValue:))
-            let scopedUps: Set<String> = {
-                guard let sid, sid == app.selectedHomeSource?.id else { return [] }
-                return selectedUpstreamIDs
-            }()
-            GenreExploreView(
-                genreName: name,
-                initialKind: kind,
-                initialSourceID: sid,
-                initialUpstreamIDs: scopedUps
-            )
+        } else if let only = items.first {
+            HomeBentoCardTileView(source: only.source, work: only.work, height: 184, isHero: true, sourceBadge: only.source.name, onAddToPlaylist: onAddToPlaylist)
         }
     }
 }
@@ -5941,10 +6792,137 @@ private struct SDUISourceTabsView: View {
     }
 }
 
+private struct SDUIFilterContext {
+    let source: SourceManifest
+    let selectedCategory: String
+    let activeFilterTags: Set<String>
+
+    func matchesActiveFilter(_ item: CatalogItem) -> Bool {
+        let catMatch = selectedCategory == "Tất cả" || item.kind.accessibilityName == selectedCategory
+        if activeFilterTags.isEmpty { return catMatch }
+        let candidates = item.tags + item.genres
+        let allMatched = activeFilterTags.allSatisfy { filterTag in
+            candidates.contains { GenreSlugHelper.matches($0, query: filterTag) }
+        }
+        return catMatch && allMatched
+    }
+
+    func workMatches(_ work: CatalogWork, targetKind: MediaKind?, tag: String?) -> Bool {
+        let item = work.primaryItem
+        guard matchesActiveFilter(item) else { return false }
+        if let targetKind, work.kind != targetKind { return false }
+        if let tag, !tag.isEmpty {
+            let allTags = item.tags + item.genres
+            if !allTags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                return false
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    func resolveWorks(app: AppModel, kind: String?, tag: String?, limit: Int?, excludeFeatured: Bool = false) -> [CatalogWork] {
+        let targetKind = kind.flatMap(MediaKind.parseFlexible)
+        let allWorks = app.groupedWorks(for: source)
+        let maxCount = (limit ?? 0) > 0 ? limit! : Int.max
+        let shouldDeduplicate = excludeFeatured && activeFilterTags.isEmpty && selectedCategory == "Tất cả" && (tag == nil || tag?.isEmpty == true)
+        let featuredIDs = shouldDeduplicate ? app.homeMetrics(for: source).featuredWorkIDs : []
+
+        var result: [CatalogWork] = []
+        var fallback: [CatalogWork] = []
+        result.reserveCapacity(min(allWorks.count, maxCount == Int.max ? allWorks.count : maxCount))
+        for work in allWorks {
+            guard workMatches(work, targetKind: targetKind, tag: tag) else { continue }
+            if !featuredIDs.isEmpty && featuredIDs.contains(work.id) {
+                fallback.append(work)
+                continue
+            }
+            result.append(work)
+            if result.count >= maxCount { break }
+        }
+        if result.isEmpty && !fallback.isEmpty {
+            return Array(fallback.prefix(maxCount))
+        }
+        return result
+    }
+
+    @MainActor
+    func hasAnyMatchingWork(app: AppModel, kind: String?, tag: String?) -> Bool {
+        let targetKind = kind.flatMap(MediaKind.parseFlexible)
+        for work in app.groupedWorks(for: source) {
+            if workMatches(work, targetKind: targetKind, tag: tag) {
+                return true
+            }
+        }
+        return false
+    }
+
+    @MainActor
+    func shouldRenderChild(app: AppModel, at idx: Int, in siblings: [SDUINode]) -> Bool {
+        let child = siblings[idx]
+        if case .sectionHeader = child, idx + 1 < siblings.count {
+            return nodeHasVisibleContent(app: app, siblings[idx + 1])
+        }
+        return nodeHasVisibleContent(app: app, child)
+    }
+
+    @MainActor
+    func nodeHasVisibleContent(app: AppModel, _ n: SDUINode) -> Bool {
+        let itemsMap = app.itemByID(for: source)
+        switch n {
+        case .grid(_, let children):
+            return children.contains { child in
+                if case .mediaCard(let id) = child, let item = itemsMap[id] {
+                    return matchesActiveFilter(item)
+                }
+                return true
+            }
+        case .workShelf(_, let kind, let tag, _), .workGrid(_, let kind, let tag, _):
+            return hasAnyMatchingWork(app: app, kind: kind, tag: tag)
+        case .trackList(let ids, _), .bentoShowcase(let ids):
+            return ids.contains { id in itemsMap[id].map(matchesActiveFilter) == true }
+        case .hero(let ids, _), .deckCarousel(let ids):
+            return ids.contains { id in itemsMap[id].map(matchesActiveFilter) == true }
+        case .mediaCard(let id), .parallaxBanner(let id, _):
+            return itemsMap[id].map(matchesActiveFilter) == true
+        case .spotlightHero(let id, _):
+            if let id { return itemsMap[id].map(matchesActiveFilter) == true }
+            return source.catalog.contains(where: { matchesActiveFilter($0) })
+        default:
+            return true
+        }
+    }
+}
+
+private struct SDUIContextMenuView: View {
+    @Environment(AppModel.self) private var app
+    let sourceID: SourceID
+    let item: CatalogItem
+    var work: CatalogWork? = nil
+    var onAddToPlaylist: ((SourceID, CatalogItem) -> Void)? = nil
+
+    var body: some View {
+        SourceDownloadContextMenuItems(sourceID: sourceID, item: item, work: work)
+        if item.kind == .music, let onAddToPlaylist {
+            Button {
+                onAddToPlaylist(sourceID, item)
+            } label: {
+                Label("Thêm vào Playlist", systemImage: "text.badge.plus")
+            }
+        }
+        Button {
+            app.toggleVault(sourceID: sourceID, item: item)
+        } label: {
+            Label(
+                app.inVault(sourceID: sourceID, item: item) ? "Bỏ lưu" : "Lưu",
+                systemImage: app.inVault(sourceID: sourceID, item: item) ? "bookmark.slash" : "bookmark"
+            )
+        }
+    }
+}
+
 private struct SDUIBlock: View {
     @Environment(AppModel.self) private var app
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var node: SDUINode
     var source: SourceManifest
     var containerWidth: CGFloat = 390
@@ -5957,76 +6935,40 @@ private struct SDUIBlock: View {
         source.design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
     }
 
+    private var filterCtx: SDUIFilterContext {
+        SDUIFilterContext(source: source, selectedCategory: selectedCategory, activeFilterTags: activeFilterTags)
+    }
+
     var body: some View {
         switch node {
         case .vStack(let children, let spacing):
             VStack(alignment: .leading, spacing: spacing ?? 14) {
                 ForEach(Array(children.enumerated()), id: \.offset) { idx, child in
-                    if shouldRenderChild(at: idx, in: children) {
-                        SDUIBlock(
-                            node: child,
-                            source: source,
-                            containerWidth: containerWidth,
-                            selectedCategory: $selectedCategory,
-                            activeFilterTags: $activeFilterTags,
-                            onOpenFilter: onOpenFilter,
-                            onAddToPlaylist: onAddToPlaylist
-                        )
+                    if filterCtx.shouldRenderChild(app: app, at: idx, in: children) {
+                        SDUIBlock(node: child, source: source, containerWidth: containerWidth, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags, onOpenFilter: onOpenFilter, onAddToPlaylist: onAddToPlaylist)
                     }
                 }
             }
         case .hStack(let children, let spacing):
             HStack(spacing: spacing ?? 10) {
                 ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                    SDUIBlock(
-                        node: child,
-                        source: source,
-                        containerWidth: containerWidth,
-                        selectedCategory: $selectedCategory,
-                        activeFilterTags: $activeFilterTags,
-                        onOpenFilter: onOpenFilter,
-                        onAddToPlaylist: onAddToPlaylist
-                    )
+                    SDUIBlock(node: child, source: source, containerWidth: containerWidth, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags, onOpenFilter: onOpenFilter, onAddToPlaylist: onAddToPlaylist)
                 }
             }
         case .zStack(let children):
             ZStack {
                 ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                    SDUIBlock(
-                        node: child,
-                        source: source,
-                        containerWidth: containerWidth,
-                        selectedCategory: $selectedCategory,
-                        activeFilterTags: $activeFilterTags,
-                        onOpenFilter: onOpenFilter,
-                        onAddToPlaylist: onAddToPlaylist
-                    )
+                    SDUIBlock(node: child, source: source, containerWidth: containerWidth, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags, onOpenFilter: onOpenFilter, onAddToPlaylist: onAddToPlaylist)
                 }
             }
         case .scroll(let axis, let child):
             ScrollView(axis == "vertical" ? .vertical : .horizontal, showsIndicators: false) {
-                SDUIBlock(
-                    node: child,
-                    source: source,
-                    containerWidth: containerWidth,
-                    selectedCategory: $selectedCategory,
-                    activeFilterTags: $activeFilterTags,
-                    onOpenFilter: onOpenFilter,
-                    onAddToPlaylist: onAddToPlaylist
-                )
+                SDUIBlock(node: child, source: source, containerWidth: containerWidth, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags, onOpenFilter: onOpenFilter, onAddToPlaylist: onAddToPlaylist)
             }
         case .glassCard(let children, let cornerRadius):
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                    SDUIBlock(
-                        node: child,
-                        source: source,
-                        containerWidth: containerWidth,
-                        selectedCategory: $selectedCategory,
-                        activeFilterTags: $activeFilterTags,
-                        onOpenFilter: onOpenFilter,
-                        onAddToPlaylist: onAddToPlaylist
-                    )
+                    SDUIBlock(node: child, source: source, containerWidth: containerWidth, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags, onOpenFilter: onOpenFilter, onAddToPlaylist: onAddToPlaylist)
                 }
             }
             .padding(16)
@@ -6036,481 +6978,54 @@ private struct SDUIBlock: View {
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(app.theme.inkColor)
         case .styledText(let value, let style, let colorHex):
-            let font: Font = {
-                switch style {
-                case "displaySerif": return .system(.title, design: .serif).weight(.medium)
-                case "eyebrowMono": return .system(.caption2, design: .monospaced).weight(.semibold)
-                case "headline": return .headline
-                case "caption": return .caption
-                default: return .body
-                }
-            }()
-            Text(value)
-                .font(font)
-                .foregroundStyle(colorHex.map(Color.init(hex:)) ?? app.theme.inkColor)
+            SDUIStyledTextBlockView(value: value, style: style, colorHex: colorHex)
         case .symbol(let name):
             Image(systemName: name)
                 .font(.title2)
                 .foregroundStyle(sourceAccent)
                 .accessibilityLabel(name)
         case .mediaCard(let itemID):
-            if let item = app.itemByID(for: source)[itemID], matchesActiveFilter(item) {
-                let work = app.work(forWorkID: item.id, in: source)
-                let route = work.map { Route.entry(for: $0) } ?? Route.entry(source: source, item: item, app: app)
-                NavigationLink(value: route) {
-                    MediaCard(sourceID: source.id, item: item, design: source.design, workOverride: work)
-                }
-                .buttonStyle(TactileCardButtonStyle())
-                .contextMenu { sduiContextMenu(for: item, work: work) }
-            }
+            SDUIMediaCardBlockView(itemID: itemID, source: source, filterCtx: filterCtx, onAddToPlaylist: onAddToPlaylist)
         case .hero(let itemIDs, let aspectRatio):
-            let ratio = max(1.1, min(2.4, aspectRatio ?? 1.72))
-            let itemsMap = app.itemByID(for: source)
-            let matched = itemIDs.compactMap { id -> CatalogItem? in
-                guard let it = itemsMap[id], matchesActiveFilter(it) else { return nil }
-                return it
-            }
-            if !matched.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 14) {
-                        ForEach(matched, id: \.id) { item in
-                            let work = app.work(forWorkID: item.id, in: source)
-                            let route = work.map { Route.entry(for: $0) } ?? Route.entry(source: source, item: item, app: app)
-                            NavigationLink(value: route) {
-                                SDUIHero(item: item, aspectRatio: ratio, workOverride: work)
-                            }
-                            .buttonStyle(TactileCardButtonStyle())
-                            .contextMenu { sduiContextMenu(for: item, work: work) }
-                        }
-                    }
-                }
-            }
+            SDUIHeroCarouselBlockView(itemIDs: itemIDs, aspectRatio: aspectRatio, source: source, filterCtx: filterCtx, onAddToPlaylist: onAddToPlaylist)
         case .deckCarousel(let itemIDs):
-            let itemsMap = app.itemByID(for: source)
-            let resolved: [(SourceManifest, CatalogItem)] = itemIDs.compactMap { id in
-                guard let it = itemsMap[id], matchesActiveFilter(it) else { return nil }
-                return (source, it)
-            }
-            if !resolved.isEmpty {
-                XyrisCardDeck(entries: resolved, showSourceBadge: false)
-            }
+            SDUIDeckCarouselBlockView(itemIDs: itemIDs, source: source, filterCtx: filterCtx)
         case .editorialHeader(let eyebrow, let title, let subtitle, let align):
-            let centered = align == "center"
-            VStack(alignment: centered ? .center : .leading, spacing: 6) {
-                if let eyebrow, !eyebrow.isEmpty {
-                    Text(eyebrow)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(sourceAccent)
-                }
-                Text(title)
-                    .font(.system(.title, design: .serif).weight(.medium))
-                    .foregroundStyle(app.theme.inkColor)
-                    .multilineTextAlignment(centered ? .center : .leading)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(app.theme.secondaryInkColor)
-                        .multilineTextAlignment(centered ? .center : .leading)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
-            .padding(.vertical, 4)
+            SDUIEditorialHeaderBlockView(eyebrow: eyebrow, title: title, subtitle: subtitle, align: align, sourceAccent: sourceAccent)
         case .sectionHeader(let indexLabel, let title, let subtitle):
-            XyrisSectionHeader(
-                indexLabel: indexLabel,
-                title: title,
-                subtitle: subtitle,
-                accent: sourceAccent,
-                ink: app.theme.inkColor,
-                secondaryInk: app.theme.secondaryInkColor
-            )
+            XyrisSectionHeader(indexLabel: indexLabel, title: title, subtitle: subtitle, accent: sourceAccent, ink: app.theme.inkColor, secondaryInk: app.theme.secondaryInkColor)
         case .trackList(let itemIDs, _):
-            let itemsMap = app.itemByID(for: source)
-            let resolved = itemIDs.compactMap { id -> CatalogItem? in
-                guard let it = itemsMap[id], matchesActiveFilter(it) else { return nil }
-                return it
-            }
-            if !resolved.isEmpty {
-                LazyVStack(spacing: 9) {
-                    ForEach(Array(resolved.enumerated()), id: \.element.id) { idx, item in
-                        NavigationLink(value: Route.entry(source: source, item: item, app: app)) {
-                            TrackRowView(index: idx + 1, sourceID: source.id, item: item, accent: sourceAccent, sourceNameBadge: nil)
-                        }
-                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                        .contextMenu { sduiContextMenu(for: item) }
-                    }
-                }
-            }
+            SDUITrackListBlockView(itemIDs: itemIDs, source: source, sourceAccent: sourceAccent, filterCtx: filterCtx, onAddToPlaylist: onAddToPlaylist)
         case .statBar(let items):
-            HStack(spacing: 10) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, stat in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(stat.label)
-                            .font(.caption2)
-                            .foregroundStyle(app.theme.secondaryInkColor)
-                            .lineLimit(1)
-                        Text(stat.value)
-                            .font(.footnote.weight(.bold))
-                            .foregroundStyle(app.theme.inkColor)
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .liquidGlassCard(cornerRadius: 16, border: app.theme.hairlineBorderColor)
-                }
-            }
+            SDUIStatBarBlockView(items: items)
         case .bannerCard(let title, let subtitle, let imageURL, let badge, let itemID):
-            bannerCardView(title: title, subtitle: subtitle, imageURL: imageURL, badge: badge, accentHex: nil, itemID: itemID)
+            SDUIBannerCardBlockView(title: title, subtitle: subtitle, imageURL: imageURL, badge: badge, accentHex: nil, itemID: itemID, source: source, sourceAccent: sourceAccent)
         case .customBanner(let title, let subtitle, let imageURL, let accentHex, let actionItemID):
-            bannerCardView(title: title, subtitle: subtitle, imageURL: imageURL, badge: nil, accentHex: accentHex, itemID: actionItemID)
+            SDUIBannerCardBlockView(title: title, subtitle: subtitle, imageURL: imageURL, badge: nil, accentHex: accentHex, itemID: actionItemID, source: source, sourceAccent: sourceAccent)
         case .parallaxBanner(let itemID, let height):
-            if let item = app.itemByID(for: source)[itemID], matchesActiveFilter(item) {
-                let work = app.work(forWorkID: item.id, in: source)
-                NavigationLink(value: Route.entry(source: source, item: item, app: app)) {
-                    SDUIParallaxBanner(item: item, height: CGFloat(height ?? 126))
-                }
-                .buttonStyle(TactileCardButtonStyle())
-                .contextMenu { sduiContextMenu(for: item, work: work) }
-            }
+            SDUIParallaxBannerBlockView(itemID: itemID, height: height, source: source, filterCtx: filterCtx, onAddToPlaylist: onAddToPlaylist)
         case .segmentedPills(let categories):
-            let pillShape = app.theme.pillShape()
-            let dark = app.effectiveCanvasIsDark
-            let unselectedFill: Color = dark ? Color.white.opacity(0.11) : Color.black.opacity(0.065)
-            let unselectedBorder: Color = dark ? Color.white.opacity(0.20) : Color.black.opacity(0.12)
-            let unselectedInk: Color = dark ? Color.white.opacity(0.88) : Color(hex: "#1C1E26")
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    let uniqueCategories: [String] = {
-                        var seen = Set<String>()
-                        return categories.filter { seen.insert($0).inserted }
-                    }()
-                    ForEach(uniqueCategories, id: \.self) { cat in
-                        let selected = selectedCategory == cat
-                        Button {
-                            HapticTap.selection()
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) { selectedCategory = cat }
-                        } label: {
-                            Text(cat)
-                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(selected ? .bold : .medium))
-                                .foregroundStyle(selected ? (source.design?.usableAccentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor) : unselectedInk)
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 44)
-                                .background(
-                                    selected ? sourceAccent : unselectedFill,
-                                    in: pillShape
-                                )
-                                .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: selected ? 0 : 0.7))
-                        }
-                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                    }
-                }
-            }
+            SDUISegmentedPillsBlockView(categories: categories, source: source, sourceAccent: sourceAccent, selectedCategory: $selectedCategory)
         case .filterSheetTrigger(let label, let tags):
-            Button {
-                HapticTap.light()
-                onOpenFilter(tags)
-            } label: {
-                Image(systemName: activeFilterTags.isEmpty ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(activeFilterTags.isEmpty ? .primary : sourceAccent)
-                    .frame(width: 44, height: 44)
-                    .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(label)
+            SDUIFilterTriggerBlockView(label: label, tags: tags, sourceAccent: sourceAccent, isActive: !activeFilterTags.isEmpty, onOpenFilter: onOpenFilter)
         case .grid(let columns, let children):
-            let adaptiveCols: Int = {
-                if containerWidth >= 740 || sizeClass == .regular { return min(6, max(columns, 4)) }
-                if containerWidth >= 500 { return min(6, max(columns, 3)) }
-                return min(6, max(1, columns))
-            }()
-            let itemsMap = app.itemByID(for: source)
-            let visibleChildren = children.filter { child in
-                if case .mediaCard(let itemID) = child,
-                   let item = itemsMap[itemID] {
-                    return matchesActiveFilter(item)
-                }
-                return true
-            }
-            if !visibleChildren.isEmpty {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: adaptiveCols), spacing: 14) {
-                    ForEach(Array(visibleChildren.enumerated()), id: \.offset) { _, child in
-                        SDUIBlock(
-                            node: child,
-                            source: source,
-                            containerWidth: containerWidth,
-                            selectedCategory: $selectedCategory,
-                            activeFilterTags: $activeFilterTags,
-                            onOpenFilter: onOpenFilter,
-                            onAddToPlaylist: onAddToPlaylist
-                        )
-                    }
-                }
-            }
-
-        // MARK: - SDUI v2 Creative Source-Owner Blocks
+            SDUIGridBlockView(columns: columns, children: children, source: source, containerWidth: containerWidth, filterCtx: filterCtx, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags, onOpenFilter: onOpenFilter, onAddToPlaylist: onAddToPlaylist)
         case .workShelf(let title, let kind, let tag, let limit):
-            let works = resolveWorks(kind: kind, tag: tag, limit: limit, excludeFeatured: true)
-            if !works.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    if let title, !title.isEmpty {
-                        XyrisSectionHeader(title: title, subtitle: nil, accent: sourceAccent, ink: .primary, secondaryInk: .secondary)
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 12) {
-                            ForEach(works) { work in
-                                NavigationLink(value: Route.entry(for: work)) {
-                                    MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, workOverride: work)
-                                        .frame(width: 158)
-                                }
-                                .buttonStyle(TactileCardButtonStyle())
-                                .contextMenu { sduiContextMenu(for: work.primaryItem, work: work) }
-                            }
-                        }
-                    }
-                }
-            }
-
+            SDUIWorkShelfBlockView(title: title, kind: kind, tag: tag, limit: limit, source: source, sourceAccent: sourceAccent, filterCtx: filterCtx, onAddToPlaylist: onAddToPlaylist)
         case .workGrid(let columns, let kind, let tag, let limit):
-            let works = resolveWorks(kind: kind, tag: tag, limit: limit, excludeFeatured: true)
-            let adaptiveCols: Int = {
-                if containerWidth >= 740 || sizeClass == .regular { return min(4, max(columns, 3)) }
-                if containerWidth >= 500 { return min(4, max(columns, 3)) }
-                return min(4, max(1, columns))
-            }()
-            if !works.isEmpty {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: adaptiveCols), spacing: 14) {
-                    ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
-                        NavigationLink(value: Route.entry(for: work)) {
-                            MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, workOverride: work)
-                        }
-                        .buttonStyle(TactileCardButtonStyle())
-                        .contextMenu { sduiContextMenu(for: work.primaryItem, work: work) }
-                        .onAppear {
-                            if idx % 8 == 0 {
-                                let end = min(works.count, idx + 14)
-                                if idx + 1 < end {
-                                    let nextCovers = works[(idx + 1)..<end].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
-                                    CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
+            SDUIWorkGridBlockView(columns: columns, kind: kind, tag: tag, limit: limit, source: source, containerWidth: containerWidth, filterCtx: filterCtx, onAddToPlaylist: onAddToPlaylist)
         case .bentoShowcase(let itemIDs):
-            let works: [CatalogWork] = {
-                var seen: Set<String> = []
-                var out: [CatalogWork] = []
-                for id in itemIDs {
-                    if let work = app.work(forWorkID: id, in: source),
-                       matchesActiveFilter(work.primaryItem),
-                       seen.insert(work.id).inserted {
-                        out.append(work)
-                        if out.count >= 3 { break }
-                    }
-                }
-                return out
-            }()
-            if !works.isEmpty {
-                let first = works[0]
-                let rest = Array(works.dropFirst().prefix(2))
-                HStack(alignment: .top, spacing: 12) {
-                    NavigationLink(value: Route.entry(for: first)) {
-                        bentoTile(work: first, height: rest.isEmpty ? 200 : 244)
-                    }
-                    .buttonStyle(TactileCardButtonStyle())
-
-                    if !rest.isEmpty {
-                        VStack(spacing: 12) {
-                            ForEach(rest) { w in
-                                NavigationLink(value: Route.entry(for: w)) {
-                                    bentoTile(work: w, height: rest.count == 1 ? 244 : 116)
-                                }
-                                .buttonStyle(TactileCardButtonStyle())
-                            }
-                        }
-                    }
-                }
-            }
-
+            SDUIBentoShowcaseBlockView(itemIDs: itemIDs, source: source, filterCtx: filterCtx)
         case .spotlightHero(let itemID, let height):
-            let itemsMap = app.itemByID(for: source)
-            let resolvedItem: CatalogItem? = {
-                if let itemID, let found = itemsMap[itemID], matchesActiveFilter(found) {
-                    return found
-                }
-                return source.catalog.first(where: { matchesActiveFilter($0) })
-            }()
-            if let item = resolvedItem {
-                let work = app.work(forWorkID: item.id, in: source)
-                let route = work.map { Route.entry(for: $0) } ?? Route.entry(source: source, item: item, app: app)
-                let h = CGFloat(max(180, min(380, height ?? 240)))
-                let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
-                NavigationLink(value: route) {
-                    ZStack(alignment: .bottomLeading) {
-                        CachedCoverImage(urlString: work?.backdropURL ?? item.coverURL, fallbackSymbol: item.symbol, maxPixelSize: 720)
-                            .frame(height: h)
-                            .frame(maxWidth: .infinity)
-                        LinearGradient(colors: [.clear, .black.opacity(0.84)], startPoint: .top, endPoint: .bottom)
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let badge = work?.countBadge ?? item.badge {
-                                Text(badge)
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(sourceAccent.opacity(0.94), in: app.theme.pillShape())
-                            }
-                            Text(work?.title ?? item.title)
-                                .font(.system(.title2, design: app.theme.displayFontDesign).weight(.bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(2)
-                            if let syn = work?.synopsis ?? item.synopsis, !syn.isEmpty {
-                                Text(syn)
-                                    .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.86))
-                                    .lineLimit(2)
-                            }
-                        }
-                        .padding(18)
-                    }
-                    .frame(height: h)
-                    .meineMediaFrame(cornerRadius: corner)
-                }
-                .buttonStyle(TactileCardButtonStyle())
-            }
-
+            SDUISpotlightHeroBlockView(itemID: itemID, height: height, source: source, sourceAccent: sourceAccent, filterCtx: filterCtx)
         case .sourceTabs(let tabs):
             if !tabs.isEmpty {
-                SDUISourceTabsView(
-                    tabs: tabs,
-                    source: source,
-                    containerWidth: containerWidth,
-                    selectedCategory: $selectedCategory,
-                    activeFilterTags: $activeFilterTags,
-                    onOpenFilter: onOpenFilter,
-                    onAddToPlaylist: onAddToPlaylist
-                )
+                SDUISourceTabsView(tabs: tabs, source: source, containerWidth: containerWidth, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags, onOpenFilter: onOpenFilter, onAddToPlaylist: onAddToPlaylist)
             }
-
         case .continueRail(let title):
-            let itemsMap = app.itemByID(for: source)
-            let snaps = app.sortedRecentSnapshots
-                .filter { $0.ref.sourceID == source.id }
-            let pairs: [(item: CatalogItem, displayTitle: String, snap: ProgressSnapshot)] = {
-                var seenWorks = Set<String>()
-                var out: [(CatalogItem, String, ProgressSnapshot)] = []
-                for snap in snaps {
-                    guard let it = itemsMap[snap.ref.itemID.rawValue] else { continue }
-                    let work = app.work(forWorkID: it.id, in: source)
-                    let key = work?.id ?? it.seriesID ?? it.id
-                    guard seenWorks.insert(key).inserted else { continue }
-                    out.append((it, work?.title ?? it.title, snap))
-                    if out.count >= 8 { break }
-                }
-                return out
-            }()
-            if !pairs.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(title ?? "Tiếp tục")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 10) {
-                            ForEach(pairs, id: \.snap.ref) { entry in
-                                NavigationLink(value: Route.item(source.id.rawValue, entry.item.id)) {
-                                    HStack(spacing: 10) {
-                                        CachedCoverImage(urlString: entry.item.coverURL, fallbackSymbol: entry.item.symbol, maxPixelSize: 144)
-                                            .frame(width: 42, height: 42)
-                                            .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(entry.displayTitle)
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-                                            if let f = entry.snap.completionFraction {
-                                                ProgressView(value: f).tint(sourceAccent).frame(width: 80)
-                                            }
-                                        }
-                                    }
-                                    .padding(8)
-                                    .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
-                                }
-                                .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
-                            }
-                        }
-                    }
-                }
-            }
-
+            SDUIContinueRailBlockView(title: title, source: source, sourceAccent: sourceAccent)
         case .genreStrip(let genres):
-            if !genres.isEmpty {
-                let pillShape = app.theme.pillShape()
-                let dark = app.effectiveCanvasIsDark
-                let unselectedFill: Color = dark ? Color.white.opacity(0.09) : Color.black.opacity(0.055)
-                let unselectedBorder: Color = dark ? Color.white.opacity(0.18) : Color.black.opacity(0.11)
-                let unselectedInk: Color = dark ? Color.white.opacity(0.84) : Color(hex: "#1C1E26").opacity(0.84)
-                let selectedInk = source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 7) {
-                        let uniqueGenres: [String] = {
-                            var seen = Set<String>()
-                            return genres.filter { seen.insert($0).inserted }
-                        }()
-                        ForEach(uniqueGenres, id: \.self) { g in
-                            let isAllTag = g.caseInsensitiveCompare("Tất cả") == .orderedSame
-                                || g.caseInsensitiveCompare("All") == .orderedSame
-                            if isAllTag {
-                                let on = activeFilterTags.isEmpty && selectedCategory == "Tất cả"
-                                Button {
-                                    HapticTap.selection()
-                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
-                                        activeFilterTags.removeAll()
-                                        selectedCategory = "Tất cả"
-                                    }
-                                } label: {
-                                    Text(g)
-                                        .font(.system(.caption2, design: app.theme.uiTemplate.labelFontDesign).weight(on ? .bold : .medium))
-                                        .lineLimit(1)
-                                        .foregroundStyle(on ? selectedInk : unselectedInk)
-                                        .padding(.horizontal, 12)
-                                        .frame(minHeight: 44)
-                                        .background(on ? sourceAccent : unselectedFill, in: pillShape)
-                                        .overlay(pillShape.strokeBorder(on ? Color.clear : unselectedBorder, lineWidth: 0.7))
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(on ? .isSelected : [])
-                            } else {
-                                NavigationLink(value: Route.genre(g, nil, source.id.rawValue)) {
-                                    HStack(spacing: 4) {
-                                        Text(g)
-                                            .font(.system(.caption2, design: app.theme.uiTemplate.labelFontDesign).weight(.medium))
-                                            .lineLimit(1)
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption2.weight(.bold))
-                                            .imageScale(.small)
-                                            .opacity(0.75)
-                                    }
-                                    .foregroundStyle(unselectedInk)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 44)
-                                    .background(unselectedFill, in: pillShape)
-                                    .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.7))
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Khám phá thể loại \(g)")
-                            }
-                        }
-                    }
-                    .padding(.vertical, 1)
-                }
-            }
-
+            SDUIGenreStripBlockView(genres: genres, source: source, sourceAccent: sourceAccent, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags)
         case .divider:
             Divider().overlay(app.theme.hairlineBorderColor)
         case .spacer:
@@ -6519,12 +7034,202 @@ private struct SDUIBlock: View {
             EmptyView()
         }
     }
+}
 
-    @ViewBuilder
-    private func bannerCardView(title: String, subtitle: String?, imageURL: String?, badge: String?, accentHex: String?, itemID: String?) -> some View {
+private struct SDUIStyledTextBlockView: View {
+    @Environment(AppModel.self) private var app
+    let value: String
+    let style: String?
+    let colorHex: String?
+
+    var body: some View {
+        let font: Font = {
+            switch style {
+            case "displaySerif": return .system(.title, design: .serif).weight(.medium)
+            case "eyebrowMono": return .system(.caption2, design: .monospaced).weight(.semibold)
+            case "headline": return .headline
+            case "caption": return .caption
+            default: return .body
+            }
+        }()
+        Text(value)
+            .font(font)
+            .foregroundStyle(colorHex.map(Color.init(hex:)) ?? app.theme.inkColor)
+    }
+}
+
+private struct SDUIMediaCardBlockView: View {
+    @Environment(AppModel.self) private var app
+    let itemID: String
+    let source: SourceManifest
+    let filterCtx: SDUIFilterContext
+    let onAddToPlaylist: ((SourceID, CatalogItem) -> Void)?
+
+    var body: some View {
+        if let item = app.itemByID(for: source)[itemID], filterCtx.matchesActiveFilter(item) {
+            let work = app.work(forWorkID: item.id, in: source)
+            let route = work.map { Route.entry(for: $0) } ?? Route.entry(source: source, item: item, app: app)
+            NavigationLink(value: route) {
+                MediaCard(sourceID: source.id, item: item, design: source.design, workOverride: work)
+            }
+            .buttonStyle(TactileCardButtonStyle())
+            .contextMenu { SDUIContextMenuView(sourceID: source.id, item: item, work: work, onAddToPlaylist: onAddToPlaylist) }
+        }
+    }
+}
+
+private struct SDUIHeroCarouselBlockView: View {
+    @Environment(AppModel.self) private var app
+    let itemIDs: [String]
+    let aspectRatio: Double?
+    let source: SourceManifest
+    let filterCtx: SDUIFilterContext
+    let onAddToPlaylist: ((SourceID, CatalogItem) -> Void)?
+
+    var body: some View {
+        let ratio = max(1.1, min(2.4, aspectRatio ?? 1.72))
+        let itemsMap = app.itemByID(for: source)
+        let matched = itemIDs.compactMap { id -> CatalogItem? in
+            guard let it = itemsMap[id], filterCtx.matchesActiveFilter(it) else { return nil }
+            return it
+        }
+        if !matched.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(matched, id: \.id) { item in
+                        let work = app.work(forWorkID: item.id, in: source)
+                        let route = work.map { Route.entry(for: $0) } ?? Route.entry(source: source, item: item, app: app)
+                        NavigationLink(value: route) {
+                            SDUIHero(item: item, aspectRatio: ratio, workOverride: work)
+                        }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .contextMenu { SDUIContextMenuView(sourceID: source.id, item: item, work: work, onAddToPlaylist: onAddToPlaylist) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct SDUIDeckCarouselBlockView: View {
+    @Environment(AppModel.self) private var app
+    let itemIDs: [String]
+    let source: SourceManifest
+    let filterCtx: SDUIFilterContext
+
+    var body: some View {
+        let itemsMap = app.itemByID(for: source)
+        let resolved: [(SourceManifest, CatalogItem)] = itemIDs.compactMap { id in
+            guard let it = itemsMap[id], filterCtx.matchesActiveFilter(it) else { return nil }
+            return (source, it)
+        }
+        if !resolved.isEmpty {
+            XyrisCardDeck(entries: resolved, showSourceBadge: false)
+        }
+    }
+}
+
+private struct SDUIEditorialHeaderBlockView: View {
+    @Environment(AppModel.self) private var app
+    let eyebrow: String?
+    let title: String
+    let subtitle: String?
+    let align: String?
+    let sourceAccent: Color
+
+    var body: some View {
+        let centered = align == "center"
+        VStack(alignment: centered ? .center : .leading, spacing: 6) {
+            if let eyebrow, !eyebrow.isEmpty {
+                Text(eyebrow)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(sourceAccent)
+            }
+            Text(title)
+                .font(.system(.title, design: .serif).weight(.medium))
+                .foregroundStyle(app.theme.inkColor)
+                .multilineTextAlignment(centered ? .center : .leading)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(app.theme.secondaryInkColor)
+                    .multilineTextAlignment(centered ? .center : .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+        .padding(.vertical, 4)
+    }
+}
+
+private struct SDUITrackListBlockView: View {
+    @Environment(AppModel.self) private var app
+    let itemIDs: [String]
+    let source: SourceManifest
+    let sourceAccent: Color
+    let filterCtx: SDUIFilterContext
+    let onAddToPlaylist: ((SourceID, CatalogItem) -> Void)?
+
+    var body: some View {
+        let itemsMap = app.itemByID(for: source)
+        let resolved = itemIDs.compactMap { id -> CatalogItem? in
+            guard let it = itemsMap[id], filterCtx.matchesActiveFilter(it) else { return nil }
+            return it
+        }
+        if !resolved.isEmpty {
+            LazyVStack(spacing: 9) {
+                ForEach(Array(resolved.enumerated()), id: \.element.id) { idx, item in
+                    NavigationLink(value: Route.entry(source: source, item: item, app: app)) {
+                        TrackRowView(index: idx + 1, sourceID: source.id, item: item, accent: sourceAccent, sourceNameBadge: nil)
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                    .contextMenu { SDUIContextMenuView(sourceID: source.id, item: item, onAddToPlaylist: onAddToPlaylist) }
+                }
+            }
+        }
+    }
+}
+
+private struct SDUIStatBarBlockView: View {
+    @Environment(AppModel.self) private var app
+    let items: [SDUIStatItem]
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, stat in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(stat.label)
+                        .font(.caption2)
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                        .lineLimit(1)
+                    Text(stat.value)
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(app.theme.inkColor)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .liquidGlassCard(cornerRadius: 16, border: app.theme.hairlineBorderColor)
+            }
+        }
+    }
+}
+
+private struct SDUIBannerCardBlockView: View {
+    @Environment(AppModel.self) private var app
+    let title: String
+    let subtitle: String?
+    let imageURL: String?
+    let badge: String?
+    let accentHex: String?
+    let itemID: String?
+    let source: SourceManifest
+    let sourceAccent: Color
+
+    var body: some View {
         let bannerAccent = accentHex.map(Color.init(hex:)) ?? sourceAccent
         let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
-        let content = ZStack(alignment: .bottomLeading) {
+        let cardContent = ZStack(alignment: .bottomLeading) {
             app.theme.cardShape(cornerRadiusOverride: corner)
                 .fill(
                     LinearGradient(
@@ -6564,17 +7269,267 @@ private struct SDUIBlock: View {
 
         if let itemID, let target = app.itemByID(for: source)[itemID] {
             NavigationLink(value: Route.entry(source: source, item: target, app: app)) {
-                content
+                cardContent
             }
             .buttonStyle(TactileCardButtonStyle())
         } else {
-            content
+            cardContent
         }
     }
+}
 
-    private func bentoTile(work: CatalogWork, height: CGFloat) -> some View {
+private struct SDUIParallaxBannerBlockView: View {
+    @Environment(AppModel.self) private var app
+    let itemID: String
+    let height: Double?
+    let source: SourceManifest
+    let filterCtx: SDUIFilterContext
+    let onAddToPlaylist: ((SourceID, CatalogItem) -> Void)?
+
+    var body: some View {
+        if let item = app.itemByID(for: source)[itemID], filterCtx.matchesActiveFilter(item) {
+            let work = app.work(forWorkID: item.id, in: source)
+            NavigationLink(value: Route.entry(source: source, item: item, app: app)) {
+                SDUIParallaxBanner(item: item, height: CGFloat(height ?? 126))
+            }
+            .buttonStyle(TactileCardButtonStyle())
+            .contextMenu { SDUIContextMenuView(sourceID: source.id, item: item, work: work, onAddToPlaylist: onAddToPlaylist) }
+        }
+    }
+}
+
+private struct SDUISegmentedPillsBlockView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let categories: [String]
+    let source: SourceManifest
+    let sourceAccent: Color
+    @Binding var selectedCategory: String
+
+    var body: some View {
+        let pillShape = app.theme.pillShape()
+        let dark = app.effectiveCanvasIsDark
+        let unselectedFill: Color = dark ? Color.white.opacity(0.11) : Color.black.opacity(0.065)
+        let unselectedBorder: Color = dark ? Color.white.opacity(0.20) : Color.black.opacity(0.12)
+        let unselectedInk: Color = dark ? Color.white.opacity(0.88) : Color(hex: "#1C1E26")
+        let uniqueCategories: [String] = {
+            var seen = Set<String>()
+            return categories.filter { seen.insert($0).inserted }
+        }()
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(uniqueCategories, id: \.self) { cat in
+                    let selected = selectedCategory == cat
+                    Button {
+                        HapticTap.selection()
+                        withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) { selectedCategory = cat }
+                    } label: {
+                        Text(cat)
+                            .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(selected ? .bold : .medium))
+                            .foregroundStyle(selected ? (source.design?.usableAccentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor) : unselectedInk)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .background(selected ? sourceAccent : unselectedFill, in: pillShape)
+                            .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: selected ? 0 : 0.7))
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+    }
+}
+
+private struct SDUIFilterTriggerBlockView: View {
+    @Environment(AppModel.self) private var app
+    let label: String
+    let tags: [String]
+    let sourceAccent: Color
+    let isActive: Bool
+    let onOpenFilter: ([String]) -> Void
+
+    var body: some View {
+        Button {
+            HapticTap.light()
+            onOpenFilter(tags)
+        } label: {
+            Image(systemName: isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                .font(.title3)
+                .foregroundStyle(isActive ? sourceAccent : .primary)
+                .frame(width: 44, height: 44)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.hairlineBorderColor)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct SDUIGridBlockView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    let columns: Int
+    let children: [SDUINode]
+    let source: SourceManifest
+    let containerWidth: CGFloat
+    let filterCtx: SDUIFilterContext
+    @Binding var selectedCategory: String
+    @Binding var activeFilterTags: Set<String>
+    let onOpenFilter: ([String]) -> Void
+    let onAddToPlaylist: ((SourceID, CatalogItem) -> Void)?
+
+    var body: some View {
+        let adaptiveCols: Int = {
+            if containerWidth >= 740 || sizeClass == .regular { return min(6, max(columns, 4)) }
+            if containerWidth >= 500 { return min(6, max(columns, 3)) }
+            return min(6, max(1, columns))
+        }()
+        let itemsMap = app.itemByID(for: source)
+        let visibleChildren = children.filter { child in
+            if case .mediaCard(let itemID) = child, let item = itemsMap[itemID] {
+                return filterCtx.matchesActiveFilter(item)
+            }
+            return true
+        }
+        if !visibleChildren.isEmpty {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: adaptiveCols), spacing: 14) {
+                ForEach(Array(visibleChildren.enumerated()), id: \.offset) { _, child in
+                    SDUIBlock(node: child, source: source, containerWidth: containerWidth, selectedCategory: $selectedCategory, activeFilterTags: $activeFilterTags, onOpenFilter: onOpenFilter, onAddToPlaylist: onAddToPlaylist)
+                }
+            }
+        }
+    }
+}
+
+private struct SDUIWorkShelfBlockView: View {
+    @Environment(AppModel.self) private var app
+    let title: String?
+    let kind: String?
+    let tag: String?
+    let limit: Int?
+    let source: SourceManifest
+    let sourceAccent: Color
+    let filterCtx: SDUIFilterContext
+    let onAddToPlaylist: ((SourceID, CatalogItem) -> Void)?
+
+    var body: some View {
+        let works = filterCtx.resolveWorks(app: app, kind: kind, tag: tag, limit: limit, excludeFeatured: true)
+        if !works.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                if let title, !title.isEmpty {
+                    XyrisSectionHeader(title: title, subtitle: nil, accent: sourceAccent, ink: .primary, secondaryInk: .secondary)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(works) { work in
+                            NavigationLink(value: Route.entry(for: work)) {
+                                MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, workOverride: work)
+                                    .frame(width: 158)
+                            }
+                            .buttonStyle(TactileCardButtonStyle())
+                            .contextMenu { SDUIContextMenuView(sourceID: source.id, item: work.primaryItem, work: work, onAddToPlaylist: onAddToPlaylist) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct SDUIWorkGridBlockView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    let columns: Int
+    let kind: String?
+    let tag: String?
+    let limit: Int?
+    let source: SourceManifest
+    let containerWidth: CGFloat
+    let filterCtx: SDUIFilterContext
+    let onAddToPlaylist: ((SourceID, CatalogItem) -> Void)?
+
+    var body: some View {
+        let works = filterCtx.resolveWorks(app: app, kind: kind, tag: tag, limit: limit, excludeFeatured: true)
+        let adaptiveCols: Int = {
+            if containerWidth >= 740 || sizeClass == .regular { return min(4, max(columns, 3)) }
+            if containerWidth >= 500 { return min(4, max(columns, 3)) }
+            return min(4, max(1, columns))
+        }()
+        if !works.isEmpty {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: adaptiveCols), spacing: 14) {
+                ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
+                    NavigationLink(value: Route.entry(for: work)) {
+                        MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, workOverride: work)
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+                    .contextMenu { SDUIContextMenuView(sourceID: source.id, item: work.primaryItem, work: work, onAddToPlaylist: onAddToPlaylist) }
+                    .onAppear {
+                        if idx % 8 == 0 {
+                            let end = min(works.count, idx + 14)
+                            if idx + 1 < end {
+                                let nextCovers = works[(idx + 1)..<end].compactMap { $0.coverURL ?? $0.primaryItem.coverURL }
+                                CoverImagePipeline.prefetch(urls: nextCovers, maxPixelSize: 360)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct SDUIBentoShowcaseBlockView: View {
+    @Environment(AppModel.self) private var app
+    let itemIDs: [String]
+    let source: SourceManifest
+    let filterCtx: SDUIFilterContext
+
+    var body: some View {
+        let works: [CatalogWork] = {
+            var seen: Set<String> = []
+            var out: [CatalogWork] = []
+            for id in itemIDs {
+                if let work = app.work(forWorkID: id, in: source),
+                   filterCtx.matchesActiveFilter(work.primaryItem),
+                   seen.insert(work.id).inserted {
+                    out.append(work)
+                    if out.count >= 3 { break }
+                }
+            }
+            return out
+        }()
+        if !works.isEmpty {
+            let first = works[0]
+            let rest = Array(works.dropFirst().prefix(2))
+            HStack(alignment: .top, spacing: 12) {
+                NavigationLink(value: Route.entry(for: first)) {
+                    SDUIBentoTileView(source: source, work: first, height: rest.isEmpty ? 200 : 244)
+                }
+                .buttonStyle(TactileCardButtonStyle())
+
+                if !rest.isEmpty {
+                    VStack(spacing: 12) {
+                        ForEach(rest) { w in
+                            NavigationLink(value: Route.entry(for: w)) {
+                                SDUIBentoTileView(source: source, work: w, height: rest.count == 1 ? 244 : 116)
+                            }
+                            .buttonStyle(TactileCardButtonStyle())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct SDUIBentoTileView: View {
+    @Environment(AppModel.self) private var app
+    let source: SourceManifest
+    let work: CatalogWork
+    let height: CGFloat
+
+    var body: some View {
         let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
-        return ZStack(alignment: .bottomLeading) {
+        ZStack(alignment: .bottomLeading) {
             CachedCoverImage(urlString: work.coverURL ?? work.backdropURL, fallbackSymbol: work.kind.symbol, maxPixelSize: 512)
                 .frame(maxWidth: .infinity)
                 .frame(height: height)
@@ -6596,118 +7551,193 @@ private struct SDUIBlock: View {
         .frame(height: height)
         .meineMediaFrame(cornerRadius: corner)
     }
+}
 
-    private func workMatches(_ work: CatalogWork, targetKind: MediaKind?, tag: String?) -> Bool {
-        let item = work.primaryItem
-        guard matchesActiveFilter(item) else { return false }
-        if let targetKind, work.kind != targetKind { return false }
-        if let tag, !tag.isEmpty {
-            let allTags = item.tags + item.genres
-            if !allTags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
-                return false
-            }
-        }
-        return true
-    }
+private struct SDUISpotlightHeroBlockView: View {
+    @Environment(AppModel.self) private var app
+    let itemID: String?
+    let height: Double?
+    let source: SourceManifest
+    let sourceAccent: Color
+    let filterCtx: SDUIFilterContext
 
-    private func resolveWorks(kind: String?, tag: String?, limit: Int?, excludeFeatured: Bool = false) -> [CatalogWork] {
-        let targetKind = kind.flatMap(MediaKind.parseFlexible)
-        let allWorks = app.groupedWorks(for: source)
-        let maxCount = (limit ?? 0) > 0 ? limit! : Int.max
-        let shouldDeduplicate = excludeFeatured && activeFilterTags.isEmpty && selectedCategory == "Tất cả" && (tag == nil || tag?.isEmpty == true)
-        let featuredIDs = shouldDeduplicate ? app.homeMetrics(for: source).featuredWorkIDs : []
-
-        var result: [CatalogWork] = []
-        var fallback: [CatalogWork] = []
-        result.reserveCapacity(min(allWorks.count, maxCount == Int.max ? allWorks.count : maxCount))
-        for work in allWorks {
-            guard workMatches(work, targetKind: targetKind, tag: tag) else { continue }
-            if !featuredIDs.isEmpty && featuredIDs.contains(work.id) {
-                fallback.append(work)
-                continue
-            }
-            result.append(work)
-            if result.count >= maxCount { break }
-        }
-        // Only hide featured works if other catalog entries exist below.
-        if result.isEmpty && !fallback.isEmpty {
-            return Array(fallback.prefix(maxCount))
-        }
-        return result
-    }
-
-    private func hasAnyMatchingWork(kind: String?, tag: String?) -> Bool {
-        let targetKind = kind.flatMap(MediaKind.parseFlexible)
-        for work in app.groupedWorks(for: source) {
-            if workMatches(work, targetKind: targetKind, tag: tag) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private func shouldRenderChild(at idx: Int, in siblings: [SDUINode]) -> Bool {
-        let child = siblings[idx]
-        if case .sectionHeader = child, idx + 1 < siblings.count {
-            return nodeHasVisibleContent(siblings[idx + 1])
-        }
-        return nodeHasVisibleContent(child)
-    }
-
-    private func nodeHasVisibleContent(_ n: SDUINode) -> Bool {
+    var body: some View {
         let itemsMap = app.itemByID(for: source)
-        switch n {
-        case .grid(_, let children):
-            return children.contains { child in
-                if case .mediaCard(let id) = child, let item = itemsMap[id] {
-                    return matchesActiveFilter(item)
+        let resolvedItem: CatalogItem? = {
+            if let itemID, let found = itemsMap[itemID], filterCtx.matchesActiveFilter(found) {
+                return found
+            }
+            return source.catalog.first(where: { filterCtx.matchesActiveFilter($0) })
+        }()
+        if let item = resolvedItem {
+            let work = app.work(forWorkID: item.id, in: source)
+            let route = work.map { Route.entry(for: $0) } ?? Route.entry(source: source, item: item, app: app)
+            let h = CGFloat(max(180, min(380, height ?? 240)))
+            let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
+            NavigationLink(value: route) {
+                ZStack(alignment: .bottomLeading) {
+                    CachedCoverImage(urlString: work?.backdropURL ?? item.coverURL, fallbackSymbol: item.symbol, maxPixelSize: 720)
+                        .frame(height: h)
+                        .frame(maxWidth: .infinity)
+                    LinearGradient(colors: [.clear, .black.opacity(0.84)], startPoint: .top, endPoint: .bottom)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let badge = work?.countBadge ?? item.badge {
+                            Text(badge)
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(sourceAccent.opacity(0.94), in: app.theme.pillShape())
+                        }
+                        Text(work?.title ?? item.title)
+                            .font(.system(.title2, design: app.theme.displayFontDesign).weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                        if let syn = work?.synopsis ?? item.synopsis, !syn.isEmpty {
+                            Text(syn)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.86))
+                                .lineLimit(2)
+                        }
+                    }
+                    .padding(18)
                 }
-                return true
+                .frame(height: h)
+                .meineMediaFrame(cornerRadius: corner)
             }
-        case .workShelf(_, let kind, let tag, _), .workGrid(_, let kind, let tag, _):
-            return hasAnyMatchingWork(kind: kind, tag: tag)
-        case .trackList(let ids, _), .bentoShowcase(let ids):
-            return ids.contains { id in itemsMap[id].map(matchesActiveFilter) == true }
-        case .hero(let ids, _), .deckCarousel(let ids):
-            return ids.contains { id in itemsMap[id].map(matchesActiveFilter) == true }
-        case .mediaCard(let id), .parallaxBanner(let id, _):
-            return itemsMap[id].map(matchesActiveFilter) == true
-        case .spotlightHero(let id, _):
-            if let id { return itemsMap[id].map(matchesActiveFilter) == true }
-            return source.catalog.contains(where: { matchesActiveFilter($0) })
-        default:
-            return true
+            .buttonStyle(TactileCardButtonStyle())
         }
     }
+}
 
-    @ViewBuilder
-    private func sduiContextMenu(for item: CatalogItem, work: CatalogWork? = nil) -> some View {
-        SourceDownloadContextMenuItems(sourceID: source.id, item: item, work: work)
-        if item.kind == .music, let onAddToPlaylist {
-            Button {
-                onAddToPlaylist(source.id, item)
-            } label: {
-                Label("Thêm vào Playlist", systemImage: "text.badge.plus")
+private struct SDUIContinueRailBlockView: View {
+    @Environment(AppModel.self) private var app
+    let title: String?
+    let source: SourceManifest
+    let sourceAccent: Color
+
+    var body: some View {
+        let itemsMap = app.itemByID(for: source)
+        let snaps = app.sortedRecentSnapshots.filter { $0.ref.sourceID == source.id }
+        let pairs: [(item: CatalogItem, displayTitle: String, snap: ProgressSnapshot)] = {
+            var seenWorks = Set<String>()
+            var out: [(CatalogItem, String, ProgressSnapshot)] = []
+            for snap in snaps {
+                guard let it = itemsMap[snap.ref.itemID.rawValue] else { continue }
+                let work = app.work(forWorkID: it.id, in: source)
+                let key = work?.id ?? it.seriesID ?? it.id
+                guard seenWorks.insert(key).inserted else { continue }
+                out.append((it, work?.title ?? it.title, snap))
+                if out.count >= 8 { break }
+            }
+            return out
+        }()
+        if !pairs.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(title ?? "Tiếp tục")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 10) {
+                        ForEach(pairs, id: \.snap.ref) { entry in
+                            NavigationLink(value: Route.item(source.id.rawValue, entry.item.id)) {
+                                HStack(spacing: 10) {
+                                    CachedCoverImage(urlString: entry.item.coverURL, fallbackSymbol: entry.item.symbol, maxPixelSize: 144)
+                                        .frame(width: 42, height: 42)
+                                        .meineMediaFrame(cornerRadius: app.theme.controlCornerRadius)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(entry.displayTitle)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if let f = entry.snap.completionFraction {
+                                            ProgressView(value: f).tint(sourceAccent).frame(width: 80)
+                                        }
+                                    }
+                                }
+                                .padding(8)
+                                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+                            }
+                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
+                        }
+                    }
+                }
             }
         }
-        Button {
-            app.toggleVault(sourceID: source.id, item: item)
-        } label: {
-            Label(
-                app.inVault(sourceID: source.id, item: item) ? "Bỏ lưu" : "Lưu",
-                systemImage: app.inVault(sourceID: source.id, item: item) ? "bookmark.slash" : "bookmark"
-            )
-        }
     }
+}
 
-    private func matchesActiveFilter(_ item: CatalogItem) -> Bool {
-        let catMatch = selectedCategory == "Tất cả" || item.kind.accessibilityName == selectedCategory
-        if activeFilterTags.isEmpty { return catMatch }
-        let candidates = item.tags + item.genres
-        let allMatched = activeFilterTags.allSatisfy { filterTag in
-            candidates.contains { GenreSlugHelper.matches($0, query: filterTag) }
+private struct SDUIGenreStripBlockView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let genres: [String]
+    let source: SourceManifest
+    let sourceAccent: Color
+    @Binding var selectedCategory: String
+    @Binding var activeFilterTags: Set<String>
+
+    var body: some View {
+        if !genres.isEmpty {
+            let pillShape = app.theme.pillShape()
+            let dark = app.effectiveCanvasIsDark
+            let unselectedFill: Color = dark ? Color.white.opacity(0.09) : Color.black.opacity(0.055)
+            let unselectedBorder: Color = dark ? Color.white.opacity(0.18) : Color.black.opacity(0.11)
+            let unselectedInk: Color = dark ? Color.white.opacity(0.84) : Color(hex: "#1C1E26").opacity(0.84)
+            let selectedInk = source.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
+            let uniqueGenres: [String] = {
+                var seen = Set<String>()
+                return genres.filter { seen.insert($0).inserted }
+            }()
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(uniqueGenres, id: \.self) { g in
+                        let isAllTag = g.caseInsensitiveCompare("Tất cả") == .orderedSame
+                            || g.caseInsensitiveCompare("All") == .orderedSame
+                        if isAllTag {
+                            let on = activeFilterTags.isEmpty && selectedCategory == "Tất cả"
+                            Button {
+                                HapticTap.selection()
+                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.quickState) {
+                                    activeFilterTags.removeAll()
+                                    selectedCategory = "Tất cả"
+                                }
+                            } label: {
+                                Text(g)
+                                    .font(.system(.caption2, design: app.theme.uiTemplate.labelFontDesign).weight(on ? .bold : .medium))
+                                    .lineLimit(1)
+                                    .foregroundStyle(on ? selectedInk : unselectedInk)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 44)
+                                    .background(on ? sourceAccent : unselectedFill, in: pillShape)
+                                    .overlay(pillShape.strokeBorder(on ? Color.clear : unselectedBorder, lineWidth: 0.7))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(on ? .isSelected : [])
+                        } else {
+                            NavigationLink(value: Route.genre(g, nil, source.id.rawValue)) {
+                                HStack(spacing: 4) {
+                                    Text(g)
+                                        .font(.system(.caption2, design: app.theme.uiTemplate.labelFontDesign).weight(.medium))
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.bold))
+                                        .imageScale(.small)
+                                        .opacity(0.75)
+                                }
+                                .foregroundStyle(unselectedInk)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(unselectedFill, in: pillShape)
+                                .overlay(pillShape.strokeBorder(unselectedBorder, lineWidth: 0.7))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Khám phá thể loại \(g)")
+                        }
+                    }
+                }
+                .padding(.vertical, 1)
+            }
         }
-        return catMatch && allMatched
     }
 }
 

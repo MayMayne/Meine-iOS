@@ -2538,6 +2538,9 @@ enum MeineRootTab: String, Codable, CaseIterable, Identifiable, Hashable, Sendab
 
 enum MeineAlternateAppIcon: String, CaseIterable, Identifiable, Codable, Sendable {
     case primary = "AppIcon"
+    case tet = "AppIconTet"
+    case christmas = "AppIconChristmas"
+    case goat = "AppIconGoat"
     case midnight = "AppIconMidnight"
     case obsidianGold = "AppIconObsidianGold"
     case sakura = "AppIconSakura"
@@ -2556,6 +2559,9 @@ enum MeineAlternateAppIcon: String, CaseIterable, Identifiable, Codable, Sendabl
     var displayName: String {
         switch self {
         case .primary: return "Mặc định"
+        case .tet: return "Tết Nguyên Đán"
+        case .christmas: return "Giáng Sinh"
+        case .goat: return "Dê Cách Điệu"
         case .midnight: return "Đêm OLED"
         case .obsidianGold: return "Vàng Đen"
         case .sakura: return "Hồng Anh Đào"

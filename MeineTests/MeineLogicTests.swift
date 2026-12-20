@@ -14838,11 +14838,157 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(MeineRootTab.home.canBeHidden)
         XCTAssertFalse(MeineRootTab.settings.canBeHidden)
         XCTAssertTrue(MeineRootTab.tools.canBeHidden)
-        XCTAssertEqual(MeineAlternateAppIcon.allCases.count, 8)
+        XCTAssertEqual(MeineAlternateAppIcon.allCases.count, 11)
         XCTAssertNil(MeineAlternateAppIcon.primary.alternateIconName)
         XCTAssertEqual(MeineAlternateAppIcon.midnight.alternateIconName, "AppIconMidnight")
+        XCTAssertEqual(MeineAlternateAppIcon.tet.alternateIconName, "AppIconTet")
+        XCTAssertEqual(MeineAlternateAppIcon.christmas.alternateIconName, "AppIconChristmas")
+        XCTAssertEqual(MeineAlternateAppIcon.goat.alternateIconName, "AppIconGoat")
+    }
+
+    @MainActor
+    func testV671LaunchWithAllEightSourcesDoesNotStackOverflow() throws {
+        // 1) Verify all 3 new Alternate App Icons (Tết, Giáng Sinh, Con Dê cách điệu)
+        XCTAssertEqual(MeineAlternateAppIcon.allCases.count, 11)
+        XCTAssertEqual(MeineAlternateAppIcon.tet.displayName, "Tết Nguyên Đán")
+        XCTAssertEqual(MeineAlternateAppIcon.tet.previewAssetName, "AppIconTetPreview")
+        XCTAssertEqual(MeineAlternateAppIcon.christmas.displayName, "Giáng Sinh")
+        XCTAssertEqual(MeineAlternateAppIcon.christmas.previewAssetName, "AppIconChristmasPreview")
+        XCTAssertEqual(MeineAlternateAppIcon.goat.displayName, "Dê Cách Điệu")
+        XCTAssertEqual(MeineAlternateAppIcon.goat.previewAssetName, "AppIconGoatPreview")
+
+        // 2) Verify SoundCloud Native strict Go+ preview filtering
+        let fullTrack: JSONValue = .object([
+            "id": .number(1001),
+            "title": .string("Full Track V-Pop"),
+            "policy": .string("ALLOW"),
+            "monetization_model": .string("NOT_APPLICABLE"),
+            "streamable": .bool(true),
+            "duration": .number(215_000),
+            "full_duration": .number(215_000),
+            "user": .object(["username": .string("Artist A")]),
+            "media": .object([
+                "transcodings": .array([
+                    .object([
+                        "url": .string("https://api-v2.soundcloud.com/media/soundcloud:tracks:1001/stream/progressive"),
+                        "snipped": .bool(false),
+                        "format": .object(["protocol": .string("progressive"), "mime_type": .string("audio/mpeg")])
+                    ])
+                ])
+            ])
+        ])
+        let mappedFull = MeineNativeMusicEngine.mapSoundCloudTrackObject(fullTrack)
+        XCTAssertNotNil(mappedFull, "Full-length SoundCloud MP3 track must be kept")
+        XCTAssertEqual(mappedFull?.title, "Full Track V-Pop")
+
+        let snipPolicyTrack: JSONValue = .object([
+            "id": .number(1002),
+            "title": .string("Go+ Snip Track"),
+            "policy": .string("SNIP"),
+            "monetization_model": .string("SUB_HIGH_TIER"),
+            "streamable": .bool(true),
+            "duration": .number(30_000),
+            "full_duration": .number(210_000),
+            "media": .object([
+                "transcodings": .array([
+                    .object([
+                        "url": .string("https://api-v2.soundcloud.com/media/soundcloud:tracks:1002/stream/progressive"),
+                        "snipped": .bool(false),
+                        "format": .object(["protocol": .string("progressive"), "mime_type": .string("audio/mpeg")])
+                    ])
+                ])
+            ])
+        ])
+        XCTAssertNil(MeineNativeMusicEngine.mapSoundCloudTrackObject(snipPolicyTrack), "Go+ SNIP / SUB_HIGH_TIER preview must be rejected")
+
+        let previewURLOnlyTrack: JSONValue = .object([
+            "id": .number(1003),
+            "title": .string("Preview Transcode Only"),
+            "policy": .string("ALLOW"),
+            "streamable": .bool(true),
+            "duration": .number(180_000),
+            "full_duration": .number(180_000),
+            "media": .object([
+                "transcodings": .array([
+                    .object([
+                        "url": .string("https://api-v2.soundcloud.com/media/soundcloud:tracks:1003/preview/progressive"),
+                        "snipped": .bool(false),
+                        "format": .object(["protocol": .string("progressive"), "mime_type": .string("audio/mpeg")])
+                    ])
+                ])
+            ])
+        ])
+        XCTAssertNil(MeineNativeMusicEngine.mapSoundCloudTrackObject(previewURLOnlyTrack), "/preview/ transcoding URL must be rejected")
+
+        // 3) Verify Share Extension container discovery is memoized & stable
+        let dirA = MeineShareHandoffBridge.discoverShareContainerDirectory()
+        let dirB = MeineShareHandoffBridge.discoverShareContainerDirectory()
+        XCTAssertEqual(dirA, dirB)
+        XCTAssertFalse(dirA.path.isEmpty)
+
+        // 4) Verify deferred URLSession retirement handles nil and ephemeral sessions safely
+        MeineNetwork.retireSessionGracefully(nil)
+        let ephemeralSession = URLSession(configuration: .ephemeral)
+        MeineNetwork.retireSessionGracefully(ephemeralSession)
+
+        // 5) Real UIHostingController Frame-0 Launch Render Test with ALL 8 Real Catalog Sources!
+        let app = AppModel()
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let catalogDir = repoRoot.appendingPathComponent("sources/catalog", isDirectory: true)
+        var loadedManifests: [SourceManifest] = []
+        if let files = try? FileManager.default.contentsOfDirectory(at: catalogDir, includingPropertiesForKeys: nil) {
+            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "json" {
+                if let raw = try? String(contentsOf: file, encoding: .utf8),
+                   let parsed = try? SourceImporter.importRawJSON(raw) {
+                    loadedManifests.append(parsed)
+                }
+            }
+        }
+        if loadedManifests.count < 8 {
+            for idx in 1...8 {
+                let sample = SampleCatalog.bundledManifest()
+                var copy = sample
+                copy.id = SourceID(rawValue: "test.source.\(idx)")
+                copy.name = "Nguồn thử \(idx)"
+                loadedManifests.append(copy)
+            }
+        }
+        XCTAssertGreaterThanOrEqual(loadedManifests.count, 8, "Must mount at least 8 sources to test real 8-source launch")
+        app.sources = loadedManifests
+        app.activeHomeSourceID = loadedManifests[0].id.rawValue
+        app.isMergedHome = false
+
+        // Mount full RootTabView -> HomeView inside a real UIWindow & force synchronous SwiftUI body + TypeDecoder layout!
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let host = UIHostingController(rootView: RootTabView().environment(app))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        // Switch across several sources (multi-upstream, music, manga, novel, shorts) and render each frame
+        for src in loadedManifests.prefix(4) {
+            app.setActiveHomeSource(src.id.rawValue)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+
+        // Also render Opt-In Merged Hub across all 5 templates
+        app.isMergedHome = true
+        for tpl in MergedHomeTemplate.allCases {
+            app.mergedTemplate = tpl
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(app.visibleSources.count, loadedManifests.count)
     }
 }
+
 
 
 

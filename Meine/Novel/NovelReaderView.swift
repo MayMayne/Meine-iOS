@@ -278,83 +278,109 @@ struct NovelReaderView: View {
     private var readerPresentedSheets: some View {
         readerCanvasWithChrome
             .sheet(item: $activeDrawer) { drawer in
-                switch drawer {
-                case .webView:
-                    if let url = activeWebViewURL {
-                        SourceWebViewSheet(url: url, title: item.title, onCookiesSynced: {
-                            retryRemoteNovelLoad()
-                        })
-                    }
-                case .chapters:
-                    chapterDrawer
-                        .presentationDetents([.medium, .large])
-                        .presentationDragIndicator(.visible)
-                        .meineSheetPresentation()
-                case .annotations:
-                    ReaderAnnotationsManagerSheet(
-                        workKey: readerWorkKey,
-                        workTitle: item.title,
-                        onJump: { annotation in
-                            jumpToNovelAnnotation(annotation)
-                        }
-                    )
-                    .meineSheetPresentation()
-                case .bookmarks:
-                    ReaderBookmarksManagerSheet(
-                        workKey: readerWorkKey,
-                        workTitle: item.title,
-                        currentChapterID: currentChapterID,
-                        currentChapterTitle: currentChapterTitle,
-                        currentPageIndex: currentBookmarkPageIndex,
-                        currentParagraphIndex: paragraphIndex,
-                        currentPreviewText: currentParagraphPreviewText,
-                        onJump: { bookmark in
-                            jumpToNovelBookmark(bookmark)
-                        }
-                    )
-                    .meineSheetPresentation()
-                case .annotationEditor(let draft):
-                    ReaderAnnotationEditorSheet(
-                        existing: draft.existing,
-                        workKey: readerWorkKey,
-                        workTitle: item.title,
-                        chapterID: draft.chapterID,
-                        chapterTitle: draft.chapterTitle,
-                        paragraphIndex: draft.paragraphIndex,
-                        excerpt: draft.excerpt,
-                        initialKind: draft.initialKind,
-                        initialColor: draft.initialColor,
-                        onSave: { saved in
-                            app.showHUD("Đã lưu \(saved.kind.title.lowercased())")
-                        },
-                        onDelete: { _ in
-                            app.showHUD("Đã xóa đánh dấu")
-                        }
-                    )
-                    .meineSheetPresentation()
-                default:
-                    let isAmbient: Bool = {
-                        if case .ambient = drawer { return true }
-                        return false
-                    }()
-                    DrawerChrome {
-                        switch drawer {
-                        case .display: displayDrawer
-                        case .translate: translateDrawer
-                        case .tts: ttsDrawer
-                        case .ambient: ambientDrawer
-                        default: EmptyView()
-                        }
-                    }
-                    .presentationDetents(isAmbient ? [.medium] : [.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .meineSheetPresentation()
-                }
+                activeDrawerSheet(for: drawer)
             }
             .translationPresentation(isPresented: $showAppleSheet, text: appleText)
             .sheet(isPresented: $showChapterSummarySheet) {
-                chapterSummarySheetContent
+                AnyView(chapterSummarySheetContent)
             }
+    }
+
+    private func activeDrawerSheet(for drawer: NovelDrawer) -> AnyView {
+        switch drawer {
+        case .webView:
+            if let url = activeWebViewURL {
+                return AnyView(
+                    SourceWebViewSheet(url: url, title: item.title, onCookiesSynced: {
+                        retryRemoteNovelLoad()
+                    })
+                )
+            }
+            return AnyView(EmptyView())
+        case .chapters:
+            return AnyView(
+                chapterDrawer
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+            )
+        case .annotations:
+            return AnyView(
+                ReaderAnnotationsManagerSheet(
+                    workKey: readerWorkKey,
+                    workTitle: item.title,
+                    onJump: { annotation in
+                        jumpToNovelAnnotation(annotation)
+                    }
+                )
+                .meineSheetPresentation()
+            )
+        case .bookmarks:
+            return AnyView(
+                ReaderBookmarksManagerSheet(
+                    workKey: readerWorkKey,
+                    workTitle: item.title,
+                    currentChapterID: currentChapterID,
+                    currentChapterTitle: currentChapterTitle,
+                    currentPageIndex: currentBookmarkPageIndex,
+                    currentParagraphIndex: paragraphIndex,
+                    currentPreviewText: currentParagraphPreviewText,
+                    onJump: { bookmark in
+                        jumpToNovelBookmark(bookmark)
+                    }
+                )
+                .meineSheetPresentation()
+            )
+        case .annotationEditor(let draft):
+            return AnyView(
+                ReaderAnnotationEditorSheet(
+                    existing: draft.existing,
+                    workKey: readerWorkKey,
+                    workTitle: item.title,
+                    chapterID: draft.chapterID,
+                    chapterTitle: draft.chapterTitle,
+                    paragraphIndex: draft.paragraphIndex,
+                    excerpt: draft.excerpt,
+                    initialKind: draft.initialKind,
+                    initialColor: draft.initialColor,
+                    onSave: { saved in
+                        app.showHUD("Đã lưu \(saved.kind.title.lowercased())")
+                    },
+                    onDelete: { _ in
+                        app.showHUD("Đã xóa đánh dấu")
+                    }
+                )
+                .meineSheetPresentation()
+            )
+        case .display:
+            return AnyView(
+                DrawerChrome { displayDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+            )
+        case .translate:
+            return AnyView(
+                DrawerChrome { translateDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+            )
+        case .tts:
+            return AnyView(
+                DrawerChrome { ttsDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+            )
+        case .ambient:
+            return AnyView(
+                DrawerChrome { ambientDrawer }
+                    .presentationDetents([.medium])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+            )
+        }
     }
 
     private var chapterSummarySheetContent: some View {

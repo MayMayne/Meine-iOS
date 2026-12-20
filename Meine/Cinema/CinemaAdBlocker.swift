@@ -1381,7 +1381,7 @@ final class HLSHotSegmentCache: @unchecked Sendable {
                 self._session = nil
                 return prev
             }
-            old?.finishTasksAndInvalidate()
+            MeineNetwork.retireSessionGracefully(old)
         }
     }
 
@@ -3534,7 +3534,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 _segmentSession = nil
                 return prev
             }
-            old?.finishTasksAndInvalidate()
+            MeineNetwork.retireSessionGracefully(old)
         }
 
         init(
@@ -5777,7 +5777,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
                 self._relaySession = nil
                 return prev
             }
-            old?.finishTasksAndInvalidate()
+            MeineNetwork.retireSessionGracefully(old)
         }
     }
 

@@ -1536,7 +1536,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                 self._noRedirectSession = nil
                 return prev
             }
-            old?.finishTasksAndInvalidate()
+            MeineNetwork.retireSessionGracefully(old)
         }
     }
 
@@ -5838,7 +5838,7 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
                 self._streamSession = nil
                 return old
             }
-            for s in retired { s.finishTasksAndInvalidate() }
+            for s in retired { MeineNetwork.retireSessionGracefully(s) }
         }
     }
 
@@ -10781,7 +10781,7 @@ enum VaxUpstreamEngine {
                     self._session = nil
                     return prev
                 }
-                old?.finishTasksAndInvalidate()
+                MeineNetwork.retireSessionGracefully(old)
             }
         }
 

@@ -738,7 +738,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 guard let self else { return }
                 if let old = self._noRedirectSession {
                     self._noRedirectSession = nil
-                    old.finishTasksAndInvalidate()
+                    MeineNetwork.retireSessionGracefully(old)
                 }
             }
         }

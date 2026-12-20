@@ -30,12 +30,13 @@ enum SettingsRoute: Hashable {
 struct SettingsRootView: View {
     @Environment(AppModel.self) private var app
     @State private var settingsPath: [SettingsRoute] = []
-    @State private var localAI = LocalAIModelManager.shared
-    @State private var trashManager = LocalTrashManager.shared
-    @State private var wifiServer = LocalWiFiWebDAVServer.shared
-    @State private var thermalGovernor = ThermalGovernor.shared
-    @State private var currentAppIconName: String? = UIApplication.shared.alternateIconName
-    @State private var networkSummary: String = MeineNetworkRoutingManager.shared.statusSummary()
+    @State private var localAI: LocalAIModelManager?
+    @State private var trashManager: LocalTrashManager?
+    @State private var wifiServer: LocalWiFiWebDAVServer?
+    @State private var thermalGovernor: ThermalGovernor?
+    @State private var currentAppIconName: String?
+    @State private var networkSummary: String = "Mặc định"
+    @State private var securityAuditClean: Bool = true
 
     private var activeAppIcon: MeineAlternateAppIcon {
         guard let name = currentAppIconName else { return .primary }
@@ -106,7 +107,7 @@ struct SettingsRootView: View {
                         route: .localAI,
                         symbol: "cpu.fill",
                         title: "AI Cục bộ (Offline)",
-                        detail: "\(localAI.installedPackIDs.count)/\(LocalAIModelCatalog.allPacks.count) mô hình"
+                        detail: "\(localAI?.installedPackIDs.count ?? 0)/\(LocalAIModelCatalog.allPacks.count) mô hình"
                     )
                 }
                 .meineGlassListRow()
@@ -126,23 +127,23 @@ struct SettingsRootView: View {
                         route: .trash,
                         symbol: "trash.fill",
                         title: "Thùng rác (30 ngày)",
-                        detail: trashManager.itemCount > 0 ? trashManager.formattedTotalSize : "",
-                        subtitle: "\(trashManager.itemCount) mục · Tự dọn sau 30 ngày"
+                        detail: (trashManager?.itemCount ?? 0) > 0 ? (trashManager?.formattedTotalSize ?? "") : "",
+                        subtitle: "\(trashManager?.itemCount ?? 0) mục · Tự dọn sau 30 ngày"
                     )
 
                     settingsRow(
                         route: .wifiServer,
                         symbol: "wifi",
                         title: "Máy chủ Wi-Fi / WebDAV",
-                        detail: wifiServer.isRunning ? "Đang bật" : "",
-                        subtitle: wifiServer.serverURLString ?? "Truyền file không dây qua trình duyệt & WebDAV"
+                        detail: (wifiServer?.isRunning ?? false) ? "Đang bật" : "",
+                        subtitle: wifiServer?.serverURLString ?? "Truyền file không dây qua trình duyệt & WebDAV"
                     )
 
                     settingsRow(
                         route: .performance,
                         symbol: "gauge.with.dots.needle.67percent",
                         title: "Hiệu năng, Nhiệt độ & RAM",
-                        detail: thermalGovernor.userMode.title
+                        detail: thermalGovernor?.userMode.title ?? "Tự động"
                     )
 
                     settingsRow(
@@ -157,7 +158,7 @@ struct SettingsRootView: View {
                         route: .security,
                         symbol: "lock.shield.fill",
                         title: "Bảo mật & Toàn vẹn",
-                        detail: MeineSecurityHardening.runAudit().isClean ? "Đã bảo vệ" : "Cảnh báo"
+                        detail: securityAuditClean ? "Đã bảo vệ" : "Cảnh báo"
                     )
 
                     settingsRow(
@@ -206,8 +207,13 @@ struct SettingsRootView: View {
                 ScrollMotionGate.shared.isScrolling = false
             }
             .onAppear {
+                if localAI == nil { localAI = LocalAIModelManager.shared }
+                if trashManager == nil { trashManager = LocalTrashManager.shared }
+                if wifiServer == nil { wifiServer = LocalWiFiWebDAVServer.shared }
+                if thermalGovernor == nil { thermalGovernor = ThermalGovernor.shared }
                 networkSummary = MeineNetworkRoutingManager.shared.statusSummary()
                 currentAppIconName = UIApplication.shared.alternateIconName
+                securityAuditClean = MeineSecurityHardening.runAudit().isClean
             }
             .onReceive(NotificationCenter.default.publisher(for: MeineNetworkRoutingManager.didChangeNotification)) { _ in
                 networkSummary = MeineNetworkRoutingManager.shared.statusSummary()
@@ -215,53 +221,61 @@ struct SettingsRootView: View {
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.large)
             .navigationDestination(for: SettingsRoute.self) { route in
-                switch route {
-                case .sources:
-                    SourceManagerView()
-                case .sourceDetail(let sourceID):
-                    SourceDetailManagementView(sourceID: sourceID)
-                case .network:
-                    NetworkRoutingSettingsView()
-                        .hidesMeineTabBar()
-                case .history:
-                    HistoryPrivacySettingsView()
-                        .hidesMeineTabBar()
-                case .appearance:
-                    AppearanceMaterialSettingsView()
-                case .tabMenuOrder:
-                    TabMenuOrderSettingsView()
-                case .appIcons:
-                    AlternateAppIconsSettingsView()
-                case .playerReader:
-                    PlayerReaderSettingsView()
-                case .ai:
-                    ManageProvidersView()
-                        .hidesMeineTabBar()
-                case .localAI:
-                    LocalAIModelsView()
-                        .hidesMeineTabBar()
-                case .security:
-                    SecurityHardeningSettingsView()
-                        .hidesMeineTabBar()
-                case .cache:
-                    CacheQuotaView()
-                case .trash:
-                    TrashBinView()
-                case .wifiServer:
-                    WiFiWebDAVServerView()
-                case .performance:
-                    PerformanceThermalSettingsView()
-                case .toolsHub:
-                    MeineToolsHubBuilder.makeView(embedInNavigationStack: false)
-                        .hidesMeineTabBar()
-                case .backup:
-                    BackupRestoreView()
-                case .linkedStorage:
-                    LinkedStorageSettingsView()
-                }
+                SettingsDestinationRouterView(route: route)
             }
         }
         .toolbar(.hidden, for: .tabBar)
+    }
+
+    private struct SettingsDestinationRouterView: View {
+        let route: SettingsRoute
+
+        var body: some View {
+            switch route {
+            case .sources:
+                SourceManagerView()
+            case .sourceDetail(let sourceID):
+                SourceDetailManagementView(sourceID: sourceID)
+            case .network:
+                NetworkRoutingSettingsView()
+                    .hidesMeineTabBar()
+            case .history:
+                HistoryPrivacySettingsView()
+                    .hidesMeineTabBar()
+            case .appearance:
+                AppearanceMaterialSettingsView()
+            case .tabMenuOrder:
+                TabMenuOrderSettingsView()
+            case .appIcons:
+                AlternateAppIconsSettingsView()
+            case .playerReader:
+                PlayerReaderSettingsView()
+            case .ai:
+                ManageProvidersView()
+                    .hidesMeineTabBar()
+            case .localAI:
+                LocalAIModelsView()
+                    .hidesMeineTabBar()
+            case .security:
+                SecurityHardeningSettingsView()
+                    .hidesMeineTabBar()
+            case .cache:
+                CacheQuotaView()
+            case .trash:
+                TrashBinView()
+            case .wifiServer:
+                WiFiWebDAVServerView()
+            case .performance:
+                PerformanceThermalSettingsView()
+            case .toolsHub:
+                MeineToolsHubBuilder.makeView(embedInNavigationStack: false)
+                    .hidesMeineTabBar()
+            case .backup:
+                BackupRestoreView()
+            case .linkedStorage:
+                LinkedStorageSettingsView()
+            }
+        }
     }
 
     private func settingsRow(

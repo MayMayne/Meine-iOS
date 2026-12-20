@@ -2942,22 +2942,38 @@ enum MeineNativeMusicEngine {
         }
     }
 
-    private static func mapSoundCloudTrackObject(_ trackObj: JSONValue) -> CatalogItem? {
+    static func mapSoundCloudTrackObject(_ trackObj: JSONValue) -> CatalogItem? {
         guard let idNum = trackObj["id"]?.stringified, !idNum.isEmpty,
               let title = trackObj["title"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
               !title.isEmpty else { return nil }
+        // Strict Full-Track filter: reject SoundCloud Go+ 30s preview snips
+        let policy = (trackObj["policy"]?.string ?? "").uppercased()
+        let monetization = (trackObj["monetization_model"]?.string ?? "").uppercased()
+        if policy == "SNIP" || policy == "BLOCK" || monetization == "SUB_HIGH_TIER" {
+            return nil
+        }
+        if trackObj["streamable"]?.bool == false {
+            return nil
+        }
+        let durationMs = trackObj["duration"]?.double ?? 0
+        let fullDurationMs = trackObj["full_duration"]?.double ?? durationMs
+        if fullDurationMs > 0 && durationMs > 0 && fullDurationMs > durationMs + 15_000 {
+            return nil
+        }
         let artist = trackObj["user"]?["username"]?.string ?? "SoundCloud"
         let rawArt = trackObj["artwork_url"]?.string ?? trackObj["user"]?["avatar_url"]?.string
         let art = rawArt?.replacingOccurrences(of: "-large.", with: "-t500x500.")
-        let durSec = (trackObj["duration"]?.double ?? 0) / 1000.0
+        let durSec = durationMs / 1000.0
         let transcodings = trackObj["media"]?["transcodings"]?.array ?? []
         var progressiveMP3: String?
         var hlsAACorMP3: String?
         for t in transcodings {
+            if t["snipped"]?.bool == true { continue }
             let proto = (t["format"]?["protocol"]?.string ?? "").lowercased()
             let mime = (t["format"]?["mime_type"]?.string ?? "").lowercased()
             let u = t["url"]?.string ?? ""
             guard !u.isEmpty else { continue }
+            if u.lowercased().contains("/preview/") { continue }
             // iOS AVPlayer cannot decode Ogg/Opus streams — filter out `audio/ogg` / `opus` transcodings!
             if mime.contains("ogg") || mime.contains("opus") { continue }
             if proto == "progressive" && progressiveMP3 == nil {

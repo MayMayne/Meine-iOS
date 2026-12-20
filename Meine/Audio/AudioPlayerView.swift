@@ -903,110 +903,129 @@ struct AudioPlayerView: View {
         }
     }
 
-    @ViewBuilder
-    private func modalSheetContent(for modal: AudioPlayerModal) -> some View {
+    private func modalSheetContent(for modal: AudioPlayerModal) -> AnyView {
         switch modal {
         case .audioMode:
-            DrawerChrome { audioModeDrawer }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
+            return AnyView(
+                DrawerChrome { audioModeDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+            )
         case .eq:
-            DrawerChrome { eqDrawer }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
+            return AnyView(
+                DrawerChrome { eqDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+            )
         case .style:
-            DrawerChrome { styleDrawer }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            return AnyView(
+                DrawerChrome { styleDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            )
         case .lyricsSettings:
-            DrawerChrome { lyricsSettingsDrawer }
-                .onAppear {
-                    if availableLyricOptions.count <= 1,
-                       !isSearchingAllLyricsAPIs,
-                       !isSpokenWordStage,
-                       lastAutoSearchedLyricsTrackID != current.id {
-                        lastAutoSearchedLyricsTrackID = current.id
-                        searchAllLyricsAPIsForCurrentTrack(customQuery: nil, silent: true)
+            return AnyView(
+                DrawerChrome { lyricsSettingsDrawer }
+                    .onAppear {
+                        if availableLyricOptions.count <= 1,
+                           !isSearchingAllLyricsAPIs,
+                           !isSpokenWordStage,
+                           lastAutoSearchedLyricsTrackID != current.id {
+                            lastAutoSearchedLyricsTrackID = current.id
+                            searchAllLyricsAPIsForCurrentTrack(customQuery: nil, silent: true)
+                        }
                     }
-                }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            )
         case .lyricColor:
-            DrawerChrome { lyricEffectColorDrawer }
-                .presentationDetents([.height(270), .medium])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            return AnyView(
+                DrawerChrome { lyricEffectColorDrawer }
+                    .presentationDetents([.height(270), .medium])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            )
         case .sleep:
-            DrawerChrome { sleepDrawer }
-                .presentationDetents([.medium])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
+            return AnyView(
+                DrawerChrome { sleepDrawer }
+                    .presentationDetents([.medium])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+            )
         case .share:
-            shareCardSheet
+            return AnyView(shareCardSheet)
         case .mixStudio:
-            AudioMixStudioSheet(
-                currentTrack: current,
-                engine: engine,
-                spatialMode: $spatialMode,
-                speedPreset: $speedPreset,
-                vibeMode: $vibeMode,
-                ambientLayer: $ambientLayer,
-                ambientLevel: $ambientLevel,
-                bassBoost: $bassBoost,
-                bands: bands
-            ) {
-                applyAllDSPAndUpgradeIfNeeded()
-            }
-        case .lyricImport:
-            MultiDocumentPicker(contentTypes: [.plainText, .xml, .data, .item]) { urls in
-                importUserLyricFiles(urls)
-            }
-        case .addToPlaylist:
-            AddToPlaylistSheet(sourceID: currentSourceID, item: current)
-        case .googleDriveAuth:
-            GoogleDriveSignInSheet {
-                Task { @MainActor in
-                    engine.lastPlaybackErrorMessage = nil
-                    await DrivePublicResolver.invalidateAllCachedDirectURLs()
-                    if let raw = current.streamURL, let u = MediaLocator.url(for: raw) {
-                        CloudMediaChunkBuffer.shared.invalidate(for: u)
-                        LocalMediaHeaderProxy.shared.evictDriveCaches(for: u)
-                    }
-                    playCurrent(seek: max(0, engine.seconds))
+            return AnyView(
+                AudioMixStudioSheet(
+                    currentTrack: current,
+                    engine: engine,
+                    spatialMode: $spatialMode,
+                    speedPreset: $speedPreset,
+                    vibeMode: $vibeMode,
+                    ambientLayer: $ambientLayer,
+                    ambientLevel: $ambientLevel,
+                    bassBoost: $bassBoost,
+                    bands: bands
+                ) {
+                    applyAllDSPAndUpgradeIfNeeded()
                 }
-            }
+            )
+        case .lyricImport:
+            return AnyView(
+                MultiDocumentPicker(contentTypes: [.plainText, .xml, .data, .item]) { urls in
+                    importUserLyricFiles(urls)
+                }
+            )
+        case .addToPlaylist:
+            return AnyView(AddToPlaylistSheet(sourceID: currentSourceID, item: current))
+        case .googleDriveAuth:
+            return AnyView(
+                GoogleDriveSignInSheet {
+                    Task { @MainActor in
+                        engine.lastPlaybackErrorMessage = nil
+                        await DrivePublicResolver.invalidateAllCachedDirectURLs()
+                        if let raw = current.streamURL, let u = MediaLocator.url(for: raw) {
+                            CloudMediaChunkBuffer.shared.invalidate(for: u)
+                            LocalMediaHeaderProxy.shared.evictDriveCaches(for: u)
+                        }
+                        playCurrent(seek: max(0, engine.seconds))
+                    }
+                }
+            )
         case .googleDrivePreview:
             let rawStr = current.streamURL ?? ""
             let fid = MediaLocator.url(for: rawStr).flatMap { DrivePublicResolver.extractFileID(from: $0) } ?? ""
             let rk = DrivePublicResolver.resourceKey(from: rawStr)
-            GoogleDrivePreviewPlayerSheet(fileID: fid, resourceKey: rk, title: current.title)
+            return AnyView(GoogleDrivePreviewPlayerSheet(fileID: fid, resourceKey: rk, title: current.title))
         case .widgetStudio:
-            MusicWidgetStudioSheet(editingWidget: app.activeHomeMusicWidget())
+            return AnyView(MusicWidgetStudioSheet(editingWidget: app.activeHomeMusicWidget()))
         case .spokenSpeed:
-            spokenSpeedSheet
+            return AnyView(spokenSpeedSheet)
         case .spokenVoiceFX:
-            spokenVoiceFXSheet
+            return AnyView(spokenVoiceFXSheet)
         case .spokenChaptersBookmarks:
-            spokenChaptersBookmarksSheet
+            return AnyView(spokenChaptersBookmarksSheet)
         case .offlineMediaConverter:
-            NavigationStack {
-                OfflineMediaConverterView()
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Đóng") { activeModal = nil }
+            return AnyView(
+                NavigationStack {
+                    OfflineMediaConverterView()
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Đóng") { activeModal = nil }
+                            }
                         }
-                    }
-            }
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-            .meineSheetPresentation()
+                }
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .meineSheetPresentation()
+            )
         }
     }
 

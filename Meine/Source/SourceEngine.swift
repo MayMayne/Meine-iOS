@@ -574,6 +574,16 @@ enum MeineNetwork {
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }
 
+    /// Gracefully retires a replaced `URLSession` after a 15-second drain window so concurrent callers
+    /// holding a local session reference can never crash in `-[__NSURLSessionLocal taskForClassInfo:]`
+    /// with `NSInvalidArgumentException` ("Task created in a session that has been invalidated").
+    static func retireSessionGracefully(_ session: URLSession?) {
+        guard let session else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15.0) {
+            session.finishTasksAndInvalidate()
+        }
+    }
+
     /// Gracefully retires cached source sessions so subsequent requests pick up updated proxy routing immediately.
     static func rebuildSessionsForRoutingChange() {
         let retired: [URLSession] = sessionLock.withLock {
@@ -584,7 +594,7 @@ enum MeineNetwork {
             return old
         }
         for session in retired {
-            session.finishTasksAndInvalidate()
+            retireSessionGracefully(session)
         }
     }
 

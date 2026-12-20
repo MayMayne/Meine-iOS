@@ -53,7 +53,13 @@ enum MeineShareHandoffBridge {
     static let targetsFilename = "meine_share_targets_v1.json"
     static let inboxDirName = "ShareInbox"
 
+    private static let cachedContainerDirectory: URL = computeShareContainerDirectory()
+
     static func discoverShareContainerDirectory() -> URL {
+        cachedContainerDirectory
+    }
+
+    private static func computeShareContainerDirectory() -> URL {
         // Prefer the exact same App Group container discovery used by Meine & MeineWidgets
         let bundleID = Bundle.main.bundleIdentifier ?? ""
         var candidates: [String] = []

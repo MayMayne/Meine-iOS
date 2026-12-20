@@ -494,37 +494,118 @@ struct MangaReaderView: View {
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .sheet(item: $activeModal) { modal in
-            switch modal {
-            case .mode:
+            activeModalSheet(for: modal)
+        }
+        .sheet(item: $inspectedBubble) { bubble in
+            inspectedBubbleSheet(for: bubble)
+        }
+        .task {
+            if viewportWidth <= 390 {
+                viewportWidth = max(UIScreen.main.bounds.width, 430)
+            }
+            await bootstrap()
+        }
+        .task { await periodicAutosave() }
+        .task(id: "\(autoscroll)-\(fastScrollActive)-\(mode.rawValue)-\(Int(pagedFlipSeconds))") {
+            await runAutoScrollLoop()
+        }
+        .task(id: autoscroll && stopMinutes != nil) { await runCountdownTimer() }
+        .onChange(of: app.mangaTranslationSettings.enabled) { _, enabled in
+            if enabled, lookaheadTranslate, let chap = activeChapter {
+                triggerLookaheadTranslation(in: chap, nextPageIndex: pageIndex + 1)
+            }
+        }
+        .onChange(of: mode) { _, newMode in
+            HapticTap.selection()
+            if newMode != .webtoon {
+                fastScrollActive = false
+            }
+            saveMangaReaderDefaults()
+            persist()
+        }
+        .onChange(of: zonePreset) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: readerBackground) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: orientation) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: webtoonGap) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: horizontalPadding) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: smartInvert) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: enhanceUnsharp) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: autoCrop) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: scrollSpeed) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: pagedFlipSeconds) { _, _ in saveMangaReaderDefaults() }
+        .onChange(of: keepScreenAwake) { _, awake in
+            UIApplication.shared.isIdleTimerDisabled = awake
+            saveMangaReaderDefaults()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background || phase == .inactive {
+                UIApplication.shared.isIdleTimerDisabled = false
+                persist()
+            } else if phase == .active {
+                UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            evictDistantChapters(around: activeChapterIndex)
+        }
+        .onDisappear {
+            lookaheadTask?.cancel()
+            lookaheadTask = nil
+            turboTask?.cancel()
+            turboTask = nil
+            turboUI.activeRunID = nil
+            autoscroll = false
+            fastScrollActive = false
+            UIApplication.shared.isIdleTimerDisabled = false
+            persist()
+        }
+    }
+
+    private func activeModalSheet(for modal: MangaModal) -> AnyView {
+        switch modal {
+        case .mode:
+            return AnyView(
                 DrawerChrome { modeDrawerContent }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                     .meineSheetPresentation()
-            case .zone:
+            )
+        case .zone:
+            return AnyView(
                 DrawerChrome { zoneDrawerContent }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                     .meineSheetPresentation()
-            case .filter:
+            )
+        case .filter:
+            return AnyView(
                 DrawerChrome { filterDrawerContent }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                     .meineSheetPresentation()
-            case .scroll:
+            )
+        case .scroll:
+            return AnyView(
                 DrawerChrome { scrollDrawerContent }
                     .presentationDetents([.height(310), .medium])
                     .presentationBackgroundInteraction(.enabled(upThrough: .medium))
                     .presentationDragIndicator(.visible)
                     .meineSheetPresentation()
-            case .translate:
+            )
+        case .translate:
+            return AnyView(
                 DrawerChrome { translateDrawerContent }
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                     .meineSheetPresentation()
-            case .fontStudio:
+            )
+        case .fontStudio:
+            return AnyView(
                 MangaFontRoleStudioSheet()
                     .environment(app)
-            case .glossary:
+            )
+        case .glossary:
+            return AnyView(
                 MangaGlossaryContextSheet(
                     storyKey: activeMangaContextKey,
                     seriesTitle: activeItem.seriesTitle ?? activeItem.title
@@ -550,9 +631,11 @@ struct MangaReaderView: View {
                     }
                 }
                 .environment(app)
-            case .chapters:
-                chapterListSheet
-            case .bookmarks:
+            )
+        case .chapters:
+            return AnyView(chapterListSheet)
+        case .bookmarks:
+            return AnyView(
                 ReaderBookmarksManagerSheet(
                     workKey: mangaWorkKey,
                     workTitle: mangaWorkTitle,
@@ -566,7 +649,9 @@ struct MangaReaderView: View {
                     }
                 )
                 .meineSheetPresentation()
-            case .webView(let url):
+            )
+        case .webView(let url):
+            return AnyView(
                 SourceWebViewSheet(
                     url: url,
                     title: activeItem.title,
@@ -578,10 +663,11 @@ struct MangaReaderView: View {
                         }
                     }
                 ) {
-                    // After solving Cloudflare or refreshing cookies, reload current chapter cleanly
                     Task { await reloadActiveChapterAfterWebView() }
                 }
-            case .reverseImageSearch(let img):
+            )
+        case .reverseImageSearch(let img):
+            return AnyView(
                 ReverseImageSearchView(
                     initialImage: img,
                     initialTitle: "Tìm nguồn ảnh trang truyện"
@@ -589,49 +675,52 @@ struct MangaReaderView: View {
                     persist()
                     dismiss()
                 }
-            }
+            )
         }
-        .sheet(item: $inspectedBubble) { bubble in
+    }
+
+    private func inspectedBubbleSheet(for bubble: TranslatedBubble) -> AnyView {
+        let detectedSig = MangaSourceFontSignature.classify(
+            profile: bubble.originalFontProfile,
+            shape: bubble.shape,
+            role: bubble.role,
+            isEnclosedBalloon: bubble.isEnclosedBalloon
+        )
+        let allSelectable = CustomFontManager.allMangaSelectableFonts(userFonts: app.customFonts)
+        let activeMappedPS = app.mangaTranslationSettings.assignedFontPSName(forSourceSignature: detectedSig.rawValue)
+        let activeFontName: String = {
+            if !app.mangaTranslationSettings.autoSelectRoleFonts {
+                if let ps = app.mangaTranslationSettings.singleOverrideFontPSName, !ps.isEmpty,
+                   let f = allSelectable.first(where: { $0.postScriptName == ps }) {
+                    return f.displayName
+                }
+                return CustomFontManager.defaultBundledComicFont(for: .dialogue)?.displayName ?? "Mặc định"
+            }
+            if let ps = activeMappedPS, !ps.isEmpty,
+               let f = allSelectable.first(where: { $0.postScriptName == ps }) {
+                return f.displayName
+            }
+            if let cid = bubble.customFontID, !cid.isEmpty,
+               let f = allSelectable.first(where: { $0.postScriptName == cid || $0.displayName.caseInsensitiveCompare(cid) == .orderedSame }) {
+                return f.displayName
+            }
+            if let rolePS = app.mangaTranslationSettings.assignedFontPSName(for: bubble.role), !rolePS.isEmpty,
+               let f = allSelectable.first(where: { $0.postScriptName == rolePS }) {
+                return f.displayName
+            }
+            if let def = CustomFontManager.defaultFont(forSourceSignature: detectedSig) {
+                return def.displayName
+            }
+            if let uf = app.customFonts.first(where: { $0.supportsVietnamese && $0.suggestedRole == bubble.role }) {
+                return uf.displayName
+            }
+            return CustomFontManager.defaultBundledComicFont(for: bubble.role)?.displayName ?? "Mặc định"
+        }()
+
+        return AnyView(
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        let detectedSig = MangaSourceFontSignature.classify(
-                            profile: bubble.originalFontProfile,
-                            shape: bubble.shape,
-                            role: bubble.role,
-                            isEnclosedBalloon: bubble.isEnclosedBalloon
-                        )
-                        let allSelectable = CustomFontManager.allMangaSelectableFonts(userFonts: app.customFonts)
-                        let activeMappedPS = app.mangaTranslationSettings.assignedFontPSName(forSourceSignature: detectedSig.rawValue)
-                        let activeFontName: String = {
-                            if !app.mangaTranslationSettings.autoSelectRoleFonts {
-                                if let ps = app.mangaTranslationSettings.singleOverrideFontPSName, !ps.isEmpty,
-                                   let f = allSelectable.first(where: { $0.postScriptName == ps }) {
-                                    return f.displayName
-                                }
-                                return CustomFontManager.defaultBundledComicFont(for: .dialogue)?.displayName ?? "Mặc định"
-                            }
-                            if let ps = activeMappedPS, !ps.isEmpty,
-                               let f = allSelectable.first(where: { $0.postScriptName == ps }) {
-                                return f.displayName
-                            }
-                            if let cid = bubble.customFontID, !cid.isEmpty,
-                               let f = allSelectable.first(where: { $0.postScriptName == cid || $0.displayName.caseInsensitiveCompare(cid) == .orderedSame }) {
-                                return f.displayName
-                            }
-                            if let rolePS = app.mangaTranslationSettings.assignedFontPSName(for: bubble.role), !rolePS.isEmpty,
-                               let f = allSelectable.first(where: { $0.postScriptName == rolePS }) {
-                                return f.displayName
-                            }
-                            if let def = CustomFontManager.defaultFont(forSourceSignature: detectedSig) {
-                                return def.displayName
-                            }
-                            if let uf = app.customFonts.first(where: { $0.supportsVietnamese && $0.suggestedRole == bubble.role }) {
-                                return uf.displayName
-                            }
-                            return CustomFontManager.defaultBundledComicFont(for: bubble.role)?.displayName ?? "Mặc định"
-                        }()
-
                         HStack(spacing: 8) {
                             Text(bubble.role.label)
                                 .font(.caption.weight(.semibold))
@@ -783,67 +872,7 @@ struct MangaReaderView: View {
                 }
             }
             .meineSheetPresentation()
-        }
-        .task {
-            if viewportWidth <= 390 {
-                viewportWidth = max(UIScreen.main.bounds.width, 430)
-            }
-            await bootstrap()
-        }
-        .task { await periodicAutosave() }
-        .task(id: "\(autoscroll)-\(fastScrollActive)-\(mode.rawValue)-\(Int(pagedFlipSeconds))") {
-            await runAutoScrollLoop()
-        }
-        .task(id: autoscroll && stopMinutes != nil) { await runCountdownTimer() }
-        .onChange(of: app.mangaTranslationSettings.enabled) { _, enabled in
-            if enabled, lookaheadTranslate, let chap = activeChapter {
-                triggerLookaheadTranslation(in: chap, nextPageIndex: pageIndex + 1)
-            }
-        }
-        .onChange(of: mode) { _, newMode in
-            HapticTap.selection()
-            if newMode != .webtoon {
-                fastScrollActive = false
-            }
-            saveMangaReaderDefaults()
-            persist()
-        }
-        .onChange(of: zonePreset) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: readerBackground) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: orientation) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: webtoonGap) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: horizontalPadding) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: smartInvert) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: enhanceUnsharp) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: autoCrop) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: scrollSpeed) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: pagedFlipSeconds) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: keepScreenAwake) { _, awake in
-            UIApplication.shared.isIdleTimerDisabled = awake
-            saveMangaReaderDefaults()
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background || phase == .inactive {
-                UIApplication.shared.isIdleTimerDisabled = false
-                persist()
-            } else if phase == .active {
-                UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            evictDistantChapters(around: activeChapterIndex)
-        }
-        .onDisappear {
-            lookaheadTask?.cancel()
-            lookaheadTask = nil
-            turboTask?.cancel()
-            turboTask = nil
-            turboUI.activeRunID = nil
-            autoscroll = false
-            fastScrollActive = false
-            UIApplication.shared.isIdleTimerDisabled = false
-            persist()
-        }
+        )
     }
 
     // MARK: - Reading Stages (Tachimanga Continuous Multi-Chapter Webtoon + Seamless Paged Modes)

@@ -10621,7 +10621,18 @@ final class AppModel {
             Task(priority: .userInitiated) { [weak self] in
                 let loadedCatalogs: [(String, [CatalogItem])] = await Task.detached(priority: .userInitiated) {
                     await withTaskGroup(of: (String, [CatalogItem])?.self) { group in
+                        let maxConcurrent = 2
+                        var inFlight = 0
+                        var out: [(String, [CatalogItem])] = []
+                        out.reserveCapacity(deferredIDs.count)
                         for sid in deferredIDs {
+                            if inFlight >= maxConcurrent {
+                                if let pair = await group.next() {
+                                    inFlight -= 1
+                                    if let pair { out.append(pair) }
+                                }
+                            }
+                            inFlight += 1
                             group.addTask {
                                 let catURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: sid)).json")
                                 guard let catData = try? Data(contentsOf: catURL),
@@ -10631,7 +10642,6 @@ final class AppModel {
                                 return (sid, items)
                             }
                         }
-                        var out: [(String, [CatalogItem])] = []
                         for await pair in group {
                             if let pair { out.append(pair) }
                         }

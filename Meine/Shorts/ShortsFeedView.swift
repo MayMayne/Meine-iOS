@@ -631,9 +631,15 @@ struct ShortsFeedView: View {
         }
         .task { await playbackClock() }
         .sheet(item: $activeModal) { modal in
-            switch modal {
-            case .actionMenu:
-                let actionEdCtx = currentEntry.map { editionsAndActiveEpisode(for: $0) }
+            activeModalSheet(for: modal)
+        }
+    }
+
+    private func activeModalSheet(for modal: ShortsModal) -> AnyView {
+        switch modal {
+        case .actionMenu:
+            let actionEdCtx = currentEntry.map { editionsAndActiveEpisode(for: $0) }
+            return AnyView(
                 ShortsActionMenuSheet(
                     entry: currentEntry,
                     sourceName: app.source(byID: currentSourceID)?.name ?? "Nguồn Shorts",
@@ -697,7 +703,9 @@ struct ShortsFeedView: View {
                     },
                     onDismiss: { activeModal = nil }
                 )
-            case .subtitleSettings:
+            )
+        case .subtitleSettings:
+            return AnyView(
                 ShortsSubtitleSettingsSheet(
                     entry: currentEntry,
                     cues: $cues,
@@ -734,13 +742,13 @@ struct ShortsFeedView: View {
                     },
                     onDismiss: { activeModal = nil }
                 )
-            case .seriesPlaylist:
-                seriesPlaylistSheet
-            case .comments:
-                commentsSheet
-            case .share(let title):
-                ShareSheet(items: [title])
-            }
+            )
+        case .seriesPlaylist:
+            return AnyView(seriesPlaylistSheet)
+        case .comments:
+            return AnyView(commentsSheet)
+        case .share(let title):
+            return AnyView(ShareSheet(items: [title]))
         }
     }
 

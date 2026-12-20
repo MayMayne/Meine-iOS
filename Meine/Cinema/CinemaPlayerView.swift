@@ -668,100 +668,121 @@ struct CinemaPlayerView: View {
             }
     }
 
-    @ViewBuilder
-    private func modalSheetContent(for modal: CinemaModal) -> some View {
+    private func modalSheetContent(for modal: CinemaModal) -> AnyView {
         switch modal {
         case .captions:
-            DrawerChrome { captionDrawer }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
+            return AnyView(
+                DrawerChrome { captionDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+            )
         case .options:
-            DrawerChrome { optionsDrawer }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
+            return AnyView(
+                DrawerChrome { optionsDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+            )
         case .colorStudio:
-            DrawerChrome { colorStudioDrawer }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .meineSheetPresentation()
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            return AnyView(
+                DrawerChrome { colorStudioDrawer }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .meineSheetPresentation()
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            )
         case .openSubtitles:
-            openSubtitlesSheet
+            return AnyView(openSubtitlesSheet)
         case .aiSubtitles:
-            aiSubtitleSheet
+            return AnyView(aiSubtitleSheet)
         case .subtitleFilePicker:
-            DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
-                loadSubtitleFile(url)
-            }
-        case .subtitleEditor:
-            subtitleEditorSheet
-        case .channels:
-            channelDrawerSheet
-        case .reverseImageSearch:
-            ReverseImageSearchView(
-                initialImage: capturedSearchFrame,
-                initialTitle: "Tìm cảnh phim"
-            ) { _ in
-                persist()
-                app.cinemaSession.isFullscreenPresented = false
-                dismiss()
-            }
-        case .googleDriveAuth:
-            GoogleDriveSignInSheet {
-                Task { @MainActor in
-                    await DrivePublicResolver.invalidateAllCachedDirectURLs()
-                    if let raw = activeItem.streamURL, let rawURL = MediaLocator.url(for: raw) {
-                        CloudMediaChunkBuffer.shared.invalidate(for: rawURL)
-                        LocalMediaHeaderProxy.shared.evictDriveCaches(for: rawURL)
-                    }
-                    if let cur = playURL {
-                        CloudMediaChunkBuffer.shared.invalidate(for: cur)
-                        LocalMediaHeaderProxy.shared.evictDriveCaches(for: cur)
-                    }
-                    let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
-                    boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
+            return AnyView(
+                DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
+                    loadSubtitleFile(url)
                 }
-            }
+            )
+        case .subtitleEditor:
+            return AnyView(subtitleEditorSheet)
+        case .channels:
+            return AnyView(channelDrawerSheet)
+        case .reverseImageSearch:
+            return AnyView(
+                ReverseImageSearchView(
+                    initialImage: capturedSearchFrame,
+                    initialTitle: "Tìm cảnh phim"
+                ) { _ in
+                    persist()
+                    app.cinemaSession.isFullscreenPresented = false
+                    dismiss()
+                }
+            )
+        case .googleDriveAuth:
+            return AnyView(
+                GoogleDriveSignInSheet {
+                    Task { @MainActor in
+                        await DrivePublicResolver.invalidateAllCachedDirectURLs()
+                        if let raw = activeItem.streamURL, let rawURL = MediaLocator.url(for: raw) {
+                            CloudMediaChunkBuffer.shared.invalidate(for: rawURL)
+                            LocalMediaHeaderProxy.shared.evictDriveCaches(for: rawURL)
+                        }
+                        if let cur = playURL {
+                            CloudMediaChunkBuffer.shared.invalidate(for: cur)
+                            LocalMediaHeaderProxy.shared.evictDriveCaches(for: cur)
+                        }
+                        let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
+                        boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
+                    }
+                }
+            )
         case .googleDrivePreview:
             if let driveInfo = activeGoogleDriveFileIdentity {
-                GoogleDrivePreviewPlayerSheet(
-                    fileID: driveInfo.fileID,
-                    resourceKey: driveInfo.resourceKey,
-                    title: activeItem.title
+                return AnyView(
+                    GoogleDrivePreviewPlayerSheet(
+                        fileID: driveInfo.fileID,
+                        resourceKey: driveInfo.resourceKey,
+                        title: activeItem.title
+                    )
                 )
             } else {
-                ContentUnavailableView("Không tìm thấy tệp Google Drive", systemImage: "exclamationmark.triangle")
+                return AnyView(
+                    ContentUnavailableView("Không tìm thấy tệp Google Drive", systemImage: "exclamationmark.triangle")
+                )
             }
         case .sourceAuthWeb:
             if let authTarget = sourceAuthSheetTarget ?? resolveSourceAuthWebTarget().map({ ($0.url, activeItem.title) }) {
-                SourceWebViewSheet(
-                    url: authTarget.0,
-                    title: authTarget.1,
-                    onPlayDetectedStream: { detectedURL, detectedHeaders in
-                        activeModal = nil
-                        usingWebPlayer = true
-                        promoteWebPlayerStreamToNative(url: detectedURL, headers: detectedHeaders)
-                    },
-                    onCookiesSynced: {
-                        WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
-                        let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
-                        if usingWebPlayer {
-                            webPlayerReloadToken += 1
-                        } else {
-                            boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
+                return AnyView(
+                    SourceWebViewSheet(
+                        url: authTarget.0,
+                        title: authTarget.1,
+                        onPlayDetectedStream: { detectedURL, detectedHeaders in
+                            activeModal = nil
+                            usingWebPlayer = true
+                            promoteWebPlayerStreamToNative(url: detectedURL, headers: detectedHeaders)
+                        },
+                        onCookiesSynced: {
+                            WebViewCookieBridge.invalidateCachesAfterAuthSync(sourceID: sourceID.rawValue)
+                            let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
+                            if usingWebPlayer {
+                                webPlayerReloadToken += 1
+                            } else {
+                                boot(for: activeItem, resumeAt: resumeSec, forceReload: true)
+                            }
                         }
-                    }
+                    )
                 )
             } else {
-                ContentUnavailableView("Không có trang gốc để xác thực", systemImage: "globe.badge.chevron.backward")
+                return AnyView(
+                    ContentUnavailableView("Không có trang gốc để xác thực", systemImage: "globe.badge.chevron.backward")
+                )
             }
         case .offlineVideoTools:
-            NavigationStack {
-                OfflineVideoToolsView(videoURL: currentLocalVideoURL, showsDismissButton: true)
-            }
-            .meineSheetPresentation()
+            return AnyView(
+                NavigationStack {
+                    OfflineVideoToolsView(videoURL: currentLocalVideoURL, showsDismissButton: true)
+                }
+                .meineSheetPresentation()
+            )
         }
     }
 
@@ -2356,181 +2377,97 @@ struct CinemaPlayerView: View {
             }
             .pickerStyle(.segmented)
 
-            switch captionDrawerTab {
-            case .subtitles:
-                let embeddedSubs = host.availableEmbeddedSubtitleTracks()
-                let audioTracksInSubSheet = host.availableAudioTracks()
-                let hasEmbeddedSelected = embeddedSubs.contains(where: \.isSelected)
-                if !externalSubtitleTracks.isEmpty || !embeddedSubs.isEmpty || !audioTracksInSubSheet.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if !externalSubtitleTracks.isEmpty || !embeddedSubs.isEmpty {
-                            HStack {
-                                Label("Kênh phụ đề", systemImage: "captions.bubble.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Text("\(externalSubtitleTracks.count + embeddedSubs.count) kênh")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    let isOff = activeCues.isEmpty && !hasEmbeddedSelected
-                                    MeineChoiceChip(title: "Tắt phụ đề", isSelected: isOff) {
-                                        HapticTap.selection()
-                                        selectExternalSubtitleTrack(nil)
-                                    }
-                                    ForEach(Array(externalSubtitleTracks.enumerated()), id: \.offset) { _, tr in
-                                        let trKey = Self.externalSubtitleKey(for: tr)
-                                        let isPicked = !activeCues.isEmpty && importedCues.isEmpty && selectedExternalSubtitleURL == trKey
-                                        MeineChoiceChip(title: tr.label, isSelected: isPicked) {
-                                            HapticTap.selection()
-                                            selectExternalSubtitleTrack(tr)
-                                        }
-                                    }
-                                    ForEach(embeddedSubs) { emb in
-                                        let isPicked = activeCues.isEmpty && emb.isSelected
-                                        MeineChoiceChip(title: emb.title, isSelected: isPicked) {
-                                            HapticTap.selection()
-                                            selectedExternalSubtitleURL = nil
-                                            activePrimarySubtitleRawText = nil
-                                            activePrimarySubtitleIsImported = false
-                                            cues = []
-                                            importedCues = []
-                                            host.selectEmbeddedSubtitleTrack(id: emb.id)
-                                            app.saveSubtitlePreference("emb:\(emb.title)", forSeriesKey: activeSeriesKey)
-                                            syncSubtitleTranslator()
-                                            syncPiPCaptionProvider()
-                                            app.showHUD("Đã chọn phụ đề: \(emb.title)")
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            captionDrawerTabContent
+        }
+        .onAppear {
+            if let localURL = currentLocalVideoURL,
+               quickFolderSubtitles.isEmpty,
+               extractableEmbeddedTracks.isEmpty,
+               !isScanningEmbeddedTracks {
+                refreshLocalFolderSubtitlesAndEmbeddedTracks(for: localURL, generation: bootGeneration)
+            }
+        }
+    }
 
-                        if !audioTracksInSubSheet.isEmpty {
-                            if !externalSubtitleTracks.isEmpty || !embeddedSubs.isEmpty {
-                                Divider()
-                            }
-                            Label("Âm thanh", systemImage: "waveform")
-                                .font(.subheadline.weight(.semibold))
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(audioTracksInSubSheet) { tr in
-                                        MeineChoiceChip(title: tr.title, isSelected: tr.isSelected) {
-                                            HapticTap.selection()
-                                            host.selectAudioTrack(id: tr.id)
-                                            app.showHUD("Âm thanh: \(tr.title)")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
-                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
-                    )
-                }
+    private var captionDrawerTabContent: AnyView {
+        switch captionDrawerTab {
+        case .subtitles:
+            return captionDrawerSubtitlesTab()
+        case .aiVoice:
+            return captionDrawerAIVoiceTab()
+        case .style:
+            return captionDrawerStyleTab()
+        }
+    }
 
-                // Dual Independent Subtitles Card (Phụ đề song song + Quick Load from Folder)
+    private func captionDrawerSubtitlesTab() -> AnyView {
+        AnyView(
+            VStack(alignment: .leading, spacing: 16) {
+            let embeddedSubs = host.availableEmbeddedSubtitleTracks()
+            let audioTracksInSubSheet = host.availableAudioTracks()
+            let hasEmbeddedSelected = embeddedSubs.contains(where: \.isSelected)
+            if !externalSubtitleTracks.isEmpty || !embeddedSubs.isEmpty || !audioTracksInSubSheet.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "rectangle.stack.fill")
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Phụ đề song song (Phụ đề thứ 2)")
-                                .font(.subheadline.weight(.semibold))
-                            Text(
-                                !secondaryCues.isEmpty
-                                ? "\(selectedSecondarySubtitleName ?? "Phụ đề 2") · \(secondaryCues.count) câu"
-                                : (quickFolderSubtitles.isEmpty
-                                   ? "Hiển thị độc lập 2 tệp phụ đề cùng lúc"
-                                   : "Tìm thấy \(quickFolderSubtitles.count) tệp phụ đề cùng thư mục")
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        }
-                        Spacer()
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            MeineChoiceChip(title: "Tắt phụ đề thứ 2", isSelected: secondaryCues.isEmpty) {
-                                HapticTap.selection()
-                                secondaryCues = []
-                                selectedSecondarySubtitleName = nil
-                                activeSecondarySubtitleRawText = nil
-                                secondaryCueTimeOffsetSeconds = 0.0
-                                syncPiPCaptionProvider()
-                                app.showHUD("Đã tắt phụ đề thứ 2")
-                            }
-
-                            ForEach(Array(quickFolderSubtitles.enumerated()), id: \.offset) { _, subURL in
-                                let fileName = subURL.lastPathComponent
-                                let isPicked = !secondaryCues.isEmpty && selectedSecondarySubtitleName == fileName
-                                MeineChoiceChip(title: fileName, isSelected: isPicked) {
-                                    HapticTap.selection()
-                                    loadSecondarySubtitleFile(subURL)
-                                }
-                            }
-
-                            ForEach(Array(externalSubtitleTracks.enumerated()), id: \.offset) { _, tr in
-                                let isPicked = !secondaryCues.isEmpty && selectedSecondarySubtitleName == tr.label
-                                MeineChoiceChip(title: tr.label, isSelected: isPicked) {
-                                    HapticTap.selection()
-                                    loadSecondaryExternalTrack(tr)
-                                }
-                            }
-                        }
-                    }
-
-                    Button {
-                        HapticTap.light()
-                        showSecondarySubtitleImporter = true
-                    } label: {
-                        Label("Chọn từ Tệp...", systemImage: "folder.badge.plus")
-                    }
-                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-                    if !secondaryCues.isEmpty {
-                        Divider()
+                    if !externalSubtitleTracks.isEmpty || !embeddedSubs.isEmpty {
                         HStack {
-                            Text("Độ trễ phụ đề 2")
-                                .font(.caption.weight(.semibold))
+                            Label("Kênh phụ đề", systemImage: "captions.bubble.fill")
+                                .font(.subheadline.weight(.semibold))
                             Spacer()
-                            Text(String(format: "%+.1fs", secondaryCueTimeOffsetSeconds))
-                                .font(.caption.monospacedDigit().weight(.bold))
-                                .foregroundStyle(app.theme.filledAccentColor)
+                            Text("\(externalSubtitleTracks.count + embeddedSubs.count) kênh")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
                         }
-                        HStack(spacing: 8) {
-                            Button("-0.5s") {
-                                secondaryCueTimeOffsetSeconds = max(-30, secondaryCueTimeOffsetSeconds - 0.5)
-                                syncPiPCaptionProvider()
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                let isOff = activeCues.isEmpty && !hasEmbeddedSelected
+                                MeineChoiceChip(title: "Tắt phụ đề", isSelected: isOff) {
+                                    HapticTap.selection()
+                                    selectExternalSubtitleTrack(nil)
+                                }
+                                ForEach(Array(externalSubtitleTracks.enumerated()), id: \.offset) { _, tr in
+                                    let trKey = Self.externalSubtitleKey(for: tr)
+                                    let isPicked = !activeCues.isEmpty && importedCues.isEmpty && selectedExternalSubtitleURL == trKey
+                                    MeineChoiceChip(title: tr.label, isSelected: isPicked) {
+                                        HapticTap.selection()
+                                        selectExternalSubtitleTrack(tr)
+                                    }
+                                }
+                                ForEach(embeddedSubs) { emb in
+                                    let isPicked = activeCues.isEmpty && emb.isSelected
+                                    MeineChoiceChip(title: emb.title, isSelected: isPicked) {
+                                        HapticTap.selection()
+                                        selectedExternalSubtitleURL = nil
+                                        activePrimarySubtitleRawText = nil
+                                        activePrimarySubtitleIsImported = false
+                                        cues = []
+                                        importedCues = []
+                                        host.selectEmbeddedSubtitleTrack(id: emb.id)
+                                        app.saveSubtitlePreference("emb:\(emb.title)", forSeriesKey: activeSeriesKey)
+                                        syncSubtitleTranslator()
+                                        syncPiPCaptionProvider()
+                                        app.showHUD("Đã chọn phụ đề: \(emb.title)")
+                                    }
+                                }
                             }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                            Button("-0.1s") {
-                                secondaryCueTimeOffsetSeconds = max(-30, secondaryCueTimeOffsetSeconds - 0.1)
-                                syncPiPCaptionProvider()
+                        }
+                    }
+
+                    if !audioTracksInSubSheet.isEmpty {
+                        if !externalSubtitleTracks.isEmpty || !embeddedSubs.isEmpty {
+                            Divider()
+                        }
+                        Label("Âm thanh", systemImage: "waveform")
+                            .font(.subheadline.weight(.semibold))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(audioTracksInSubSheet) { tr in
+                                    MeineChoiceChip(title: tr.title, isSelected: tr.isSelected) {
+                                        HapticTap.selection()
+                                        host.selectAudioTrack(id: tr.id)
+                                        app.showHUD("Âm thanh: \(tr.title)")
+                                    }
+                                }
                             }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                            Button("0s") {
-                                secondaryCueTimeOffsetSeconds = 0
-                                syncPiPCaptionProvider()
-                            }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                            Button("+0.1s") {
-                                secondaryCueTimeOffsetSeconds = min(30, secondaryCueTimeOffsetSeconds + 0.1)
-                                syncPiPCaptionProvider()
-                            }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                            Button("+0.5s") {
-                                secondaryCueTimeOffsetSeconds = min(30, secondaryCueTimeOffsetSeconds + 0.5)
-                                syncPiPCaptionProvider()
-                            }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
                         }
                     }
                 }
@@ -2540,199 +2477,238 @@ struct CinemaPlayerView: View {
                     RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
                         .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
                 )
-                .sheet(isPresented: $showSecondarySubtitleImporter) {
-                    DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
-                        loadSecondarySubtitleFile(url)
+            }
+
+            // Dual Independent Subtitles Card (Phụ đề song song + Quick Load from Folder)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "rectangle.stack.fill")
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Phụ đề song song (Phụ đề thứ 2)")
+                            .font(.subheadline.weight(.semibold))
+                        Text(
+                            !secondaryCues.isEmpty
+                            ? "\(selectedSecondarySubtitleName ?? "Phụ đề 2") · \(secondaryCues.count) câu"
+                            : (quickFolderSubtitles.isEmpty
+                               ? "Hiển thị độc lập 2 tệp phụ đề cùng lúc"
+                               : "Tìm thấy \(quickFolderSubtitles.count) tệp phụ đề cùng thư mục")
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    }
+                    Spacer()
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        MeineChoiceChip(title: "Tắt phụ đề thứ 2", isSelected: secondaryCues.isEmpty) {
+                            HapticTap.selection()
+                            secondaryCues = []
+                            selectedSecondarySubtitleName = nil
+                            activeSecondarySubtitleRawText = nil
+                            secondaryCueTimeOffsetSeconds = 0.0
+                            syncPiPCaptionProvider()
+                            app.showHUD("Đã tắt phụ đề thứ 2")
+                        }
+
+                        ForEach(Array(quickFolderSubtitles.enumerated()), id: \.offset) { _, subURL in
+                            let fileName = subURL.lastPathComponent
+                            let isPicked = !secondaryCues.isEmpty && selectedSecondarySubtitleName == fileName
+                            MeineChoiceChip(title: fileName, isSelected: isPicked) {
+                                HapticTap.selection()
+                                loadSecondarySubtitleFile(subURL)
+                            }
+                        }
+
+                        ForEach(Array(externalSubtitleTracks.enumerated()), id: \.offset) { _, tr in
+                            let isPicked = !secondaryCues.isEmpty && selectedSecondarySubtitleName == tr.label
+                            MeineChoiceChip(title: tr.label, isSelected: isPicked) {
+                                HapticTap.selection()
+                                loadSecondaryExternalTrack(tr)
+                            }
+                        }
                     }
                 }
 
-                // Embedded Subtitle Extraction Card (Local/Downloaded MKV / MP4 / MOV / M4V / WebM -> SRT)
-                if let localVideo = currentLocalVideoURL,
-                   Self.extractableVideoContainers.contains(localVideo.pathExtension.lowercased()) || !extractableEmbeddedTracks.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "doc.badge.arrow.up")
-                                .foregroundStyle(app.theme.filledAccentColor)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Trích xuất phụ đề nhúng (MKV / MP4 → SRT)")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(localVideo.lastPathComponent)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Button {
-                                HapticTap.light()
-                                refreshLocalFolderSubtitlesAndEmbeddedTracks(for: localVideo, generation: bootGeneration)
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(app.theme.filledAccentColor)
-                                    .frame(width: 34, height: 34)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isScanningEmbeddedTracks)
-                            .accessibilityLabel("Quét lại phụ đề nhúng")
-                        }
+                Button {
+                    HapticTap.light()
+                    showSecondarySubtitleImporter = true
+                } label: {
+                    Label("Chọn từ Tệp...", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
 
-                        if isScanningEmbeddedTracks {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .scaleEffect(0.85)
-                                Text("Đang quét track phụ đề nhúng…")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } else if extractableEmbeddedTracks.isEmpty {
-                            Text("Không tìm thấy track phụ đề nhúng trong tệp này.")
+                if !secondaryCues.isEmpty {
+                    Divider()
+                    HStack {
+                        Text("Độ trễ phụ đề 2")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Text(String(format: "%+.1fs", secondaryCueTimeOffsetSeconds))
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                    }
+                    HStack(spacing: 8) {
+                        Button("-0.5s") {
+                            secondaryCueTimeOffsetSeconds = max(-30, secondaryCueTimeOffsetSeconds - 0.5)
+                            syncPiPCaptionProvider()
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        Button("-0.1s") {
+                            secondaryCueTimeOffsetSeconds = max(-30, secondaryCueTimeOffsetSeconds - 0.1)
+                            syncPiPCaptionProvider()
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        Button("0s") {
+                            secondaryCueTimeOffsetSeconds = 0
+                            syncPiPCaptionProvider()
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        Button("+0.1s") {
+                            secondaryCueTimeOffsetSeconds = min(30, secondaryCueTimeOffsetSeconds + 0.1)
+                            syncPiPCaptionProvider()
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                        Button("+0.5s") {
+                            secondaryCueTimeOffsetSeconds = min(30, secondaryCueTimeOffsetSeconds + 0.5)
+                            syncPiPCaptionProvider()
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                    }
+                }
+            }
+            .padding(14)
+            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
+            .sheet(isPresented: $showSecondarySubtitleImporter) {
+                DocumentPicker(contentTypes: [.plainText, .data, .item]) { url in
+                    loadSecondarySubtitleFile(url)
+                }
+            }
+
+            // Embedded Subtitle Extraction Card (Local/Downloaded MKV / MP4 / MOV / M4V / WebM -> SRT)
+            if let localVideo = currentLocalVideoURL,
+               Self.extractableVideoContainers.contains(localVideo.pathExtension.lowercased()) || !extractableEmbeddedTracks.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc.badge.arrow.up")
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Trích xuất phụ đề nhúng (MKV / MP4 → SRT)")
+                                .font(.subheadline.weight(.semibold))
+                            Text(localVideo.lastPathComponent)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button {
+                            HapticTap.light()
+                            refreshLocalFolderSubtitlesAndEmbeddedTracks(for: localVideo, generation: bootGeneration)
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isScanningEmbeddedTracks)
+                        .accessibilityLabel("Quét lại phụ đề nhúng")
+                    }
+
+                    if isScanningEmbeddedTracks {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .scaleEffect(0.85)
+                            Text("Đang quét track phụ đề nhúng…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                        } else {
-                            VStack(spacing: 10) {
-                                ForEach(extractableEmbeddedTracks) { track in
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        HStack(spacing: 6) {
-                                            Text(track.displayLabel)
-                                                .font(.caption.weight(.semibold))
-                                                .lineLimit(2)
-                                            Spacer()
-                                            Text(track.container)
-                                                .font(.caption2.weight(.bold))
-                                                .foregroundStyle(app.theme.filledAccentColor)
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 3)
-                                                .background(app.theme.surfaceCardFill, in: Capsule())
-                                        }
+                        }
+                    } else if extractableEmbeddedTracks.isEmpty {
+                        Text("Không tìm thấy track phụ đề nhúng trong tệp này.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(spacing: 10) {
+                            ForEach(extractableEmbeddedTracks) { track in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 6) {
+                                        Text(track.displayLabel)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(2)
+                                        Spacer()
+                                        Text(track.container)
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(app.theme.surfaceCardFill, in: Capsule())
+                                    }
 
-                                        if extractingTrackID == track.id {
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                ProgressView(value: extractingProgress)
-                                                    .tint(app.theme.filledAccentColor)
-                                                Text("Đang trích xuất \(Int((extractingProgress * 100).rounded()))%…")
-                                                    .font(.caption2.monospacedDigit())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-
-                                        if track.isTextSubtitle {
-                                            HStack(spacing: 8) {
-                                                Button {
-                                                    HapticTap.selection()
-                                                    extractEmbeddedTrackAsSubtitle(track, asSecondary: false)
-                                                } label: {
-                                                    Text("Nạp làm phụ đề 1")
-                                                        .font(.caption2.weight(.semibold))
-                                                        .lineLimit(1)
-                                                        .minimumScaleFactor(0.8)
-                                                }
-                                                .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                                                .disabled(extractingTrackID != nil)
-
-                                                Button {
-                                                    HapticTap.selection()
-                                                    extractEmbeddedTrackAsSubtitle(track, asSecondary: true)
-                                                } label: {
-                                                    Text("Nạp làm phụ đề 2")
-                                                        .font(.caption2.weight(.semibold))
-                                                        .lineLimit(1)
-                                                        .minimumScaleFactor(0.8)
-                                                }
-                                                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-                                                .disabled(extractingTrackID != nil)
-
-                                                Button {
-                                                    HapticTap.light()
-                                                    exportEmbeddedTrackToSRT(track)
-                                                } label: {
-                                                    Label("Xuất file .srt", systemImage: "square.and.arrow.up")
-                                                        .font(.caption2.weight(.semibold))
-                                                        .lineLimit(1)
-                                                        .minimumScaleFactor(0.8)
-                                                }
-                                                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                                                .disabled(extractingTrackID != nil)
-                                            }
-                                        } else {
-                                            Text("Phụ đề dạng ảnh (\(track.codec)) — không hỗ trợ xuất trực tiếp sang SRT.")
-                                                .font(.caption2)
+                                    if extractingTrackID == track.id {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            ProgressView(value: extractingProgress)
+                                                .tint(app.theme.filledAccentColor)
+                                            Text("Đang trích xuất \(Int((extractingProgress * 100).rounded()))%…")
+                                                .font(.caption2.monospacedDigit())
                                                 .foregroundStyle(.secondary)
                                         }
                                     }
-                                    .padding(10)
-                                    .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+
+                                    if track.isTextSubtitle {
+                                        HStack(spacing: 8) {
+                                            Button {
+                                                HapticTap.selection()
+                                                extractEmbeddedTrackAsSubtitle(track, asSecondary: false)
+                                            } label: {
+                                                Text("Nạp làm phụ đề 1")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .lineLimit(1)
+                                                    .minimumScaleFactor(0.8)
+                                            }
+                                            .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                                            .disabled(extractingTrackID != nil)
+
+                                            Button {
+                                                HapticTap.selection()
+                                                extractEmbeddedTrackAsSubtitle(track, asSecondary: true)
+                                            } label: {
+                                                Text("Nạp làm phụ đề 2")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .lineLimit(1)
+                                                    .minimumScaleFactor(0.8)
+                                            }
+                                            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                                            .disabled(extractingTrackID != nil)
+
+                                            Button {
+                                                HapticTap.light()
+                                                exportEmbeddedTrackToSRT(track)
+                                            } label: {
+                                                Label("Xuất file .srt", systemImage: "square.and.arrow.up")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .lineLimit(1)
+                                                    .minimumScaleFactor(0.8)
+                                            }
+                                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                                            .disabled(extractingTrackID != nil)
+                                        }
+                                    } else {
+                                        Text("Phụ đề dạng ảnh (\(track.codec)) — không hỗ trợ xuất trực tiếp sang SRT.")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
+                                .padding(10)
+                                .background(app.theme.surfaceCardFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                             }
                         }
-                    }
-                    .padding(14)
-                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
-                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
-                    )
-                    .sheet(item: $extractedSRTShareItem) { exported in
-                        ShareSheet(items: [exported.url])
-                    }
-                }
-
-                // AI Movie Subtitle Translation Card
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("AI Dịch phụ đề")
-                                .font(.subheadline.weight(.semibold))
-                            Text(
-                                !activeCues.isEmpty
-                                ? (subtitleTranslator.translatedCount > 0
-                                   ? "Đã dịch \(subtitleTranslator.translatedCount)/\(activeCues.count) câu"
-                                   : "\(activeCues.count) câu sẵn sàng")
-                                : (hasEmbeddedSelected
-                                   ? "Phụ đề tích hợp đang bật"
-                                   : "Chưa có phụ đề")
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }
-
-                    if !activeCues.isEmpty || hasEmbeddedSelected {
-                        Picker("Hiển thị", selection: $subtitleDisplayMode) {
-                            ForEach(SubtitleDisplayMode.allCases) { m in
-                                Text(m.title).tag(m)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            HapticTap.light()
-                            syncSubtitleTranslator()
-                            presentModal(.aiSubtitles)
-                        } label: {
-                            Label(
-                                subtitleTranslator.isTranslating
-                                ? "Tiến độ (\(subtitleTranslator.translatedCount)/\(activeCues.count))"
-                                : (subtitleTranslator.translatedCount > 0 && !subtitleTranslator.isComplete
-                                   ? "Tiếp tục dịch AI"
-                                   : "Dịch phụ đề AI"),
-                                systemImage: "sparkles"
-                            )
-                        }
-                        .buttonStyle(MeineButtonStyle(.primary))
-
-                        Button {
-                            HapticTap.light()
-                            presentModal(.subtitleEditor)
-                        } label: {
-                            Label("Sửa SRT", systemImage: "pencil.line")
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
                     }
                 }
                 .padding(14)
@@ -2741,67 +2717,369 @@ struct CinemaPlayerView: View {
                     RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
                         .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
                 )
+                .sheet(item: $extractedSRTShareItem) { exported in
+                    ShareSheet(items: [exported.url])
+                }
+            }
 
-                // Hardsub OCR -> Live Translate & Batch SRT Extraction Card
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "text.viewfinder")
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Dịch Hardsub bằng OCR → SRT")
-                                .font(.subheadline.weight(.semibold))
-                            if let status = hardsubOCR.statusMessage, !status.isEmpty {
-                                Text(status)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                        }
-                        Spacer()
+            // AI Movie Subtitle Translation Card
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AI Dịch phụ đề")
+                            .font(.subheadline.weight(.semibold))
+                        Text(
+                            !activeCues.isEmpty
+                            ? (subtitleTranslator.translatedCount > 0
+                               ? "Đã dịch \(subtitleTranslator.translatedCount)/\(activeCues.count) câu"
+                               : "\(activeCues.count) câu sẵn sàng")
+                            : (hasEmbeddedSelected
+                               ? "Phụ đề tích hợp đang bật"
+                               : "Chưa có phụ đề")
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
+                    Spacer()
+                }
 
-                    HStack(spacing: 8) {
-                        Picker("Vùng", selection: Binding(
-                            get: { hardsubOCR.cropZone },
-                            set: { hardsubOCR.cropZone = $0 }
-                        )) {
-                            ForEach(HardsubCropZone.allCases) { zone in
-                                Text(zone.title).tag(zone)
-                            }
+                if !activeCues.isEmpty || hasEmbeddedSelected {
+                    Picker("Hiển thị", selection: $subtitleDisplayMode) {
+                        ForEach(SubtitleDisplayMode.allCases) { m in
+                            Text(m.title).tag(m)
                         }
-                        .pickerStyle(.menu)
-                        .tint(app.theme.filledAccentColor)
-
-                        Spacer()
-
-                        Picker("Ngôn ngữ", selection: Binding(
-                            get: { hardsubOCR.sourceLanguage },
-                            set: { hardsubOCR.sourceLanguage = $0 }
-                        )) {
-                            ForEach(HardsubSourceLanguage.allCases) { lang in
-                                Text(lang.title).tag(lang)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .tint(app.theme.filledAccentColor)
                     }
+                    .pickerStyle(.segmented)
+                }
 
-                    Toggle("Dịch AI tự động khi quét Hardsub", isOn: Binding(
-                        get: { hardsubOCR.liveAITranslate },
-                        set: { hardsubOCR.liveAITranslate = $0 }
+                HStack(spacing: 10) {
+                    Button {
+                        HapticTap.light()
+                        syncSubtitleTranslator()
+                        presentModal(.aiSubtitles)
+                    } label: {
+                        Label(
+                            subtitleTranslator.isTranslating
+                            ? "Tiến độ (\(subtitleTranslator.translatedCount)/\(activeCues.count))"
+                            : (subtitleTranslator.translatedCount > 0 && !subtitleTranslator.isComplete
+                               ? "Tiếp tục dịch AI"
+                               : "Dịch phụ đề AI"),
+                            systemImage: "sparkles"
+                        )
+                    }
+                    .buttonStyle(MeineButtonStyle(.primary))
+
+                    Button {
+                        HapticTap.light()
+                        presentModal(.subtitleEditor)
+                    } label: {
+                        Label("Sửa SRT", systemImage: "pencil.line")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
+                }
+            }
+            .padding(14)
+            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
+
+            // Hardsub OCR -> Live Translate & Batch SRT Extraction Card
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "text.viewfinder")
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dịch Hardsub bằng OCR → SRT")
+                            .font(.subheadline.weight(.semibold))
+                        if let status = hardsubOCR.statusMessage, !status.isEmpty {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    Picker("Vùng", selection: Binding(
+                        get: { hardsubOCR.cropZone },
+                        set: { hardsubOCR.cropZone = $0 }
+                    )) {
+                        ForEach(HardsubCropZone.allCases) { zone in
+                            Text(zone.title).tag(zone)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(app.theme.filledAccentColor)
+
+                    Spacer()
+
+                    Picker("Ngôn ngữ", selection: Binding(
+                        get: { hardsubOCR.sourceLanguage },
+                        set: { hardsubOCR.sourceLanguage = $0 }
+                    )) {
+                        ForEach(HardsubSourceLanguage.allCases) { lang in
+                            Text(lang.title).tag(lang)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(app.theme.filledAccentColor)
+                }
+
+                Toggle("Dịch AI tự động khi quét Hardsub", isOn: Binding(
+                    get: { hardsubOCR.liveAITranslate },
+                    set: { hardsubOCR.liveAITranslate = $0 }
+                ))
+                .font(.subheadline)
+                .tint(app.theme.filledAccentColor)
+
+                if hardsubOCR.liveAITranslate {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(LiveSTTTranslationEngine.allCases) { eng in
+                                let picked = hardsubOCR.translationEngine == eng
+                                Button {
+                                    HapticTap.selection()
+                                    bindLiveSTTContext()
+                                    hardsubOCR.translationEngine = eng
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: eng.symbol)
+                                            .font(.caption2)
+                                        Text(eng.title)
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(picked ? app.theme.filledAccentColor : app.theme.surfaceCardFill, in: app.theme.pillShape())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                if hardsubOCR.isBatchExtracting {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ProgressView(value: hardsubOCR.batchProgress)
+                            .tint(app.theme.filledAccentColor)
+                        HStack {
+                            Text("Đang trích xuất \(Int(hardsubOCR.batchProgress * 100))% · \(hardsubOCR.batchCueCount) câu")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Dừng") {
+                                hardsubOCR.cancelBatchExtraction()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                        }
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        HapticTap.medium()
+                        if hardsubOCR.isLiveRunning {
+                            hardsubOCR.stopLive()
+                            app.showHUD("Đã dừng quét Hardsub OCR")
+                        } else {
+                            startLiveHardsubOCR()
+                        }
+                    } label: {
+                        Label(
+                            hardsubOCR.isLiveRunning ? "Dừng quét" : "Quét trực tiếp",
+                            systemImage: hardsubOCR.isLiveRunning ? "stop.circle.fill" : "eye.fill"
+                        )
+                    }
+                    .buttonStyle(MeineButtonStyle(hardsubOCR.isLiveRunning ? .destructive : .primary))
+
+                    Button {
+                        HapticTap.light()
+                        startBatchHardsubSRTExtraction()
+                    } label: {
+                        Label("Tạo SRT", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
+                    .disabled(hardsubOCR.isBatchExtracting || isLiveChannel)
+                }
+            }
+            .padding(14)
+            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
+
+            HStack(spacing: 10) {
+                Button {
+                    openSubQuery = activeItem.title
+                    presentModal(.openSubtitles)
+                } label: {
+                    Label("OpenSubtitles", systemImage: "text.magnifyingglass")
+                }
+                .buttonStyle(MeineButtonStyle(.primary))
+
+                Button {
+                    presentModal(.subtitleFilePicker)
+                } label: {
+                    Label("Nạp tệp", systemImage: "doc")
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
+            }
+
+            Divider()
+
+            Toggle("Bình luận bay", isOn: $danmakuOn)
+                .tint(app.theme.filledAccentColor)
+            if danmakuOn {
+                HStack(spacing: 8) {
+                    TextField("Viết bình luận…", text: $danmakuDraft)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Gửi") {
+                        let clean = danmakuDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty {
+                            danmakuLines.append(clean)
+                            danmakuDraft = ""
+                        }
+                    }
+                    .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
+                }
+                HStack {
+                    Text("Tốc độ")
+                    Spacer()
+                    Text(String(format: "%.1fx", danmakuSpeed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $danmakuSpeed, in: 0.4...2.4).tint(app.theme.filledAccentColor)
+                HStack {
+                    Text("Độ mờ")
+                    Spacer()
+                    Text("\(Int(danmakuOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $danmakuOpacity, in: 0.15...1.0).tint(app.theme.filledAccentColor)
+            }
+
+            }
+        )
+    }
+
+    private func captionDrawerAIVoiceTab() -> AnyView {
+        AnyView(
+            VStack(alignment: .leading, spacing: 16) {
+            // Live Audio-to-Subtitle Speech-to-Text Card (Zero-Mic Stream Lookahead + Internal Tap + Cloud/Local AI)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "ear.and.waveform")
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Nghe âm thanh → Phụ đề (AI)")
+                            .font(.subheadline.weight(.semibold))
+                        if let st = liveSTT.statusMessage, !st.isEmpty {
+                            Text(st)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { liveSTT.isRunning },
+                        set: { enabled in
+                            if enabled {
+                                launchZeroMicLiveSTT()
+                            } else {
+                                if !liveSTT.generatedCues.isEmpty && importedCues.isEmpty && cues.isEmpty {
+                                    importedCues = liveSTT.generatedCues
+                                    syncSubtitleTranslator()
+                                }
+                                liveSTT.stop(dsp: host.audioDSP)
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(app.theme.filledAccentColor)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(LiveSTTRecognitionEngine.allCases) { recEng in
+                            let picked = liveSTT.recognitionEngine == recEng
+                            Button {
+                                HapticTap.selection()
+                                let wasRunning = liveSTT.isRunning
+                                liveSTT.recognitionEngine = recEng
+                                if wasRunning {
+                                    launchZeroMicLiveSTT()
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: recEng.symbol)
+                                        .font(.caption2)
+                                    Text(recEng.title)
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(picked ? app.theme.filledAccentColor : app.theme.surfaceCardFill, in: app.theme.pillShape())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(LiveSTTLanguage.allCases) { lang in
+                            let picked = liveSTT.language == lang
+                            Button {
+                                HapticTap.selection()
+                                let wasRunning = liveSTT.isRunning
+                                liveSTT.language = lang
+                                saveCinemaDefaults()
+                                if wasRunning {
+                                    launchZeroMicLiveSTT()
+                                }
+                            } label: {
+                                Text(lang.title)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(picked ? app.theme.filledAccentColor : app.theme.surfaceCardFill, in: app.theme.pillShape())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if liveSTT.language != .vietnamese {
+                    Toggle("Dịch sang Tiếng Việt", isOn: Binding(
+                        get: { liveSTT.autoTranslateToVietnamese },
+                        set: { next in
+                            bindLiveSTTContext()
+                            liveSTT.autoTranslateToVietnamese = next
+                            saveCinemaDefaults()
+                        }
                     ))
                     .font(.subheadline)
                     .tint(app.theme.filledAccentColor)
 
-                    if hardsubOCR.liveAITranslate {
+                    if liveSTT.autoTranslateToVietnamese {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
                                 ForEach(LiveSTTTranslationEngine.allCases) { eng in
-                                    let picked = hardsubOCR.translationEngine == eng
+                                    let picked = liveSTT.translationEngine == eng
                                     Button {
                                         HapticTap.selection()
                                         bindLiveSTTContext()
-                                        hardsubOCR.translationEngine = eng
+                                        liveSTT.translationEngine = eng
                                     } label: {
                                         HStack(spacing: 4) {
                                             Image(systemName: eng.symbol)
@@ -2818,720 +3096,491 @@ struct CinemaPlayerView: View {
                                 }
                             }
                         }
-                    }
 
-                    if hardsubOCR.isBatchExtracting {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ProgressView(value: hardsubOCR.batchProgress)
-                                .tint(app.theme.filledAccentColor)
-                            HStack {
-                                Text("Đang trích xuất \(Int(hardsubOCR.batchProgress * 100))% · \(hardsubOCR.batchCueCount) câu")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button("Dừng") {
-                                    hardsubOCR.cancelBatchExtraction()
-                                }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.red)
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            HapticTap.medium()
-                            if hardsubOCR.isLiveRunning {
-                                hardsubOCR.stopLive()
-                                app.showHUD("Đã dừng quét Hardsub OCR")
-                            } else {
-                                startLiveHardsubOCR()
-                            }
-                        } label: {
-                            Label(
-                                hardsubOCR.isLiveRunning ? "Dừng quét" : "Quét trực tiếp",
-                                systemImage: hardsubOCR.isLiveRunning ? "stop.circle.fill" : "eye.fill"
-                            )
-                        }
-                        .buttonStyle(MeineButtonStyle(hardsubOCR.isLiveRunning ? .destructive : .primary))
-
-                        Button {
-                            HapticTap.light()
-                            startBatchHardsubSRTExtraction()
-                        } label: {
-                            Label("Tạo SRT", systemImage: "doc.text.magnifyingglass")
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
-                        .disabled(hardsubOCR.isBatchExtracting || isLiveChannel)
-                    }
-                }
-                .padding(14)
-                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
-                        .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
-                )
-
-                HStack(spacing: 10) {
-                    Button {
-                        openSubQuery = activeItem.title
-                        presentModal(.openSubtitles)
-                    } label: {
-                        Label("OpenSubtitles", systemImage: "text.magnifyingglass")
-                    }
-                    .buttonStyle(MeineButtonStyle(.primary))
-
-                    Button {
-                        presentModal(.subtitleFilePicker)
-                    } label: {
-                        Label("Nạp tệp", systemImage: "doc")
-                    }
-                    .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
-                }
-
-                Divider()
-
-                Toggle("Bình luận bay", isOn: $danmakuOn)
-                    .tint(app.theme.filledAccentColor)
-                if danmakuOn {
-                    HStack(spacing: 8) {
-                        TextField("Viết bình luận…", text: $danmakuDraft)
-                            .textFieldStyle(.roundedBorder)
-                        Button("Gửi") {
-                            let clean = danmakuDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !clean.isEmpty {
-                                danmakuLines.append(clean)
-                                danmakuDraft = ""
-                            }
-                        }
-                        .buttonStyle(MeineButtonStyle(.primary, fullWidth: false, compact: true))
-                    }
-                    HStack {
-                        Text("Tốc độ")
-                        Spacer()
-                        Text(String(format: "%.1fx", danmakuSpeed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    Slider(value: $danmakuSpeed, in: 0.4...2.4).tint(app.theme.filledAccentColor)
-                    HStack {
-                        Text("Độ mờ")
-                        Spacer()
-                        Text("\(Int(danmakuOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    Slider(value: $danmakuOpacity, in: 0.15...1.0).tint(app.theme.filledAccentColor)
-                }
-
-            case .aiVoice:
-                // Live Audio-to-Subtitle Speech-to-Text Card (Zero-Mic Stream Lookahead + Internal Tap + Cloud/Local AI)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "ear.and.waveform")
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Nghe âm thanh → Phụ đề (AI)")
-                                .font(.subheadline.weight(.semibold))
-                            if let st = liveSTT.statusMessage, !st.isEmpty {
-                                Text(st)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                        }
-                        Spacer()
-                        Toggle("", isOn: Binding(
-                            get: { liveSTT.isRunning },
-                            set: { enabled in
-                                if enabled {
-                                    launchZeroMicLiveSTT()
-                                } else {
-                                    if !liveSTT.generatedCues.isEmpty && importedCues.isEmpty && cues.isEmpty {
-                                        importedCues = liveSTT.generatedCues
-                                        syncSubtitleTranslator()
-                                    }
-                                    liveSTT.stop(dsp: host.audioDSP)
-                                }
-                            }
-                        ))
-                        .labelsHidden()
-                        .tint(app.theme.filledAccentColor)
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(LiveSTTRecognitionEngine.allCases) { recEng in
-                                let picked = liveSTT.recognitionEngine == recEng
-                                Button {
-                                    HapticTap.selection()
-                                    let wasRunning = liveSTT.isRunning
-                                    liveSTT.recognitionEngine = recEng
-                                    if wasRunning {
-                                        launchZeroMicLiveSTT()
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: recEng.symbol)
-                                            .font(.caption2)
-                                        Text(recEng.title)
-                                            .font(.caption2.weight(.semibold))
-                                    }
-                                    .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(picked ? app.theme.filledAccentColor : app.theme.surfaceCardFill, in: app.theme.pillShape())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(LiveSTTLanguage.allCases) { lang in
-                                let picked = liveSTT.language == lang
-                                Button {
-                                    HapticTap.selection()
-                                    let wasRunning = liveSTT.isRunning
-                                    liveSTT.language = lang
-                                    saveCinemaDefaults()
-                                    if wasRunning {
-                                        launchZeroMicLiveSTT()
-                                    }
-                                } label: {
-                                    Text(lang.title)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(picked ? app.theme.filledAccentColor : app.theme.surfaceCardFill, in: app.theme.pillShape())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    if liveSTT.language != .vietnamese {
-                        Toggle("Dịch sang Tiếng Việt", isOn: Binding(
-                            get: { liveSTT.autoTranslateToVietnamese },
-                            set: { next in
-                                bindLiveSTTContext()
-                                liveSTT.autoTranslateToVietnamese = next
-                                saveCinemaDefaults()
-                            }
-                        ))
-                        .font(.subheadline)
-                        .tint(app.theme.filledAccentColor)
-
-                        if liveSTT.autoTranslateToVietnamese {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(LiveSTTTranslationEngine.allCases) { eng in
-                                        let picked = liveSTT.translationEngine == eng
-                                        Button {
-                                            HapticTap.selection()
-                                            bindLiveSTTContext()
-                                            liveSTT.translationEngine = eng
-                                        } label: {
-                                            HStack(spacing: 4) {
-                                                Image(systemName: eng.symbol)
-                                                    .font(.caption2)
-                                                Text(eng.title)
-                                                    .font(.caption2.weight(.semibold))
-                                            }
-                                            .foregroundStyle(picked ? app.theme.filledAccentInkColor : .primary)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(picked ? app.theme.filledAccentColor : app.theme.surfaceCardFill, in: app.theme.pillShape())
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-
-                            if liveSTT.translationEngine != .googleFast {
-                                let hasAI = !app.aiConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    && !app.aiConfig.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                Text(hasAI ? "AI đang dùng: \(app.activeAIProviderLabel)" : "Chưa cấu hình AI — tạm dùng Google nhanh")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-
-                    if !liveSTT.generatedCues.isEmpty {
-                        HStack(spacing: 8) {
-                            Button {
-                                HapticTap.light()
-                                let srt = liveSTT.exportGeneratedSRT()
-                                ClipboardAutoImportCoordinator.copyToPasteboard(srt)
-                                app.showHUD("Đã sao chép \(liveSTT.generatedCues.count) câu .SRT")
-                            } label: {
-                                Label("Sao chép .SRT (\(liveSTT.generatedCues.count))", systemImage: "doc.on.doc")
-                            }
-                            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-                            Button {
-                                HapticTap.light()
-                                importedCues = liveSTT.generatedCues
-                                syncSubtitleTranslator()
-                                app.showHUD("Đã nạp \(liveSTT.generatedCues.count) câu phụ đề vào trình phát")
-                            } label: {
-                                Label("Nạp phụ đề", systemImage: "captions.bubble")
-                            }
-                            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-                        }
-                    }
-
-                    if let fileURL = playURL, fileURL.isFileURL,
-                       (!app.aiConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !app.aiProviders.isEmpty) {
-                        Button {
-                            HapticTap.light()
-                            Task {
-                                let cfg = app.aiConfig
-                                let cuesOut = await liveSTT.transcribeLocalFileWithWhisper(url: fileURL, config: cfg)
-                                if !cuesOut.isEmpty {
-                                    importedCues = cuesOut
-                                    syncSubtitleTranslator()
-                                    app.showHUD("Đã tạo \(cuesOut.count) câu phụ đề")
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if liveSTT.isExtractingWhisper {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "waveform.badge.mic")
-                                }
-                                Text(liveSTT.isExtractingWhisper ? "Đang tạo phụ đề Whisper…" : "Tạo phụ đề Whisper")
-                            }
-                        }
-                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-                        .disabled(liveSTT.isExtractingWhisper)
-                    }
-                }
-                .padding(14)
-                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
-                        .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
-                )
-
-                // Subtitle TTS Dubbing Card (Offline iOS + AI Gateway TTS with Movie Ducking)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "waveform.and.mic")
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Thuyết minh phụ đề")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        Spacer()
-                        Toggle("", isOn: Binding(
-                            get: { subtitleTTS.isEnabled },
-                            set: { enabled in
-                                subtitleTTS.isEnabled = enabled
-                                app.cinemaDefaults.subtitleDubbingEnabled = enabled
-                                if !enabled {
-                                    subtitleTTS.pause()
-                                } else if subtitleTTS.useAI {
-                                    if let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
-                                        LocalAIModelManager.shared.refreshInstalledState()
-                                        sanitizeCinemaLocalAIVoiceOverrideIfNeeded(for: activeTTS)
-                                    }
-                                    Task {
-                                        _ = await app.ensureFreshActiveTTSConfig(
-                                            voiceOverride: app.cinemaDefaults.subtitleDubbingAIVoiceOverride
-                                        )
-                                    }
-                                }
-                                app.persistSoon()
-                            }
-                        ))
-                        .labelsHidden()
-                        .tint(app.theme.filledAccentColor)
-                    }
-
-                    if let dubErr = subtitleTTS.lastError, !dubErr.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                            Text(dubErr)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(3)
-                        }
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-
-                    if subtitleTTS.isEnabled {
-                        Picker("Nguồn giọng", selection: Binding(
-                            get: { subtitleTTS.useAI },
-                            set: { next in
-                                subtitleTTS.useAI = next
-                                app.cinemaDefaults.subtitleDubbingUseAI = next
-                                if next, let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
-                                    LocalAIModelManager.shared.refreshInstalledState()
-                                    sanitizeCinemaLocalAIVoiceOverrideIfNeeded(for: activeTTS)
-                                }
-                                subtitleTTS.handleSeek()
-                                if next {
-                                    Task {
-                                        _ = await app.ensureFreshActiveTTSConfig(
-                                            voiceOverride: app.cinemaDefaults.subtitleDubbingAIVoiceOverride
-                                        )
-                                    }
-                                }
-                                app.persistSoon()
-                            }
-                        )) {
-                            Text("Giọng thường (iOS)").tag(false)
-                            Text("Giọng AI").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-
-                        if subtitleTTS.useAI {
-                            let localMgr = LocalAIModelManager.shared
-                            let ttsProviders = app.ttsCapableAIProviders
-                            if ttsProviders.isEmpty {
-                                Text("Đang dùng giọng iOS. Thêm AI TTS trong Cài đặt.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(ttsProviders) { prov in
-                                            let on = app.activeTTSProviderInstance?.id == prov.id
-                                            MeineChoiceChip(
-                                                title: prov.label,
-                                                systemImage: prov.vendor.symbol,
-                                                isSelected: on
-                                            ) {
-                                                app.selectActiveTTSProvider(prov.id)
-                                                if prov.vendor == .localOnDevice {
-                                                    localMgr.refreshInstalledState()
-                                                    sanitizeCinemaLocalAIVoiceOverrideIfNeeded(for: prov)
-                                                }
-                                                subtitleTTS.handleSeek()
-                                            }
-                                        }
-                                    }
-                                }
-                                if let activeTTS = app.activeTTSProviderInstance {
-                                    if activeTTS.vendor == .localOnDevice {
-                                        let installedPresets = installedCinemaLocalAIVoicePresets(for: activeTTS)
-                                        if !installedPresets.isEmpty {
-                                            let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-                                            let effectiveVoice: String = {
-                                                if !curOverride.isEmpty,
-                                                   installedPresets.contains(where: { $0.id.caseInsensitiveCompare(curOverride) == .orderedSame }) {
-                                                    return curOverride
-                                                }
-                                                return installedPresets[0].id
-                                            }()
-                                            ScrollView(.horizontal, showsIndicators: false) {
-                                                HStack(spacing: 8) {
-                                                    ForEach(installedPresets) { p in
-                                                        let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
-                                                        MeineChoiceChip(title: p.name, isSelected: sel) {
-                                                            app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
-                                                            localMgr.preferredLocalTTSVoice = p.id
-                                                            let isVieNeuVoice = LocalAIModelCatalog.vieNeuNanoVoices.contains {
-                                                                $0.caseInsensitiveCompare(p.id) == .orderedSame
-                                                            }
-                                                            let targetProvID = isVieNeuVoice ? "localai.vieneu" : "localai.ttsvn"
-                                                            if activeTTS.id != targetProvID,
-                                                               ttsProviders.contains(where: { $0.id == targetProvID }) {
-                                                                app.selectActiveTTSProvider(targetProvID)
-                                                            }
-                                                            subtitleTTS.handleSeek()
-                                                            app.persistSoon()
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            let dlProgress = localMgr.activeVoiceDownloads["viet_thao"]
-                                            VStack(alignment: .leading, spacing: 6) {
-                                                Text("Chưa cài đặt gói giọng đọc AI Cục bộ tiếng Việt trên thiết bị.")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                                if let prog = dlProgress {
-                                                    HStack(spacing: 8) {
-                                                        ProgressView(value: min(max(prog, 0.0), 1.0))
-                                                            .tint(app.theme.filledAccentColor)
-                                                        Text("\(Int((min(max(prog, 0.0), 1.0) * 100).rounded()))%")
-                                                            .font(.caption.monospacedDigit().weight(.semibold))
-                                                            .foregroundStyle(app.theme.filledAccentColor)
-                                                    }
-                                                } else {
-                                                    Button {
-                                                        HapticTap.medium()
-                                                        localMgr.preferredLocalTTSVoice = "viet_thao"
-                                                        app.cinemaDefaults.subtitleDubbingAIVoiceOverride = "viet_thao"
-                                                        localMgr.downloadTTSVNVoice(id: "viet_thao")
-                                                        app.persistSoon()
-                                                    } label: {
-                                                        Label("Tải giọng Việt AI Cục bộ (~64 MB)", systemImage: "arrow.down.circle.fill")
-                                                            .font(.caption.weight(.semibold))
-                                                    }
-                                                    .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                                                }
-                                                if let err = localMgr.lastErrorByVoice["viet_thao"], !err.isEmpty {
-                                                    Text(err)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.red)
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        let presets = AIVoicePreset.presets(forInstance: activeTTS)
-                                        let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        let effectiveVoice = curOverride.isEmpty ? activeTTS.ttsVoiceID : curOverride
-                                        if !presets.isEmpty {
-                                            ScrollView(.horizontal, showsIndicators: false) {
-                                                HStack(spacing: 8) {
-                                                    ForEach(presets) { p in
-                                                        let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
-                                                        MeineChoiceChip(title: p.name, isSelected: sel) {
-                                                            app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
-                                                            subtitleTTS.handleSeek()
-                                                            app.persistSoon()
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        HStack(spacing: 8) {
-                                            TextField("Voice ID AI tùy chỉnh…", text: Binding(
-                                                get: { app.cinemaDefaults.subtitleDubbingAIVoiceOverride },
-                                                set: { next in
-                                                    app.cinemaDefaults.subtitleDubbingAIVoiceOverride = next
-                                                    app.persistSoon()
-                                                }
-                                            ))
-                                            .textFieldStyle(.roundedBorder)
-                                            .textInputAutocapitalization(.never)
-                                            .autocorrectionDisabled()
-                                            if !app.cinemaDefaults.subtitleDubbingAIVoiceOverride.isEmpty {
-                                                Button("Mặc định") {
-                                                    app.cinemaDefaults.subtitleDubbingAIVoiceOverride = ""
-                                                    subtitleTTS.handleSeek()
-                                                    app.persistSoon()
-                                                }
-                                                .font(.caption.weight(.semibold))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            let offlineVoices = AppModel.availableOfflineVoices()
-                            HStack {
-                                Text("Giọng iOS")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Picker("Giọng iOS", selection: Binding(
-                                    get: { subtitleTTS.offlineVoiceID },
-                                    set: { next in
-                                        subtitleTTS.offlineVoiceID = next
-                                        app.offlineTTSVoiceID = next
-                                        app.cinemaDefaults.subtitleDubbingVoiceID = next
-                                        subtitleTTS.handleSeek()
-                                        app.persistSoon()
-                                    }
-                                )) {
-                                    Text("Tự động (Tiếng Việt)").tag("")
-                                    ForEach(offlineVoices, id: \.identifier) { voice in
-                                        Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
-                                    }
-                                }
-                                .pickerStyle(.menu)
-                                .tint(app.theme.filledAccentColor)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("Tốc độ thuyết minh").font(.caption)
-                                Spacer()
-                                Text(String(format: "%.2fx", subtitleTTS.baseRate))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Slider(
-                                value: Binding(
-                                    get: { subtitleTTS.baseRate },
-                                    set: { next in
-                                        subtitleTTS.baseRate = next
-                                        app.cinemaDefaults.subtitleDubbingRate = Float(next)
-                                    }
-                                ),
-                                in: 0.75...1.75,
-                                step: 0.05
-                            )
-                            .tint(app.theme.filledAccentColor)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("Âm lượng nền phim khi đọc").font(.caption)
-                                Spacer()
-                                Text("\(Int(subtitleTTS.duckingGain * 100))%")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Slider(
-                                value: Binding(
-                                    get: { Double(subtitleTTS.duckingGain) },
-                                    set: { next in
-                                        subtitleTTS.duckingGain = Float(next)
-                                        app.cinemaDefaults.subtitleDubbingDuckingVolume = Float(next)
-                                    }
-                                ),
-                                in: 0.10...0.80,
-                                step: 0.05
-                            )
-                            .tint(app.theme.filledAccentColor)
-                        }
-                    }
-                }
-                .onAppear {
-                    if let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
-                        LocalAIModelManager.shared.refreshInstalledState()
-                        sanitizeCinemaLocalAIVoiceOverrideIfNeeded(for: activeTTS)
-                    }
-                }
-                .padding(14)
-                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
-                        .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
-                )
-
-            case .style:
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Vị trí hiển thị phụ đề")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text("\(Int(cueVerticalOffsetPercent))% từ đáy")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Slider(value: $cueVerticalOffsetPercent, in: 2...85, step: 1)
-                        .tint(app.theme.filledAccentColor)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach([("Đáy", 8.0), ("Trên Hardsub", 22.0), ("Giữa", 45.0), ("Đỉnh", 78.0)], id: \.0) { label, pct in
-                                MeineChoiceChip(title: label, isSelected: abs(cueVerticalOffsetPercent - pct) < 2.0) {
-                                    HapticTap.selection()
-                                    cueVerticalOffsetPercent = pct
-                                }
-                            }
-                        }
-                    }
-
-                    HStack {
-                        Text("Độ trễ phụ đề")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text(String(format: "%+.1fs", cueTimeOffsetSeconds))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 8) {
-                        Button("-0.5s") { cueTimeOffsetSeconds = max(-30, cueTimeOffsetSeconds - 0.5) }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                        Button("-0.1s") { cueTimeOffsetSeconds = max(-30, cueTimeOffsetSeconds - 0.1) }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                        Button("0s") { cueTimeOffsetSeconds = 0 }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                        Button("+0.1s") { cueTimeOffsetSeconds = min(30, cueTimeOffsetSeconds + 0.1) }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                        Button("+0.5s") { cueTimeOffsetSeconds = min(30, cueTimeOffsetSeconds + 0.5) }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                    }
-
-                    Divider()
-
-                    Toggle(isOn: $hdrSubtitleEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Label("Phụ đề HDR", systemImage: "sun.max.fill")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Tăng tương phản viền kép & độ sáng chữ khi xem video HDR / Dolby Vision")
+                        if liveSTT.translationEngine != .googleFast {
+                            let hasAI = !app.aiConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && !app.aiConfig.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            Text(hasAI ? "AI đang dùng: \(app.activeAIProviderLabel)" : "Chưa cấu hình AI — tạm dùng Google nhanh")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .tint(app.theme.filledAccentColor)
+                }
 
-                    HStack {
-                        Label("Tốc độ khung hình MicroDVD (.sub)", systemImage: "film")
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                        Spacer()
-                        Picker("Tốc độ khung hình MicroDVD (.sub)", selection: $microDVDFPS) {
-                            ForEach(MicroDVDFPSOption.allCases) { opt in
-                                Text(opt.title).tag(opt)
+                if !liveSTT.generatedCues.isEmpty {
+                    HStack(spacing: 8) {
+                        Button {
+                            HapticTap.light()
+                            let srt = liveSTT.exportGeneratedSRT()
+                            ClipboardAutoImportCoordinator.copyToPasteboard(srt)
+                            app.showHUD("Đã sao chép \(liveSTT.generatedCues.count) câu .SRT")
+                        } label: {
+                            Label("Sao chép .SRT (\(liveSTT.generatedCues.count))", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                        Button {
+                            HapticTap.light()
+                            importedCues = liveSTT.generatedCues
+                            syncSubtitleTranslator()
+                            app.showHUD("Đã nạp \(liveSTT.generatedCues.count) câu phụ đề vào trình phát")
+                        } label: {
+                            Label("Nạp phụ đề", systemImage: "captions.bubble")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                    }
+                }
+
+                if let fileURL = playURL, fileURL.isFileURL,
+                   (!app.aiConfig.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !app.aiProviders.isEmpty) {
+                    Button {
+                        HapticTap.light()
+                        Task {
+                            let cfg = app.aiConfig
+                            let cuesOut = await liveSTT.transcribeLocalFileWithWhisper(url: fileURL, config: cfg)
+                            if !cuesOut.isEmpty {
+                                importedCues = cuesOut
+                                syncSubtitleTranslator()
+                                app.showHUD("Đã tạo \(cuesOut.count) câu phụ đề")
                             }
                         }
-                        .pickerStyle(.menu)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if liveSTT.isExtractingWhisper {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "waveform.badge.mic")
+                            }
+                            Text(liveSTT.isExtractingWhisper ? "Đang tạo phụ đề Whisper…" : "Tạo phụ đề Whisper")
+                        }
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                    .disabled(liveSTT.isExtractingWhisper)
+                }
+            }
+            .padding(14)
+            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
+
+            // Subtitle TTS Dubbing Card (Offline iOS + AI Gateway TTS with Movie Ducking)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.and.mic")
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Thuyết minh phụ đề")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { subtitleTTS.isEnabled },
+                        set: { enabled in
+                            subtitleTTS.isEnabled = enabled
+                            app.cinemaDefaults.subtitleDubbingEnabled = enabled
+                            if !enabled {
+                                subtitleTTS.pause()
+                            } else if subtitleTTS.useAI {
+                                if let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
+                                    LocalAIModelManager.shared.refreshInstalledState()
+                                    sanitizeCinemaLocalAIVoiceOverrideIfNeeded(for: activeTTS)
+                                }
+                                Task {
+                                    _ = await app.ensureFreshActiveTTSConfig(
+                                        voiceOverride: app.cinemaDefaults.subtitleDubbingAIVoiceOverride
+                                    )
+                                }
+                            }
+                            app.persistSoon()
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(app.theme.filledAccentColor)
+                }
+
+                if let dubErr = subtitleTTS.lastError, !dubErr.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text(dubErr)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if subtitleTTS.isEnabled {
+                    Picker("Nguồn giọng", selection: Binding(
+                        get: { subtitleTTS.useAI },
+                        set: { next in
+                            subtitleTTS.useAI = next
+                            app.cinemaDefaults.subtitleDubbingUseAI = next
+                            if next, let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
+                                LocalAIModelManager.shared.refreshInstalledState()
+                                sanitizeCinemaLocalAIVoiceOverrideIfNeeded(for: activeTTS)
+                            }
+                            subtitleTTS.handleSeek()
+                            if next {
+                                Task {
+                                    _ = await app.ensureFreshActiveTTSConfig(
+                                        voiceOverride: app.cinemaDefaults.subtitleDubbingAIVoiceOverride
+                                    )
+                                }
+                            }
+                            app.persistSoon()
+                        }
+                    )) {
+                        Text("Giọng thường (iOS)").tag(false)
+                        Text("Giọng AI").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if subtitleTTS.useAI {
+                        let localMgr = LocalAIModelManager.shared
+                        let ttsProviders = app.ttsCapableAIProviders
+                        if ttsProviders.isEmpty {
+                            Text("Đang dùng giọng iOS. Thêm AI TTS trong Cài đặt.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(ttsProviders) { prov in
+                                        let on = app.activeTTSProviderInstance?.id == prov.id
+                                        MeineChoiceChip(
+                                            title: prov.label,
+                                            systemImage: prov.vendor.symbol,
+                                            isSelected: on
+                                        ) {
+                                            app.selectActiveTTSProvider(prov.id)
+                                            if prov.vendor == .localOnDevice {
+                                                localMgr.refreshInstalledState()
+                                                sanitizeCinemaLocalAIVoiceOverrideIfNeeded(for: prov)
+                                            }
+                                            subtitleTTS.handleSeek()
+                                        }
+                                    }
+                                }
+                            }
+                            if let activeTTS = app.activeTTSProviderInstance {
+                                if activeTTS.vendor == .localOnDevice {
+                                    let installedPresets = installedCinemaLocalAIVoicePresets(for: activeTTS)
+                                    if !installedPresets.isEmpty {
+                                        let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let effectiveVoice: String = {
+                                            if !curOverride.isEmpty,
+                                               installedPresets.contains(where: { $0.id.caseInsensitiveCompare(curOverride) == .orderedSame }) {
+                                                return curOverride
+                                            }
+                                            return installedPresets[0].id
+                                        }()
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 8) {
+                                                ForEach(installedPresets) { p in
+                                                    let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
+                                                    MeineChoiceChip(title: p.name, isSelected: sel) {
+                                                        app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
+                                                        localMgr.preferredLocalTTSVoice = p.id
+                                                        let isVieNeuVoice = LocalAIModelCatalog.vieNeuNanoVoices.contains {
+                                                            $0.caseInsensitiveCompare(p.id) == .orderedSame
+                                                        }
+                                                        let targetProvID = isVieNeuVoice ? "localai.vieneu" : "localai.ttsvn"
+                                                        if activeTTS.id != targetProvID,
+                                                           ttsProviders.contains(where: { $0.id == targetProvID }) {
+                                                            app.selectActiveTTSProvider(targetProvID)
+                                                        }
+                                                        subtitleTTS.handleSeek()
+                                                        app.persistSoon()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let dlProgress = localMgr.activeVoiceDownloads["viet_thao"]
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Text("Chưa cài đặt gói giọng đọc AI Cục bộ tiếng Việt trên thiết bị.")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                            if let prog = dlProgress {
+                                                HStack(spacing: 8) {
+                                                    ProgressView(value: min(max(prog, 0.0), 1.0))
+                                                        .tint(app.theme.filledAccentColor)
+                                                    Text("\(Int((min(max(prog, 0.0), 1.0) * 100).rounded()))%")
+                                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                                        .foregroundStyle(app.theme.filledAccentColor)
+                                                }
+                                            } else {
+                                                Button {
+                                                    HapticTap.medium()
+                                                    localMgr.preferredLocalTTSVoice = "viet_thao"
+                                                    app.cinemaDefaults.subtitleDubbingAIVoiceOverride = "viet_thao"
+                                                    localMgr.downloadTTSVNVoice(id: "viet_thao")
+                                                    app.persistSoon()
+                                                } label: {
+                                                    Label("Tải giọng Việt AI Cục bộ (~64 MB)", systemImage: "arrow.down.circle.fill")
+                                                        .font(.caption.weight(.semibold))
+                                                }
+                                                .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                                            }
+                                            if let err = localMgr.lastErrorByVoice["viet_thao"], !err.isEmpty {
+                                                Text(err)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.red)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let presets = AIVoicePreset.presets(forInstance: activeTTS)
+                                    let curOverride = app.cinemaDefaults.subtitleDubbingAIVoiceOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let effectiveVoice = curOverride.isEmpty ? activeTTS.ttsVoiceID : curOverride
+                                    if !presets.isEmpty {
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 8) {
+                                                ForEach(presets) { p in
+                                                    let sel = effectiveVoice.caseInsensitiveCompare(p.id) == .orderedSame
+                                                    MeineChoiceChip(title: p.name, isSelected: sel) {
+                                                        app.cinemaDefaults.subtitleDubbingAIVoiceOverride = p.id
+                                                        subtitleTTS.handleSeek()
+                                                        app.persistSoon()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    HStack(spacing: 8) {
+                                        TextField("Voice ID AI tùy chỉnh…", text: Binding(
+                                            get: { app.cinemaDefaults.subtitleDubbingAIVoiceOverride },
+                                            set: { next in
+                                                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = next
+                                                app.persistSoon()
+                                            }
+                                        ))
+                                        .textFieldStyle(.roundedBorder)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        if !app.cinemaDefaults.subtitleDubbingAIVoiceOverride.isEmpty {
+                                            Button("Mặc định") {
+                                                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = ""
+                                                subtitleTTS.handleSeek()
+                                                app.persistSoon()
+                                            }
+                                            .font(.caption.weight(.semibold))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let offlineVoices = AppModel.availableOfflineVoices()
+                        HStack {
+                            Text("Giọng iOS")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("Giọng iOS", selection: Binding(
+                                get: { subtitleTTS.offlineVoiceID },
+                                set: { next in
+                                    subtitleTTS.offlineVoiceID = next
+                                    app.offlineTTSVoiceID = next
+                                    app.cinemaDefaults.subtitleDubbingVoiceID = next
+                                    subtitleTTS.handleSeek()
+                                    app.persistSoon()
+                                }
+                            )) {
+                                Text("Tự động (Tiếng Việt)").tag("")
+                                ForEach(offlineVoices, id: \.identifier) { voice in
+                                    Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .tint(app.theme.filledAccentColor)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Tốc độ thuyết minh").font(.caption)
+                            Spacer()
+                            Text(String(format: "%.2fx", subtitleTTS.baseRate))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { subtitleTTS.baseRate },
+                                set: { next in
+                                    subtitleTTS.baseRate = next
+                                    app.cinemaDefaults.subtitleDubbingRate = Float(next)
+                                }
+                            ),
+                            in: 0.75...1.75,
+                            step: 0.05
+                        )
                         .tint(app.theme.filledAccentColor)
                     }
 
-                    Divider()
-
-                    HStack {
-                        Text("Cỡ chữ")
-                        Spacer()
-                        Text("\(Int(cueFontSize)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Âm lượng nền phim khi đọc").font(.caption)
+                            Spacer()
+                            Text("\(Int(subtitleTTS.duckingGain * 100))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(subtitleTTS.duckingGain) },
+                                set: { next in
+                                    subtitleTTS.duckingGain = Float(next)
+                                    app.cinemaDefaults.subtitleDubbingDuckingVolume = Float(next)
+                                }
+                            ),
+                            in: 0.10...0.80,
+                            step: 0.05
+                        )
+                        .tint(app.theme.filledAccentColor)
                     }
-                    Slider(value: $cueFontSize, in: 12...36, step: 1).tint(app.theme.filledAccentColor)
-
-                    HStack {
-                        Text("Độ đậm chữ")
-                        Spacer()
-                        Text("\(Int(cueInkOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    Slider(value: $cueInkOpacity, in: 0.35...1.0).tint(app.theme.filledAccentColor)
-
-                    HStack {
-                        Text("Nền phụ đề")
-                        Spacer()
-                        Text("\(Int(cueBoxOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    Slider(value: $cueBoxOpacity, in: 0...1.0).tint(app.theme.filledAccentColor)
                 }
-
-                HStack(spacing: 16) {
-                    ColorPicker("Màu chữ", selection: $cueInk, supportsOpacity: false)
-                    ColorPicker("Màu nền", selection: $cueBox, supportsOpacity: false)
+            }
+            .onAppear {
+                if let activeTTS = app.activeTTSProviderInstance, activeTTS.vendor == .localOnDevice {
+                    LocalAIModelManager.shared.refreshInstalledState()
+                    sanitizeCinemaLocalAIVoiceOverrideIfNeeded(for: activeTTS)
                 }
+            }
+            .padding(14)
+            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+            )
+
+            }
+        )
+    }
+
+    private func captionDrawerStyleTab() -> AnyView {
+        AnyView(
+            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Vị trí hiển thị phụ đề")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(Int(cueVerticalOffsetPercent))% từ đáy")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $cueVerticalOffsetPercent, in: 2...85, step: 1)
+                    .tint(app.theme.filledAccentColor)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        subFontChip("system-sans", "SF Pro")
-                        subFontChip("system-rounded", "Rounded")
-                        subFontChip("system-serif", "Serif")
-                        ForEach(app.customFonts) { rec in
-                            subFontChip(rec.postScriptName, rec.displayName)
+                        ForEach([("Đáy", 8.0), ("Trên Hardsub", 22.0), ("Giữa", 45.0), ("Đỉnh", 78.0)], id: \.0) { label, pct in
+                            MeineChoiceChip(title: label, isSelected: abs(cueVerticalOffsetPercent - pct) < 2.0) {
+                                HapticTap.selection()
+                                cueVerticalOffsetPercent = pct
+                            }
                         }
                     }
                 }
+
+                HStack {
+                    Text("Độ trễ phụ đề")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(String(format: "%+.1fs", cueTimeOffsetSeconds))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 8) {
+                    Button("-0.5s") { cueTimeOffsetSeconds = max(-30, cueTimeOffsetSeconds - 0.5) }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                    Button("-0.1s") { cueTimeOffsetSeconds = max(-30, cueTimeOffsetSeconds - 0.1) }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                    Button("0s") { cueTimeOffsetSeconds = 0 }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                    Button("+0.1s") { cueTimeOffsetSeconds = min(30, cueTimeOffsetSeconds + 0.1) }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                    Button("+0.5s") { cueTimeOffsetSeconds = min(30, cueTimeOffsetSeconds + 0.5) }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                }
+
+                Divider()
+
+                Toggle(isOn: $hdrSubtitleEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Phụ đề HDR", systemImage: "sun.max.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Tăng tương phản viền kép & độ sáng chữ khi xem video HDR / Dolby Vision")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(app.theme.filledAccentColor)
+
+                HStack {
+                    Label("Tốc độ khung hình MicroDVD (.sub)", systemImage: "film")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer()
+                    Picker("Tốc độ khung hình MicroDVD (.sub)", selection: $microDVDFPS) {
+                        ForEach(MicroDVDFPSOption.allCases) { opt in
+                            Text(opt.title).tag(opt)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(app.theme.filledAccentColor)
+                }
+
+                Divider()
+
+                HStack {
+                    Text("Cỡ chữ")
+                    Spacer()
+                    Text("\(Int(cueFontSize)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $cueFontSize, in: 12...36, step: 1).tint(app.theme.filledAccentColor)
+
+                HStack {
+                    Text("Độ đậm chữ")
+                    Spacer()
+                    Text("\(Int(cueInkOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $cueInkOpacity, in: 0.35...1.0).tint(app.theme.filledAccentColor)
+
+                HStack {
+                    Text("Nền phụ đề")
+                    Spacer()
+                    Text("\(Int(cueBoxOpacity * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $cueBoxOpacity, in: 0...1.0).tint(app.theme.filledAccentColor)
             }
-        }
-        .onAppear {
-            if let localURL = currentLocalVideoURL,
-               quickFolderSubtitles.isEmpty,
-               extractableEmbeddedTracks.isEmpty,
-               !isScanningEmbeddedTracks {
-                refreshLocalFolderSubtitlesAndEmbeddedTracks(for: localURL, generation: bootGeneration)
+
+            HStack(spacing: 16) {
+                ColorPicker("Màu chữ", selection: $cueInk, supportsOpacity: false)
+                ColorPicker("Màu nền", selection: $cueBox, supportsOpacity: false)
             }
-        }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    subFontChip("system-sans", "SF Pro")
+                    subFontChip("system-rounded", "Rounded")
+                    subFontChip("system-serif", "Serif")
+                    ForEach(app.customFonts) { rec in
+                        subFontChip(rec.postScriptName, rec.displayName)
+                    }
+                }
+            }
+            }
+        )
     }
 
     private func installedCinemaLocalAIVoicePresets(for activeTTS: AIProviderInstance) -> [AIVoicePreset] {
@@ -3602,10 +3651,7 @@ struct CinemaPlayerView: View {
     // MARK: - In-Context Drawer 2: Audio, Intro/Outro, Ad Filter, Playback & Sleep Timer
 
     private var optionsDrawer: some View {
-        let dlStatus = app.downloads.status(sourceID: sourceID, itemID: activeItem.id)
-        let markers = activeSkipMarkers
-
-        return VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 16) {
             Text("Tùy chọn")
                 .font(.headline)
 
@@ -3616,851 +3662,597 @@ struct CinemaPlayerView: View {
             }
             .pickerStyle(.segmented)
 
-            switch optionsDrawerTab {
-            case .playback:
-                // 1. Quick display, cast & offline download actions (Unified matching rounded-rect tile row)
-                HStack(spacing: 10) {
-                    Button {
-                        toggleLandscapeLock()
-                    } label: {
-                        Label(landscapeLocked ? "Mở xoay" : "Khóa ngang", systemImage: "rotate.right")
-                    }
-                    .buttonStyle(MeineButtonStyle(landscapeLocked ? .primary : .secondary, compact: true))
+            optionsDrawerTabContent
+        }
+    }
 
-                    if !host.usingVLC {
-                        Button {
-                            if app.cinemaSession.isPiPActive {
-                                togglePiP()
-                                activeModal = nil
-                            } else {
-                                pendingPiPAfterSheetDismiss = true
-                                activeModal = nil
-                            }
-                        } label: {
-                            Label(pipWanted ? "Tắt PiP" : "PiP", systemImage: pipWanted ? "pip.exit" : "pip.enter")
-                        }
-                        .buttonStyle(MeineButtonStyle(pipWanted ? .primary : .secondary, compact: true))
-                    }
+    private var optionsDrawerTabContent: AnyView {
+        switch optionsDrawerTab {
+        case .playback:
+            return optionsDrawerPlaybackTab()
+        case .audioColor:
+            return optionsDrawerAudioColorTab()
+        case .adsMarkers:
+            return optionsDrawerAdsMarkersTab()
+        }
+    }
 
-                    CinemaAirPlayButton(tint: UIColor.label, activeTint: UIColor(app.theme.filledAccentColor))
-                        .frame(width: 48, height: 44)
-                        .background(
-                            app.theme.chipUnselectedFill,
-                            in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
-                        )
-                        .accessibilityLabel("AirPlay")
+    private func optionsDrawerPlaybackTab() -> AnyView {
+        let dlStatus = app.downloads.status(sourceID: sourceID, itemID: activeItem.id)
+        return AnyView(
+            VStack(alignment: .leading, spacing: 16) {
+            // 1. Quick display, cast & offline download actions (Unified matching rounded-rect tile row)
+            HStack(spacing: 10) {
+                Button {
+                    toggleLandscapeLock()
+                } label: {
+                    Label(landscapeLocked ? "Mở xoay" : "Khóa ngang", systemImage: "rotate.right")
                 }
+                .buttonStyle(MeineButtonStyle(landscapeLocked ? .primary : .secondary, compact: true))
 
-                HStack(spacing: 10) {
-                    if !usingWebPlayer {
-                        Button {
-                            HapticTap.light()
+                if !host.usingVLC {
+                    Button {
+                        if app.cinemaSession.isPiPActive {
+                            togglePiP()
                             activeModal = nil
-                            persist()
-                            app.cinemaSession.aspectMode = aspectMode
-                            app.cinemaSession.videoSize = videoSize
-                            app.cinemaSession.minimizeToMiniPlayer()
-                            dismiss()
-                        } label: {
-                            Label("Thu nhỏ góc", systemImage: "arrow.down.right.and.arrow.up.left")
+                        } else {
+                            pendingPiPAfterSheetDismiss = true
+                            activeModal = nil
                         }
-                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-                    }
-
-                    let isSavedInVault = app.inVault(sourceID: sourceID, item: activeItem)
-                    Button {
-                        HapticTap.selection()
-                        app.toggleVault(sourceID: sourceID, item: activeItem)
                     } label: {
-                        Label(isSavedInVault ? "Đã lưu" : "Thư viện riêng", systemImage: isSavedInVault ? "bookmark.fill" : "bookmark")
+                        Label(pipWanted ? "Tắt PiP" : "PiP", systemImage: pipWanted ? "pip.exit" : "pip.enter")
                     }
-                    .buttonStyle(MeineButtonStyle(isSavedInVault ? .primary : .secondary, compact: true))
+                    .buttonStyle(MeineButtonStyle(pipWanted ? .primary : .secondary, compact: true))
                 }
 
-                if let torrStatsLabel {
-                    HStack(spacing: 8) {
-                        Image(systemName: "externaldrive.connected.to.line.below")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        Text("TorrServer: \(torrStatsLabel)")
-                            .font(.caption.monospacedDigit().weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                CinemaAirPlayButton(tint: UIColor.label, activeTint: UIColor(app.theme.filledAccentColor))
+                    .frame(width: 48, height: 44)
+                    .background(
+                        app.theme.chipUnselectedFill,
+                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
+                    )
+                    .accessibilityLabel("AirPlay")
+            }
 
-                Button {
-                    HapticTap.light()
-                    Task {
-                        // Capture live video frame BEFORE pausing so AVPlayerItemVideoOutput & VLC drawable stay populated!
-                        let captured = await host.captureCurrentFrame(at: clock.seconds)
-                        if host.isPlaying {
-                            host.pause()
-                        }
-                        capturedSearchFrame = captured
-                        if captured == nil {
-                            app.showHUD("Không chụp được khung hình")
-                        }
-                        presentModal(.reverseImageSearch)
-                    }
-                } label: {
-                    Label("Tìm cảnh phim bằng ảnh", systemImage: "camera.viewfinder")
-                }
-                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-                Button {
-                    HapticTap.light()
-                    presentModal(.offlineVideoTools)
-                } label: {
-                    Label("Công cụ Video Offline", systemImage: "wand.and.rays")
-                }
-                .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-                if app.downloads.isDownloadable(activeItem) && !usingWebPlayer {
+            HStack(spacing: 10) {
+                if !usingWebPlayer {
                     Button {
                         HapticTap.light()
-                        switch dlStatus {
-                        case .completed:
-                            app.showHUD("Đã lưu offline")
-                        case .downloading:
-                            app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: activeItem.id))
-                            app.showHUD("Đã hủy tải")
-                        case .idle, .failed:
-                            app.downloads.download(sourceID: sourceID, item: activeItem, source: app.source(byID: sourceID)) { app.showHUD($0) }
-                        }
+                        activeModal = nil
+                        persist()
+                        app.cinemaSession.aspectMode = aspectMode
+                        app.cinemaSession.videoSize = videoSize
+                        app.cinemaSession.minimizeToMiniPlayer()
+                        dismiss()
                     } label: {
-                        HStack(spacing: 8) {
-                            switch dlStatus {
-                            case .downloading(let p):
-                                DownloadProgressRing(progress: p, tint: app.theme.filledAccentColor, size: 18, lineWidth: 2.2)
-                                Text("Đang tải (\(Int((p * 100).rounded()))%)")
-                            case .completed:
-                                Image(systemName: "arrow.down.circle.fill").foregroundStyle(app.theme.successColor)
-                                Text("Đã tải offline")
-                            case .idle, .failed:
-                                Image(systemName: "arrow.down.circle")
-                                Text("Tải từ nguồn về")
-                            }
-                        }
+                        Label("Thu nhỏ góc", systemImage: "arrow.down.right.and.arrow.up.left")
                     }
-                    .buttonStyle(MeineButtonStyle(.secondary, ink: dlStatus == .completed ? app.theme.successColor : nil))
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                 }
 
-                Divider()
+                let isSavedInVault = app.inVault(sourceID: sourceID, item: activeItem)
+                Button {
+                    HapticTap.selection()
+                    app.toggleVault(sourceID: sourceID, item: activeItem)
+                } label: {
+                    Label(isSavedInVault ? "Đã lưu" : "Thư viện riêng", systemImage: isSavedInVault ? "bookmark.fill" : "bookmark")
+                }
+                .buttonStyle(MeineButtonStyle(isSavedInVault ? .primary : .secondary, compact: true))
+            }
 
-                if !isLiveChannel,
-                   let driveFast = app.cinemaSession.driveFastPlaybackByItemID[activeItem.id],
-                   !driveFast.options.isEmpty {
-                    let selTag = app.cinemaSession.selectedDriveQualityTagByItemID[activeItem.id]
-                        ?? app.cinemaSession.selectedDriveQualityTagBySeriesKey[activeSeriesKey]
-                    let isPlayingFast = cachedResolvedPlayURL.map(CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL) ?? false
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "bolt.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentColor)
-                            Text("Chất lượng luồng Google Drive")
-                                .font(.subheadline.weight(.semibold))
+            if let torrStatsLabel {
+                HStack(spacing: 8) {
+                    Image(systemName: "externaldrive.connected.to.line.below")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    Text("TorrServer: \(torrStatsLabel)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Button {
+                HapticTap.light()
+                Task {
+                    // Capture live video frame BEFORE pausing so AVPlayerItemVideoOutput & VLC drawable stay populated!
+                    let captured = await host.captureCurrentFrame(at: clock.seconds)
+                    if host.isPlaying {
+                        host.pause()
+                    }
+                    capturedSearchFrame = captured
+                    if captured == nil {
+                        app.showHUD("Không chụp được khung hình")
+                    }
+                    presentModal(.reverseImageSearch)
+                }
+            } label: {
+                Label("Tìm cảnh phim bằng ảnh", systemImage: "camera.viewfinder")
+            }
+            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+            Button {
+                HapticTap.light()
+                presentModal(.offlineVideoTools)
+            } label: {
+                Label("Công cụ Video Offline", systemImage: "wand.and.rays")
+            }
+            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+            if app.downloads.isDownloadable(activeItem) && !usingWebPlayer {
+                Button {
+                    HapticTap.light()
+                    switch dlStatus {
+                    case .completed:
+                        app.showHUD("Đã lưu offline")
+                    case .downloading:
+                        app.downloads.cancel(key: OfflineDownloadManager.makeKey(sourceID: sourceID, itemID: activeItem.id))
+                        app.showHUD("Đã hủy tải")
+                    case .idle, .failed:
+                        app.downloads.download(sourceID: sourceID, item: activeItem, source: app.source(byID: sourceID)) { app.showHUD($0) }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        switch dlStatus {
+                        case .downloading(let p):
+                            DownloadProgressRing(progress: p, tint: app.theme.filledAccentColor, size: 18, lineWidth: 2.2)
+                            Text("Đang tải (\(Int((p * 100).rounded()))%)")
+                        case .completed:
+                            Image(systemName: "arrow.down.circle.fill").foregroundStyle(app.theme.successColor)
+                            Text("Đã tải offline")
+                        case .idle, .failed:
+                            Image(systemName: "arrow.down.circle")
+                            Text("Tải từ nguồn về")
                         }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(driveFast.options) { opt in
-                                    let active = selTag == opt.itag || (selTag == nil && cachedResolvedPlayURL == opt.url)
-                                    Button {
-                                        HapticTap.selection()
-                                        sessionEngineOverride = nil
-                                        app.cinemaSession.selectedDriveQualityTagByItemID[activeItem.id] = opt.itag
-                                        app.cinemaSession.selectedDriveQualityTagBySeriesKey[activeSeriesKey] = nil
-                                        let resumeSec = clock.seconds > 1 ? clock.seconds : nil
-                                        boot(for: activeItem, resumeAt: resumeSec, forceReload: true, preserveDiskCache: true)
-                                    } label: {
-                                        Text(opt.isHLS ? "HLS Thích ứng" : "\(opt.qualityBadge) Nhanh")
-                                            .font(.caption.weight(active ? .bold : .medium))
-                                            .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
-                                            .padding(.horizontal, 13)
-                                            .frame(minHeight: 44)
-                                            .background(active ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                let isRaw = selTag == -1 || (selTag == nil && !isPlayingFast)
+                    }
+                }
+                .buttonStyle(MeineButtonStyle(.secondary, ink: dlStatus == .completed ? app.theme.successColor : nil))
+            }
+
+            Divider()
+
+            if !isLiveChannel,
+               let driveFast = app.cinemaSession.driveFastPlaybackByItemID[activeItem.id],
+               !driveFast.options.isEmpty {
+                let selTag = app.cinemaSession.selectedDriveQualityTagByItemID[activeItem.id]
+                    ?? app.cinemaSession.selectedDriveQualityTagBySeriesKey[activeSeriesKey]
+                let isPlayingFast = cachedResolvedPlayURL.map(CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL) ?? false
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bolt.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        Text("Chất lượng luồng Google Drive")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(driveFast.options) { opt in
+                                let active = selTag == opt.itag || (selTag == nil && cachedResolvedPlayURL == opt.url)
                                 Button {
                                     HapticTap.selection()
-                                    app.cinemaSession.selectedDriveQualityTagByItemID[activeItem.id] = -1
-                                    app.cinemaSession.selectedDriveQualityTagBySeriesKey[activeSeriesKey] = -1
+                                    sessionEngineOverride = nil
+                                    app.cinemaSession.selectedDriveQualityTagByItemID[activeItem.id] = opt.itag
+                                    app.cinemaSession.selectedDriveQualityTagBySeriesKey[activeSeriesKey] = nil
                                     let resumeSec = clock.seconds > 1 ? clock.seconds : nil
                                     boot(for: activeItem, resumeAt: resumeSec, forceReload: true, preserveDiskCache: true)
                                 } label: {
-                                    Text("Bản gốc (Raw)")
-                                        .font(.caption.weight(isRaw ? .bold : .medium))
-                                        .foregroundStyle(isRaw ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                    Text(opt.isHLS ? "HLS Thích ứng" : "\(opt.qualityBadge) Nhanh")
+                                        .font(.caption.weight(active ? .bold : .medium))
+                                        .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                         .padding(.horizontal, 13)
                                         .frame(minHeight: 44)
-                                        .background(isRaw ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: Capsule())
+                                        .background(active ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
+                            }
+                            let isRaw = selTag == -1 || (selTag == nil && !isPlayingFast)
+                            Button {
+                                HapticTap.selection()
+                                app.cinemaSession.selectedDriveQualityTagByItemID[activeItem.id] = -1
+                                app.cinemaSession.selectedDriveQualityTagBySeriesKey[activeSeriesKey] = -1
+                                let resumeSec = clock.seconds > 1 ? clock.seconds : nil
+                                boot(for: activeItem, resumeAt: resumeSec, forceReload: true, preserveDiskCache: true)
+                            } label: {
+                                Text("Bản gốc (Raw)")
+                                    .font(.caption.weight(isRaw ? .bold : .medium))
+                                    .foregroundStyle(isRaw ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                    .padding(.horizontal, 13)
+                                    .frame(minHeight: 44)
+                                    .background(isRaw ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                Divider()
+            }
+
+            if usingWebPlayer {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("Trình phát Web nhúng", systemImage: "globe")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(webRawControlsMode ? "Web gốc" : "Giao diện Meine")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            HapticTap.selection()
+                            webRawControlsMode.toggle()
+                            webBridge.requiresInteractiveWebControls = webRawControlsMode
+                            webBridge.setChromeless(!webRawControlsMode)
+                            activeModal = nil
+                            app.showHUD(webRawControlsMode ? "Đã bật điều khiển Web gốc" : "Đã bật giao diện Meine Cinema")
+                        } label: {
+                            Label(webRawControlsMode ? "Giao diện Meine" : "Điều khiển Web gốc", systemImage: webRawControlsMode ? "sparkles.tv" : "hand.tap")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+
+                        Button {
+                            HapticTap.light()
+                            webBridge.pendingResumeSeconds = clock.seconds > 2 ? clock.seconds : nil
+                            webPlayerReloadToken += 1
+                            activeModal = nil
+                            app.showHUD("Đang tải lại trình phát Web…")
+                        } label: {
+                            Label("Tải lại", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
+                    }
+                    if let authTarget = resolveSourceAuthWebTarget() {
+                        Button {
+                            HapticTap.light()
+                            sourceAuthSheetTarget = (authTarget.url, activeItem.title)
+                            presentModal(.sourceAuthWeb)
+                        } label: {
+                            Label("Xác thực Web nguồn", systemImage: "checkmark.shield")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                    }
+                    if cachedResolvedPlayURL != nil {
+                        Button {
+                            HapticTap.selection()
+                            let resumeSec = clock.seconds > 2 ? clock.seconds : nil
+                            activeModal = nil
+                            boot(for: activeItem, resumeAt: resumeSec, forceReload: true, preserveDiskCache: true)
+                        } label: {
+                            Label("Thử lại trình phát gốc", systemImage: "play.tv")
+                        }
+                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Trình phát")
+                        .font(.subheadline.weight(.semibold))
+                    Picker(
+                        "Trình phát",
+                        selection: Binding(
+                            get: { effectiveEngineMode },
+                            set: { newMode in
+                                let wasEffective = effectiveEngineMode
+                                sessionEngineOverride = nil
+                                engineMode = newMode
+                                guard newMode != wasEffective else { return }
+                                let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
+                                let itemToBoot = activeItem
+                                let driveFID = activeGoogleDriveFileIdentity?.fileID
+                                Task { @MainActor in
+                                    if let driveFID {
+                                        await DrivePlaybackResolver.shared.invalidate(fileID: driveFID)
+                                    }
+                                    boot(for: itemToBoot, resumeAt: resumeSec, forceReload: true, preserveDiskCache: true)
+                                }
+                            }
+                        )
+                    ) {
+                        ForEach(CinemaEngineMode.allCases) { m in
+                            Text(m.title).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Tốc độ phát")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(String(format: "%.2gx", playbackRate))
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    if abs(playbackRate - 1.0) > 0.01 {
+                        Button("1.0x") {
+                            HapticTap.selection()
+                            playbackRate = 1.0
+                            host.setRate(1.0)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Image(systemName: "tortoise.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { Double(playbackRate) },
+                            set: { next in
+                                let snapped = Float((next * 20.0).rounded() / 20.0)
+                                let clamped = min(max(snapped, 0.25), 4.0)
+                                if abs(playbackRate - clamped) >= 0.005 {
+                                    playbackRate = clamped
+                                    host.setRate(clamped)
+                                }
+                            }
+                        ),
+                        in: 0.25...4.0,
+                        step: 0.05
+                    )
+                    .tint(app.theme.filledAccentColor)
+                    Image(systemName: "hare.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { rate in
+                            let active = abs(playbackRate - rate) < 0.01
+                            Button {
+                                HapticTap.selection()
+                                playbackRate = rate
+                                host.setRate(rate)
+                            } label: {
+                                Text(String(format: "%.2gx", rate))
+                                    .font(.caption.weight(active ? .bold : .medium))
+                                    .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 40)
+                                    .background(active ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                            .strokeBorder(active ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: active ? 1 : 0.65)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label("Tốc độ nhấn giữ", systemImage: "hand.tap.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(String(format: "%.2gx", app.cinemaDefaults.holdToSpeedRate))
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach([Float(1.25), 1.5, 2.0, 2.5, 3.0, 4.0], id: \.self) { holdRate in
+                                let active = abs(app.cinemaDefaults.holdToSpeedRate - holdRate) < 0.01
+                                MeineChoiceChip(title: String(format: "%.2gx", holdRate), isSelected: active) {
+                                    HapticTap.selection()
+                                    app.cinemaDefaults.holdToSpeedRate = holdRate
+                                    app.persistSoon()
+                                    app.showHUD("Nhấn giữ: \(String(format: "%.2gx", holdRate))")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Tỷ lệ khung hình", systemImage: "aspectratio")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(aspectMode.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                }
+
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
+                    spacing: 8
+                ) {
+                    ForEach(CinemaAspectMode.allCases) { mode in
+                        let selected = aspectMode == mode
+                        Button {
+                            HapticTap.selection()
+                            aspectMode = mode
+                            app.cinemaSession.aspectMode = mode
+                            app.showHUD(mode.title)
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: mode.symbol)
+                                    .font(.caption.weight(.semibold))
+                                Text(mode.title)
+                                    .font(.caption2.weight(selected ? .bold : .medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+                            .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .padding(.horizontal, 6)
+                            .background(
+                                selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1.1 : 0.65)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Toggle("Gợi ý bỏ qua Intro / Outro", isOn: $smartSkipEnabled)
+                .tint(app.theme.filledAccentColor)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Hẹn giờ tắt")
+                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
+                    ForEach([15, 30, 45, 60], id: \.self) { mins in
+                        Button("\(mins)p") {
+                            app.sleepTimer = SleepTimerState(
+                                deadline: Date().addingTimeInterval(TimeInterval(mins * 60)),
+                                endOfTrack: false,
+                                fadeStarted: nil
+                            )
+                            activeModal = nil
+                            app.showHUD("Hẹn tắt sau \(mins) phút")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary))
+                    }
+                }
+                Toggle("Dừng khi hết tập", isOn: $sleepEndOfEpisode)
+                    .tint(app.theme.filledAccentColor)
+            }
+
+            }
+        )
+    }
+
+    private func optionsDrawerAudioColorTab() -> AnyView {
+        AnyView(
+            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                let audioTracks = host.availableAudioTracks()
+                if !audioTracks.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Âm thanh", systemImage: "waveform")
+                            .font(.subheadline.weight(.semibold))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(audioTracks) { tr in
+                                    MeineChoiceChip(title: tr.title, isSelected: tr.isSelected) {
+                                        HapticTap.selection()
+                                        host.selectAudioTrack(id: tr.id)
+                                        app.showHUD("Âm thanh: \(tr.title)")
+                                    }
+                                }
                             }
                         }
                     }
                     Divider()
                 }
 
-                if usingWebPlayer {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Label("Trình phát Web nhúng", systemImage: "globe")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Text(webRawControlsMode ? "Web gốc" : "Giao diện Meine")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentColor)
-                        }
-                        HStack(spacing: 8) {
-                            Button {
-                                HapticTap.selection()
-                                webRawControlsMode.toggle()
-                                webBridge.requiresInteractiveWebControls = webRawControlsMode
-                                webBridge.setChromeless(!webRawControlsMode)
-                                activeModal = nil
-                                app.showHUD(webRawControlsMode ? "Đã bật điều khiển Web gốc" : "Đã bật giao diện Meine Cinema")
-                            } label: {
-                                Label(webRawControlsMode ? "Giao diện Meine" : "Điều khiển Web gốc", systemImage: webRawControlsMode ? "sparkles.tv" : "hand.tap")
-                            }
-                            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-
-                            Button {
-                                HapticTap.light()
-                                webBridge.pendingResumeSeconds = clock.seconds > 2 ? clock.seconds : nil
-                                webPlayerReloadToken += 1
-                                activeModal = nil
-                                app.showHUD("Đang tải lại trình phát Web…")
-                            } label: {
-                                Label("Tải lại", systemImage: "arrow.clockwise")
-                            }
-                            .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
-                        }
-                        if let authTarget = resolveSourceAuthWebTarget() {
-                            Button {
-                                HapticTap.light()
-                                sourceAuthSheetTarget = (authTarget.url, activeItem.title)
-                                presentModal(.sourceAuthWeb)
-                            } label: {
-                                Label("Xác thực Web nguồn", systemImage: "checkmark.shield")
-                            }
-                            .buttonStyle(MeineButtonStyle(.secondary, compact: true))
-                        }
-                        if cachedResolvedPlayURL != nil {
-                            Button {
-                                HapticTap.selection()
-                                let resumeSec = clock.seconds > 2 ? clock.seconds : nil
-                                activeModal = nil
-                                boot(for: activeItem, resumeAt: resumeSec, forceReload: true, preserveDiskCache: true)
-                            } label: {
-                                Label("Thử lại trình phát gốc", systemImage: "play.tv")
-                            }
-                            .buttonStyle(MeineButtonStyle(.primary, compact: true))
-                        }
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Trình phát")
-                            .font(.subheadline.weight(.semibold))
-                        Picker(
-                            "Trình phát",
-                            selection: Binding(
-                                get: { effectiveEngineMode },
-                                set: { newMode in
-                                    let wasEffective = effectiveEngineMode
-                                    sessionEngineOverride = nil
-                                    engineMode = newMode
-                                    guard newMode != wasEffective else { return }
-                                    let resumeSec = isLiveChannel ? nil : (clock.seconds > 1 ? clock.seconds : nil)
-                                    let itemToBoot = activeItem
-                                    let driveFID = activeGoogleDriveFileIdentity?.fileID
-                                    Task { @MainActor in
-                                        if let driveFID {
-                                            await DrivePlaybackResolver.shared.invalidate(fileID: driveFID)
-                                        }
-                                        boot(for: itemToBoot, resumeAt: resumeSec, forceReload: true, preserveDiskCache: true)
-                                    }
-                                }
-                            )
-                        ) {
-                            ForEach(CinemaEngineMode.allCases) { m in
-                                Text(m.title).tag(m)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
+                if !usingWebPlayer {
                     HStack {
-                        Text("Tốc độ phát")
+                        Label("Âm thanh", systemImage: "dot.radiowaves.left.and.right")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        Text(String(format: "%.2gx", playbackRate))
-                            .font(.caption.monospacedDigit().weight(.bold))
+                        Text(app.cinemaAudioMode.title)
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
-                        if abs(playbackRate - 1.0) > 0.01 {
-                            Button("1.0x") {
-                                HapticTap.selection()
-                                playbackRate = 1.0
-                                host.setRate(1.0)
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    HStack(spacing: 10) {
-                        Image(systemName: "tortoise.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Slider(
-                            value: Binding(
-                                get: { Double(playbackRate) },
-                                set: { next in
-                                    let snapped = Float((next * 20.0).rounded() / 20.0)
-                                    let clamped = min(max(snapped, 0.25), 4.0)
-                                    if abs(playbackRate - clamped) >= 0.005 {
-                                        playbackRate = clamped
-                                        host.setRate(clamped)
-                                    }
-                                }
-                            ),
-                            in: 0.25...4.0,
-                            step: 0.05
-                        )
-                        .tint(app.theme.filledAccentColor)
-                        Image(systemName: "hare.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { rate in
-                                let active = abs(playbackRate - rate) < 0.01
+                            ForEach(CinemaAudioMode.allCases) { mode in
+                                let selected = app.cinemaAudioMode == mode
                                 Button {
                                     HapticTap.selection()
-                                    playbackRate = rate
-                                    host.setRate(rate)
+                                    app.cinemaAudioMode = mode
+                                    app.persistSoon()
+                                    host.configureAudioDSP(mode: mode, volumeBoost: app.cinemaVolumeBoost)
+                                    app.showHUD("Âm thanh: \(mode.title)")
                                 } label: {
-                                    Text(String(format: "%.2gx", rate))
-                                        .font(.caption.weight(active ? .bold : .medium))
-                                        .foregroundStyle(active ? app.theme.filledAccentInkColor : app.theme.inkColor)
-                                        .padding(.horizontal, 14)
-                                        .frame(minHeight: 40)
-                                        .background(active ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                                .strokeBorder(active ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: active ? 1 : 0.65)
-                                        )
+                                    HStack(spacing: 6) {
+                                        Image(systemName: mode.symbol)
+                                            .font(.caption.weight(.semibold))
+                                        Text(mode.title)
+                                            .font(.caption.weight(selected ? .bold : .medium))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
+                                    .padding(.horizontal, 13)
+                                    .frame(minHeight: 44)
+                                    .background(
+                                        selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
+                                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                                            .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
+                                    )
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
                     }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Label("Tốc độ nhấn giữ", systemImage: "hand.tap.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(String(format: "%.2gx", app.cinemaDefaults.holdToSpeedRate))
-                                .font(.caption.monospacedDigit().weight(.bold))
-                                .foregroundStyle(app.theme.filledAccentColor)
-                        }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach([Float(1.25), 1.5, 2.0, 2.5, 3.0, 4.0], id: \.self) { holdRate in
-                                    let active = abs(app.cinemaDefaults.holdToSpeedRate - holdRate) < 0.01
-                                    MeineChoiceChip(title: String(format: "%.2gx", holdRate), isSelected: active) {
-                                        HapticTap.selection()
-                                        app.cinemaDefaults.holdToSpeedRate = holdRate
-                                        app.persistSoon()
-                                        app.showHUD("Nhấn giữ: \(String(format: "%.2gx", holdRate))")
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
 
-                Divider()
-
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Label("Tỷ lệ khung hình", systemImage: "aspectratio")
-                            .font(.subheadline.weight(.semibold))
+                // Quick Color Grading Studio Entry
+                Button {
+                    HapticTap.light()
+                    openColorStudio()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "camera.filters")
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        Text("Bộ lọc màu")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(app.theme.inkColor)
                         Spacer()
-                        Text(aspectMode.title)
+                        Text(effectiveColorPreset.name)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
+                            .foregroundStyle(.secondary)
                     }
-
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
-                        spacing: 8
-                    ) {
-                        ForEach(CinemaAspectMode.allCases) { mode in
-                            let selected = aspectMode == mode
-                            Button {
-                                HapticTap.selection()
-                                aspectMode = mode
-                                app.cinemaSession.aspectMode = mode
-                                app.showHUD(mode.title)
-                            } label: {
-                                VStack(spacing: 4) {
-                                    Image(systemName: mode.symbol)
-                                        .font(.caption.weight(.semibold))
-                                    Text(mode.title)
-                                        .font(.caption2.weight(selected ? .bold : .medium))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.75)
-                                }
-                                .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
-                                .frame(maxWidth: .infinity, minHeight: 46)
-                                .padding(.horizontal, 6)
-                                .background(
-                                    selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                        .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1.1 : 0.65)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                Toggle("Gợi ý bỏ qua Intro / Outro", isOn: $smartSkipEnabled)
-                    .tint(app.theme.filledAccentColor)
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Hẹn giờ tắt")
-                        .font(.subheadline.weight(.semibold))
-                    HStack(spacing: 8) {
-                        ForEach([15, 30, 45, 60], id: \.self) { mins in
-                            Button("\(mins)p") {
-                                app.sleepTimer = SleepTimerState(
-                                    deadline: Date().addingTimeInterval(TimeInterval(mins * 60)),
-                                    endOfTrack: false,
-                                    fadeStarted: nil
-                                )
-                                activeModal = nil
-                                app.showHUD("Hẹn tắt sau \(mins) phút")
-                            }
-                            .buttonStyle(MeineButtonStyle(.secondary))
-                        }
-                    }
-                    Toggle("Dừng khi hết tập", isOn: $sleepEndOfEpisode)
-                        .tint(app.theme.filledAccentColor)
-                }
-
-            case .audioColor:
-                VStack(alignment: .leading, spacing: 10) {
-                    let audioTracks = host.availableAudioTracks()
-                    if !audioTracks.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Label("Âm thanh", systemImage: "waveform")
-                                .font(.subheadline.weight(.semibold))
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(audioTracks) { tr in
-                                        MeineChoiceChip(title: tr.title, isSelected: tr.isSelected) {
-                                            HapticTap.selection()
-                                            host.selectAudioTrack(id: tr.id)
-                                            app.showHUD("Âm thanh: \(tr.title)")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Divider()
-                    }
-
-                    if !usingWebPlayer {
-                        HStack {
-                            Label("Âm thanh", systemImage: "dot.radiowaves.left.and.right")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Text(app.cinemaAudioMode.title)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentColor)
-                        }
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(CinemaAudioMode.allCases) { mode in
-                                    let selected = app.cinemaAudioMode == mode
-                                    Button {
-                                        HapticTap.selection()
-                                        app.cinemaAudioMode = mode
-                                        app.persistSoon()
-                                        host.configureAudioDSP(mode: mode, volumeBoost: app.cinemaVolumeBoost)
-                                        app.showHUD("Âm thanh: \(mode.title)")
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: mode.symbol)
-                                                .font(.caption.weight(.semibold))
-                                            Text(mode.title)
-                                                .font(.caption.weight(selected ? .bold : .medium))
-                                                .lineLimit(1)
-                                        }
-                                        .foregroundStyle(selected ? app.theme.filledAccentInkColor : app.theme.inkColor)
-                                        .padding(.horizontal, 13)
-                                        .frame(minHeight: 44)
-                                        .background(
-                                            selected ? app.theme.chipSelectedFill : app.theme.chipUnselectedFill,
-                                            in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                                .strokeBorder(selected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor, lineWidth: selected ? 1 : 0.65)
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-
-                    // Quick Color Grading Studio Entry
-                    Button {
-                        HapticTap.light()
-                        openColorStudio()
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "camera.filters")
-                                .foregroundStyle(app.theme.filledAccentColor)
-                            Text("Bộ lọc màu")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(app.theme.inkColor)
-                            Spacer()
-                            Text(effectiveColorPreset.name)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .frame(minHeight: 46)
-                        .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    if !usingWebPlayer {
-                        HStack {
-                            Text("Khuếch đại âm lượng")
-                                .font(.caption.weight(.medium))
-                            Spacer()
-                            Text("\(Int((app.cinemaVolumeBoost * 100).rounded()))%")
-                                .font(.caption.monospacedDigit().weight(.bold))
-                                .foregroundStyle(app.cinemaVolumeBoost > 1.02 ? app.theme.filledAccentColor : .secondary)
-                        }
-                        Slider(
-                            value: Binding(
-                                get: { app.cinemaVolumeBoost },
-                                set: { val in
-                                    app.cinemaVolumeBoost = min(max(val, 1.0), 2.0)
-                                    host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
-                                }
-                            ),
-                            in: 1.0...2.0,
-                            step: 0.05,
-                            onEditingChanged: { editing in
-                                if !editing { app.persistSoon() }
-                            }
-                        )
-                        .tint(app.theme.filledAccentColor)
-                    }
-                }
-
-            case .adsMarkers:
-                // 3. Per-Series Custom Intro / Outro Markers (Locked Display + Manual Timestamp Input)
-                let manualMarkers = app.skipMarkers(for: seriesSkipKey)
-                let effectiveDuration = clock.length > 10 ? clock.length : (activeItem.duration ?? 0)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Label("Intro & Outro", systemImage: "scissors")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        if manualMarkers != nil {
-                            Text("Đã khóa thủ công")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(app.theme.successColor)
-                        } else if sourceSkipMarkers != nil {
-                            Text("Nguồn cung cấp")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(app.theme.filledAccentColor)
-                        } else if autoDetectedSkipMarkers != nil {
-                            Text("Tự nhận diện")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    if !smartSkipEnabled {
-                        HStack(spacing: 8) {
-                            Image(systemName: "info.circle.fill")
-                                .foregroundStyle(app.theme.warningColor)
-                            Text("Tự bỏ qua Intro/Outro đang tắt ở mục Phát.")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Bật ngay") {
-                                HapticTap.light()
-                                smartSkipEnabled = true
-                                app.cinemaDefaults.smartSkipEnabled = true
-                                app.persistSoon()
-                            }
-                            .font(.caption2.weight(.bold))
-                            .buttonStyle(.plain)
-                            .foregroundStyle(app.theme.filledAccentColor)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(app.theme.warningColor.opacity(0.12), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                    }
-
-                    if let m = markers,
-                       (m.introStart != nil || m.introEnd != nil || m.hasOutroMarker) {
-                        HStack(spacing: 8) {
-                            if let end = m.introEnd {
-                                let start = m.introStart ?? 0
-                                Label("Intro \(TimeCodes.format(start))–\(TimeCodes.format(end))", systemImage: "forward.fill")
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                            } else if let start = m.introStart {
-                                Label("Đầu Intro \(TimeCodes.format(start)) → chưa đặt cuối", systemImage: "forward.fill")
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(app.theme.warningColor)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(app.theme.warningColor.opacity(0.12), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                            }
-                            if let outroOffset = m.outroOffsetFromEnd, outroOffset >= 5 {
-                                let absPreview = effectiveDuration > outroOffset + 5
-                                    ? " (≈ \(TimeCodes.format(effectiveDuration - outroOffset)))"
-                                    : ""
-                                Label("Outro -\(TimeCodes.format(outroOffset))\(absPreview)", systemImage: "forward.end.fill")
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                            } else if let fixedOutro = m.outroStart, fixedOutro > 0 {
-                                Label("Outro từ \(TimeCodes.format(fixedOutro))", systemImage: "forward.end.fill")
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
-                            }
-                        }
-                    }
-
-                    CinemaIntroTimestampButtons(
-                        clock: clock,
-                        savedMarkers: manualMarkers,
-                        accentColor: app.theme.filledAccentColor,
-                        onCaptureIntroStart: { captureIntroStart() },
-                        onCaptureIntroEnd: { captureIntroEnd() },
-                        onCaptureOutroStart: { captureOutroStart() }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 46)
+                    .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.65)
                     )
-
-                    CinemaSkipMarkersEditor(
-                        savedMarkers: manualMarkers,
-                        episodeDuration: effectiveDuration,
-                        accentColor: app.theme.filledAccentColor,
-                        chipFill: app.theme.chipUnselectedFill,
-                        borderColor: app.theme.hairlineBorderColor,
-                        cornerRadius: app.theme.controlCornerRadius,
-                        onSave: { introStart, introEnd, outroOffsetFromEnd, outroStart in
-                            saveManualSkipMarkers(
-                                introStart: introStart,
-                                introEnd: introEnd,
-                                outroOffsetFromEnd: outroOffsetFromEnd,
-                                outroStart: outroStart
-                            )
-                        }
-                    )
-
-                    Toggle("Tự bỏ qua Intro", isOn: Binding(
-                        get: { manualMarkers?.autoSkipIntro ?? activeSkipMarkers?.autoSkipIntro ?? false },
-                        set: { enabled in
-                            var m = app.skipMarkers(for: seriesSkipKey) ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
-                            m.autoSkipIntro = enabled
-                            if enabled {
-                                smartSkipEnabled = true
-                                app.cinemaDefaults.smartSkipEnabled = true
-                            }
-                            didSkipIntroForEpisode = false
-                            introSkipCancelledForEpisode = false
-                            app.saveSkipMarkers(m)
-                        }
-                    ))
-                    .tint(app.theme.filledAccentColor)
-
-                    Toggle("Tự chuyển tập khi hết phim", isOn: Binding(
-                        get: { manualMarkers?.autoNextOnOutro ?? activeSkipMarkers?.autoNextOnOutro ?? false },
-                        set: { enabled in
-                            var m = app.skipMarkers(for: seriesSkipKey) ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
-                            m.autoNextOnOutro = enabled
-                            if enabled {
-                                smartSkipEnabled = true
-                                app.cinemaDefaults.smartSkipEnabled = true
-                            }
-                            outroSkipCancelledForEpisode = false
-                            app.saveSkipMarkers(m)
-                        }
-                    ))
-                    .tint(app.theme.filledAccentColor)
-
-                    if manualMarkers != nil || autoDetectedSkipMarkers != nil {
-                        Button(role: .destructive) {
-                            HapticTap.light()
-                            app.clearSkipMarkers(for: seriesSkipKey)
-                            autoDetectedSkipMarkers = nil
-                            didSkipIntroForEpisode = false
-                            introSkipCancelledForEpisode = false
-                            outroSkipCancelledForEpisode = false
-                            introCountdownRemaining = nil
-                            outroCountdownRemaining = nil
-                            app.showHUD("Đã xóa mốc Intro / Outro")
-                        } label: {
-                            Label("Xóa mốc", systemImage: "trash")
-                        }
-                        .buttonStyle(MeineButtonStyle(.destructive, compact: true))
-                    }
                 }
+                .buttonStyle(.plain)
 
-                Divider()
-
-                // 4. In-Stream Ad Blocker & Banner Mask
-                VStack(alignment: .leading, spacing: 10) {
+                if !usingWebPlayer {
                     HStack {
-                        Label("Chặn quảng cáo", systemImage: "shield.lefthalf.filled")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        if hlsAdBlockedStats.segments > 0 {
-                            Text("-\(hlsAdBlockedStats.segments) đoạn")
-                                .font(.caption2.monospacedDigit().weight(.bold))
-                                .foregroundStyle(app.theme.successColor)
-                        }
-                    }
-
-                    Toggle("Lọc quảng cáo luồng phát", isOn: Binding(
-                        get: { app.cinemaHLSAdBlockEnabled },
-                        set: { val in
-                            app.cinemaHLSAdBlockEnabled = val
-                            app.persistSoon()
-                            if let u = playURL, HLSAdCleaner.isHLSURL(u) {
-                                boot(for: activeItem)
-                            }
-                        }
-                    ))
-                    .tint(app.theme.filledAccentColor)
-
-                    Toggle("Quét quảng cáo trong video", isOn: Binding(
-                        get: { app.cinemaBurnInAdDetectEnabled },
-                        set: { val in
-                            app.cinemaBurnInAdDetectEnabled = val
-                            app.persistSoon()
-                        }
-                    ))
-                    .tint(app.theme.filledAccentColor)
-
-                    if app.cinemaBurnInAdDetectEnabled {
-                        Toggle("Tự bỏ qua quảng cáo", isOn: Binding(
-                            get: { app.cinemaBurnInAutoSkip },
-                            set: { val in
-                                app.cinemaBurnInAutoSkip = val
-                                app.persistSoon()
-                            }
-                        ))
-                        .tint(app.theme.filledAccentColor)
-
-                        HStack(spacing: 8) {
-                            TextField("Thêm từ khóa chặn…", text: $customAdKeywordDraft)
-                                .textFieldStyle(.roundedBorder)
-                            Button {
-                                let clean = customAdKeywordDraft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                                if clean.count >= 3 && !app.cinemaCustomAdKeywords.contains(clean) {
-                                    app.cinemaCustomAdKeywords.append(clean)
-                                    app.persistSoon()
-                                    customAdKeywordDraft = ""
-                                    app.showHUD("Đã thêm: \(clean)")
-                                }
-                            } label: {
-                                Image(systemName: "plus.circle.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(app.theme.filledAccentColor)
-                                    .frame(width: 44, height: 44)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(customAdKeywordDraft.trimmingCharacters(in: .whitespacesAndNewlines).count < 3)
-                        }
-
-                        if !app.cinemaCustomAdKeywords.isEmpty {
-                            let uniqueAdKeywords = Self.deduplicatedStrings(app.cinemaCustomAdKeywords)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(uniqueAdKeywords, id: \.self) { kw in
-                                        Button {
-                                            HapticTap.light()
-                                            app.cinemaCustomAdKeywords.removeAll { $0 == kw }
-                                            app.persistSoon()
-                                        } label: {
-                                            HStack(spacing: 5) {
-                                                Text(kw).font(.caption2.weight(.semibold))
-                                                Image(systemName: "xmark.circle.fill").font(.caption2)
-                                            }
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 8)
-                                            .background(app.theme.chipUnselectedFill, in: Capsule())
-                                            .frame(minHeight: 44)
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("Xóa từ khóa \(kw)")
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    HStack {
-                        Text("Che viền quảng cáo")
+                        Text("Khuếch đại âm lượng")
                             .font(.caption.weight(.medium))
                         Spacer()
-                        Text(app.cinemaBannerMaskFraction <= 0.005 ? "Tắt" : "\(Int((app.cinemaBannerMaskFraction * 100).rounded()))%")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        Text("\(Int((app.cinemaVolumeBoost * 100).rounded()))%")
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .foregroundStyle(app.cinemaVolumeBoost > 1.02 ? app.theme.filledAccentColor : .secondary)
                     }
                     Slider(
                         value: Binding(
-                            get: { app.cinemaBannerMaskFraction },
-                            set: { app.cinemaBannerMaskFraction = min(max($0, 0), 0.18) }
+                            get: { app.cinemaVolumeBoost },
+                            set: { val in
+                                app.cinemaVolumeBoost = min(max(val, 1.0), 2.0)
+                                host.configureAudioDSP(mode: app.cinemaAudioMode, volumeBoost: app.cinemaVolumeBoost)
+                            }
                         ),
-                        in: 0...0.18,
-                        step: 0.01,
+                        in: 1.0...2.0,
+                        step: 0.05,
                         onEditingChanged: { editing in
                             if !editing { app.persistSoon() }
                         }
@@ -4468,7 +4260,291 @@ struct CinemaPlayerView: View {
                     .tint(app.theme.filledAccentColor)
                 }
             }
-        }
+
+            }
+        )
+    }
+
+    private func optionsDrawerAdsMarkersTab() -> AnyView {
+        let markers = activeSkipMarkers
+        return AnyView(
+            VStack(alignment: .leading, spacing: 16) {
+            // 3. Per-Series Custom Intro / Outro Markers (Locked Display + Manual Timestamp Input)
+            let manualMarkers = app.skipMarkers(for: seriesSkipKey)
+            let effectiveDuration = clock.length > 10 ? clock.length : (activeItem.duration ?? 0)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Intro & Outro", systemImage: "scissors")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if manualMarkers != nil {
+                        Text("Đã khóa thủ công")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(app.theme.successColor)
+                    } else if sourceSkipMarkers != nil {
+                        Text("Nguồn cung cấp")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                    } else if autoDetectedSkipMarkers != nil {
+                        Text("Tự nhận diện")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !smartSkipEnabled {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(app.theme.warningColor)
+                        Text("Tự bỏ qua Intro/Outro đang tắt ở mục Phát.")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Bật ngay") {
+                            HapticTap.light()
+                            smartSkipEnabled = true
+                            app.cinemaDefaults.smartSkipEnabled = true
+                            app.persistSoon()
+                        }
+                        .font(.caption2.weight(.bold))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(app.theme.warningColor.opacity(0.12), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                }
+
+                if let m = markers,
+                   (m.introStart != nil || m.introEnd != nil || m.hasOutroMarker) {
+                    HStack(spacing: 8) {
+                        if let end = m.introEnd {
+                            let start = m.introStart ?? 0
+                            Label("Intro \(TimeCodes.format(start))–\(TimeCodes.format(end))", systemImage: "forward.fill")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                        } else if let start = m.introStart {
+                            Label("Đầu Intro \(TimeCodes.format(start)) → chưa đặt cuối", systemImage: "forward.fill")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(app.theme.warningColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(app.theme.warningColor.opacity(0.12), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                        }
+                        if let outroOffset = m.outroOffsetFromEnd, outroOffset >= 5 {
+                            let absPreview = effectiveDuration > outroOffset + 5
+                                ? " (≈ \(TimeCodes.format(effectiveDuration - outroOffset)))"
+                                : ""
+                            Label("Outro -\(TimeCodes.format(outroOffset))\(absPreview)", systemImage: "forward.end.fill")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                        } else if let fixedOutro = m.outroStart, fixedOutro > 0 {
+                            Label("Outro từ \(TimeCodes.format(fixedOutro))", systemImage: "forward.end.fill")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                        }
+                    }
+                }
+
+                CinemaIntroTimestampButtons(
+                    clock: clock,
+                    savedMarkers: manualMarkers,
+                    accentColor: app.theme.filledAccentColor,
+                    onCaptureIntroStart: { captureIntroStart() },
+                    onCaptureIntroEnd: { captureIntroEnd() },
+                    onCaptureOutroStart: { captureOutroStart() }
+                )
+
+                CinemaSkipMarkersEditor(
+                    savedMarkers: manualMarkers,
+                    episodeDuration: effectiveDuration,
+                    accentColor: app.theme.filledAccentColor,
+                    chipFill: app.theme.chipUnselectedFill,
+                    borderColor: app.theme.hairlineBorderColor,
+                    cornerRadius: app.theme.controlCornerRadius,
+                    onSave: { introStart, introEnd, outroOffsetFromEnd, outroStart in
+                        saveManualSkipMarkers(
+                            introStart: introStart,
+                            introEnd: introEnd,
+                            outroOffsetFromEnd: outroOffsetFromEnd,
+                            outroStart: outroStart
+                        )
+                    }
+                )
+
+                Toggle("Tự bỏ qua Intro", isOn: Binding(
+                    get: { manualMarkers?.autoSkipIntro ?? activeSkipMarkers?.autoSkipIntro ?? false },
+                    set: { enabled in
+                        var m = app.skipMarkers(for: seriesSkipKey) ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+                        m.autoSkipIntro = enabled
+                        if enabled {
+                            smartSkipEnabled = true
+                            app.cinemaDefaults.smartSkipEnabled = true
+                        }
+                        didSkipIntroForEpisode = false
+                        introSkipCancelledForEpisode = false
+                        app.saveSkipMarkers(m)
+                    }
+                ))
+                .tint(app.theme.filledAccentColor)
+
+                Toggle("Tự chuyển tập khi hết phim", isOn: Binding(
+                    get: { manualMarkers?.autoNextOnOutro ?? activeSkipMarkers?.autoNextOnOutro ?? false },
+                    set: { enabled in
+                        var m = app.skipMarkers(for: seriesSkipKey) ?? SeriesSkipMarkers(seriesKey: seriesSkipKey)
+                        m.autoNextOnOutro = enabled
+                        if enabled {
+                            smartSkipEnabled = true
+                            app.cinemaDefaults.smartSkipEnabled = true
+                        }
+                        outroSkipCancelledForEpisode = false
+                        app.saveSkipMarkers(m)
+                    }
+                ))
+                .tint(app.theme.filledAccentColor)
+
+                if manualMarkers != nil || autoDetectedSkipMarkers != nil {
+                    Button(role: .destructive) {
+                        HapticTap.light()
+                        app.clearSkipMarkers(for: seriesSkipKey)
+                        autoDetectedSkipMarkers = nil
+                        didSkipIntroForEpisode = false
+                        introSkipCancelledForEpisode = false
+                        outroSkipCancelledForEpisode = false
+                        introCountdownRemaining = nil
+                        outroCountdownRemaining = nil
+                        app.showHUD("Đã xóa mốc Intro / Outro")
+                    } label: {
+                        Label("Xóa mốc", systemImage: "trash")
+                    }
+                    .buttonStyle(MeineButtonStyle(.destructive, compact: true))
+                }
+            }
+
+            Divider()
+
+            // 4. In-Stream Ad Blocker & Banner Mask
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Chặn quảng cáo", systemImage: "shield.lefthalf.filled")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if hlsAdBlockedStats.segments > 0 {
+                        Text("-\(hlsAdBlockedStats.segments) đoạn")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(app.theme.successColor)
+                    }
+                }
+
+                Toggle("Lọc quảng cáo luồng phát", isOn: Binding(
+                    get: { app.cinemaHLSAdBlockEnabled },
+                    set: { val in
+                        app.cinemaHLSAdBlockEnabled = val
+                        app.persistSoon()
+                        if let u = playURL, HLSAdCleaner.isHLSURL(u) {
+                            boot(for: activeItem)
+                        }
+                    }
+                ))
+                .tint(app.theme.filledAccentColor)
+
+                Toggle("Quét quảng cáo trong video", isOn: Binding(
+                    get: { app.cinemaBurnInAdDetectEnabled },
+                    set: { val in
+                        app.cinemaBurnInAdDetectEnabled = val
+                        app.persistSoon()
+                    }
+                ))
+                .tint(app.theme.filledAccentColor)
+
+                if app.cinemaBurnInAdDetectEnabled {
+                    Toggle("Tự bỏ qua quảng cáo", isOn: Binding(
+                        get: { app.cinemaBurnInAutoSkip },
+                        set: { val in
+                            app.cinemaBurnInAutoSkip = val
+                            app.persistSoon()
+                        }
+                    ))
+                    .tint(app.theme.filledAccentColor)
+
+                    HStack(spacing: 8) {
+                        TextField("Thêm từ khóa chặn…", text: $customAdKeywordDraft)
+                            .textFieldStyle(.roundedBorder)
+                        Button {
+                            let clean = customAdKeywordDraft.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if clean.count >= 3 && !app.cinemaCustomAdKeywords.contains(clean) {
+                                app.cinemaCustomAdKeywords.append(clean)
+                                app.persistSoon()
+                                customAdKeywordDraft = ""
+                                app.showHUD("Đã thêm: \(clean)")
+                            }
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(customAdKeywordDraft.trimmingCharacters(in: .whitespacesAndNewlines).count < 3)
+                    }
+
+                    if !app.cinemaCustomAdKeywords.isEmpty {
+                        let uniqueAdKeywords = Self.deduplicatedStrings(app.cinemaCustomAdKeywords)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(uniqueAdKeywords, id: \.self) { kw in
+                                    Button {
+                                        HapticTap.light()
+                                        app.cinemaCustomAdKeywords.removeAll { $0 == kw }
+                                        app.persistSoon()
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Text(kw).font(.caption2.weight(.semibold))
+                                            Image(systemName: "xmark.circle.fill").font(.caption2)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(app.theme.chipUnselectedFill, in: Capsule())
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Xóa từ khóa \(kw)")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HStack {
+                    Text("Che viền quảng cáo")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Text(app.cinemaBannerMaskFraction <= 0.005 ? "Tắt" : "\(Int((app.cinemaBannerMaskFraction * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Slider(
+                    value: Binding(
+                        get: { app.cinemaBannerMaskFraction },
+                        set: { app.cinemaBannerMaskFraction = min(max($0, 0), 0.18) }
+                    ),
+                    in: 0...0.18,
+                    step: 0.01,
+                    onEditingChanged: { editing in
+                        if !editing { app.persistSoon() }
+                    }
+                )
+                .tint(app.theme.filledAccentColor)
+            }
+            }
+        )
     }
 
     // MARK: - OpenSubtitles Live Search Sheet
