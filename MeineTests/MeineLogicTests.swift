@@ -14617,12 +14617,12 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(expanded.count, 2, "Single server with Thuyết Minh + Vietsub ep.ids must split into 2 selectable edition servers")
         XCTAssertEqual(expanded[0].object?["name"]?.string, "Thuyết Minh")
         XCTAssertEqual(expanded[1].object?["name"]?.string, "Vietsub")
-        let tmIds = expanded[0].object?["episodes"]?.array?.first?.object?["ids"]?.array ?? []
-        let vsIds = expanded[1].object?["episodes"]?.array?.first?.object?["ids"]?.array ?? []
-        XCTAssertEqual(tmIds.count, 1)
-        XCTAssertEqual(tmIds.first?.object?["url"]?.string, "https://phimngan.net/tong-tai?type=thuyet_minh")
-        XCTAssertEqual(vsIds.count, 1)
-        XCTAssertEqual(vsIds.first?.object?["url"]?.string, "https://phimngan.net/tong-tai?type=vietsub")
+        let tmEp = expanded[0].object?["episodes"]?.array?.first?.object
+        let vsEp = expanded[1].object?["episodes"]?.array?.first?.object
+        XCTAssertEqual(tmEp?["id"]?.string, "https://phimngan.net/tong-tai?type=thuyet_minh")
+        XCTAssertNil(tmEp?["ids"], "Single-mirror edition should not keep duplicate ids")
+        XCTAssertEqual(vsEp?["id"]?.string, "https://phimngan.net/tong-tai?type=vietsub")
+        XCTAssertNil(vsEp?["ids"], "Single-mirror edition should not keep duplicate ids")
 
         // Generic backup servers ("Server 1" / "Server 2") must NOT be split into fake editions
         let genericMirrorServer: [JSONValue] = [
