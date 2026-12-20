@@ -720,14 +720,16 @@ private final class AudioVisualizerRuntimeState {
         waveform = [Float](repeating: 0.0, count: Self.waveCount)
         waveformRight = [Float](repeating: 0.0, count: Self.waveCount)
 
-        pulseRings = (0..<12).map { i in
-            VisualizerPulseRing(
+        pulseRings = (0..<12).map { (i: Int) -> VisualizerPulseRing in
+            let ox: Double = 0.18 + Double((i * 37) % 64) / 100.0
+            let oy: Double = 0.56 + Double((i * 23) % 30) / 100.0
+            return VisualizerPulseRing(
                 radius: Double(i) * 0.10,
                 alpha: 0.0,
                 speed: 0.36,
                 hueSlot: i % 3,
-                originX: 0.18 + Double((i * 37) % 64) / 100.0,
-                originY: 0.56 + Double((i * 23) % 30) / 100.0
+                originX: ox,
+                originY: oy
             )
         }
         stars = (0..<64).map { i in

@@ -11156,11 +11156,6 @@ final class AppModel {
             seriesSkipMarkers: seriesSkipMarkers,
             cinemaAudioMode: cinemaAudioMode,
             cinemaVolumeBoost: cinemaVolumeBoost,
-            cinemaPreampDB: cinemaPreampDB,
-            shortsVolumeBoost: shortsVolumeBoost,
-            shortsPreampDB: shortsPreampDB,
-            audioPreampDB: audioPreampDB,
-            audioVolumeBoost: audioVolumeBoost,
             cinemaHLSAdBlockEnabled: cinemaHLSAdBlockEnabled,
             cinemaBurnInAdDetectEnabled: cinemaBurnInAdDetectEnabled,
             cinemaBurnInAutoSkip: cinemaBurnInAutoSkip,
@@ -11209,7 +11204,12 @@ final class AppModel {
             audioLyricDeviceOffsets: audioLyricDeviceOffsets.isEmpty ? nil : audioLyricDeviceOffsets,
             disabledLyricsTrackIDs: disabledLyricsTrackIDs.isEmpty ? nil : Array(disabledLyricsTrackIDs),
             audioLyricAutoMatchFormat: audioLyricAutoMatchFormat,
-            audioLyricStyleByFormat: audioLyricStyleByFormat.isEmpty ? nil : audioLyricStyleByFormat
+            audioLyricStyleByFormat: audioLyricStyleByFormat.isEmpty ? nil : audioLyricStyleByFormat,
+            cinemaPreampDB: cinemaPreampDB,
+            shortsVolumeBoost: shortsVolumeBoost,
+            shortsPreampDB: shortsPreampDB,
+            audioPreampDB: audioPreampDB,
+            audioVolumeBoost: audioVolumeBoost
         )
 
         let dir = supportDir()
