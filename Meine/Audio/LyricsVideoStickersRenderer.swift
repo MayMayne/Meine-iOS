@@ -13,8 +13,17 @@ enum LyricsVideoStickersRenderer {
         let cache: NSCache<NSString, UIImage> = {
             let c = NSCache<NSString, UIImage>()
             c.countLimit = 64
+            c.totalCostLimit = 24 * 1024 * 1024
             return c
         }()
+
+        init() {
+            ThermalGovernor.registerReliefHandler { [weak self] tier, didEnterBackground in
+                if didEnterBackground || tier >= .critical {
+                    self?.cache.removeAllObjects()
+                }
+            }
+        }
     }
     private static let thumbCacheBox = ThumbCacheBox()
     private static var thumbCache: NSCache<NSString, UIImage> { thumbCacheBox.cache }
@@ -33,7 +42,8 @@ enum LyricsVideoStickersRenderer {
         drawArt(art, item: defaultItem, time: 18.0, audioEnergy: 0.65, into: ctx)
         guard let cg = ctx.makeImage() else { return nil }
         let img = UIImage(cgImage: cg, scale: 2.0, orientation: .up)
-        thumbCache.setObject(img, forKey: key)
+        let byteCost = max(1, cg.width * cg.height * 4)
+        thumbCache.setObject(img, forKey: key, cost: byteCost)
         return img
     }
 

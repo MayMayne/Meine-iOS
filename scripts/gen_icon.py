@@ -45,7 +45,7 @@ def icon(x, y, n=1024):
         return (33, 158, 188, 255)
     return (r, g, b, 255)
 
-root = Path("/var/minis/workspace/Meine-iOS/Meine/Assets.xcassets/AppIcon.appiconset")
+root = Path(__file__).resolve().parents[1] / "Meine" / "Assets.xcassets" / "AppIcon.appiconset"
 root.mkdir(parents=True, exist_ok=True)
 (root / "AppIcon-1024.png").write_bytes(png(1024, 1024, icon))
 (root / "Contents.json").write_text("""{

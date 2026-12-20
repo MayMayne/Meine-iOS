@@ -1187,10 +1187,34 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
     private var smootherInitialized: Bool = false
     private var lastMonoDetected: Bool = false
 
-    // Live 16-bar visual spectrum levels (published under ~10ns lock)
+    // Live 16-bar visual spectrum levels (legacy compatible) + real 32-band vDSP FFT + 64-sample stereo waveform & VU
     private let meterCount = 16
     private let meterBars: UnsafeMutablePointer<Float>
     private let localMeterScratch: UnsafeMutablePointer<Float>
+    private let fftSize = 512
+    private let fftHalf = 256
+    private let fftLog2n: vDSP_Length = 9
+    private let fftSetup: FFTSetup?
+    private let fftWindow: UnsafeMutablePointer<Float>
+    private let fftRing: UnsafeMutablePointer<Float>
+    private var fftWriteCursor: Int = 0
+    private var fftSamplesSinceHop: Int = 0
+    private let fftTempWindowed: UnsafeMutablePointer<Float>
+    private let fftReal: UnsafeMutablePointer<Float>
+    private let fftImag: UnsafeMutablePointer<Float>
+    private let fftMagnitudes: UnsafeMutablePointer<Float>
+    private let fftBandCount = 32
+    private let fftBands: UnsafeMutablePointer<Float>
+    private let localFFTBandScratch: UnsafeMutablePointer<Float>
+    private let waveformCount = 64
+    private let waveformLeft: UnsafeMutablePointer<Float>
+    private let waveformRight: UnsafeMutablePointer<Float>
+    private let localWaveL: UnsafeMutablePointer<Float>
+    private let localWaveR: UnsafeMutablePointer<Float>
+    private var vuLeft: Float = 0.0
+    private var vuRight: Float = 0.0
+    private var localVULeft: Float = 0.0
+    private var localVURight: Float = 0.0
     private var lastMeterUpdateHostTime: CFAbsoluteTime = 0
 
     init() {
@@ -1200,12 +1224,55 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         meterBars.initialize(repeating: 0.08, count: meterCount)
         localMeterScratch = .allocate(capacity: meterCount)
         localMeterScratch.initialize(repeating: 0.08, count: meterCount)
+
+        fftSetup = vDSP_create_fftsetup(fftLog2n, FFTRadix(kFFTRadix2))
+        fftWindow = .allocate(capacity: fftSize)
+        vDSP_hann_window(fftWindow, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
+        fftRing = .allocate(capacity: fftSize)
+        fftRing.initialize(repeating: 0, count: fftSize)
+        fftTempWindowed = .allocate(capacity: fftSize)
+        fftTempWindowed.initialize(repeating: 0, count: fftSize)
+        fftReal = .allocate(capacity: fftHalf)
+        fftReal.initialize(repeating: 0, count: fftHalf)
+        fftImag = .allocate(capacity: fftHalf)
+        fftImag.initialize(repeating: 0, count: fftHalf)
+        fftMagnitudes = .allocate(capacity: fftHalf)
+        fftMagnitudes.initialize(repeating: 0, count: fftHalf)
+
+        fftBands = .allocate(capacity: fftBandCount)
+        fftBands.initialize(repeating: 0.05, count: fftBandCount)
+        localFFTBandScratch = .allocate(capacity: fftBandCount)
+        localFFTBandScratch.initialize(repeating: 0.05, count: fftBandCount)
+
+        waveformLeft = .allocate(capacity: waveformCount)
+        waveformLeft.initialize(repeating: 0, count: waveformCount)
+        waveformRight = .allocate(capacity: waveformCount)
+        waveformRight.initialize(repeating: 0, count: waveformCount)
+        localWaveL = .allocate(capacity: waveformCount)
+        localWaveL.initialize(repeating: 0, count: waveformCount)
+        localWaveR = .allocate(capacity: waveformCount)
+        localWaveR.initialize(repeating: 0, count: waveformCount)
     }
 
     deinit {
+        if let setup = fftSetup {
+            vDSP_destroy_fftsetup(setup)
+        }
         lock.deallocate()
         meterBars.deallocate()
         localMeterScratch.deallocate()
+        fftWindow.deallocate()
+        fftRing.deallocate()
+        fftTempWindowed.deallocate()
+        fftReal.deallocate()
+        fftImag.deallocate()
+        fftMagnitudes.deallocate()
+        fftBands.deallocate()
+        localFFTBandScratch.deallocate()
+        waveformLeft.deallocate()
+        waveformRight.deallocate()
+        localWaveL.deallocate()
+        localWaveR.deallocate()
     }
 
     func updateParameters(_ newParams: AudioDSPParameters) {
@@ -1270,6 +1337,37 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         }
         os_unfair_lock_unlock(lock)
         return out
+    }
+
+    /// Real 32-band log-spaced vDSP FFT spectrum snapshot (`0.0...1.0`) for full-screen Audio Visualizers.
+    func snapshotFFTSpectrum32() -> [Float] {
+        var out = [Float](repeating: 0.05, count: fftBandCount)
+        os_unfair_lock_lock(lock)
+        for i in 0..<fftBandCount {
+            out[i] = fftBands[i]
+        }
+        os_unfair_lock_unlock(lock)
+        return out
+    }
+
+    /// Stereo oscilloscope waveform (64 samples L/R) + stereo VU meter levels for Lissajous / Oscilloscope / VU visualizers.
+    func snapshotStereoWaveformAndVU() -> (left: [Float], right: [Float], vuLeft: Float, vuRight: Float, isLiveTap: Bool) {
+        var outL = [Float](repeating: 0, count: waveformCount)
+        var outR = [Float](repeating: 0, count: waveformCount)
+        let vl: Float
+        let vr: Float
+        let lastHost: CFAbsoluteTime
+        os_unfair_lock_lock(lock)
+        for i in 0..<waveformCount {
+            outL[i] = waveformLeft[i]
+            outR[i] = waveformRight[i]
+        }
+        vl = vuLeft
+        vr = vuRight
+        lastHost = lastMeterUpdateHostTime
+        os_unfair_lock_unlock(lock)
+        let isLive = lastHost > 0 && (CFAbsoluteTimeGetCurrent() - lastHost) < 0.28
+        return (outL, outR, vl, vr, isLive)
     }
 
     /// Zero-allocation vocal/mid-band energy snapshot (`meterBars[3...9]`) + live tap freshness (`< 0.28s`).
@@ -1700,19 +1798,81 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
             highAcc += diff * diff
             lowAcc += (mono + prevSample) * (mono + prevSample) * 0.25
             prevSample = mono
+
+            fftRing[fftWriteCursor] = mono
+            fftWriteCursor += 1
+            if fftWriteCursor >= fftSize { fftWriteCursor = 0 }
+            fftSamplesSinceHop += 1
         }
 
-        let invN = 1.0 / Float(max(1, frameCount))
-        let rms = min(1.0, sqrt(energyAcc * invN) * 2.6)
-        let low = min(1.0, sqrt(lowAcc * invN) * 2.4)
-        let high = min(1.0, sqrt(highAcc * invN) * 3.8)
-        for b in 0..<meterCount {
-            let frac = Float(b) / Float(meterCount - 1)
-            let eqBoost = max(0.65, 1.0 + p.eqGains[b * 10 / meterCount] * 0.04)
-            let shape = (1.0 - frac) * low + frac * high
-            let wave = 0.72 + 0.28 * sin(Float(vibePhase * 12.0) + Float(b) * 0.85)
-            let target = min(1.0, max(0.08, (shape * 0.65 + rms * 0.35) * eqBoost * wave))
-            localMeterScratch[b] = localMeterScratch[b] * 0.70 + target * 0.30
+        // Capture downsampled 64-point stereo oscilloscope + stereo VU RMS
+        var sumSqL: Float = 0
+        var sumSqR: Float = 0
+        let waveStep = max(1, frameCount / waveformCount)
+        for w in 0..<waveformCount {
+            let idx = min(w * waveStep, frameCount - 1)
+            let sl = left[idx]
+            let srVal = right[idx]
+            localWaveL[w] = sl
+            localWaveR[w] = srVal
+            sumSqL += sl * sl
+            sumSqR += srVal * srVal
+        }
+        let targetVUL = min(1.0, sqrt(sumSqL / Float(waveformCount)) * 2.3)
+        let targetVUR = min(1.0, sqrt(sumSqR / Float(waveformCount)) * 2.3)
+        localVULeft = targetVUL > localVULeft ? (localVULeft * 0.35 + targetVUL * 0.65) : (localVULeft * 0.82 + targetVUL * 0.18)
+        localVURight = targetVUR > localVURight ? (localVURight * 0.35 + targetVUR * 0.65) : (localVURight * 0.82 + targetVUR * 0.18)
+
+        // Real 512-pt vDSP FFT -> 32 log-spaced bands (zero heap allocations on render thread)
+        if let setup = fftSetup, fftSamplesSinceHop >= 256 {
+            fftSamplesSinceHop = 0
+            let start = fftWriteCursor
+            for i in 0..<fftSize {
+                let idx = (start + i) & (fftSize - 1)
+                fftTempWindowed[i] = fftRing[idx] * fftWindow[i]
+            }
+            var split = DSPSplitComplex(realp: fftReal, imagp: fftImag)
+            fftTempWindowed.withMemoryRebound(to: DSPComplex.self, capacity: fftHalf) { complexPtr in
+                vDSP_ctoz(complexPtr, 2, &split, 1, vDSP_Length(fftHalf))
+            }
+            vDSP_fft_zrip(setup, &split, 1, fftLog2n, FFTDirection(FFT_FORWARD))
+            vDSP_zvabs(&split, 1, fftMagnitudes, 1, vDSP_Length(fftHalf))
+
+            let scale: Float = 1.0 / Float(fftSize)
+            let maxBin = Float(fftHalf - 1)
+            let logRatio = log2f(maxBin / 1.0)
+            for b in 0..<fftBandCount {
+                let f0 = Float(b) / Float(fftBandCount)
+                let f1 = Float(b + 1) / Float(fftBandCount)
+                let binStart = max(1, min(fftHalf - 1, Int(powf(2.0, f0 * logRatio))))
+                let binEnd = max(binStart + 1, min(fftHalf, Int(powf(2.0, f1 * logRatio)) + 1))
+                var peakMag: Float = 0
+                for k in binStart..<binEnd {
+                    let m = fftMagnitudes[k] * scale
+                    if m > peakMag { peakMag = m }
+                }
+                // Log dB compression (-58 dB ... -4 dB -> 0.04 ... 1.0) + gentle treble tilt
+                let db = 20.0 * log10f(max(peakMag, 1e-6))
+                let tilt = Float(b) * 0.25
+                let norm = min(1.0, max(0.04, (db + 58.0 + tilt) / 54.0))
+                let prev = localFFTBandScratch[b]
+                let alpha: Float = norm > prev ? 0.55 : 0.22
+                localFFTBandScratch[b] = prev * (1.0 - alpha) + norm * alpha
+            }
+            for b in 0..<meterCount {
+                localMeterScratch[b] = (localFFTBandScratch[b * 2] + localFFTBandScratch[b * 2 + 1]) * 0.5
+            }
+        } else {
+            let invN = 1.0 / Float(max(1, frameCount))
+            let rms = min(1.0, sqrt(energyAcc * invN) * 2.6)
+            let low = min(1.0, sqrt(lowAcc * invN) * 2.4)
+            let high = min(1.0, sqrt(highAcc * invN) * 3.8)
+            for b in 0..<meterCount {
+                let frac = Float(b) / Float(meterCount - 1)
+                let shape = (1.0 - frac) * low + frac * high
+                let target = min(1.0, max(0.06, shape * 0.65 + rms * 0.35))
+                localMeterScratch[b] = localMeterScratch[b] * 0.80 + target * 0.20
+            }
         }
 
         let nowHost = CFAbsoluteTimeGetCurrent()
@@ -1720,6 +1880,15 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         for b in 0..<meterCount {
             meterBars[b] = localMeterScratch[b]
         }
+        for b in 0..<fftBandCount {
+            fftBands[b] = localFFTBandScratch[b]
+        }
+        for w in 0..<waveformCount {
+            waveformLeft[w] = localWaveL[w]
+            waveformRight[w] = localWaveR[w]
+        }
+        vuLeft = localVULeft
+        vuRight = localVURight
         lastMeterUpdateHostTime = nowHost
         os_unfair_lock_unlock(lock)
     }

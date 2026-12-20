@@ -13909,8 +13909,8 @@ final class MeineLogicTests: XCTestCase {
         LyricsVideoFrameRenderer.bakeStaticBackground(size: size, project: proj, primaryBackground: nil, into: cache)
         XCTAssertNotNil(cache.bakedStaticBackground)
         XCTAssertNotNil(cache.bakedStaticBackgroundBGRA)
-        XCTAssertEqual(cache.grainTile(variant: 0).width, 256)
-        XCTAssertEqual(cache.grainTile(variant: 3).height, 256)
+        XCTAssertEqual(cache.grainTile(variant: 0)?.width, 256)
+        XCTAssertEqual(cache.grainTile(variant: 3)?.height, 256)
 
         let sampleLines = [
             LyricLine(id: 0, time: 0.0, endTime: 4.0, text: "Người theo hương hoa mây mù giăng lối", words: []),
@@ -14683,7 +14683,167 @@ final class MeineLogicTests: XCTestCase {
             "Nghịch Thiên Tà Thần 3D"
         )
     }
+
+    // MARK: - Meine v6.70 Comprehensive Suite
+
+    @MainActor
+    func testV670ComprehensiveSuite() async throws {
+        // 1) CinemaAspectMode (11 modes) + forcedAspectRect + MicroDVD FPS + SubtitleSerializer
+        XCTAssertEqual(CinemaAspectMode.allCases.count, 11)
+        XCTAssertTrue(CinemaAspectMode.stretch.isStretch)
+        XCTAssertEqual(Double(CinemaAspectMode.ratio16x9.explicitAspectRatio ?? 0), 16.0 / 9.0, accuracy: 0.001)
+        XCTAssertEqual(Double(CinemaAspectMode.ratio239x1.explicitAspectRatio ?? 0), 2.39, accuracy: 0.001)
+        let fittedRect = AspectFitCalculator.forcedAspectRect(ratio: 2.39, container: CGSize(width: 1000, height: 1000))
+        XCTAssertEqual(Double(fittedRect.width), 1000.0, accuracy: 0.5)
+        XCTAssertEqual(Double(fittedRect.height), 1000.0 / 2.39, accuracy: 1.0)
+
+        let microDVD = "{1}{1}25.000\n{25}{75}Xin chào|Thế giới\n"
+        let parsedAuto = SubtitleParser.parse(microDVD, microDVDFPS: .auto)
+        XCTAssertEqual(parsedAuto.count, 1)
+        XCTAssertEqual(parsedAuto[0].start, 1.0, accuracy: 0.05)
+        XCTAssertEqual(parsedAuto[0].end, 3.0, accuracy: 0.05)
+        XCTAssertTrue(parsedAuto[0].text.contains("Xin chào"))
+        let parsed50 = SubtitleParser.parse("{50}{150}Line two\n", microDVDFPS: .fps50)
+        XCTAssertEqual(parsed50.count, 1)
+        XCTAssertEqual(parsed50[0].start, 1.0, accuracy: 0.05)
+        XCTAssertEqual(parsed50[0].end, 3.0, accuracy: 0.05)
+
+        let srtOut = SubtitleSerializer.toSRT(parsedAuto)
+        XCTAssertTrue(srtOut.contains("-->"))
+        XCTAssertTrue(srtOut.contains("Xin chào"))
+
+        // 2) Audio Visualizer (24 presets + 8 palettes) & LRC Editor + Saved Store + Binary MP3 ID3v2 USLT Writer
+        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 24)
+        XCTAssertEqual(AudioVisualizerPalette.allCases.count, 8)
+        let shifted = LRCTimestampTools.shiftTimestamps(in: "[00:10.00]Hello\n[00:15.50]World", by: 1.5)
+        XCTAssertTrue(shifted.contains("[00:11.50]Hello"))
+        XCTAssertTrue(shifted.contains("[00:17.00]World"))
+
+        let testTrackID = "meine-test-lrc-\(UUID().uuidString)"
+        let savedURL = try UserSavedLyricsStore.save(shifted, trackID: testTrackID)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedURL.path))
+        XCTAssertEqual(UserSavedLyricsStore.load(trackID: testTrackID), shifted)
+        UserSavedLyricsStore.remove(trackID: testTrackID)
+
+        // Binary MP3 ID3v2 USLT round-trip readable by FastEmbeddedLyricReader
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("meine_v670_tests_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sampleMP3 = tmpDir.appendingPathComponent("sample.mp3")
+        // Minimal valid MPEG audio sync frame payload
+        var fakeMP3 = Data([0xFF, 0xFB, 0x90, 0x64])
+        fakeMP3.append(Data(repeating: 0x00, count: 512))
+        try fakeMP3.write(to: sampleMP3)
+        _ = try AudioEmbeddedLyricsWriter.embedLyrics("[00:01.00]Lời bài hát tiếng Việt", into: sampleMP3)
+        let embeddedRead = FastEmbeddedLyricReader.readLocal(url: sampleMP3)
+        XCTAssertNotNil(embeddedRead)
+        XCTAssertTrue(embeddedRead?.contains("Lời bài hát tiếng Việt") == true)
+
+        // 3) Extended Formats: TAR (.cbt) + Split-Volume ZIP (.zip.001) + FB2EnhancedParser
+        let srcFileA = tmpDir.appendingPathComponent("01.jpg")
+        let srcFileB = tmpDir.appendingPathComponent("02.jpg")
+        try Data(repeating: 0xAB, count: 4096).write(to: srcFileA)
+        try Data(repeating: 0xCD, count: 4096).write(to: srcFileB)
+
+        let tarURL = tmpDir.appendingPathComponent("comic.cbt")
+        _ = try await ExtendedArchiveCreator.createTAR(from: [srcFileA, srcFileB], to: tarURL)
+        let tarEntries = try ExtendedComicArchiveEngine.listArchiveEntries(at: tarURL)
+        XCTAssertEqual(tarEntries.count, 2)
+        let extractedTAR = try ExtendedComicArchiveEngine.readTAREntry(tarEntries[0], from: tarURL)
+        XCTAssertEqual(extractedTAR.count, 4096)
+
+        let splitBase = tmpDir.appendingPathComponent("bundle.zip")
+        let splitParts = try await ExtendedArchiveCreator.createSplitZIP(from: [srcFileA, srcFileB], to: splitBase, volumeSizeBytes: 2048)
+        XCTAssertGreaterThanOrEqual(splitParts.count, 1)
+        XCTAssertTrue(ExtendedArchiveCreator.isSplitVolumeArchive(splitParts[0]))
+
+        let sampleFB2 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <FictionBook><description><title-info><book-title>Kiếm Lai</book-title><author><first-name>Phong Hỏa</first-name></author></title-info></description>
+        <body><section><title><p>Chương 1</p></title><p>Đoạn mở đầu truyện chữ FB2.</p></section></body></FictionBook>
+        """
+        let fb2Result = try FB2EnhancedParser.parse(data: Data(sampleFB2.utf8))
+        XCTAssertEqual(fb2Result.metadata.title, "Kiếm Lai")
+        XCTAssertEqual(fb2Result.chapters.count, 1)
+        XCTAssertTrue(fb2Result.chapters[0].body.contains("Đoạn mở đầu"))
+
+        // 4) ReaderAnnotationsStore: Highlights, Notes, Export & Bookmarks
+        let workKey = "test-work-\(UUID().uuidString)"
+        let ann = ReaderAnnotationsStore.shared.addAnnotation(ReaderAnnotation(
+            id: UUID().uuidString,
+            workKey: workKey,
+            workTitle: "Test Novel",
+            chapterID: "ch1",
+            chapterTitle: "Chương 1",
+            paragraphIndex: 0,
+            rangeLocation: 0,
+            rangeLength: 8,
+            excerpt: "Xin chào",
+            kind: .highlight,
+            color: .amber,
+            noteText: "Ghi chú quan trọng",
+            createdAt: Date(),
+            updatedAt: Date()
+        ))
+        let mdExport = ReaderAnnotationsStore.shared.exportMarkdown(for: workKey, title: "Test Novel")
+        XCTAssertTrue(mdExport.contains("Xin chào"))
+        XCTAssertTrue(mdExport.contains("Ghi chú quan trọng"))
+        let attr = ReaderAnnotationsStore.attributedParagraph("Xin chào thế giới", annotations: [ann])
+        XCTAssertFalse(attr.characters.isEmpty)
+        let addedBM = ReaderAnnotationsStore.shared.togglePageBookmark(
+            workKey: workKey,
+            workTitle: "Test Novel",
+            chapterID: "ch1",
+            chapterTitle: "Chương 1",
+            pageIndex: 3,
+            paragraphIndex: 0,
+            previewText: "Trang 4"
+        )
+        XCTAssertTrue(addedBM)
+        XCTAssertTrue(ReaderAnnotationsStore.shared.isPageBookmarked(workKey: workKey, chapterID: "ch1", pageIndex: 3, paragraphIndex: 0))
+        ReaderAnnotationsStore.shared.deleteAnnotations(for: workKey)
+        ReaderAnnotationsStore.shared.deleteBookmarks(for: workKey)
+
+        // 5) LocalTrashManager & FileChecksumCalculator (Known SHA-256 / MD5 / CRC32 vectors for "abc")
+        let abcFile = tmpDir.appendingPathComponent("abc.txt")
+        try Data("abc".utf8).write(to: abcFile)
+        let checksum = try await FileChecksumCalculator.compute(fileURL: abcFile)
+        XCTAssertEqual(checksum.md5.lowercased(), "900150983cd24fb0d6963f7d28e17f72")
+        XCTAssertEqual(checksum.sha256.lowercased(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        XCTAssertEqual(checksum.crc32.lowercased(), "352441c2")
+
+        let trashEntry = try LocalTrashManager.shared.moveToTrash(at: abcFile)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: abcFile.path))
+        let restoredURL = try LocalTrashManager.shared.restore(trashEntry)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: restoredURL.path))
+
+        // 6) On-Demand Local AI Packs & Downloadable Voice Packs (strictly non-bundled!)
+        XCTAssertGreaterThanOrEqual(LocalAIModelCatalog.allPacks.count, 10)
+        XCTAssertTrue(LocalAIModelCatalog.allPacks.contains(where: { $0.id == "korva-tts-onnx" }))
+        XCTAssertTrue(LocalAIModelCatalog.allPacks.contains(where: { $0.id == "htdemucs-ft-vocals-onnx" }))
+        XCTAssertTrue(LocalAIModelCatalog.allPacks.contains(where: { $0.id == "comic-text-detector-onnx" }))
+        XCTAssertEqual(LocalAIModelCatalog.korvaVoices.count, 10)
+        XCTAssertGreaterThanOrEqual(LocalAIModelCatalog.downloadableVoicePacks.count, 2)
+
+        // 7) Native MinoTruyen URL & Scheme Parsing
+        XCTAssertTrue(MinoTruyenNativeEngine.isMinoTruyenHost("https://minotruyenv1.com/comics/books/8981"))
+        let parsedBook = MinoTruyenNativeEngine.parseBookTarget(from: "https://minotruyenv1.com/comics/books/8981")
+        XCTAssertEqual(parsedBook?.bookID, "8981")
+        let parsedChap = MinoTruyenNativeEngine.parseChapterTarget(from: "https://minotruyenv1.com/comics/books/8981/6632838")
+        XCTAssertEqual(parsedChap?.bookID, "8981")
+        XCTAssertEqual(parsedChap?.chapterID, "6632838")
+
+        // 8) Root Tab Ordering, Alternate App Icons & Share Extension Handoff
+        XCTAssertFalse(MeineRootTab.home.canBeHidden)
+        XCTAssertFalse(MeineRootTab.settings.canBeHidden)
+        XCTAssertTrue(MeineRootTab.tools.canBeHidden)
+        XCTAssertEqual(MeineAlternateAppIcon.allCases.count, 8)
+        XCTAssertNil(MeineAlternateAppIcon.primary.alternateIconName)
+        XCTAssertEqual(MeineAlternateAppIcon.midnight.alternateIconName, "AppIconMidnight")
+    }
 }
+
 
 
 

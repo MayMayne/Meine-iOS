@@ -1327,6 +1327,112 @@ enum MangaDialogueDetectorV2 {
         return merged
     }
 
+    /// Optional on-device `comic-text-detector-onnx` bubble detector supplement.
+    /// Runs ONLY when the user has explicitly downloaded `comic-text-detector-onnx`; otherwise skipped with zero overhead.
+    private static func runWindowComicTextDetectorSupplement(
+        nativeCG: CGImage,
+        ocrImage: CGImage,
+        existingBlocks: [MangaBubbleOCRBlock],
+        speed: MangaOCRSpeed,
+        sourceLanguage: MangaSourceLanguage,
+        ppInstalled: Bool
+    ) async -> [MangaBubbleOCRBlock] {
+        let imgW = ocrImage.width
+        let imgH = ocrImage.height
+        guard imgW >= 16, imgH >= 16 else { return [] }
+
+        var bubbleRects: [CGRect] = []
+        if Double(imgH) <= Double(imgW) * 1.9 {
+            bubbleRects = await LocalAIRuntimeEngine.shared.detectComicTextBubbles(cgImage: ocrImage)
+        } else {
+            let bandH = max(imgW, min(1600, Int((Double(imgW) * 1.4).rounded())))
+            let overlap = min(200, max(96, bandH / 6))
+            let step = max(256, bandH - overlap)
+            var y0 = 0
+            while y0 < imgH {
+                if Task.isCancelled { break }
+                let curH = min(bandH, imgH - y0)
+                if let bandCG = ocrImage.cropping(to: CGRect(x: 0, y: y0, width: imgW, height: curH)) {
+                    let localRects = await LocalAIRuntimeEngine.shared.detectComicTextBubbles(cgImage: bandCG)
+                    let yOff = CGFloat(y0) / CGFloat(imgH)
+                    let hScale = CGFloat(curH) / CGFloat(imgH)
+                    for r in localRects {
+                        bubbleRects.append(CGRect(
+                            x: r.minX,
+                            y: max(0, min(1, yOff + r.minY * hScale)),
+                            width: r.width,
+                            height: max(0, min(1, r.height * hScale))
+                        ))
+                    }
+                }
+                if y0 + curH >= imgH { break }
+                y0 += step
+            }
+        }
+        guard !bubbleRects.isEmpty else { return [] }
+
+        let natW = CGFloat(nativeCG.width)
+        let natH = CGFloat(nativeCG.height)
+        let natBounds = CGRect(x: 0, y: 0, width: natW, height: natH)
+        var recovered: [MangaBubbleOCRBlock] = []
+
+        for bubble in bubbleRects.prefix(40) {
+            if Task.isCancelled { break }
+            let bArea = max(1e-6, bubble.width * bubble.height)
+            let alreadyCovered = existingBlocks.contains { ex in
+                let inter = ex.rect.intersection(bubble)
+                guard !inter.isNull else { return false }
+                let minArea = min(bArea, max(1e-6, ex.rect.width * ex.rect.height))
+                return (inter.width * inter.height / minArea) > 0.40
+            }
+            if alreadyCovered { continue }
+
+            let padX = bubble.width * 0.04
+            let padY = bubble.height * 0.04
+            let paddedNorm = CGRect(
+                x: max(0, bubble.minX - padX),
+                y: max(0, bubble.minY - padY),
+                width: min(1.0 - max(0, bubble.minX - padX), bubble.width + padX * 2),
+                height: min(1.0 - max(0, bubble.minY - padY), bubble.height + padY * 2)
+            )
+            let pxRect = CGRect(
+                x: floor(paddedNorm.minX * natW),
+                y: floor(paddedNorm.minY * natH),
+                width: ceil(paddedNorm.width * natW),
+                height: ceil(paddedNorm.height * natH)
+            ).intersection(natBounds)
+            guard pxRect.width >= 14, pxRect.height >= 14,
+                  let crop = nativeCG.cropping(to: pxRect) else {
+                continue
+            }
+
+            let visionBlocks = autoreleasepool {
+                runSingleVision(cgImage: crop, speed: speed, sourceLanguage: sourceLanguage)
+            }
+            if !visionBlocks.isEmpty {
+                for vb in visionBlocks {
+                    let mapped = CGRect(
+                        x: max(0, min(1, paddedNorm.minX + vb.rect.minX * paddedNorm.width)),
+                        y: max(0, min(1, paddedNorm.minY + vb.rect.minY * paddedNorm.height)),
+                        width: max(0.005, min(1, vb.rect.width * paddedNorm.width)),
+                        height: max(0.005, min(1, vb.rect.height * paddedNorm.height))
+                    )
+                    recovered.append(MangaBubbleOCRBlock(rect: mapped, text: vb.text, confidence: vb.confidence))
+                }
+            } else if ppInstalled {
+                let recCG: CGImage = (Double(crop.height) > Double(crop.width) * 1.5)
+                    ? (rotateCGImage90CCWForVerticalOCR(crop) ?? crop)
+                    : crop
+                if let pp = await LocalAIRuntimeEngine.shared.recognizeTextPPOCR(cgImage: recCG),
+                   pp.confidence >= 0.48,
+                   !pp.text.isEmpty {
+                    recovered.append(MangaBubbleOCRBlock(rect: bubble, text: pp.text, confidence: pp.confidence))
+                }
+            }
+        }
+        return recovered
+    }
+
     private static func detectAndRecognizeSingleWindow(
         cgImage: CGImage,
         speed: MangaOCRSpeed,
@@ -1350,9 +1456,15 @@ enum MangaDialogueDetectorV2 {
             )
         }
 
-        let ppInstalled: Bool = await MainActor.run {
-            LocalAIModelManager.shared.installedPackIDs.contains("pp-ocrv6-onnx")
+        let localOCRFlags: (ppInstalled: Bool, ctdInstalled: Bool) = await MainActor.run {
+            let installed = LocalAIModelManager.shared.installedPackIDs
+            return (
+                ppInstalled: installed.contains("pp-ocrv6-onnx"),
+                ctdInstalled: installed.contains("comic-text-detector-onnx")
+            )
         }
+        let ppInstalled = localOCRFlags.ppInstalled
+        let ctdInstalled = localOCRFlags.ctdInstalled
         let targetW = aspect > 2.2 ? 1120 : 1440
         let ocrImage: CGImage = autoreleasepool {
             if let remote = pass1Blocks, !remote.isEmpty {
@@ -1437,6 +1549,21 @@ enum MangaDialogueDetectorV2 {
                 if !ppDetected.isEmpty {
                     rawBlocks = mergeOCRBlocks(primary: rawBlocks, supplemental: ppDetected)
                 }
+            }
+        }
+
+        // Optional On-Device ComicTextDetector bubble rescue (runs ONLY when user installed `comic-text-detector-onnx`)
+        if ctdInstalled && pass1Blocks == nil && ocrEngineMode != .appleVision {
+            let ctdBlocks = await runWindowComicTextDetectorSupplement(
+                nativeCG: cgImage,
+                ocrImage: ocrImage,
+                existingBlocks: rawBlocks,
+                speed: speed,
+                sourceLanguage: sourceLanguage,
+                ppInstalled: ppInstalled
+            )
+            if !ctdBlocks.isEmpty {
+                rawBlocks = mergeOCRBlocks(primary: rawBlocks, supplemental: ctdBlocks)
             }
         }
 

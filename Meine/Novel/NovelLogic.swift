@@ -415,6 +415,21 @@ enum CharacterAnchorLock {
         return cursor
     }
 
+    /// Computes the effective TextKit 2 reading box from the raw viewport size and independent horizontal/vertical margins.
+    static func contentPageSize(
+        viewportSize: CGSize,
+        horizontalMargin: Double,
+        verticalMargin: Double,
+        maxReadingColumnWidth: CGFloat = 720
+    ) -> CGSize {
+        let clampedH = min(max(horizontalMargin, 8.0), 56.0)
+        let clampedV = min(max(verticalMargin, 8.0), 64.0)
+        let boundedOuterWidth = min(viewportSize.width, maxReadingColumnWidth)
+        let contentW = max(boundedOuterWidth - CGFloat(clampedH * 2.0), 160)
+        let contentH = max(viewportSize.height - CGFloat(136.0 + clampedV * 2.0), 200)
+        return CGSize(width: contentW, height: contentH)
+    }
+
     /// Paginates paragraphs into screen-fitting pages using TextKit 2 (`NSTextContentStorage` + `NSTextLayoutManager`)
     /// so paginated reading fills the reader viewport accurately and preserves exact paragraph/character anchors.
     @MainActor

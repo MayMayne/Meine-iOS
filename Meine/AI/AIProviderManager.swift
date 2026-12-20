@@ -109,7 +109,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .elevenLabs: return "Giọng nói đa ngôn ngữ"
         case .azureSpeech: return "Giọng Việt Hoài My / Nam Minh"
         case .localTTS: return "Kokoro / Piper / XTTS mạng LAN"
-        case .localOnDevice: return "TTSVN & VieNeu-TTS v3 chạy trực tiếp trên máy"
+        case .localOnDevice: return "TTSVN, VieNeu-TTS v3 & KorvaTTS chạy trực tiếp trên máy"
         }
     }
 
@@ -242,7 +242,7 @@ enum AIProviderVendor: String, Codable, CaseIterable, Identifiable, Sendable {
         case .localTTS:
             return ["kokoro-v1", "vi_VN-vais1000-medium"]
         case .localOnDevice:
-            return ["apple-nmt-local", "ttsvn-vits", "vieneu-v3-nano"]
+            return ["apple-nmt-local", "ttsvn-vits", "vieneu-v3-nano", "korva-tts"]
         }
     }
 
@@ -2614,7 +2614,8 @@ struct ManageProvidersView: View {
                                 app.upsertAIProvider(updated, setActiveIfFirst: false)
                             }
                         )) {
-                            ForEach(activeTextProv.textModels, id: \.self) { m in
+                            let uniqueTextModels = Array(NSOrderedSet(array: activeTextProv.textModels).compactMap { $0 as? String })
+                            ForEach(uniqueTextModels, id: \.self) { m in
                                 Text(m).tag(m)
                             }
                         }
@@ -2645,7 +2646,8 @@ struct ManageProvidersView: View {
                                     app.upsertAIProvider(updated, setActiveIfFirst: false)
                                 }
                             )) {
-                                ForEach(activeTTS.speechModels, id: \.self) { m in
+                                let uniqueSpeechModels = Array(NSOrderedSet(array: activeTTS.speechModels).compactMap { $0 as? String })
+                                ForEach(uniqueSpeechModels, id: \.self) { m in
                                     Text(m).tag(m)
                                 }
                             }
@@ -3884,7 +3886,8 @@ struct AIProviderDetailView: View {
                             saveChanges()
                         }
                     )) {
-                        ForEach(draft.textModels, id: \.self) { m in
+                        let uniqueTextModels = Array(NSOrderedSet(array: draft.textModels).compactMap { $0 as? String })
+                        ForEach(uniqueTextModels, id: \.self) { m in
                             Text(m).tag(m)
                         }
                     }
@@ -3911,7 +3914,8 @@ struct AIProviderDetailView: View {
                             saveChanges()
                         }
                     )) {
-                        ForEach(draft.speechModels, id: \.self) { m in
+                        let uniqueSpeechModels = Array(NSOrderedSet(array: draft.speechModels).compactMap { $0 as? String })
+                        ForEach(uniqueSpeechModels, id: \.self) { m in
                             Text(m).tag(m)
                         }
                     }

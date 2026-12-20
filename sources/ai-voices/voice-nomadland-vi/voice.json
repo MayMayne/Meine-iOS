@@ -1,0 +1,13 @@
+{
+  "id": "voice-nomadland-vi",
+  "displayName": "Giọng Nomadland (Clone)",
+  "language": "vi",
+  "gender": "male",
+  "sampleRate": 24000,
+  "durationSeconds": 4.6,
+  "refText": "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình",
+  "refAudioFile": "ref.wav",
+  "previewAudioFile": "preview.wav",
+  "recommendedEngines": ["omnivoice", "korva-tts-onnx", "vieneu-tts-v3-nano"],
+  "notes": "Giọng tự sự trầm ấm tiếng Việt, đã tách nhạc nền sạch bằng HTDemucs."
+}

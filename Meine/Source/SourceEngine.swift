@@ -11976,6 +11976,7 @@ enum UpstreamRunner {
             || d.hasPrefix("comick://chapter|")
             || d.hasPrefix("cotruyenday://chapter|")
             || d.hasPrefix("cotruyenday-api://chapter/")
+            || d.hasPrefix("minotruyen://chapter")
             || d.hasPrefix("stremio://stream|")
     }
 
@@ -12288,10 +12289,10 @@ enum UpstreamRunner {
         if let detail = work.detailURL, detail.hasPrefix("xtream://series|") {
             return await XtreamCodesEngine.fetchSeriesDetail(work: work, detailSchemeURL: detail)
         }
-        // 1) Native Manga Engines (`mangadex://`, `otruyen://`, `cuutruyen://`, `comick://`, `cotruyenday://`, `cotruyenday-api://`, `wpmanga://`)
+        // 1) Native Manga Engines (`mangadex://`, `otruyen://`, `cuutruyen://`, `comick://`, `cotruyenday://`, `cotruyenday-api://`, `minotruyen://`, `wpmanga://`)
         if let detail = work.detailURL,
            !isEpisodeMediaScheme(detail),
-           (detail.hasPrefix("mangadex://") || detail.hasPrefix("otruyen://") || detail.hasPrefix("cuutruyen://") || detail.hasPrefix("comick://") || detail.hasPrefix("cotruyenday://") || detail.hasPrefix("cotruyenday-api://") || detail.hasPrefix("wpmanga://")) {
+           (detail.hasPrefix("mangadex://") || detail.hasPrefix("otruyen://") || detail.hasPrefix("cuutruyen://") || detail.hasPrefix("comick://") || detail.hasPrefix("cotruyenday://") || detail.hasPrefix("cotruyenday-api://") || detail.hasPrefix("minotruyen://") || detail.hasPrefix("wpmanga://")) {
             return await LiveMangaSourceEngine.fetchWorkDetail(work: work, detailSchemeURL: detail, source: source)
         }
         // 2) Stremio Addon detail (`stremio://meta/...` or `stremio://stream|...`)
@@ -12795,7 +12796,7 @@ enum UpstreamRunner {
             var bases: [String] = []
             if let primary = up.config["baseURL"]?.string { bases.append(primary) }
             bases.append(contentsOf: up.config["mirrors"]?.array?.compactMap(\.string) ?? [])
-            return bases.contains(where: { LiveMangaSourceEngine.isComickHost($0) })
+            return bases.contains(where: { LiveMangaSourceEngine.isComickHost($0) || MinoTruyenNativeEngine.isMinoTruyenHost($0) })
         }
         return false
     }
@@ -13950,6 +13951,10 @@ enum UpstreamRunner {
                 let origin = parts.count > 2 ? parts[2] : "https://cotruyenday1.com"
                 if !mid.isEmpty { return URL(string: "\(origin)/truyen-tranh/\(slug)-\(mid)") }
             }
+            if detail.hasPrefix("minotruyen://"),
+               let parsed = MinoTruyenNativeEngine.parseBookTarget(from: detail) {
+                return URL(string: MinoTruyenNativeEngine.webBookURL(bookID: parsed.bookID, category: parsed.category))
+            }
             if let unwrapped = unwrapSchemeWebURL(detail, in: source) {
                 return unwrapped
             }
@@ -14104,6 +14109,10 @@ enum UpstreamRunner {
                     let base = parts[0].replacingOccurrences(of: "/api/v2", with: "")
                     return URL(string: "\(base)/chapters/\(parts[1])")
                 }
+            }
+            if detail.hasPrefix("minotruyen://"),
+               let parsed = MinoTruyenNativeEngine.parseChapterTarget(from: detail) {
+                return URL(string: MinoTruyenNativeEngine.webChapterURL(bookID: parsed.bookID, chapterID: parsed.chapterID, category: parsed.category))
             }
             if let unwrapped = unwrapSchemeWebURL(detail, in: source) {
                 return unwrapped
@@ -15808,6 +15817,15 @@ actor WorkDetailCache {
 
     /// Synchronous Frame-0 L1 RAM + Disk SWR lookup (`0.0ms` on RAM hit, `<2ms` on warm disk snapshot)
     /// so opening `WorkDetailView` renders episodes/chapters immediately on Frame 0 while revalidating silently if stale.
+    private static func trimSyncEntriesIfNeededLocked(now: Date, cap: Int = 120) {
+        guard Self.syncEntries.count > cap else { return }
+        Self.syncEntries = Self.syncEntries.filter { $0.value.expiresAt > now }
+        if Self.syncEntries.count > cap {
+            let keep = Self.syncEntries.sorted { $0.value.fetchedAt > $1.value.fetchedAt }.prefix(cap - 20)
+            Self.syncEntries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        }
+    }
+
     nonisolated func peekSync(_ key: String) -> (work: CatalogWork, isStale: Bool)? {
         let now = Date()
         Self.syncLock.lock()
@@ -15826,9 +15844,7 @@ actor WorkDetailCache {
                 let inferredFetchedAt = disk.fetchedAt ?? disk.expiresAt.addingTimeInterval(-30 * 60)
                 let rec = SyncRecord(work: disk.work, fetchedAt: inferredFetchedAt, expiresAt: disk.expiresAt)
                 Self.syncLock.lock()
-                if Self.syncEntries.count > 220 {
-                    Self.syncEntries = Self.syncEntries.filter { $0.value.expiresAt > now }
-                }
+                Self.trimSyncEntriesIfNeededLocked(now: now)
                 Self.syncEntries[key] = rec
                 Self.syncLock.unlock()
                 return (disk.work, now.timeIntervalSince(inferredFetchedAt) > Self.staticSoftTTL)
@@ -15853,6 +15869,7 @@ actor WorkDetailCache {
                 let inferredFetchedAt = disk.fetchedAt ?? disk.expiresAt.addingTimeInterval(-30 * 60)
                 entries[key] = (disk.work, inferredFetchedAt, disk.expiresAt)
                 Self.syncLock.lock()
+                Self.trimSyncEntriesIfNeededLocked(now: now)
                 Self.syncEntries[key] = SyncRecord(work: disk.work, fetchedAt: inferredFetchedAt, expiresAt: disk.expiresAt)
                 Self.syncLock.unlock()
                 if now.timeIntervalSince(inferredFetchedAt) <= softTTL {
@@ -15868,14 +15885,16 @@ actor WorkDetailCache {
     func set(_ key: String, work: CatalogWork, persistSync: Bool = false) {
         let now = Date()
         let exp = now.addingTimeInterval(diskTTL)
-        if entries.count > 200 {
+        if entries.count > 120 {
             entries = entries.filter { $0.value.expiresAt > now }
+            if entries.count > 120 {
+                let keep = entries.sorted { $0.value.fetchedAt > $1.value.fetchedAt }.prefix(90)
+                entries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+            }
         }
         entries[key] = (work, now, exp)
         Self.syncLock.lock()
-        if Self.syncEntries.count > 220 {
-            Self.syncEntries = Self.syncEntries.filter { $0.value.expiresAt > now }
-        }
+        Self.trimSyncEntriesIfNeededLocked(now: now)
         Self.syncEntries[key] = SyncRecord(work: work, fetchedAt: now, expiresAt: exp)
         Self.syncLock.unlock()
         let diskEntry = DiskEntry(work: work, expiresAt: exp, fetchedAt: now)
@@ -16332,9 +16351,9 @@ actor BrowsePageCache {
             let age = now.timeIntervalSince(disk.fetchedAt)
             if age <= Self.staticDiskHardTTL {
                 Self.syncLock.lock()
-                if Self.syncEntries.count > 96 {
-                    let cutoff = now.addingTimeInterval(-Self.staticHardTTL)
-                    Self.syncEntries = Self.syncEntries.filter { $0.value.fetchedAt > cutoff }
+                if Self.syncEntries.count > 48 {
+                    let keep = Self.syncEntries.sorted { $0.value.fetchedAt > $1.value.fetchedAt }.prefix(36)
+                    Self.syncEntries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
                 }
                 Self.syncEntries[key] = disk
                 Self.syncLock.unlock()
@@ -16352,6 +16371,10 @@ actor BrowsePageCache {
             let age = now.timeIntervalSince(hit.fetchedAt)
             if age <= diskHardTTL {
                 Self.syncLock.lock()
+                if Self.syncEntries.count > 48 {
+                    let keep = Self.syncEntries.sorted { $0.value.fetchedAt > $1.value.fetchedAt }.prefix(36)
+                    Self.syncEntries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+                }
                 Self.syncEntries[key] = hit
                 Self.syncLock.unlock()
                 return (hit, age > softTTL)
@@ -16365,6 +16388,10 @@ actor BrowsePageCache {
                 entries[key] = disk
                 keyIndexBySource[sourceID, default: []].insert(key)
                 Self.syncLock.lock()
+                if Self.syncEntries.count > 48 {
+                    let keep = Self.syncEntries.sorted { $0.value.fetchedAt > $1.value.fetchedAt }.prefix(36)
+                    Self.syncEntries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+                }
                 Self.syncEntries[key] = disk
                 Self.syncLock.unlock()
                 return (disk, age > softTTL)
@@ -16387,9 +16414,9 @@ actor BrowsePageCache {
         seedAsStale: Bool = false
     ) {
         guard !items.isEmpty else { return }
-        if entries.count > 80 {
-            let cutoff = Date().addingTimeInterval(-hardTTL)
-            entries = entries.filter { $0.value.fetchedAt > cutoff }
+        if entries.count > 48 {
+            let keep = entries.sorted { $0.value.fetchedAt > $1.value.fetchedAt }.prefix(36)
+            entries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
         }
         let key = Self.cacheKey(sourceID: sourceID, upstreamID: upstreamID, sort: sort, genreSlug: genreSlug, includeNSFW: includeNSFW)
         let stamp = seedAsStale ? Date().addingTimeInterval(-(softTTL + 60)) : Date()
@@ -16397,9 +16424,9 @@ actor BrowsePageCache {
         entries[key] = page
         keyIndexBySource[sourceID, default: []].insert(key)
         Self.syncLock.lock()
-        if Self.syncEntries.count > 96 {
-            let cutoff = Date().addingTimeInterval(-Self.staticHardTTL)
-            Self.syncEntries = Self.syncEntries.filter { $0.value.fetchedAt > cutoff }
+        if Self.syncEntries.count > 48 {
+            let keep = Self.syncEntries.sorted { $0.value.fetchedAt > $1.value.fetchedAt }.prefix(36)
+            Self.syncEntries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
         }
         Self.syncEntries[key] = page
         Self.syncLock.unlock()
@@ -17422,6 +17449,9 @@ enum LiveMangaSourceEngine {
         if host.contains("cdnno.com") || host.contains("metruyencv") {
             return "https://metruyencv.com/"
         }
+        if host.contains("minotruyen") || host.contains("cloudkk") {
+            return "https://minotruyenv1.com/"
+        }
         return nil
     }
 
@@ -17590,6 +17620,17 @@ enum LiveMangaSourceEngine {
             )
         case .wpManga:
             let bases = rewrittenBases(from: config)
+            if bases.contains(where: { MinoTruyenNativeEngine.isMinoTruyenHost($0) }) || MinoTruyenNativeEngine.isMinoTruyenConfig(config) {
+                return await MinoTruyenNativeEngine.fetchCatalogPage(
+                    upstreamID: upstreamID,
+                    config: config,
+                    sort: sort,
+                    page: page,
+                    genre: effectiveGenres.first,
+                    genres: effectiveGenres,
+                    includeNSFW: allowNSFW
+                )
+            }
             if bases.contains(where: { isCoTruyenDayHost($0) }) {
                 return await fetchCoTruyenDayList(
                     upstreamID: upstreamID,
@@ -17666,6 +17707,9 @@ enum LiveMangaSourceEngine {
             return await OTruyenGenreCache.shared.genres()
         case .wpManga:
             let bases = rewrittenBases(from: config)
+            if bases.contains(where: { MinoTruyenNativeEngine.isMinoTruyenHost($0) }) || MinoTruyenNativeEngine.isMinoTruyenConfig(config) {
+                return await MinoTruyenNativeEngine.fetchGenres(config: config)
+            }
             if bases.contains(where: { isCoTruyenDayHost($0) }) {
                 return await CoTruyenDayAPICache.shared.genres()
             }
@@ -17719,6 +17763,15 @@ enum LiveMangaSourceEngine {
             return (res.items, res.error)
         case .wpManga:
             let bases = rewrittenBases(from: config)
+            if bases.contains(where: { MinoTruyenNativeEngine.isMinoTruyenHost($0) }) || MinoTruyenNativeEngine.isMinoTruyenConfig(config) {
+                return await MinoTruyenNativeEngine.search(
+                    upstreamID: upstreamID,
+                    config: config,
+                    query: query,
+                    page: 1,
+                    includeNSFW: allowNSFW
+                )
+            }
             if bases.contains(where: { isCoTruyenDayHost($0) }) {
                 let res = await fetchCoTruyenDayList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: nil)
                 return (res.items, res.error)
@@ -17814,9 +17867,17 @@ enum LiveMangaSourceEngine {
                 }
             }
         }
+        if detailSchemeURL.hasPrefix("minotruyen://") {
+            return await MinoTruyenNativeEngine.fetchWorkDetail(work: work, rawTarget: detailSchemeURL, source: source)
+        }
         if detailSchemeURL.hasPrefix("wpmanga://manga|") {
             let rawPageURL = String(detailSchemeURL.dropFirst("wpmanga://manga|".count))
             let pageURL = RuntimeDomainRedirectRegistry.shared.rewriteURLString(rawPageURL)
+            if MinoTruyenNativeEngine.isMinoTruyenHost(pageURL) {
+                if let minoWork = await MinoTruyenNativeEngine.fetchWorkDetail(work: work, rawTarget: pageURL, source: source) {
+                    return minoWork
+                }
+            }
             if isCoTruyenDayHost(pageURL) {
                 if let ctdWork = await fetchCoTruyenDayDetail(work: work, rawTarget: pageURL) {
                     return ctdWork
@@ -23310,6 +23371,15 @@ enum MangaChapterPageResolver {
             }
             return pages
         }
+        // 0d) MinoTruyen Native JSON API chapter (`minotruyen://chapter|<bookId>|<chapterId>`)
+        if detail.hasPrefix("minotruyen://chapter") {
+            let apiURL = upstreams.first(where: { MinoTruyenNativeEngine.isMinoTruyenConfig($0.config) })?.config["apiURL"]?.string
+            let pages = await MinoTruyenNativeEngine.resolveChapterPages(rawTarget: detail, apiBase: apiURL)
+            if pages.isEmpty {
+                recordDiagnostic("Không tìm thấy trang ảnh từ Mino Truyện API.")
+            }
+            return pages
+        }
 
         // 1) MangaDex at-home server (`mangadex://chapter/<id>`) — ALWAYS cookie-free `ephemeralSession` with 429 retry-after support
         if detail.hasPrefix("mangadex://chapter/") {
@@ -23529,6 +23599,11 @@ enum MangaChapterPageResolver {
         if detail.hasPrefix("wpmanga://chapter|") {
             let rawPageURLStr = String(detail.dropFirst("wpmanga://chapter|".count))
             let pageURLStr = RuntimeDomainRedirectRegistry.shared.rewriteURLString(rawPageURLStr)
+            if MinoTruyenNativeEngine.isMinoTruyenHost(pageURLStr) {
+                let apiURL = upstreams.first(where: { MinoTruyenNativeEngine.isMinoTruyenConfig($0.config) })?.config["apiURL"]?.string
+                let minoPages = await MinoTruyenNativeEngine.resolveChapterPages(rawTarget: pageURLStr, apiBase: apiURL)
+                if !minoPages.isEmpty { return minoPages }
+            }
             if LiveMangaSourceEngine.isCoTruyenDayHost(pageURLStr) {
                 let ctdPages = await LiveMangaSourceEngine.resolveCoTruyenDayChapterPages(rawTarget: pageURLStr)
                 if !ctdPages.isEmpty { return ctdPages }
@@ -23571,6 +23646,11 @@ enum MangaChapterPageResolver {
         // 6) Generic HTTP(S) REST JSON or HTML manga chapter URL (prefer CSS chapterImageSelector when configured)
         if detail.hasPrefix("http://") || detail.hasPrefix("https://") {
             let rewrittenDetail = RuntimeDomainRedirectRegistry.shared.rewriteURLString(detail)
+            if MinoTruyenNativeEngine.isMinoTruyenHost(rewrittenDetail) {
+                let apiURL = upstreams.first(where: { MinoTruyenNativeEngine.isMinoTruyenConfig($0.config) })?.config["apiURL"]?.string
+                let minoPages = await MinoTruyenNativeEngine.resolveChapterPages(rawTarget: rewrittenDetail, apiBase: apiURL)
+                if !minoPages.isEmpty { return minoPages }
+            }
             if LiveMangaSourceEngine.isCoTruyenDayHost(rewrittenDetail) {
                 let ctdPages = await LiveMangaSourceEngine.resolveCoTruyenDayChapterPages(rawTarget: rewrittenDetail)
                 if !ctdPages.isEmpty { return ctdPages }

@@ -1,0 +1,13 @@
+{
+  "id": "voice-tiktok-vi",
+  "displayName": "Giọng Review Tiếng Việt (Clone)",
+  "language": "vi",
+  "gender": "female",
+  "sampleRate": 24000,
+  "durationSeconds": 4.5,
+  "refText": "Xin chào mọi người, hôm nay chúng ta cùng khám phá một câu chuyện rất thú vị.",
+  "refAudioFile": "ref.wav",
+  "previewAudioFile": "preview.wav",
+  "recommendedEngines": ["omnivoice", "korva-tts-onnx", "vieneu-tts-v3-nano"],
+  "notes": "Giọng đọc rõ ràng, sáng tiếng Việt, đã tách nhạc nền sạch bằng HTDemucs."
+}

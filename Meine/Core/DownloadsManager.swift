@@ -1713,11 +1713,20 @@ final class OfflineDownloadManager {
             if let companions = rec.companionFiles {
                 rawFiles.append(contentsOf: companions.map(Optional.some))
             }
+            var seen = Set<String>()
             let files = rawFiles
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }
+                .filter { seen.insert($0).inserted }
+            let fm = FileManager.default
             for f in files {
-                try? FileManager.default.removeItem(at: filesDirectory.appendingPathComponent(f))
+                let targetURL = filesDirectory.appendingPathComponent(f)
+                guard fm.fileExists(atPath: targetURL.path) else { continue }
+                do {
+                    _ = try LocalTrashManager.shared.moveToTrash(at: targetURL)
+                } catch {
+                    try? fm.removeItem(at: targetURL)
+                }
             }
         }
         records.removeAll { $0.key == key }
@@ -1737,9 +1746,14 @@ final class OfflineDownloadManager {
         failedMessages.removeAll()
         linkedSyncProgress.removeAll()
         let dir = filesDirectory
-        Self.indexIOQueue.async {
-            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                for f in files { try? FileManager.default.removeItem(at: f) }
+        let fm = FileManager.default
+        if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for f in files {
+                do {
+                    _ = try LocalTrashManager.shared.moveToTrash(at: f)
+                } catch {
+                    try? fm.removeItem(at: f)
+                }
             }
         }
         records.removeAll()

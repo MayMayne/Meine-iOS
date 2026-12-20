@@ -6,20 +6,119 @@ enum CinemaAspectMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case fit
     case smartCrop
     case fill
+    case stretch
+    case ratio4x3
+    case ratio5x4
+    case ratio16x9
+    case ratio16x10
+    case ratio18x9
+    case ratio21x9
+    case ratio239x1
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        if let exact = CinemaAspectMode(rawValue: raw) {
+            self = exact
+            return
+        }
+        switch raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "4:3", "4x3":
+            self = .ratio4x3
+        case "5:4", "5x4":
+            self = .ratio5x4
+        case "16:9", "16x9":
+            self = .ratio16x9
+        case "16:10", "16x10":
+            self = .ratio16x10
+        case "18:9", "18x9", "2:1":
+            self = .ratio18x9
+        case "21:9", "21x9":
+            self = .ratio21x9
+        case "2.39:1", "239:100", "239x1", "cinemascope":
+            self = .ratio239x1
+        case "stretch", "fillstretch":
+            self = .stretch
+        case "smartcrop", "smart_crop":
+            self = .smartCrop
+        case "fill", "crop":
+            self = .fill
+        default:
+            self = .fit
+        }
+    }
 
     var id: String { rawValue }
+
     var symbol: String {
         switch self {
         case .fit: return "aspectratio"
         case .smartCrop: return "viewfinder"
         case .fill: return "rectangle.arrowtriangle.2.outward"
+        case .stretch: return "arrow.up.left.and.arrow.down.right"
+        case .ratio4x3: return "tv"
+        case .ratio5x4: return "rectangle"
+        case .ratio16x9: return "play.rectangle"
+        case .ratio16x10: return "macwindow"
+        case .ratio18x9: return "rectangle.split.2x1"
+        case .ratio21x9: return "pano"
+        case .ratio239x1: return "film"
         }
     }
+
     var title: String {
         switch self {
-        case .fit: return "Vừa khung"
-        case .smartCrop: return "Khử viền đen"
-        case .fill: return "Phủ đầy màn hình"
+        case .fit: return "Vừa màn hình"
+        case .smartCrop: return "Cắt thông minh"
+        case .fill: return "Cắt để lấp đầy"
+        case .stretch: return "Kéo dãn để lấp đầy"
+        case .ratio4x3: return "4:3"
+        case .ratio5x4: return "5:4"
+        case .ratio16x9: return "16:9"
+        case .ratio16x10: return "16:10"
+        case .ratio18x9: return "18:9"
+        case .ratio21x9: return "21:9"
+        case .ratio239x1: return "2.39:1"
+        }
+    }
+
+    var explicitAspectRatio: CGFloat? {
+        switch self {
+        case .fit, .smartCrop, .fill, .stretch:
+            return nil
+        case .ratio4x3:
+            return 4.0 / 3.0
+        case .ratio5x4:
+            return 5.0 / 4.0
+        case .ratio16x9:
+            return 16.0 / 9.0
+        case .ratio16x10:
+            return 16.0 / 10.0
+        case .ratio18x9:
+            return 18.0 / 9.0
+        case .ratio21x9:
+            return 21.0 / 9.0
+        case .ratio239x1:
+            return 2.39
+        }
+    }
+
+    var isStretch: Bool {
+        self == .stretch
+    }
+
+    /// Canonical ratio token for VLCKit `videoAspectRatio` (e.g. `"16:9"`, `"239:100"`), or `nil` for dynamic fit modes.
+    var vlcAspectRatioString: String? {
+        switch self {
+        case .fit, .smartCrop, .fill, .stretch:
+            return nil
+        case .ratio4x3: return "4:3"
+        case .ratio5x4: return "5:4"
+        case .ratio16x9: return "16:9"
+        case .ratio16x10: return "16:10"
+        case .ratio18x9: return "18:9"
+        case .ratio21x9: return "21:9"
+        case .ratio239x1: return "239:100"
         }
     }
 }
@@ -157,6 +256,25 @@ enum AspectFitCalculator {
         let fitScale = min(container.width / video.width, container.height / video.height)
         let smartScale = min(fillScale, fitScale * 1.18)
         let size = CGSize(width: video.width * smartScale, height: video.height * smartScale)
+        let origin = CGPoint(
+            x: (container.width - size.width) / 2,
+            y: (container.height - size.height) / 2
+        )
+        return CGRect(origin: origin, size: size)
+    }
+
+    /// Computes a centered rectangle with an explicit display aspect ratio (`width / height`) fitted inside `container`.
+    static func forcedAspectRect(ratio: CGFloat, container: CGSize) -> CGRect {
+        guard ratio > 0, ratio.isFinite, container.width > 0, container.height > 0 else {
+            return CGRect(origin: .zero, size: container)
+        }
+        let containerRatio = container.width / container.height
+        let size: CGSize
+        if containerRatio > ratio {
+            size = CGSize(width: container.height * ratio, height: container.height)
+        } else {
+            size = CGSize(width: container.width, height: container.width / ratio)
+        }
         let origin = CGPoint(
             x: (container.width - size.width) / 2,
             y: (container.height - size.height) / 2
@@ -363,8 +481,50 @@ enum CinemaSubtitleDecompressor {
     }
 }
 
+enum MicroDVDFPSOption: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case fps23976
+    case fps24
+    case fps25
+    case fps2997
+    case fps30
+    case fps50
+    case fps5994
+    case fps60
+
+    var id: String { rawValue }
+
+    var fpsValue: Double? {
+        switch self {
+        case .auto: return nil
+        case .fps23976: return 23.976
+        case .fps24: return 24.0
+        case .fps25: return 25.0
+        case .fps2997: return 29.97
+        case .fps30: return 30.0
+        case .fps50: return 50.0
+        case .fps5994: return 59.94
+        case .fps60: return 60.0
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .auto: return "Tự động"
+        case .fps23976: return "23.976 fps"
+        case .fps24: return "24 fps"
+        case .fps25: return "25 fps"
+        case .fps2997: return "29.97 fps"
+        case .fps30: return "30 fps"
+        case .fps50: return "50 fps"
+        case .fps5994: return "59.94 fps"
+        case .fps60: return "60 fps"
+        }
+    }
+}
+
 enum SubtitleParser {
-    static func parse(_ raw: String) -> [SubtitleCue] {
+    static func parse(_ raw: String, microDVDFPS: MicroDVDFPSOption = .auto) -> [SubtitleCue] {
         let normalized = raw
             .replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -397,7 +557,7 @@ enum SubtitleParser {
         let sbv = parseSBV(normalized)
         if !sbv.isEmpty { return sbv }
 
-        let micro = parseMicroDVD(normalized)
+        let micro = parseMicroDVD(normalized, fps: microDVDFPS.fpsValue)
         if !micro.isEmpty { return micro }
 
         return parseLRCFallback(normalized)
@@ -705,23 +865,77 @@ enum SubtitleParser {
         return EditorialMetadataSanitizer.decodeHTMLEntities(text)
     }
 
-    /// Parses MicroDVD `.sub` frame-based subtitles (`{startFrame}{endFrame}Line 1|Line 2`, default 23.976 fps).
-    private static func parseMicroDVD(_ normalized: String, fps: Double = 23.976) -> [SubtitleCue] {
-        let pattern = #"^\{(\d+)\}\{(\d+)\}(.+)$"#
+    /// Parses MicroDVD `.sub` frame-based subtitles (`{startFrame}{endFrame}Line 1|Line 2`).
+    /// Auto-detects leading `{1}{1}25.000` / `{0}{0}23.976` FPS header lines when `fps` is `nil` (fallback 23.976 fps),
+    /// or overrides frame rate when an explicit `fps` value is supplied.
+    static func parseMicroDVD(_ raw: String, fps: Double? = nil) -> [SubtitleCue] {
+        let normalized = raw
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        let pattern = #"^\s*\{(\d+)\}\{(\d+)\}(.+)$"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else { return [] }
         let ns = normalized as NSString
-        var cues: [SubtitleCue] = []
+        var rows: [(f1: Double, f2: Double, payload: String)] = []
         regex.enumerateMatches(in: normalized, range: NSRange(location: 0, length: ns.length)) { m, _, _ in
             guard let m, m.numberOfRanges >= 4,
                   let f1 = Double(ns.substring(with: m.range(at: 1))),
-                  let f2 = Double(ns.substring(with: m.range(at: 2))),
-                  f2 > f1 else { return }
-            let text = ns.substring(with: m.range(at: 3))
+                  let f2 = Double(ns.substring(with: m.range(at: 2))) else { return }
+            rows.append((f1, f2, ns.substring(with: m.range(at: 3))))
+        }
+        guard !rows.isEmpty else { return [] }
+
+        var detectedFPS: Double? = nil
+        var headerRowIndices: Set<Int> = []
+        for (idx, row) in rows.enumerated() {
+            // MicroDVD FPS metadata headers typically appear on line 0 as `{1}{1}25.000`, `{0}{0}23.976`, or `{0}{1}25.000`.
+            let isCandidateHeaderRange = (row.f1 == row.f2) || (idx == 0 && row.f1 <= 1 && row.f2 <= 1)
+            if isCandidateHeaderRange {
+                let candidateToken = row.payload
+                    .replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: ",", with: ".")
+                if let parsedFPS = Double(candidateToken),
+                   parsedFPS.isFinite,
+                   (5.0...240.0).contains(parsedFPS) {
+                    if detectedFPS == nil {
+                        detectedFPS = parsedFPS
+                    }
+                    headerRowIndices.insert(idx)
+                    continue
+                }
+            }
+            if idx >= 2 { break }
+        }
+
+        let effectiveFPS: Double = {
+            if let explicit = fps, explicit.isFinite, explicit > 0 {
+                return explicit
+            }
+            if let detected = detectedFPS, detected.isFinite, detected > 0 {
+                return detected
+            }
+            return 23.976
+        }()
+
+        var cues: [SubtitleCue] = []
+        cues.reserveCapacity(rows.count)
+        for (idx, row) in rows.enumerated() {
+            guard !headerRowIndices.contains(idx), row.f2 > row.f1 else { continue }
+            let text = row.payload
                 .replacingOccurrences(of: "|", with: "\n")
                 .replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return }
-            cues.append(SubtitleCue(id: cues.count, start: f1 / fps, end: f2 / fps, text: decodeSubtitleEntities(text)))
+            guard !text.isEmpty else { continue }
+            cues.append(
+                SubtitleCue(
+                    id: cues.count,
+                    start: row.f1 / effectiveFPS,
+                    end: row.f2 / effectiveFPS,
+                    text: decodeSubtitleEntities(text)
+                )
+            )
         }
         return cues
     }
@@ -851,6 +1065,58 @@ enum SubtitleParser {
 
     private static func stripTags(_ text: String) -> String {
         text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+    }
+}
+
+enum SubtitleSerializer {
+    /// Formats a timestamp in seconds into standard SubRip (`HH:MM:SS,mmm`) notation.
+    static func formatSRTTimestamp(_ seconds: Double) -> String {
+        let clamped = seconds.isFinite ? max(0.0, seconds) : 0.0
+        let totalMillis = Int((clamped * 1000.0).rounded())
+        let ms = totalMillis % 1000
+        let totalSeconds = totalMillis / 1000
+        let sec = totalSeconds % 60
+        let totalMinutes = totalSeconds / 60
+        let min = totalMinutes % 60
+        let hours = totalMinutes / 60
+        return String(format: "%02d:%02d:%02d,%03d", hours, min, sec, ms)
+    }
+
+    static func toSRT(_ cues: [SubtitleCue]) -> String {
+        let sorted = cues
+            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .sorted { lhs, rhs in
+                if lhs.start == rhs.start { return lhs.end < rhs.end }
+                return lhs.start < rhs.start
+            }
+        var blocks: [String] = []
+        blocks.reserveCapacity(sorted.count)
+        for (idx, cue) in sorted.enumerated() {
+            let start = cue.start.isFinite ? max(0.0, cue.start) : 0.0
+            let rawEnd = cue.end.isFinite ? max(0.0, cue.end) : (start + 2.0)
+            let end = rawEnd > start ? rawEnd : (start + 0.5)
+            let body = cue.text
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            blocks.append("\(idx + 1)\n\(formatSRTTimestamp(start)) --> \(formatSRTTimestamp(end))\n\(body)")
+        }
+        return blocks.isEmpty ? "" : (blocks.joined(separator: "\n\n") + "\n")
+    }
+
+    static func writeSRT(_ cues: [SubtitleCue], to url: URL) throws {
+        let parent = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let srt = toSRT(cues)
+        guard let data = srt.data(using: .utf8) else {
+            throw NSError(
+                domain: "MeineSubtitleSerializer",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Không thể mã hóa nội dung phụ đề UTF-8."]
+            )
+        }
+        try data.write(to: url, options: .atomic)
     }
 }
 

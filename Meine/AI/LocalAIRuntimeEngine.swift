@@ -1,5 +1,7 @@
 import Accelerate
+import AVFoundation
 import CoreGraphics
+import CryptoKit
 import Foundation
 import UIKit
 import WebKit
@@ -608,10 +610,14 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
         ttsvnVoiceID: null,
         ttsvnSession: null,
         vieneu: null,
+        korva: null,
         sileroSession: null,
         senseVoiceSession: null,
         genderSession: null,
-        ppocrSession: null
+        ppocrSession: null,
+        ppocrDetSession: null,
+        demucsSession: null,
+        comicDetSession: null
       };
 
       const sessOpts = {
@@ -627,15 +633,44 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
         }
       }
 
+      async function releaseVieNeu() {
+        if (!state.vieneu) return;
+        await releaseSession(state.vieneu.sText);
+        await releaseSession(state.vieneu.sDur);
+        await releaseSession(state.vieneu.sVe);
+        await releaseSession(state.vieneu.sDec);
+        state.vieneu = null;
+      }
+
+      async function releaseKorva() {
+        if (!state.korva) return;
+        await releaseSession(state.korva.sDur);
+        await releaseSession(state.korva.sText);
+        await releaseSession(state.korva.sVe);
+        await releaseSession(state.korva.sVoc);
+        state.korva = null;
+      }
+
+      async function releaseDemucs() {
+        if (!state.demucsSession) return;
+        await releaseSession(state.demucsSession);
+        state.demucsSession = null;
+      }
+
+      async function releaseComicDet() {
+        if (!state.comicDetSession) return;
+        await releaseSession(state.comicDetSession);
+        state.comicDetSession = null;
+      }
+
       async function switchHeavyKind(nextKind) {
         if (nextKind === 'ttsvn') {
-          // TTSVN (~63MB) always stays co-resident with SenseVoice (~239MB) on all devices; release VieNeu when switching TTS engines
-          if (state.vieneu) {
-            await releaseSession(state.vieneu.sText);
-            await releaseSession(state.vieneu.sDur);
-            await releaseSession(state.vieneu.sVe);
-            await releaseSession(state.vieneu.sDec);
-            state.vieneu = null;
+          // TTSVN (~63MB) always stays co-resident with SenseVoice (~239MB) on all devices; release heavier TTS/Demucs engines
+          await releaseVieNeu();
+          await releaseKorva();
+          if (!ALLOW_HEAVY_CORESIDENCY) {
+            await releaseDemucs();
+            await releaseComicDet();
           }
           state.activeHeavyKind = 'ttsvn';
           return;
@@ -646,23 +681,76 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
             state.ttsvnSession = null;
             state.ttsvnVoiceID = null;
           }
-          // On >= 7.5 GB RAM devices, sensevoice + vieneu stay co-resident; on < 7.5 GB, evict sensevoice to prevent Jetsam
-          if (!ALLOW_HEAVY_CORESIDENCY && state.senseVoiceSession) {
-            await releaseSession(state.senseVoiceSession);
-            state.senseVoiceSession = null;
+          await releaseKorva();
+          // On >= 7.5 GB RAM devices, sensevoice + vieneu stay co-resident; on < 7.5 GB, evict heavy peers to prevent Jetsam
+          if (!ALLOW_HEAVY_CORESIDENCY) {
+            if (state.senseVoiceSession) {
+              await releaseSession(state.senseVoiceSession);
+              state.senseVoiceSession = null;
+            }
+            await releaseDemucs();
+            await releaseComicDet();
           }
           state.activeHeavyKind = 'vieneu';
           return;
         }
+        if (nextKind === 'korva') {
+          if (state.ttsvnSession) {
+            await releaseSession(state.ttsvnSession);
+            state.ttsvnSession = null;
+            state.ttsvnVoiceID = null;
+          }
+          await releaseVieNeu();
+          if (!ALLOW_HEAVY_CORESIDENCY) {
+            if (state.senseVoiceSession) {
+              await releaseSession(state.senseVoiceSession);
+              state.senseVoiceSession = null;
+            }
+            await releaseDemucs();
+            await releaseComicDet();
+          }
+          state.activeHeavyKind = 'korva';
+          return;
+        }
         if (nextKind === 'sensevoice') {
-          if (!ALLOW_HEAVY_CORESIDENCY && state.vieneu) {
-            await releaseSession(state.vieneu.sText);
-            await releaseSession(state.vieneu.sDur);
-            await releaseSession(state.vieneu.sVe);
-            await releaseSession(state.vieneu.sDec);
-            state.vieneu = null;
+          if (!ALLOW_HEAVY_CORESIDENCY) {
+            await releaseVieNeu();
+            await releaseKorva();
+            await releaseDemucs();
+            await releaseComicDet();
           }
           state.activeHeavyKind = 'sensevoice';
+          return;
+        }
+        if (nextKind === 'demucs') {
+          if (!ALLOW_HEAVY_CORESIDENCY) {
+            if (state.ttsvnSession) {
+              await releaseSession(state.ttsvnSession);
+              state.ttsvnSession = null;
+              state.ttsvnVoiceID = null;
+            }
+            await releaseVieNeu();
+            await releaseKorva();
+            if (state.senseVoiceSession) {
+              await releaseSession(state.senseVoiceSession);
+              state.senseVoiceSession = null;
+            }
+            await releaseComicDet();
+          }
+          state.activeHeavyKind = 'demucs';
+          return;
+        }
+        if (nextKind === 'comicdet') {
+          if (!ALLOW_HEAVY_CORESIDENCY) {
+            await releaseVieNeu();
+            await releaseKorva();
+            if (state.senseVoiceSession) {
+              await releaseSession(state.senseVoiceSession);
+              state.senseVoiceSession = null;
+            }
+            await releaseDemucs();
+          }
+          state.activeHeavyKind = 'comicdet';
           return;
         }
         state.activeHeavyKind = nextKind;
@@ -692,11 +780,34 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
         return btoa(parts.join(''));
       }
 
+      function float32ToBase64(floatArr) {
+        const bytes = new Uint8Array(floatArr.buffer, floatArr.byteOffset, floatArr.byteLength);
+        const chunk = 0x8000;
+        const parts = [];
+        for (let i = 0; i < bytes.length; i += chunk) {
+          parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+        }
+        return btoa(parts.join(''));
+      }
+
       function base64ToFloat32(b64) {
         const bin = atob(b64);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         return new Float32Array(bytes.buffer);
+      }
+
+      function flattenNestedFloats(node, out) {
+        if (!Array.isArray(node)) {
+          out.push(Number(node) || 0);
+          return out;
+        }
+        for (let i = 0; i < node.length; i++) {
+          const item = node[i];
+          if (Array.isArray(item)) flattenNestedFloats(item, out);
+          else out.push(Number(item) || 0);
+        }
+        return out;
       }
 
       function makeIntTensor(session, inputName, values, dims) {
@@ -745,6 +856,50 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
           nullSpkTensor, nullStyleTensor, nullMaskTensor, nullCtxTensor
         };
         return state.vieneu;
+      }
+
+      async function ensureKorva() {
+        await switchHeavyKind('korva');
+        if (state.korva) return state.korva;
+        const base = 'meine-localai://models/korva-tts-onnx/';
+        const [cfgResp, idxResp] = await Promise.all([
+          fetch(base + 'onnx/tts.json'),
+          fetch(base + 'onnx/unicode_indexer.json')
+        ]);
+        if (!cfgResp.ok) throw new Error('Không đọc được korva-tts-onnx/onnx/tts.json');
+        if (!idxResp.ok) throw new Error('Không đọc được korva-tts-onnx/onnx/unicode_indexer.json');
+        const cfg = await cfgResp.json();
+        const indexer = await idxResp.json();
+
+        const sDur = await ort.InferenceSession.create(base + 'onnx/duration_predictor.onnx', sessOpts);
+        const sText = await ort.InferenceSession.create(base + 'onnx/text_encoder.onnx', sessOpts);
+        const sVe = await ort.InferenceSession.create(base + 'onnx/vector_estimator.onnx', sessOpts);
+        const sVoc = await ort.InferenceSession.create(base + 'onnx/vocoder.onnx', sessOpts);
+
+        state.korva = { cfg, indexer, sDur, sText, sVe, sVoc, styles: {} };
+        return state.korva;
+      }
+
+      async function loadKorvaStyle(eng, voiceID) {
+        const safeVoice = String(voiceID || 'ngoc_huyen').replace(/[^a-zA-Z0-9_-]/g, '') || 'ngoc_huyen';
+        if (eng.styles[safeVoice]) return eng.styles[safeVoice];
+        const url = 'meine-localai://models/korva-tts-onnx/voice_styles/' + encodeURIComponent(safeVoice) + '.json';
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error('Chưa tải giọng KorvaTTS: ' + safeVoice);
+        const raw = await resp.json();
+        const ttlNode = raw.style_ttl || raw.ttl;
+        const dpNode = raw.style_dp || raw.dp;
+        if (!ttlNode || !dpNode) throw new Error('Định dạng tệp giọng KorvaTTS không hợp lệ.');
+        const ttlFlat = Float32Array.from(flattenNestedFloats(ttlNode.data || ttlNode, []));
+        const dpFlat = Float32Array.from(flattenNestedFloats(dpNode.data || dpNode, []));
+        const ttlDims = ttlNode.dims || [1, 50, 256];
+        const dpDims = dpNode.dims || [1, 8, 16];
+        const entry = {
+          ttlTensor: new ort.Tensor('float32', ttlFlat, ttlDims),
+          dpTensor: new ort.Tensor('float32', dpFlat, dpDims)
+        };
+        eng.styles[safeVoice] = entry;
+        return entry;
       }
 
       window.MeineLocalAI = {
@@ -1115,6 +1270,295 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
             indices: indices,
             confidence: indices.length > 0 ? (probSum / indices.length) : 0
           };
+        },
+
+        runKorvaTTS: async function(payload) {
+          const eng = await ensureKorva();
+          const style = await loadKorvaStyle(eng, payload.voice || 'ngoc_huyen');
+
+          let rawText = String(payload.text || '').trim();
+          if (!rawText) throw new Error('Nội dung văn bản trống.');
+          rawText = rawText.normalize('NFKD').replace(/\\s+/g, ' ').trim();
+          const lastCh = rawText.charAt(rawText.length - 1);
+          if ('.!?;:,'.indexOf(lastCh) === -1) rawText += '.';
+          const lang = String(payload.lang || 'vi').toLowerCase() === 'en' ? 'en' : 'vi';
+          const tagged = '<' + lang + '>' + rawText + '</' + lang + '>';
+
+          const tokenIds = [];
+          const indexer = eng.indexer;
+          const isArr = Array.isArray(indexer);
+          for (const ch of tagged) {
+            const cp = ch.codePointAt(0);
+            let mapped = -1;
+            if (isArr) {
+              if (cp >= 0 && cp < indexer.length) mapped = indexer[cp];
+            } else if (indexer) {
+              if (indexer[cp] !== undefined) mapped = indexer[cp];
+              else if (indexer[ch] !== undefined) mapped = indexer[ch];
+            }
+            if (typeof mapped === 'number' && mapped >= 0) {
+              tokenIds.push(mapped);
+            }
+          }
+          if (tokenIds.length === 0) {
+            throw new Error('KorvaTTS không ánh xạ được ký tự đầu vào.');
+          }
+
+          const L = tokenIds.length;
+          const textMaskArr = new Float32Array(L);
+          textMaskArr.fill(1.0);
+          const textMaskTensor = new ort.Tensor('float32', textMaskArr, [1, 1, L]);
+
+          const dpOut = await eng.sDur.run({
+            text_ids: makeIntTensor(eng.sDur, 'text_ids', tokenIds, [1, L]),
+            style_dp: style.dpTensor,
+            text_mask: textMaskTensor
+          });
+          const rawDur = dpOut[eng.sDur.outputNames[0]].data[0];
+          const speed = Math.max(0.5, Math.min(2.0, payload.speed || 1.05));
+          const dur = Math.max(0.15, Math.min(25.0, (Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 1.0) / speed));
+
+          const teOut = await eng.sText.run({
+            text_ids: makeIntTensor(eng.sText, 'text_ids', tokenIds, [1, L]),
+            style_ttl: style.ttlTensor,
+            text_mask: textMaskTensor
+          });
+          const textEmbTensor = teOut[eng.sText.outputNames[0]];
+
+          const ae = eng.cfg.ae || {};
+          const ttl = eng.cfg.ttl || {};
+          const sampleRate = ae.sample_rate || 44100;
+          const baseChunkSize = ae.base_chunk_size || 512;
+          const chunkCompress = ttl.chunk_compress_factor || 6;
+          const rawLatentDim = ttl.latent_dim || 24;
+          const chunkSize = baseChunkSize * chunkCompress;
+          const latentDim = rawLatentDim * chunkCompress;
+          const wavLen = Math.max(1, Math.floor(dur * sampleRate));
+          const latentLen = Math.max(1, Math.ceil(wavLen / chunkSize));
+
+          const latentMaskArr = new Float32Array(latentLen);
+          latentMaskArr.fill(1.0);
+          const latentMaskTensor = new ort.Tensor('float32', latentMaskArr, [1, 1, latentLen]);
+
+          const xLen = latentDim * latentLen;
+          let xt = new Float32Array(xLen);
+          let seed = (202607 + L * 97) >>> 0;
+          function randU() {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            return (seed + 0.5) / 4294967296.0;
+          }
+          for (let i = 0; i < xLen; i += 2) {
+            const u1 = Math.max(1e-7, randU());
+            const u2 = randU();
+            const mag = Math.sqrt(-2.0 * Math.log(u1));
+            xt[i] = mag * Math.cos(2.0 * Math.PI * u2);
+            if (i + 1 < xLen) xt[i + 1] = mag * Math.sin(2.0 * Math.PI * u2);
+          }
+          for (let d = 0; d < latentDim; d++) {
+            const rowOff = d * latentLen;
+            for (let t = 0; t < latentLen; t++) {
+              xt[rowOff + t] *= latentMaskArr[t];
+            }
+          }
+
+          const totalSteps = Math.max(1, Math.min(32, Math.round(payload.totalSteps || 12)));
+          const totalStepTensor = new ort.Tensor('float32', new Float32Array([totalSteps]), [1]);
+          for (let step = 0; step < totalSteps; step++) {
+            const curStepTensor = new ort.Tensor('float32', new Float32Array([step]), [1]);
+            const veOut = await eng.sVe.run({
+              noisy_latent: new ort.Tensor('float32', xt, [1, latentDim, latentLen]),
+              text_emb: textEmbTensor,
+              style_ttl: style.ttlTensor,
+              text_mask: textMaskTensor,
+              latent_mask: latentMaskTensor,
+              current_step: curStepTensor,
+              total_step: totalStepTensor
+            });
+            xt = Float32Array.from(veOut[eng.sVe.outputNames[0]].data);
+          }
+
+          const vocFeeds = {};
+          vocFeeds[eng.sVoc.inputNames[0] || 'latent'] = new ort.Tensor('float32', xt, [1, latentDim, latentLen]);
+          const vocOut = await eng.sVoc.run(vocFeeds);
+          const fullWav = vocOut[eng.sVoc.outputNames[0]].data;
+          const trimmedLen = Math.min(fullWav.length, Math.max(1, wavLen));
+          const trimmedWav = fullWav.subarray(0, trimmedLen);
+          return {
+            pcm16Base64: floatToPCM16Base64(trimmedWav, 240),
+            sampleRate: sampleRate
+          };
+        },
+
+        runDemucsChunk: async function(payload) {
+          await switchHeavyKind('demucs');
+          if (!state.demucsSession) {
+            state.demucsSession = await ort.InferenceSession.create(
+              'meine-localai://models/htdemucs-ft-vocals-onnx/htdemucs_ft_vocals_fp16weights.onnx',
+              sessOpts
+            );
+          }
+          const sess = state.demucsSession;
+          const segLen = payload.segmentLength || 343980;
+          const expectedLen = 2 * segLen;
+          const rawMix = base64ToFloat32(payload.mixFloatBase64);
+          let mixBuf;
+          if (rawMix.length === expectedLen) {
+            mixBuf = rawMix;
+          } else {
+            mixBuf = new Float32Array(expectedLen);
+            mixBuf.set(rawMix.subarray(0, Math.min(rawMix.length, expectedLen)), 0);
+          }
+
+          const feeds = {};
+          feeds[sess.inputNames[0] || 'mix'] = new ort.Tensor('float32', mixBuf, [1, 2, segLen]);
+          const out = await sess.run(feeds);
+          const stemsTensor = out.stems || out[sess.outputNames[0]];
+          const stemsData = stemsTensor.data;
+          const dims = stemsTensor.dims || [];
+          const vocalOffset = (dims.length === 4 && dims[1] >= 4) ? (3 * expectedLen) : 0;
+
+          const vocals = new Float32Array(expectedLen);
+          const instrumental = new Float32Array(expectedLen);
+          for (let i = 0; i < expectedLen; i++) {
+            let v = stemsData[vocalOffset + i];
+            if (!Number.isFinite(v)) v = 0;
+            vocals[i] = v;
+            instrumental[i] = mixBuf[i] - v;
+          }
+          return {
+            vocalsFloatBase64: float32ToBase64(vocals),
+            instrumentalFloatBase64: float32ToBase64(instrumental)
+          };
+        },
+
+        runComicTextDet: async function(payload) {
+          await switchHeavyKind('comicdet');
+          if (!state.comicDetSession) {
+            state.comicDetSession = await ort.InferenceSession.create(
+              'meine-localai://models/comic-text-detector-onnx/comictextdetector.onnx',
+              sessOpts
+            );
+          }
+          const sess = state.comicDetSession;
+          const pixels = base64ToFloat32(payload.chwFloatBase64);
+          const inputSize = payload.inputSize || 1024;
+          const scaledW = payload.scaledWidth || inputSize;
+          const scaledH = payload.scaledHeight || inputSize;
+          const confThresh = payload.confThresh || 0.40;
+          const iouThresh = payload.iouThresh || 0.35;
+
+          const feeds = {};
+          feeds[sess.inputNames[0]] = new ort.Tensor('float32', pixels, [1, 3, inputSize, inputSize]);
+          const out = await sess.run(feeds);
+
+          let blkTensor = out.blk || null;
+          if (!blkTensor) {
+            for (let k = 0; k < sess.outputNames.length; k++) {
+              const cand = out[sess.outputNames[k]];
+              if (cand && cand.dims && cand.dims.length === 3) {
+                blkTensor = cand;
+                break;
+              }
+            }
+          }
+          if (!blkTensor) blkTensor = out[sess.outputNames[0]];
+          const data = blkTensor.data;
+          const dims = blkTensor.dims || [];
+          if (dims.length < 2) return { boxes: [] };
+
+          let numAnchors = 0;
+          let stride = 0;
+          let transposed = false;
+          if (dims.length === 3) {
+            if (dims[2] >= 5 && dims[2] <= 64 && (dims[1] >= dims[2] || dims[1] < 5)) {
+              numAnchors = dims[1];
+              stride = dims[2];
+            } else if (dims[1] >= 5 && dims[1] <= 64 && dims[2] > dims[1]) {
+              numAnchors = dims[2];
+              stride = dims[1];
+              transposed = true;
+            } else if (dims[2] >= 5) {
+              numAnchors = dims[1];
+              stride = dims[2];
+            }
+          } else if (dims.length === 2 && dims[1] >= 5) {
+            numAnchors = dims[0];
+            stride = dims[1];
+          }
+          if (numAnchors === 0 || stride < 5) return { boxes: [] };
+
+          const cands = [];
+          for (let i = 0; i < numAnchors; i++) {
+            const objConf = transposed ? data[4 * numAnchors + i] : data[i * stride + 4];
+            if (objConf < confThresh) continue;
+            let score = objConf;
+            if (stride > 5) {
+              let maxCls = 0;
+              for (let c = 5; c < stride; c++) {
+                const cv = transposed ? data[c * numAnchors + i] : data[i * stride + c];
+                if (cv > maxCls) maxCls = cv;
+              }
+              score = objConf * maxCls;
+            }
+            if (score < confThresh) continue;
+
+            let cx = transposed ? data[0 * numAnchors + i] : data[i * stride + 0];
+            let cy = transposed ? data[1 * numAnchors + i] : data[i * stride + 1];
+            let bw = transposed ? data[2 * numAnchors + i] : data[i * stride + 2];
+            let bh = transposed ? data[3 * numAnchors + i] : data[i * stride + 3];
+            if (cx <= 1.5 && cy <= 1.5 && bw <= 1.5 && bh <= 1.5) {
+              cx *= inputSize;
+              cy *= inputSize;
+              bw *= inputSize;
+              bh *= inputSize;
+            }
+            const x0 = Math.max(0, Math.min(scaledW, cx - bw * 0.5));
+            const y0 = Math.max(0, Math.min(scaledH, cy - bh * 0.5));
+            const x1 = Math.max(0, Math.min(scaledW, cx + bw * 0.5));
+            const y1 = Math.max(0, Math.min(scaledH, cy + bh * 0.5));
+            if ((x1 - x0) < 6 || (y1 - y0) < 6) continue;
+            cands.push({ x0, y0, x1, y1, score });
+          }
+
+          cands.sort(function(a, b) { return b.score - a.score; });
+          const topCands = cands.slice(0, 500);
+          const kept = [];
+          for (let i = 0; i < topCands.length; i++) {
+            const a = topCands[i];
+            const areaA = (a.x1 - a.x0) * (a.y1 - a.y0);
+            let suppressed = false;
+            for (let j = 0; j < kept.length; j++) {
+              const b = kept[j];
+              const ix0 = Math.max(a.x0, b.x0);
+              const iy0 = Math.max(a.y0, b.y0);
+              const ix1 = Math.min(a.x1, b.x1);
+              const iy1 = Math.min(a.y1, b.y1);
+              if (ix1 > ix0 && iy1 > iy0) {
+                const inter = (ix1 - ix0) * (iy1 - iy0);
+                const areaB = (b.x1 - b.x0) * (b.y1 - b.y0);
+                const iou = inter / Math.max(1e-6, areaA + areaB - inter);
+                if (iou > iouThresh) {
+                  suppressed = true;
+                  break;
+                }
+              }
+            }
+            if (!suppressed) {
+              kept.push(a);
+              if (kept.length >= 80) break;
+            }
+          }
+
+          const normBoxes = kept.map(function(b) {
+            return {
+              x: b.x0 / scaledW,
+              y: b.y0 / scaledH,
+              w: (b.x1 - b.x0) / scaledW,
+              h: (b.y1 - b.y0) / scaledH,
+              score: b.score
+            };
+          });
+          return { boxes: normBoxes };
         }
       };
       window.__meineOrtReady = (typeof ort !== 'undefined');
@@ -1158,7 +1602,7 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
 
         if host == "app" {
             guard isTaskActive(urlSchemeTask) else { return }
-            let resp = HTTPURLResponse(
+            if let resp = HTTPURLResponse(
                 url: url,
                 statusCode: 200,
                 httpVersion: "HTTP/1.1",
@@ -1167,8 +1611,9 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
                     "Content-Length": "\(Self.runnerHTML.count)",
                     "Access-Control-Allow-Origin": "*"
                 ]
-            )!
-            urlSchemeTask.didReceive(resp)
+            ) {
+                urlSchemeTask.didReceive(resp)
+            }
             urlSchemeTask.didReceive(Self.runnerHTML)
             if unregisterTask(urlSchemeTask) {
                 urlSchemeTask.didFinish()
@@ -1255,46 +1700,79 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
 
 @MainActor
 private final class LocalONNXNavigationWaiter: NSObject, WKNavigationDelegate {
-    private var continuations: [CheckedContinuation<Void, Error>] = []
+    private struct LoadWaiter {
+        let id: UUID
+        let cont: CheckedContinuation<Void, Error>
+    }
+
+    private var waiters: [LoadWaiter] = []
     private(set) var isLoaded = false
+    var onResetRequired: (() -> Void)?
 
     func waitForLoad() async throws {
         if isLoaded { return }
-        try await withCheckedThrowingContinuation { cont in
-            continuations.append(cont)
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                if isLoaded {
+                    cont.resume()
+                    return
+                }
+                waiters.append(LoadWaiter(id: waiterID, cont: cont))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelWaiter(id: waiterID)
+            }
         }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let idx = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let removed = waiters.remove(at: idx)
+        removed.cont.resume(throwing: CancellationError())
     }
 
     func reset() {
         isLoaded = false
-        let pending = continuations
-        continuations.removeAll()
-        for c in pending {
-            c.resume(throwing: LocalAIRuntimeError.bridgeExecutionFailed("Bridge đã khởi động lại."))
+        let pending = waiters
+        waiters.removeAll()
+        for w in pending {
+            w.cont.resume(throwing: LocalAIRuntimeError.bridgeExecutionFailed("Bridge đã khởi động lại."))
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoaded = true
-        let pending = continuations
-        continuations.removeAll()
-        for c in pending { c.resume() }
+        let pending = waiters
+        waiters.removeAll()
+        for w in pending { w.cont.resume() }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        let pending = continuations
-        continuations.removeAll()
-        for c in pending { c.resume(throwing: error) }
+        isLoaded = false
+        let pending = waiters
+        waiters.removeAll()
+        for w in pending { w.cont.resume(throwing: error) }
+        onResetRequired?()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        let pending = continuations
-        continuations.removeAll()
-        for c in pending { c.resume(throwing: error) }
+        isLoaded = false
+        let pending = waiters
+        waiters.removeAll()
+        for w in pending { w.cont.resume(throwing: error) }
+        onResetRequired?()
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         reset()
+        onResetRequired?()
     }
 }
 
@@ -1349,16 +1827,25 @@ private final class OneShotPingGate {
 final class LocalONNXRuntimeBridge {
     static let shared = LocalONNXRuntimeBridge()
 
+    private struct QueuedBridgeJob {
+        let id: UUID
+        let priority: Int
+        let cont: CheckedContinuation<Void, Error>
+    }
+
     private var webView: WKWebView?
     private let schemeHandler = LocalONNXSchemeHandler()
     private let navWaiter = LocalONNXNavigationWaiter()
     private var idleTeardownTask: Task<Void, Never>?
     private var isExecutingJob = false
     /// 3-tier priority queue: `2` = foreground Clause 0 / active live STT, `1` = foreground remaining clauses, `0` = background lookahead prefetch
-    private var waitingJobs: [(priority: Int, cont: CheckedContinuation<Void, Never>)] = []
+    private var waitingJobs: [QueuedBridgeJob] = []
     private nonisolated(unsafe) var memoryObserver: NSObjectProtocol?
 
     private init() {
+        navWaiter.onResetRequired = { [weak self] in
+            self?.discardWebViewForReset()
+        }
         memoryObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -1370,6 +1857,14 @@ final class LocalONNXRuntimeBridge {
                 }
             }
         }
+    }
+
+    private func discardWebViewForReset() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        webView = nil
     }
 
     func cancelIdleTeardown() {
@@ -1415,6 +1910,9 @@ final class LocalONNXRuntimeBridge {
             return wv
         }
         if webView == nil {
+            guard let indexURL = URL(string: "\(LocalONNXSchemeHandler.scheme)://app/index.html") else {
+                throw LocalAIRuntimeError.bridgeExecutionFailed("URL khởi chạy ONNX runtime không hợp lệ.")
+            }
             let cfg = WKWebViewConfiguration()
             cfg.websiteDataStore = .nonPersistent()
             cfg.suppressesIncrementalRendering = true
@@ -1422,7 +1920,7 @@ final class LocalONNXRuntimeBridge {
             let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: cfg)
             wv.navigationDelegate = navWaiter
             navWaiter.reset()
-            wv.load(URLRequest(url: URL(string: "\(LocalONNXSchemeHandler.scheme)://app/index.html")!))
+            wv.load(URLRequest(url: indexURL))
             webView = wv
         }
         try await navWaiter.waitForLoad()
@@ -1430,6 +1928,57 @@ final class LocalONNXRuntimeBridge {
             throw LocalAIRuntimeError.bridgeExecutionFailed("Không khởi tạo được ONNX WebAssembly runtime.")
         }
         return ready
+    }
+
+    private func acquireExecutionSlot(priority: Int) async throws {
+        let clampedPriority = max(0, min(2, priority))
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        try Task.checkCancellation()
+        if !isExecutingJob {
+            isExecutingJob = true
+            return
+        }
+        let jobID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                if !isExecutingJob {
+                    isExecutingJob = true
+                    cont.resume()
+                    return
+                }
+                let job = QueuedBridgeJob(id: jobID, priority: clampedPriority, cont: cont)
+                if let insertIdx = waitingJobs.firstIndex(where: { $0.priority < clampedPriority }) {
+                    waitingJobs.insert(job, at: insertIdx)
+                } else {
+                    waitingJobs.append(job)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelWaitingJob(id: jobID)
+            }
+        }
+    }
+
+    private func cancelWaitingJob(id: UUID) {
+        guard let idx = waitingJobs.firstIndex(where: { $0.id == id }) else { return }
+        let removed = waitingJobs.remove(at: idx)
+        removed.cont.resume(throwing: CancellationError())
+    }
+
+    private func releaseExecutionSlot() {
+        if !waitingJobs.isEmpty {
+            let next = waitingJobs.removeFirst()
+            next.cont.resume()
+        } else {
+            isExecutingJob = false
+            armIdleTeardown()
+        }
     }
 
     /// Fast non-queued JS thread liveness probe (`window.__meineOrtReady === true`) bounded by `timeoutMs`.
@@ -1474,27 +2023,9 @@ final class LocalONNXRuntimeBridge {
     }
 
     func executeMethod(_ method: String, payload: [String: Any], priority: Int) async throws -> [String: Any] {
-        let clampedPriority = max(0, min(2, priority))
-        idleTeardownTask?.cancel()
-        idleTeardownTask = nil
-        if isExecutingJob {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                if let insertIdx = waitingJobs.firstIndex(where: { $0.priority < clampedPriority }) {
-                    waitingJobs.insert((clampedPriority, cont), at: insertIdx)
-                } else {
-                    waitingJobs.append((clampedPriority, cont))
-                }
-            }
-        }
-        isExecutingJob = true
+        try await acquireExecutionSlot(priority: priority)
         defer {
-            if !waitingJobs.isEmpty {
-                let next = waitingJobs.removeFirst()
-                next.cont.resume()
-            } else {
-                isExecutingJob = false
-                armIdleTeardown()
-            }
+            releaseExecutionSlot()
         }
 
         try Task.checkCancellation()
@@ -1512,7 +2043,7 @@ final class LocalONNXRuntimeBridge {
             }
             return dict
         } catch {
-            if !navWaiter.isLoaded {
+            if !navWaiter.isLoaded || webView == nil {
                 teardownWebView()
             }
             throw LocalAIRuntimeError.bridgeExecutionFailed(error.localizedDescription)
@@ -1551,6 +2082,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
     private enum ResolvedLocalTTSEngine: Sendable {
         case vieNeu(voiceName: String)
         case ttsvn(voiceID: String, config: TTSVNVoiceConfig)
+        case korva(voice: String)
     }
 
     private init() {
@@ -1596,7 +2128,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         await LocalONNXRuntimeBridge.shared.pingResponsive(timeoutMs: timeoutMs)
     }
 
-    // MARK: 1. On-Device Vietnamese TTS (`TTSVN` VITS 22.05kHz & `VieNeu-TTS v3 Nano` 24kHz)
+    // MARK: 1. On-Device Vietnamese TTS (`TTSVN` VITS 22.05kHz, `VieNeu-TTS v3 Nano` 24kHz & `KorvaTTS` 44.1kHz)
 
     func synthesizeTTS(
         text: String,
@@ -1605,14 +2137,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         speed: Double = 1.0,
         highPriority: Bool = true
     ) async throws -> Data {
-        let preferVieNeu = modelID.lowercased().contains("vieneu")
+        let lowerModel = modelID.lowercased()
+        let preferVieNeu = lowerModel.contains("vieneu")
+        let preferKorva = lowerModel.contains("korva")
         return try await synthesizeTTS(
             text: text,
             voiceID: voicePresetID,
             preferVieNeu: preferVieNeu,
             speed: speed,
             pitch: 1.0,
-            highPriority: highPriority
+            highPriority: highPriority,
+            preferKorva: preferKorva
         )
     }
 
@@ -1622,7 +2157,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         preferVieNeu: Bool,
         speed: Double = 1.0,
         pitch: Double = 1.0,
-        highPriority: Bool = true
+        highPriority: Bool = true,
+        preferKorva: Bool = false
     ) async throws -> Data {
         let clauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(
             text,
@@ -1633,7 +2169,11 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             throw LocalAIRuntimeError.emptyInput
         }
 
-        let target = try await resolveLocalTTSEngine(voiceID: voiceID, preferVieNeu: preferVieNeu)
+        let target = try await resolveLocalTTSEngine(
+            voiceID: voiceID,
+            preferVieNeu: preferVieNeu,
+            preferKorva: preferKorva
+        )
         let clampedSpeed = max(0.5, min(2.0, speed))
 
         switch target {
@@ -1703,6 +2243,40 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 throw LocalAIRuntimeError.bridgeExecutionFailed("TTSVN không tạo ra dữ liệu âm thanh.")
             }
             return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: voiceCfg.sampleRate)
+
+        case .korva(let voiceName):
+            var combinedPCM = Data()
+            var sampleRate = 44_100
+            for (idx, item) in clauses.enumerated() {
+                try Task.checkCancellation()
+                let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                    "runKorvaTTS",
+                    payload: [
+                        "text": item.clause,
+                        "voice": voiceName,
+                        "lang": "vi",
+                        "speed": clampedSpeed,
+                        "totalSteps": 12
+                    ],
+                    priority: jobPriority
+                )
+                if let sr = (resp["sampleRate"] as? NSNumber)?.intValue, sr > 8_000 {
+                    sampleRate = sr
+                }
+                if let b64 = resp["pcm16Base64"] as? String,
+                   let pcmChunk = Data(base64Encoded: b64) {
+                    combinedPCM.append(pcmChunk)
+                    if idx < clauses.count - 1 && item.pauseMs > 0 {
+                        let silenceSamples = (sampleRate * item.pauseMs) / 1_000
+                        combinedPCM.append(Data(count: silenceSamples * 2))
+                    }
+                }
+            }
+            guard !combinedPCM.isEmpty else {
+                throw LocalAIRuntimeError.bridgeExecutionFailed("KorvaTTS không tạo ra dữ liệu âm thanh.")
+            }
+            return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: sampleRate)
         }
     }
 
@@ -1714,14 +2288,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         speed: Double = 1.0,
         highPriority: Bool = true
     ) -> AsyncThrowingStream<LocalTTSPCMClauseChunk, Error> {
-        let preferVieNeu = modelID.lowercased().contains("vieneu")
+        let lowerModel = modelID.lowercased()
+        let preferVieNeu = lowerModel.contains("vieneu")
+        let preferKorva = lowerModel.contains("korva")
         return synthesizeTTSClauseStream(
             text: text,
             voiceID: voicePresetID,
             preferVieNeu: preferVieNeu,
             speed: speed,
             pitch: 1.0,
-            highPriority: highPriority
+            highPriority: highPriority,
+            preferKorva: preferKorva
         )
     }
 
@@ -1731,7 +2308,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         preferVieNeu: Bool,
         speed: Double = 1.0,
         pitch: Double = 1.0,
-        highPriority: Bool = true
+        highPriority: Bool = true,
+        preferKorva: Bool = false
     ) -> AsyncThrowingStream<LocalTTSPCMClauseChunk, Error> {
         _ = pitch
         return AsyncThrowingStream { continuation in
@@ -1748,7 +2326,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
                     let target = try await self.resolveLocalTTSEngine(
                         voiceID: voiceID,
-                        preferVieNeu: preferVieNeu
+                        preferVieNeu: preferVieNeu,
+                        preferKorva: preferKorva
                     )
                     let clampedSpeed = max(0.5, min(2.0, speed))
 
@@ -1857,6 +2436,45 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             ))
                         }
                         continuation.finish()
+
+                    case .korva(let voiceName):
+                        let total = rawClauses.count
+                        for (idx, item) in rawClauses.enumerated() {
+                            try Task.checkCancellation()
+                            let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                            let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                                "runKorvaTTS",
+                                payload: [
+                                    "text": item.clause,
+                                    "voice": voiceName,
+                                    "lang": "vi",
+                                    "speed": clampedSpeed,
+                                    "totalSteps": 12
+                                ],
+                                priority: jobPriority
+                            )
+                            try Task.checkCancellation()
+                            guard let b64 = resp["pcm16Base64"] as? String,
+                                  let pcmData = Data(base64Encoded: b64),
+                                  pcmData.count >= 2 else {
+                                throw LocalAIRuntimeError.bridgeExecutionFailed("KorvaTTS không tạo ra dữ liệu âm thanh.")
+                            }
+                            let sampleRate = ((resp["sampleRate"] as? NSNumber)?.intValue).flatMap { $0 > 8_000 ? $0 : nil } ?? 44_100
+                            let trailingSilence = (idx < total - 1 && item.pauseMs > 0)
+                                ? (sampleRate * item.pauseMs) / 1_000
+                                : 0
+                            let floatPCM = Self.pcm16DataToFloatSamples(
+                                pcmData,
+                                trailingSilenceSamples: trailingSilence
+                            )
+                            continuation.yield(LocalTTSPCMClauseChunk(
+                                pcmSamples: floatPCM,
+                                sampleRate: sampleRate,
+                                clauseIndex: idx,
+                                totalClauses: total
+                            ))
+                        }
+                        continuation.finish()
                     }
                 } catch {
                     continuation.finish(throwing: error)
@@ -1870,21 +2488,31 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
     private func resolveLocalTTSEngine(
         voiceID: String?,
-        preferVieNeu: Bool
+        preferVieNeu: Bool,
+        preferKorva: Bool = false
     ) async throws -> ResolvedLocalTTSEngine {
-        let vieNeuInstalled = await MainActor.run {
-            LocalAIModelManager.shared.installedPackIDs.contains("vieneu-tts-v3-nano")
+        let snapshot = await MainActor.run {
+            let mgr = LocalAIModelManager.shared
+            return (
+                vieNeuInstalled: mgr.installedPackIDs.contains("vieneu-tts-v3-nano"),
+                korvaInstalled: mgr.installedPackIDs.contains("korva-tts-onnx"),
+                installedKorvaVoices: mgr.installedKorvaVoiceIDs,
+                installedTTSVN: mgr.installedTTSVNVoiceIDs,
+                defaultVoice: mgr.preferredLocalTTSVoice
+            )
         }
-        let installedTTSVN = await MainActor.run {
-            LocalAIModelManager.shared.installedTTSVNVoiceIDs
-        }
-        let defaultVoice = await MainActor.run {
-            LocalAIModelManager.shared.preferredLocalTTSVoice
-        }
+        let vieNeuInstalled = snapshot.vieNeuInstalled
+        let korvaInstalled = snapshot.korvaInstalled
+        let installedKorvaVoices = snapshot.installedKorvaVoices
+        let installedTTSVN = snapshot.installedTTSVN
+        let defaultVoice = snapshot.defaultVoice
 
-        let requestedRaw = (voiceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? voiceID!.trimmingCharacters(in: .whitespacesAndNewlines)
-            : defaultVoice
+        let requestedRaw: String = {
+            if let trimmed = voiceID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+            return defaultVoice
+        }()
 
         let senseVoiceRecentlyActive: Bool = {
             cacheLock.lock()
@@ -1896,6 +2524,32 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         let avoidVieNeuThrashing = ProcessInfo.processInfo.physicalMemory < 7_500_000_000
             && senseVoiceRecentlyActive
             && !installedTTSVN.isEmpty
+
+        let requestedKorvaID = LocalAIModelCatalog.canonicalKorvaVoiceID(for: requestedRaw)
+        let useKorva: Bool = {
+            guard korvaInstalled else { return false }
+            if preferKorva || requestedKorvaID != nil { return true }
+            if avoidVieNeuThrashing { return false }
+            if installedTTSVN.isEmpty && !vieNeuInstalled { return true }
+            return false
+        }()
+
+        if useKorva {
+            let resolvedKorvaVoice: String = {
+                if let req = requestedKorvaID, installedKorvaVoices.contains(req) {
+                    return req
+                }
+                if let def = LocalAIModelCatalog.canonicalKorvaVoiceID(for: defaultVoice),
+                   installedKorvaVoices.contains(def) {
+                    return def
+                }
+                if installedKorvaVoices.contains("ngoc_huyen") {
+                    return "ngoc_huyen"
+                }
+                return installedKorvaVoices.sorted().first ?? "ngoc_huyen"
+            }()
+            return .korva(voice: resolvedKorvaVoice)
+        }
 
         let useVieNeu: Bool = {
             if avoidVieNeuThrashing { return false }
@@ -1927,7 +2581,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         }()
 
         guard !resolvedTTSVNID.isEmpty else {
-            throw LocalAIRuntimeError.modelNotInstalled("TTSVN hoặc VieNeu-TTS v3 Nano")
+            throw LocalAIRuntimeError.modelNotInstalled("KorvaTTS, TTSVN hoặc VieNeu-TTS v3 Nano")
         }
         let cfg = try loadTTSVNConfig(voiceID: resolvedTTSVNID)
         return .ttsvn(voiceID: resolvedTTSVNID, config: cfg)
@@ -2647,9 +3301,370 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         return chars
     }
 
+    // MARK: 6. HT-Demucs FT Vocals Separation (`htdemucs-ft-vocals-onnx` — 7.8s 25% Overlap-Add)
+
+    /// Separates vocals and instrumental stems at 44.1 kHz stereo using `htdemucs_ft_vocals_fp16weights.onnx`
+    /// in 7.8s (`343,980` sample) chunks with 25% overlap-add windowing, caching results in `Caches/VocalStems/`.
+    func separateVocalsDemucs(
+        audioURL: URL,
+        progress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> (instrumentalURL: URL, vocalsURL: URL) {
+        let isInstalled = await MainActor.run {
+            LocalAIModelManager.shared.installedPackIDs.contains("htdemucs-ft-vocals-onnx")
+        }
+        guard isInstalled else {
+            throw LocalAIRuntimeError.modelNotInstalled("HT-Demucs FT Vocals ONNX")
+        }
+
+        let fm = FileManager.default
+        let cachesRoot = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        let stemsDir = cachesRoot.appendingPathComponent("VocalStems", isDirectory: true)
+        try fm.createDirectory(at: stemsDir, withIntermediateDirectories: true)
+
+        let attrs = try? fm.attributesOfItem(atPath: audioURL.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let modTime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let keyInput = "\(audioURL.standardizedFileURL.path)|\(fileSize)|\(Int64(modTime))"
+        let digest = SHA256.hash(data: Data(keyInput.utf8))
+        let cacheKey = digest.map { String(format: "%02x", $0) }.joined().prefix(24)
+
+        let instrumentalURL = stemsDir.appendingPathComponent("\(cacheKey)_instrumental.wav")
+        let vocalsURL = stemsDir.appendingPathComponent("\(cacheKey)_vocals.wav")
+        if let instSize = (try? fm.attributesOfItem(atPath: instrumentalURL.path)[.size] as? NSNumber)?.int64Value,
+           let vocSize = (try? fm.attributesOfItem(atPath: vocalsURL.path)[.size] as? NSNumber)?.int64Value,
+           instSize > 44, vocSize > 44 {
+            progress?(1.0)
+            return (instrumentalURL: instrumentalURL, vocalsURL: vocalsURL)
+        }
+
+        try Task.checkCancellation()
+        progress?(0.02)
+        let (srcL, srcR) = try Self.decodeStereo44100Float(audioURL: audioURL)
+        let totalFrames = min(srcL.count, srcR.count)
+        guard totalFrames > 0 else {
+            throw LocalAIRuntimeError.emptyInput
+        }
+
+        let segLen = 343_980
+        let overlap = segLen / 4 // 25% overlap (85,995 samples)
+        let hop = segLen - overlap // 257,985 samples
+
+        var chunkStarts: [Int] = [0]
+        if totalFrames > segLen {
+            var pos = hop
+            while pos + segLen < totalFrames {
+                chunkStarts.append(pos)
+                pos += hop
+            }
+            let lastStart = max(0, totalFrames - segLen)
+            if chunkStarts.last != lastStart {
+                chunkStarts.append(lastStart)
+            }
+        }
+
+        // Canonical symmetric triangular overlap-add weight window for click-free stem reconstruction
+        var window = [Float](repeating: 1.0, count: segLen)
+        let half = segLen / 2
+        let denom = Float(max(1, half))
+        for i in 0..<segLen {
+            let ramp = i < half ? Float(i + 1) : Float(segLen - i)
+            window[i] = max(1e-4, ramp / denom)
+        }
+
+        var vocL = [Float](repeating: 0, count: totalFrames)
+        var vocR = [Float](repeating: 0, count: totalFrames)
+        var instL = [Float](repeating: 0, count: totalFrames)
+        var instR = [Float](repeating: 0, count: totalFrames)
+        var weightSum = [Float](repeating: 0, count: totalFrames)
+
+        var mixPlanar = [Float](repeating: 0, count: 2 * segLen)
+        let totalChunks = max(1, chunkStarts.count)
+
+        for (chunkIdx, start) in chunkStarts.enumerated() {
+            try Task.checkCancellation()
+            let validLen = min(segLen, totalFrames - start)
+            mixPlanar.withUnsafeMutableBufferPointer { buf in
+                buf.initialize(repeating: 0)
+            }
+            for i in 0..<validLen {
+                mixPlanar[i] = srcL[start + i]
+                mixPlanar[segLen + i] = srcR[start + i]
+            }
+
+            let mixB64 = Self.floatArrayToBase64(mixPlanar)
+            let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                "runDemucsChunk",
+                payload: [
+                    "mixFloatBase64": mixB64,
+                    "segmentLength": segLen
+                ],
+                priority: 1
+            )
+            try Task.checkCancellation()
+
+            guard let vocB64 = resp["vocalsFloatBase64"] as? String,
+                  let instB64 = resp["instrumentalFloatBase64"] as? String,
+                  let vocChunk = Self.base64ToFloatArray(vocB64),
+                  let instChunk = Self.base64ToFloatArray(instB64),
+                  vocChunk.count >= 2 * segLen,
+                  instChunk.count >= 2 * segLen else {
+                throw LocalAIRuntimeError.bridgeExecutionFailed("HT-Demucs trả về dữ liệu tách giọng không hợp lệ.")
+            }
+
+            for i in 0..<validLen {
+                let w = window[i]
+                let dst = start + i
+                vocL[dst] += vocChunk[i] * w
+                vocR[dst] += vocChunk[segLen + i] * w
+                instL[dst] += instChunk[i] * w
+                instR[dst] += instChunk[segLen + i] * w
+                weightSum[dst] += w
+            }
+            progress?(min(0.95, 0.05 + 0.90 * (Double(chunkIdx + 1) / Double(totalChunks))))
+        }
+
+        for i in 0..<totalFrames {
+            let w = weightSum[i]
+            if w > 1e-6 {
+                let inv = 1.0 / w
+                vocL[i] *= inv
+                vocR[i] *= inv
+                instL[i] *= inv
+                instR[i] *= inv
+            }
+        }
+
+        try Self.writeStereoPCM16WAV(left: instL, right: instR, sampleRate: 44_100, to: instrumentalURL)
+        try Self.writeStereoPCM16WAV(left: vocL, right: vocR, sampleRate: 44_100, to: vocalsURL)
+        progress?(1.0)
+        return (instrumentalURL: instrumentalURL, vocalsURL: vocalsURL)
+    }
+
+    private static func decodeStereo44100Float(audioURL: URL) throws -> (left: [Float], right: [Float]) {
+        let inputFile = try AVAudioFile(forReading: audioURL)
+        let inFormat = inputFile.processingFormat
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 44_100,
+            channels: 2,
+            interleaved: false
+        ), let converter = AVAudioConverter(from: inFormat, to: targetFormat) else {
+            throw LocalAIRuntimeError.bridgeExecutionFailed("Không khởi tạo được bộ giải mã stereo 44.1 kHz.")
+        }
+
+        let estimatedOutFrames = Int(Double(inputFile.length) * (44_100.0 / max(1.0, inFormat.sampleRate))) + 4_096
+        var left: [Float] = []
+        var right: [Float] = []
+        left.reserveCapacity(max(0, estimatedOutFrames))
+        right.reserveCapacity(max(0, estimatedOutFrames))
+
+        let readCap: AVAudioFrameCount = 16_384
+        let outCap: AVAudioFrameCount = 16_384
+        guard let readBuf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: readCap),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else {
+            throw LocalAIRuntimeError.bridgeExecutionFailed("Không cấp phát được bộ đệm giải mã âm thanh.")
+        }
+
+        var inputEOF = false
+        while true {
+            outBuf.frameLength = 0
+            var convError: NSError?
+            let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+                if inputEOF {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                do {
+                    readBuf.frameLength = 0
+                    try inputFile.read(into: readBuf, frameCount: readCap)
+                    if readBuf.frameLength == 0 {
+                        inputEOF = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    outStatus.pointee = .haveData
+                    return readBuf
+                } catch {
+                    inputEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+            }
+            if let convError { throw convError }
+            let count = Int(outBuf.frameLength)
+            if count > 0, let channels = outBuf.floatChannelData {
+                let lPtr = channels[0]
+                let rPtr = targetFormat.channelCount > 1 ? channels[1] : channels[0]
+                left.append(contentsOf: UnsafeBufferPointer(start: lPtr, count: count))
+                right.append(contentsOf: UnsafeBufferPointer(start: rPtr, count: count))
+            }
+            if status == .endOfStream || status == .error || (count == 0 && inputEOF) {
+                break
+            }
+        }
+        return (left: left, right: right)
+    }
+
+    private static func writeStereoPCM16WAV(
+        left: [Float],
+        right: [Float],
+        sampleRate: Int,
+        to destinationURL: URL
+    ) throws {
+        let frameCount = min(left.count, right.count)
+        let pcmByteCount = frameCount * 4
+        var wav = Data(capacity: 44 + pcmByteCount)
+        let byteRate = UInt32(sampleRate * 4)
+        let dataSize = UInt32(truncatingIfNeeded: pcmByteCount)
+        let riffSize = UInt32(36) &+ dataSize
+
+        func appendASCII(_ s: String) { wav.append(contentsOf: s.utf8) }
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+
+        appendASCII("RIFF")
+        appendU32(riffSize)
+        appendASCII("WAVE")
+        appendASCII("fmt ")
+        appendU32(16)
+        appendU16(1) // PCM
+        appendU16(2) // Stereo
+        appendU32(UInt32(sampleRate))
+        appendU32(byteRate)
+        appendU16(4) // Block align
+        appendU16(16) // Bits per sample
+        appendASCII("data")
+        appendU32(dataSize)
+
+        var pcmBytes = [UInt8](repeating: 0, count: pcmByteCount)
+        for i in 0..<frameCount {
+            let lv = left[i].isFinite ? min(1.0, max(-1.0, left[i])) : 0
+            let rv = right[i].isFinite ? min(1.0, max(-1.0, right[i])) : 0
+            let l16 = Int16(max(-32_768, min(32_767, Int((lv * 32_767.0).rounded()))))
+            let r16 = Int16(max(-32_768, min(32_767, Int((rv * 32_767.0).rounded()))))
+            let lu = UInt16(bitPattern: l16)
+            let ru = UInt16(bitPattern: r16)
+            let off = i * 4
+            pcmBytes[off] = UInt8(lu & 0xFF)
+            pcmBytes[off + 1] = UInt8((lu >> 8) & 0xFF)
+            pcmBytes[off + 2] = UInt8(ru & 0xFF)
+            pcmBytes[off + 3] = UInt8((ru >> 8) & 0xFF)
+        }
+        wav.append(contentsOf: pcmBytes)
+        try wav.write(to: destinationURL, options: .atomic)
+    }
+
+    // MARK: 7. Comic Text Detector (`comic-text-detector-onnx` — 1024×1024 Speech Bubble Detection)
+
+    /// Detects normalized (`0...1`, top-left origin) speech bubble / text block rects using `comictextdetector.onnx`
+    /// when the optional pack is installed; returns `[]` cleanly when uninstalled or on failure.
+    func detectComicTextBubbles(cgImage: CGImage) async -> [CGRect] {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW >= 16, srcH >= 16 else { return [] }
+        let isInstalled = await MainActor.run {
+            LocalAIModelManager.shared.installedPackIDs.contains("comic-text-detector-onnx")
+        }
+        guard isInstalled else { return [] }
+
+        let inputSize = 1024
+        let scale = min(Double(inputSize) / Double(srcW), Double(inputSize) / Double(srcH))
+        let scaledW = max(1, min(inputSize, Int((Double(srcW) * scale).rounded())))
+        let scaledH = max(1, min(inputSize, Int((Double(srcH) * scale).rounded())))
+
+        var rgba = [UInt8](repeating: 0, count: inputSize * inputSize * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let rendered: Bool = rgba.withUnsafeMutableBytes { ptr in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: inputSize,
+                      height: inputSize,
+                      bitsPerComponent: 8,
+                      bytesPerRow: inputSize * 4,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .medium
+            // CGContext origin is bottom-left: place scaled image at top-left so memory y=0 matches image top.
+            ctx.draw(cgImage, in: CGRect(x: 0, y: inputSize - scaledH, width: scaledW, height: scaledH))
+            return true
+        }
+        guard rendered else { return [] }
+
+        let plane = inputSize * inputSize
+        var chw = [Float](repeating: 0, count: 3 * plane)
+        let inv255: Float = 1.0 / 255.0
+        for i in 0..<plane {
+            let off = i * 4
+            chw[i] = Float(rgba[off]) * inv255
+            chw[plane + i] = Float(rgba[off + 1]) * inv255
+            chw[2 * plane + i] = Float(rgba[off + 2]) * inv255
+        }
+
+        let b64 = Self.floatArrayToBase64(chw)
+        guard let resp = try? await LocalONNXRuntimeBridge.shared.executeMethod(
+            "runComicTextDet",
+            payload: [
+                "chwFloatBase64": b64,
+                "inputSize": inputSize,
+                "scaledWidth": scaledW,
+                "scaledHeight": scaledH,
+                "confThresh": 0.40,
+                "iouThresh": 0.35
+            ],
+            priority: 1
+        ),
+              let rawBoxes = resp["boxes"] as? [[String: Any]],
+              !rawBoxes.isEmpty else {
+            return []
+        }
+
+        var rects: [CGRect] = []
+        rects.reserveCapacity(rawBoxes.count)
+        for box in rawBoxes {
+            guard let x = (box["x"] as? NSNumber)?.doubleValue,
+                  let y = (box["y"] as? NSNumber)?.doubleValue,
+                  let w = (box["w"] as? NSNumber)?.doubleValue,
+                  let h = (box["h"] as? NSNumber)?.doubleValue else {
+                continue
+            }
+            let nx = max(0.0, min(1.0, x))
+            let ny = max(0.0, min(1.0, y))
+            let nw = max(0.0, min(1.0 - nx, w))
+            let nh = max(0.0, min(1.0 - ny, h))
+            guard nw >= 0.008, nh >= 0.008 else { continue }
+            rects.append(CGRect(x: nx, y: ny, width: nw, height: nh))
+        }
+        return rects.sorted { a, b in
+            if abs(a.minY - b.minY) > 0.03 { return a.minY < b.minY }
+            return a.minX < b.minX
+        }
+    }
+
     private static func floatArrayToBase64(_ array: [Float]) -> String {
         array.withUnsafeBufferPointer { buf in
             Data(buffer: buf).base64EncodedString()
         }
+    }
+
+    private static func base64ToFloatArray(_ b64: String) -> [Float]? {
+        guard let data = Data(base64Encoded: b64), data.count >= 4, data.count % 4 == 0 else {
+            return nil
+        }
+        let count = data.count / 4
+        var out = [Float](repeating: 0, count: count)
+        out.withUnsafeMutableBytes { dst in
+            _ = data.copyBytes(to: dst)
+        }
+        return out
     }
 }

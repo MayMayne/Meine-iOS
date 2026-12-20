@@ -714,7 +714,7 @@ struct AudioMixStudioSheet: View {
                             }
                             Spacer()
                             Button(role: .destructive) {
-                                clips.remove(at: idx)
+                                clips.removeAll { $0.id == seg.id }
                             } label: {
                                 Image(systemName: "trash")
                                     .frame(width: 44, height: 44)

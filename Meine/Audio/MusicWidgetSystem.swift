@@ -1648,15 +1648,12 @@ struct MusicWidgetCardView: View {
                 .background(Color(hex: "#F6F1E6"), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 HStack(spacing: 12) {
-                    let progress = snap.isLiveActive
-                        ? min(1, max(0, app.audioEngine.effectiveAudioSeconds / max(app.audioEngine.duration, 1)))
-                        : 0.35
-                    MusicWidgetCassetteReels(
-                        progress: progress,
+                    MusicWidgetReelLeaf(
+                        engine: app.audioEngine,
+                        isLiveActive: snap.isLiveActive,
                         accent: palette.accentColor,
                         ink: palette.primaryInkColor,
-                        shouldSpin: shouldSpin,
-                        speedRate: app.audioEngine.effectiveVarispeedRate
+                        shouldSpin: shouldSpin
                     )
                     Spacer(minLength: 0)
                     if config.showControls {
@@ -1997,17 +1994,11 @@ struct MusicWidgetCardView: View {
     }
 
     private func widgetProgressBar(palette: MusicWidgetResolvedPalette) -> some View {
-        let dur = max(app.audioEngine.duration, 1.0)
-        let frac = min(1.0, max(0.0, app.audioEngine.effectiveAudioSeconds / dur))
-        return GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule().fill(palette.primaryInkColor.opacity(0.16))
-                Capsule()
-                    .fill(palette.accentColor)
-                    .frame(width: max(4, geo.size.width * frac))
-            }
-        }
-        .frame(height: 3.5)
+        MusicWidgetProgressLeaf(
+            engine: app.audioEngine,
+            trackColor: palette.primaryInkColor.opacity(0.16),
+            fillColor: palette.accentColor
+        )
     }
 
     private func handlePlayPause(snap: MusicWidgetTrackSnapshot) {
@@ -2034,6 +2025,47 @@ struct MusicWidgetCardView: View {
         } else {
             onEdit?()
         }
+    }
+}
+
+private struct MusicWidgetProgressLeaf: View {
+    let engine: AudioPlaybackEngine
+    let trackColor: Color
+    let fillColor: Color
+
+    var body: some View {
+        let dur = max(engine.duration, 1.0)
+        let frac = min(1.0, max(0.0, engine.effectiveAudioSeconds / dur))
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(trackColor)
+                Capsule()
+                    .fill(fillColor)
+                    .frame(width: max(4, geo.size.width * frac))
+            }
+        }
+        .frame(height: 3.5)
+    }
+}
+
+private struct MusicWidgetReelLeaf: View {
+    let engine: AudioPlaybackEngine
+    let isLiveActive: Bool
+    let accent: Color
+    let ink: Color
+    let shouldSpin: Bool
+
+    var body: some View {
+        let progress = isLiveActive
+            ? min(1, max(0, engine.effectiveAudioSeconds / max(engine.duration, 1)))
+            : 0.35
+        MusicWidgetCassetteReels(
+            progress: progress,
+            accent: accent,
+            ink: ink,
+            shouldSpin: shouldSpin,
+            speedRate: engine.effectiveVarispeedRate
+        )
     }
 }
 

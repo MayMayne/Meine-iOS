@@ -151,12 +151,31 @@ struct LyricsVideoLabelsPanel: View {
                 activeOverlaysStrip
             }
 
-            if let idx = selectedOverlayIndex {
+            if let selID = selectedOverlayID,
+               let idx = project.overlays.firstIndex(where: { $0.id == selID }),
+               project.overlays.indices.contains(idx) {
+                let fallbackItem = project.overlays[idx]
+                let safeItemBinding = Binding<LyricsVideoOverlayItem>(
+                    get: {
+                        if let liveIdx = project.overlays.firstIndex(where: { $0.id == selID }),
+                           project.overlays.indices.contains(liveIdx) {
+                            return project.overlays[liveIdx]
+                        }
+                        return fallbackItem
+                    },
+                    set: { newValue in
+                        if let liveIdx = project.overlays.firstIndex(where: { $0.id == selID }),
+                           project.overlays.indices.contains(liveIdx) {
+                            project.overlays[liveIdx] = newValue
+                        }
+                    }
+                )
                 LyricsVideoOverlayItemEditor(
-                    item: $project.overlays[idx],
+                    item: safeItemBinding,
                     tealFill: tealFill,
                     currentTime: currentTime
                 )
+                .id(selID)
             }
 
             // 1-tap curated combos + import PNG / custom text badge

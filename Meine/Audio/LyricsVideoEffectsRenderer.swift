@@ -556,7 +556,7 @@ enum LyricsVideoEffectsRenderer {
     ) {
         guard intensity > 0.02, rect.width > 0, rect.height > 0 else { return }
         let frameTick = time.isFinite ? Int(floor(time * 24.0)) : 0
-        let tile = (cache ?? fallbackGrainCache).grainTile(variant: frameTick)
+        guard let tile = (cache ?? fallbackGrainCache).grainTile(variant: frameTick) else { return }
         let tileSide = max(32, 256 * scale)
         var seed = UInt64(bitPattern: Int64(frameTick)) &* 6364136223846793005 &+ 1442695040888963407
         seed = seed &* 2862933555777941757 &+ 3037000493

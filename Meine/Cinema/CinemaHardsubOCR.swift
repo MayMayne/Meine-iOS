@@ -1896,19 +1896,20 @@ struct CinemaSubtitleEditorSheet: View {
     }
 
     private var nearestActiveCueID: Int? {
-        guard !filteredIndices.isEmpty else { return nil }
+        let validIndices = filteredIndices.filter { editableCues.indices.contains($0) }
+        guard !validIndices.isEmpty else { return nil }
         let t = currentPlaybackSeconds
-        if let hitIdx = filteredIndices.first(where: { editableCues[$0].start <= t && t <= editableCues[$0].end }) {
+        if let hitIdx = validIndices.first(where: { editableCues[$0].start <= t && t <= editableCues[$0].end }) {
             return editableCues[hitIdx].id
         }
-        let nearestIdx = filteredIndices.min { a, b in
+        let nearestIdx = validIndices.min { a, b in
             let ca = editableCues[a]
             let cb = editableCues[b]
             let da = min(abs(ca.start - t), abs(ca.end - t))
             let db = min(abs(cb.start - t), abs(cb.end - t))
             return da < db
         }
-        return nearestIdx.map { editableCues[$0].id }
+        return nearestIdx.flatMap { editableCues.indices.contains($0) ? editableCues[$0].id : nil }
     }
 
     var body: some View {
@@ -1957,18 +1958,22 @@ struct CinemaSubtitleEditorSheet: View {
                         .buttonStyle(.borderedProminent)
                     }
                 } else {
+                    let visibleRows: [(idx: Int, cueID: Int)] = filteredIndices.compactMap { idx in
+                        guard editableCues.indices.contains(idx) else { return nil }
+                        return (idx, editableCues[idx].id)
+                    }
                     ScrollViewReader { proxy in
                         List {
-                            ForEach(filteredIndices, id: \.self) { idx in
-                                cueEditorRow(index: idx)
-                                    .id(editableCues[idx].id)
+                            ForEach(visibleRows, id: \.cueID) { row in
+                                cueEditorRow(index: row.idx, cueID: row.cueID)
+                                    .id(row.cueID)
                             }
                         }
                         .listStyle(.insetGrouped)
                         .meineCenterActiveItem(
                             proxy: proxy,
                             id: nearestActiveCueID,
-                            totalCount: filteredIndices.count,
+                            totalCount: visibleRows.count,
                             trigger: searchQuery.isEmpty ? nearestActiveCueID : nil,
                             reduceMotion: reduceMotion
                         )
@@ -2031,132 +2036,153 @@ struct CinemaSubtitleEditorSheet: View {
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
-    private func cueEditorRow(index idx: Int) -> some View {
-        let cue = editableCues[idx]
-        let isNearPlayback = currentPlaybackSeconds >= cue.start && currentPlaybackSeconds <= cue.end
-
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    HapticTap.selection()
-                    onSeekTo(cue.start)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "play.fill")
-                            .font(.caption2)
-                        Text("#\(idx + 1) · \(SRTExporter.formatTimestamp(cue.start)) → \(SRTExporter.formatTimestamp(cue.end))")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                    }
-                    .foregroundStyle(isNearPlayback ? .white : accentColor)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(isNearPlayback ? accentColor : accentColor.opacity(0.14), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Button {
-                    HapticTap.light()
-                    retranslatingCueID = cue.id
-                    let targetCue = cue
-                    Task {
-                        if let fresh = await onRetranslateCue(targetCue), !fresh.isEmpty {
-                            editableTranslations[targetCue.id] = fresh
-                        }
-                        retranslatingCueID = nil
-                    }
-                } label: {
-                    if retranslatingCueID == cue.id {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(accentColor)
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(retranslatingCueID != nil)
-                .accessibilityLabel("Dịch lại câu này bằng AI")
-
-                Button(role: .destructive) {
-                    HapticTap.light()
-                    let removedID = editableCues[idx].id
-                    editableCues.remove(at: idx)
-                    editableTranslations.removeValue(forKey: removedID)
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.caption)
-                        .foregroundStyle(.red.opacity(0.85))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Xóa câu phụ đề")
-            }
-
-            HStack(spacing: 12) {
-                HStack(spacing: 4) {
-                    Text("Đầu:")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Button("-0.2s") {
-                        editableCues[idx].start = max(0, editableCues[idx].start - 0.2)
-                    }.font(.caption2.monospacedDigit())
-                    Button("+0.2s") {
-                        editableCues[idx].start = min(editableCues[idx].end - 0.2, editableCues[idx].start + 0.2)
-                    }.font(.caption2.monospacedDigit())
-                }
-                Spacer()
-                HStack(spacing: 4) {
-                    Text("Cuối:")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Button("-0.2s") {
-                        editableCues[idx].end = max(editableCues[idx].start + 0.25, editableCues[idx].end - 0.2)
-                    }.font(.caption2.monospacedDigit())
-                    Button("+0.2s") {
-                        editableCues[idx].end += 0.2
-                    }.font(.caption2.monospacedDigit())
-                }
-            }
-            .buttonStyle(.borderless)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Lời gốc")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                TextField("Lời thoại gốc…", text: Binding(
-                    get: { editableCues.indices.contains(idx) ? editableCues[idx].text : "" },
-                    set: { newVal in
-                        if editableCues.indices.contains(idx) {
-                            editableCues[idx].text = newVal
-                        }
-                    }
-                ), axis: .vertical)
-                .font(.subheadline)
-                .textFieldStyle(.roundedBorder)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Bản dịch (tuỳ chỉnh)")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(accentColor)
-                TextField("Nhập bản dịch tiếng Việt…", text: Binding(
-                    get: { editableTranslations[cue.id] ?? "" },
-                    set: { newVal in
-                        let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmed.isEmpty {
-                            editableTranslations.removeValue(forKey: cue.id)
-                        } else {
-                            editableTranslations[cue.id] = newVal
-                        }
-                    }
-                ), axis: .vertical)
-                .font(.subheadline)
-                .textFieldStyle(.roundedBorder)
-            }
+    private func liveCueIndex(for cueID: Int, fallback idx: Int) -> Int? {
+        if editableCues.indices.contains(idx), editableCues[idx].id == cueID {
+            return idx
         }
-        .padding(.vertical, 4)
+        return editableCues.firstIndex(where: { $0.id == cueID })
+    }
+
+    @ViewBuilder
+    private func cueEditorRow(index idx: Int, cueID: Int) -> some View {
+        if let resolvedIdx = liveCueIndex(for: cueID, fallback: idx),
+           editableCues.indices.contains(resolvedIdx) {
+            let cue = editableCues[resolvedIdx]
+            let isNearPlayback = currentPlaybackSeconds >= cue.start && currentPlaybackSeconds <= cue.end
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        HapticTap.selection()
+                        onSeekTo(cue.start)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.fill")
+                                .font(.caption2)
+                            Text("#\(resolvedIdx + 1) · \(SRTExporter.formatTimestamp(cue.start)) → \(SRTExporter.formatTimestamp(cue.end))")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                        }
+                        .foregroundStyle(isNearPlayback ? .white : accentColor)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(isNearPlayback ? accentColor : accentColor.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        HapticTap.light()
+                        retranslatingCueID = cue.id
+                        let targetCue = cue
+                        Task {
+                            if let fresh = await onRetranslateCue(targetCue), !fresh.isEmpty {
+                                editableTranslations[targetCue.id] = fresh
+                            }
+                            retranslatingCueID = nil
+                        }
+                    } label: {
+                        if retranslatingCueID == cue.id {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accentColor)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(retranslatingCueID != nil)
+                    .accessibilityLabel("Dịch lại câu này bằng AI")
+
+                    Button(role: .destructive) {
+                        HapticTap.light()
+                        editableCues.removeAll { $0.id == cueID }
+                        editableTranslations.removeValue(forKey: cueID)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                            .foregroundStyle(.red.opacity(0.85))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Xóa câu phụ đề")
+                }
+
+                HStack(spacing: 12) {
+                    HStack(spacing: 4) {
+                        Text("Đầu:")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Button("-0.2s") {
+                            guard let i = liveCueIndex(for: cueID, fallback: resolvedIdx),
+                                  editableCues.indices.contains(i) else { return }
+                            editableCues[i].start = max(0, editableCues[i].start - 0.2)
+                        }.font(.caption2.monospacedDigit())
+                        Button("+0.2s") {
+                            guard let i = liveCueIndex(for: cueID, fallback: resolvedIdx),
+                                  editableCues.indices.contains(i) else { return }
+                            editableCues[i].start = min(editableCues[i].end - 0.2, editableCues[i].start + 0.2)
+                        }.font(.caption2.monospacedDigit())
+                    }
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Text("Cuối:")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Button("-0.2s") {
+                            guard let i = liveCueIndex(for: cueID, fallback: resolvedIdx),
+                                  editableCues.indices.contains(i) else { return }
+                            editableCues[i].end = max(editableCues[i].start + 0.25, editableCues[i].end - 0.2)
+                        }.font(.caption2.monospacedDigit())
+                        Button("+0.2s") {
+                            guard let i = liveCueIndex(for: cueID, fallback: resolvedIdx),
+                                  editableCues.indices.contains(i) else { return }
+                            editableCues[i].end += 0.2
+                        }.font(.caption2.monospacedDigit())
+                    }
+                }
+                .buttonStyle(.borderless)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Lời gốc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    TextField("Lời thoại gốc…", text: Binding(
+                        get: {
+                            guard let i = liveCueIndex(for: cueID, fallback: resolvedIdx),
+                                  editableCues.indices.contains(i) else { return "" }
+                            return editableCues[i].text
+                        },
+                        set: { newVal in
+                            guard let i = liveCueIndex(for: cueID, fallback: resolvedIdx),
+                                  editableCues.indices.contains(i) else { return }
+                            editableCues[i].text = newVal
+                        }
+                    ), axis: .vertical)
+                    .font(.subheadline)
+                    .textFieldStyle(.roundedBorder)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Bản dịch (tuỳ chỉnh)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accentColor)
+                    TextField("Nhập bản dịch tiếng Việt…", text: Binding(
+                        get: { editableTranslations[cueID] ?? "" },
+                        set: { newVal in
+                            let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
+                                editableTranslations.removeValue(forKey: cueID)
+                            } else {
+                                editableTranslations[cueID] = newVal
+                            }
+                        }
+                    ), axis: .vertical)
+                    .font(.subheadline)
+                    .textFieldStyle(.roundedBorder)
+                }
+            }
+            .padding(.vertical, 4)
+        }
     }
 
     private func addCueAtCurrentTime() {

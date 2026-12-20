@@ -29,6 +29,7 @@ private struct PickedStudioVideo: Transferable {
 
 struct LyricsVideoStudioView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(AppModel.self) private var app
 
     let track: CatalogItem
@@ -325,7 +326,7 @@ struct LyricsVideoStudioView: View {
                 let fitW = min(availW, availH * ratio)
                 let fitH = fitW / ratio
 
-                TimelineView(.periodic(from: .now, by: isExporting ? 30.0 : (engine.playing ? 0.055 : 0.45))) { ctx in
+                TimelineView(.animation(minimumInterval: ThermalGovernor.shared.tier >= .throttled ? 0.12 : 0.066, paused: !engine.playing || isExporting || scenePhase != .active)) { ctx in
                     let t = scrubPreviewTime ?? (engine.playing ? engine.currentLiveSeconds(at: ctx.date) : engine.effectiveAudioSeconds)
                     let frameImg = renderedCanvasImage(at: t, canvasSize: CGSize(width: fitW, height: fitH))
                     let off = activeCanvasOffset
@@ -715,15 +716,28 @@ struct LyricsVideoStudioView: View {
                 }
                 if let selID = selectedClipID,
                    let idx = project.mediaClips.firstIndex(where: { $0.id == selID }),
+                   project.mediaClips.indices.contains(idx),
                    project.mediaClips[idx].kind == .image {
+                    let currentDuration = project.mediaClips[idx].duration
                     studioSlider(
                         title: "Thời lượng ảnh #\(idx + 1)",
                         value: Binding(
-                            get: { project.mediaClips[idx].duration },
-                            set: { project.mediaClips[idx].duration = $0 }
+                            get: {
+                                if let liveIdx = project.mediaClips.firstIndex(where: { $0.id == selID }),
+                                   project.mediaClips.indices.contains(liveIdx) {
+                                    return project.mediaClips[liveIdx].duration
+                                }
+                                return currentDuration
+                            },
+                            set: { newVal in
+                                if let liveIdx = project.mediaClips.firstIndex(where: { $0.id == selID }),
+                                   project.mediaClips.indices.contains(liveIdx) {
+                                    project.mediaClips[liveIdx].duration = newVal
+                                }
+                            }
                         ),
                         range: 1.5...20.0,
-                        valueText: String(format: "%.1fs", project.mediaClips[idx].duration)
+                        valueText: String(format: "%.1fs", currentDuration)
                     )
                 }
             }

@@ -338,6 +338,49 @@ struct SpotifyStageView: View {
     }
 }
 
+// MARK: - Thermal-Aware Static-Rasterized Rotating Layer
+
+private struct ThermalRotatingLayer<Content: View>: View {
+    @Environment(\.scenePhase) private var scenePhase
+    let isPlaying: Bool
+    let reduceMotion: Bool
+    let speedRate: Float
+    let rotationClock: VinylRotationClock
+    let content: Content
+
+    init(
+        isPlaying: Bool,
+        reduceMotion: Bool,
+        speedRate: Float,
+        rotationClock: VinylRotationClock,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.isPlaying = isPlaying
+        self.reduceMotion = reduceMotion
+        self.speedRate = speedRate
+        self.rotationClock = rotationClock
+        self.content = content()
+    }
+
+    var body: some View {
+        let tier = ThermalGovernor.shared.tier
+        let spinInterval: TimeInterval = {
+            switch tier {
+            case .nominal: return 1.0 / 24.0
+            case .moderate: return 1.0 / 12.0
+            case .throttled: return 1.0 / 8.0
+            case .critical: return 1.0 / 6.0
+            }
+        }()
+        let activeSpin = isPlaying && !reduceMotion && scenePhase == .active && tier < .critical
+        TimelineView(.animation(minimumInterval: spinInterval, paused: !activeSpin)) { ctx in
+            let angle = rotationClock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate)
+            content
+                .rotationEffect(.degrees(angle))
+        }
+    }
+}
+
 // MARK: - Template 3: Silky 120Hz ProMotion Vinyl Turntable + Animated Tonearm
 
 struct VinylTurntableStageView: View {
@@ -360,12 +403,14 @@ struct VinylTurntableStageView: View {
     var body: some View {
         VStack(spacing: 14) {
             ZStack(alignment: .topTrailing) {
-                let activeSpin = isPlaying && !reduceMotion && scenePhase == .active
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeSpin)) { ctx in
-                    let angle = rotationClock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate)
+                ThermalRotatingLayer(
+                    isPlaying: isPlaying,
+                    reduceMotion: reduceMotion,
+                    speedRate: speedRate,
+                    rotationClock: rotationClock
+                ) {
                     vinylPlatter
                         .drawingGroup()
-                        .rotationEffect(.degrees(angle))
                 }
                 .onTapGesture {
                     HapticTap.selection()
@@ -923,12 +968,14 @@ struct CDCrystalStageView: View {
                             )
                     )
 
-                let activeSpin = isPlaying && !reduceMotion && scenePhase == .active
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeSpin)) { ctx in
-                    let angle = rotationClock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate)
+                ThermalRotatingLayer(
+                    isPlaying: isPlaying,
+                    reduceMotion: reduceMotion,
+                    speedRate: speedRate,
+                    rotationClock: rotationClock
+                ) {
                     crystalDisc(size: clampedDisc)
                         .drawingGroup()
-                        .rotationEffect(.degrees(angle))
                 }
                 .onTapGesture {
                     HapticTap.selection()
@@ -1516,12 +1563,22 @@ struct CassetteDeckStageView: View {
                                     .strokeBorder(.white.opacity(0.18), lineWidth: 1)
                             )
 
-                        let activeSpin = isPlaying && !reduceMotion && scenePhase == .active
-                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !activeSpin)) { ctx in
+                        let tier = ThermalGovernor.shared.tier
+                        let spinInterval: TimeInterval = {
+                            switch tier {
+                            case .nominal: return 1.0 / 24.0
+                            case .moderate: return 1.0 / 12.0
+                            case .throttled: return 1.0 / 8.0
+                            case .critical: return 1.0 / 6.0
+                            }
+                        }()
+                        let activeSpin = isPlaying && !reduceMotion && scenePhase == .active && tier < .critical
+                        let staticHub = cassetteReelHub.drawingGroup()
+                        TimelineView(.animation(minimumInterval: spinInterval, paused: !activeSpin)) { ctx in
                             let angle = rotationClock.degrees(at: ctx.date, isPlaying: activeSpin, speedRate: speedRate)
                             HStack(spacing: deckW * 0.16) {
-                                cassetteReel(tapeDiameter: leftTapeSize, angle: angle)
-                                cassetteReel(tapeDiameter: rightTapeSize, angle: angle * 1.18 + 18)
+                                cassetteReel(tapeDiameter: leftTapeSize, hub: staticHub, angle: angle)
+                                cassetteReel(tapeDiameter: rightTapeSize, hub: staticHub, angle: angle * 1.18 + 18)
                             }
                         }
                         .clipped()
@@ -1576,7 +1633,26 @@ struct CassetteDeckStageView: View {
         }
     }
 
-    private func cassetteReel(tapeDiameter: CGFloat, angle: Double) -> some View {
+    private var cassetteReelHub: some View {
+        ZStack {
+            Circle()
+                .fill(Color(hex: "#E2E8F0"))
+                .frame(width: 28, height: 28)
+            ForEach(0..<6, id: \.self) { i in
+                Rectangle()
+                    .fill(Color(hex: "#0F172A"))
+                    .frame(width: 3, height: 9)
+                    .offset(y: -8)
+                    .rotationEffect(.degrees(Double(i) * 60))
+            }
+            Circle()
+                .fill(Color(hex: "#0F172A"))
+                .frame(width: 13, height: 13)
+        }
+        .frame(width: 28, height: 28)
+    }
+
+    private func cassetteReel<Hub: View>(tapeDiameter: CGFloat, hub: Hub, angle: Double) -> some View {
         ZStack {
             // Wound brown magnetic tape spool
             Circle()
@@ -1590,23 +1666,9 @@ struct CassetteDeckStageView: View {
                 )
                 .frame(width: tapeDiameter, height: tapeDiameter)
 
-            // White toothed inner hub
-            ZStack {
-                Circle()
-                    .fill(Color(hex: "#E2E8F0"))
-                    .frame(width: 28, height: 28)
-                ForEach(0..<6, id: \.self) { i in
-                    Rectangle()
-                        .fill(Color(hex: "#0F172A"))
-                        .frame(width: 3, height: 9)
-                        .offset(y: -8)
-                        .rotationEffect(.degrees(Double(i) * 60))
-                }
-                Circle()
-                    .fill(Color(hex: "#0F172A"))
-                    .frame(width: 13, height: 13)
-            }
-            .rotationEffect(.degrees(angle))
+            // White toothed inner hub (pre-rasterized once outside TimelineView)
+            hub
+                .rotationEffect(.degrees(angle))
         }
         .frame(width: 60, height: 60)
     }

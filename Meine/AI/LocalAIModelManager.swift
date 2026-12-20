@@ -2,8 +2,9 @@ import AVFoundation
 import Foundation
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 
-// MARK: - On-Device Local AI Model Pack Catalog (VieNeu-TTS v3, TTSVN, SenseVoice STT, Silero VAD, Voice Gender, PP-OCRv6)
+// MARK: - On-Device Local AI Model Pack Catalog (VieNeu-TTS v3, TTSVN, KorvaTTS, HT-Demucs, SenseVoice STT, Silero VAD, Voice Gender, PP-OCRv6, ComicTextDetector)
 
 struct LocalAIModelFile: Identifiable, Hashable, Sendable {
     var id: String { relativePath }
@@ -15,6 +16,7 @@ struct LocalAIModelFile: Identifiable, Hashable, Sendable {
 enum LocalAIModelCategory: String, CaseIterable, Identifiable, Sendable {
     case tts = "TTS Giọng nói"
     case stt = "STT Phụ đề"
+    case audioSeparation = "Tách nhạc & Karaoke AI"
     case vadAudio = "VAD & Phân loại"
     case ocr = "OCR Truyện/Phim"
     case samples = "Mẫu giọng"
@@ -24,6 +26,7 @@ enum LocalAIModelCategory: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .tts: return "waveform.and.mic"
         case .stt: return "captions.bubble.fill"
+        case .audioSeparation: return "music.mic"
         case .vadAudio: return "ear.and.waveform"
         case .ocr: return "text.viewfinder"
         case .samples: return "speaker.wave.2.circle.fill"
@@ -47,6 +50,29 @@ struct LocalAIModelPack: Identifiable, Hashable, Sendable {
             return String(format: "%.2f GB", totalMB / 1024.0)
         }
         return totalMB >= 10 ? String(format: "%.0f MB", totalMB) : String(format: "%.1f MB", totalMB)
+    }
+}
+
+/// Strictly on-demand downloadable or user-imported cloned voice reference pack.
+/// Stored outside the app bundle under `Application Support/MeineLocalAI/custom-voice-packs/<id>/`.
+struct LocalAIVoicePack: Identifiable, Hashable, Codable, Sendable {
+    let id: String
+    let displayName: String
+    let subtitle: String
+    let language: String
+    let gender: String
+    let refText: String
+    let refAudioURL: String
+    let previewAudioURL: String
+    let metadataURL: String
+    let totalKB: Int
+    let isUserImported: Bool
+
+    var formattedSize: String {
+        if totalKB >= 1024 {
+            return String(format: "%.1f MB", Double(totalKB) / 1024.0)
+        }
+        return "\(max(1, totalKB)) KB"
     }
 }
 
@@ -78,6 +104,54 @@ enum LocalAIModelCatalog {
         ("thien_tam", "Thiện Tâm")
     ]
 
+    static let korvaBaseURL = "https://huggingface.co/dogenthq/KorvaTTS/resolve/main"
+
+    static let korvaVoices: [(id: String, displayName: String)] = [
+        ("ngoc_huyen", "Ngọc Huyền (Nữ · KorvaTTS)"),
+        ("bao_kim", "Bảo Kim (Nữ · KorvaTTS)"),
+        ("khanh_vy", "Khánh Vy (Nữ · KorvaTTS)"),
+        ("phuong_linh", "Phương Linh (Nữ · KorvaTTS)"),
+        ("quynh_nhu", "Quỳnh Như (Nữ · KorvaTTS)"),
+        ("gia_bao", "Gia Bảo (Nam · KorvaTTS)"),
+        ("hoang_nam", "Hoàng Nam (Nam · KorvaTTS)"),
+        ("huu_dat", "Hữu Đạt (Nam · KorvaTTS)"),
+        ("quang_huy", "Quang Huy (Nam · KorvaTTS)"),
+        ("thanh_phong", "Thanh Phong (Nam · KorvaTTS)")
+    ]
+
+    static let voicePacksCDNBaseURL = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/ai-voices"
+    static let voicePacksRawFallbackBaseURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/ai-voices"
+
+    /// Strictly on-demand downloadable cloned voice packs hosted outside the IPA.
+    static let downloadableVoicePacks: [LocalAIVoicePack] = [
+        LocalAIVoicePack(
+            id: "voice-nomadland-vi",
+            displayName: "Giọng Nomadland (Clone)",
+            subtitle: "Giọng tự sự trầm ấm tiếng Việt · đã tách nền sạch",
+            language: "vi",
+            gender: "male",
+            refText: "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình",
+            refAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/ref.wav",
+            previewAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/preview.wav",
+            metadataURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/voice.json",
+            totalKB: 429,
+            isUserImported: false
+        ),
+        LocalAIVoicePack(
+            id: "voice-tiktok-vi",
+            displayName: "Giọng Review Tiếng Việt (Clone)",
+            subtitle: "Giọng đọc sáng, rõ nét tiếng Việt · đã tách nền sạch",
+            language: "vi",
+            gender: "female",
+            refText: "Xin chào mọi người, hôm nay chúng ta cùng khám phá một câu chuyện rất thú vị.",
+            refAudioURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/ref.wav",
+            previewAudioURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/preview.wav",
+            metadataURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/voice.json",
+            totalKB: 388,
+            isUserImported: false
+        )
+    ]
+
     static let ppOCRDictionaryURL = "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.yml"
 
     static let allPacks: [LocalAIModelPack] = {
@@ -99,6 +173,26 @@ enum LocalAIModelCatalog {
                 LocalAIModelFile(relativePath: "text_encoder.onnx", downloadURL: "\(vieNeuBase)/text_encoder.onnx", expectedBytes: 26_519_943),
                 LocalAIModelFile(relativePath: "duration_predictor.onnx", downloadURL: "\(vieNeuBase)/duration_predictor.onnx", expectedBytes: 727_809),
                 LocalAIModelFile(relativePath: "config.json", downloadURL: "\(vieNeuBase)/config.json", expectedBytes: 2_927)
+            ]
+        )
+
+        let korvaPack = LocalAIModelPack(
+            id: "korva-tts-onnx",
+            name: "KorvaTTS — Giọng Việt-Anh 44.1 kHz",
+            subtitle: "Flow-matching 44.1 kHz · Code-switching Việt-Anh · Kèm giọng Ngọc Huyền (tải thêm 9 giọng rời)",
+            category: .tts,
+            engineLabel: "ONNX · 44.1 kHz",
+            licenseOrSource: "Apache-2.0 · dogenthq/KorvaTTS",
+            totalMB: 397.9,
+            voices: korvaVoices.map(\.id),
+            files: [
+                LocalAIModelFile(relativePath: "onnx/duration_predictor.onnx", downloadURL: "\(korvaBaseURL)/onnx/duration_predictor.onnx", expectedBytes: 3_573_391),
+                LocalAIModelFile(relativePath: "onnx/text_encoder.onnx", downloadURL: "\(korvaBaseURL)/onnx/text_encoder.onnx", expectedBytes: 35_678_255),
+                LocalAIModelFile(relativePath: "onnx/vector_estimator.onnx", downloadURL: "\(korvaBaseURL)/onnx/vector_estimator.onnx", expectedBytes: 256_700_640),
+                LocalAIModelFile(relativePath: "onnx/vocoder.onnx", downloadURL: "\(korvaBaseURL)/onnx/vocoder.onnx", expectedBytes: 101_426_104),
+                LocalAIModelFile(relativePath: "onnx/tts.json", downloadURL: "\(korvaBaseURL)/onnx/tts.json", expectedBytes: 8_493),
+                LocalAIModelFile(relativePath: "onnx/unicode_indexer.json", downloadURL: "\(korvaBaseURL)/onnx/unicode_indexer.json", expectedBytes: 277_676),
+                LocalAIModelFile(relativePath: "voice_styles/ngoc_huyen.json", downloadURL: "\(korvaBaseURL)/voice_styles/ngoc_huyen.json", expectedBytes: 273_504)
             ]
         )
 
@@ -132,6 +226,24 @@ enum LocalAIModelCatalog {
             files: [
                 LocalAIModelFile(relativePath: "model.int8.onnx", downloadURL: "\(senseBase)/model.int8.onnx", expectedBytes: 239_233_841),
                 LocalAIModelFile(relativePath: "tokens.txt", downloadURL: "\(senseBase)/tokens.txt", expectedBytes: 315_894)
+            ]
+        )
+
+        let htdemucsPack = LocalAIModelPack(
+            id: "htdemucs-ft-vocals-onnx",
+            name: "HT-Demucs FT — Tách giọng hát AI (Karaoke)",
+            subtitle: "Tách giọng hát & nhạc nền sạch 44.1 kHz Stereo cho Karaoke và Voice Clone",
+            category: .audioSeparation,
+            engineLabel: "ONNX FP16 · 165.6 MB",
+            licenseOrSource: "MIT · StemSplitio/htdemucs-ft-vocals-onnx",
+            totalMB: 165.6,
+            voices: [],
+            files: [
+                LocalAIModelFile(
+                    relativePath: "htdemucs_ft_vocals_fp16weights.onnx",
+                    downloadURL: "https://huggingface.co/StemSplitio/htdemucs-ft-vocals-onnx/resolve/main/htdemucs_ft_vocals_fp16weights.onnx",
+                    expectedBytes: 165_612_636
+                )
             ]
         )
 
@@ -199,6 +311,24 @@ enum LocalAIModelCatalog {
             ]
         )
 
+        let comicTextDetectorPack = LocalAIModelPack(
+            id: "comic-text-detector-onnx",
+            name: "Comic Text Detector — Nhận diện khung thoại Manga",
+            subtitle: "Phát hiện bong bóng thoại truyện tranh 1024px bổ trợ Apple Vision & PP-OCRv6",
+            category: .ocr,
+            engineLabel: "CTD ONNX · 93.8 MB",
+            licenseOrSource: "GPL-3.0 upstream · ameraino11/vibe-manga-models",
+            totalMB: 93.8,
+            voices: [],
+            files: [
+                LocalAIModelFile(
+                    relativePath: "comictextdetector.onnx",
+                    downloadURL: "https://huggingface.co/ameraino11/vibe-manga-models/resolve/main/mokuro/ctd/comictextdetector.onnx",
+                    expectedBytes: 93_758_169
+                )
+            ]
+        )
+
         let samplesPack = LocalAIModelPack(
             id: "vax-voice-samples",
             name: "Bộ 200 Mẫu Giọng Nghe Thử (MP3)",
@@ -217,7 +347,18 @@ enum LocalAIModelCatalog {
             ]
         )
 
-        return [sileroPack, genderPack, ttsvnStarterPack, vieNeuPack, senseVoicePack, ocrPack, samplesPack]
+        return [
+            sileroPack,
+            genderPack,
+            ttsvnStarterPack,
+            vieNeuPack,
+            korvaPack,
+            senseVoicePack,
+            htdemucsPack,
+            ocrPack,
+            comicTextDetectorPack,
+            samplesPack
+        ]
     }()
 
     /// Maps either a TTSVN voice ID (`"viet_thao"`), legacy display label (`"Việt Thảo"` / `"Việt Thảo (Nam trầm)"`),
@@ -243,9 +384,44 @@ enum LocalAIModelCatalog {
         guard !trimmed.isEmpty else { return nil }
         return vieNeuNanoVoices.first { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
     }
+
+    /// Maps a KorvaTTS voice ID (`"ngoc_huyen"`, `"korva:ngoc_huyen"`) or display name to its canonical KorvaTTS voice ID.
+    nonisolated static func canonicalKorvaVoiceID(for raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let explicitKorvaPrefix = trimmed.lowercased().hasPrefix("korva:")
+        if explicitKorvaPrefix {
+            trimmed = String(trimmed.dropFirst("korva:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        for v in korvaVoices {
+            if v.id.caseInsensitiveCompare(trimmed) == .orderedSame
+                || v.displayName.caseInsensitiveCompare(trimmed) == .orderedSame {
+                return v.id
+            }
+            // Match bare Vietnamese short names except "Ngọc Huyền" unless prefixed with "korva:" (to keep TTSVN "Ngọc Huyền" legacy mapping unambiguous)
+            let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+            if (explicitKorvaPrefix || v.id != "ngoc_huyen")
+                && shortName.caseInsensitiveCompare(trimmed) == .orderedSame {
+                return v.id
+            }
+        }
+        return nil
+    }
 }
 
 // MARK: - Resumable Local AI Model Manager
+
+private final class LocalAIVoicePreviewDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+    let onFinish: @Sendable () -> Void
+
+    init(onFinish: @escaping @Sendable () -> Void) {
+        self.onFinish = onFinish
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        onFinish()
+    }
+}
 
 @MainActor
 @Observable
@@ -254,11 +430,23 @@ final class LocalAIModelManager {
 
     var installedPackIDs: Set<String> = []
     var installedTTSVNVoiceIDs: Set<String> = []
+    var installedKorvaVoiceIDs: Set<String> = []
+    var installedVoicePackIDs: Set<String> = []
+    var userImportedVoicePacks: [LocalAIVoicePack] = []
+
     var activeDownloads: [String: Double] = [:]
     var activeStatusText: [String: String] = [:]
     var lastErrorByPack: [String: String] = [:]
+
     var activeVoiceDownloads: [String: Double] = [:]
     var lastErrorByVoice: [String: String] = [:]
+
+    var activeKorvaVoiceDownloads: [String: Double] = [:]
+    var lastErrorByKorvaVoice: [String: String] = [:]
+
+    var activeVoicePackDownloads: [String: Double] = [:]
+    var lastErrorByVoicePack: [String: String] = [:]
+    var activePreviewVoicePackID: String? = nil
 
     var preferredLocalTTSVoice: String = {
         let saved = UserDefaults.standard.string(forKey: "meine.localai.ttsVoice") ?? "viet_thao"
@@ -272,8 +460,22 @@ final class LocalAIModelManager {
         }
     }
 
+    var selectedCustomVoicePackID: String? = UserDefaults.standard.string(forKey: "meine.localai.selectedCustomVoicePackID") {
+        didSet {
+            if let id = selectedCustomVoicePackID, !id.isEmpty {
+                UserDefaults.standard.set(id, forKey: "meine.localai.selectedCustomVoicePackID")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "meine.localai.selectedCustomVoicePackID")
+            }
+        }
+    }
+
     private var downloadTasks: [String: Task<Void, Never>] = [:]
     private var voiceDownloadTasks: [String: Task<Void, Never>] = [:]
+    private var korvaVoiceDownloadTasks: [String: Task<Void, Never>] = [:]
+    private var voicePackDownloadTasks: [String: Task<Void, Never>] = [:]
+    private var voicePackPreviewPlayer: AVAudioPlayer?
+    private var voicePackPreviewDelegate: LocalAIVoicePreviewDelegate?
 
     private init() {
         refreshInstalledState()
@@ -281,6 +483,14 @@ final class LocalAIModelManager {
 
     var hasAnyInstalledTTSVNVoice: Bool {
         !installedTTSVNVoiceIDs.isEmpty
+    }
+
+    var hasAnyInstalledKorvaVoice: Bool {
+        !installedKorvaVoiceIDs.isEmpty
+    }
+
+    var allAvailableVoicePacks: [LocalAIVoicePack] {
+        LocalAIModelCatalog.downloadableVoicePacks + userImportedVoicePacks
     }
 
     nonisolated static var storageRootURL: URL {
@@ -293,12 +503,26 @@ final class LocalAIModelManager {
         storageRootURL.appendingPathComponent(packID, isDirectory: true)
     }
 
+    nonisolated static var customVoicePacksRootURL: URL {
+        storageRootURL.appendingPathComponent("custom-voice-packs", isDirectory: true)
+    }
+
+    nonisolated static func voicePackDirectory(for voiceID: String) -> URL {
+        customVoicePacksRootURL.appendingPathComponent(voiceID, isDirectory: true)
+    }
+
     nonisolated static func ttsvnVoicePaths(for voiceID: String) -> (onnx: URL, json: URL) {
         let dir = packDirectory(for: "ttsvn-vi-starter")
         return (
             dir.appendingPathComponent("\(voiceID).onnx"),
             dir.appendingPathComponent("\(voiceID).onnx.json")
         )
+    }
+
+    nonisolated static func korvaVoiceStyleURL(for voiceID: String) -> URL {
+        packDirectory(for: "korva-tts-onnx")
+            .appendingPathComponent("voice_styles", isDirectory: true)
+            .appendingPathComponent("\(voiceID).json")
     }
 
     nonisolated static func isTTSVNVoiceInstalledOnDisk(_ voiceID: String) -> Bool {
@@ -311,9 +535,55 @@ final class LocalAIModelManager {
         return onnxSize > 1_000_000 && jsonSize > 256
     }
 
+    nonisolated static func isKorvaVoiceInstalledOnDisk(_ voiceID: String) -> Bool {
+        let fm = FileManager.default
+        let styleURL = korvaVoiceStyleURL(for: voiceID)
+        guard let sz = (try? fm.attributesOfItem(atPath: styleURL.path)[.size] as? NSNumber)?.int64Value else {
+            return false
+        }
+        return sz >= 16
+    }
+
+    nonisolated static func voicePackAudioURL(for voiceID: String, preferPreview: Bool = false) -> URL? {
+        let fm = FileManager.default
+        let dir = voicePackDirectory(for: voiceID)
+        let candidates: [String] = preferPreview
+            ? ["preview.wav", "preview.m4a", "preview.mp3", "ref.wav", "ref.m4a", "ref.mp3"]
+            : ["ref.wav", "ref.m4a", "ref.mp3", "preview.wav", "preview.m4a", "preview.mp3"]
+        for name in candidates {
+            let u = dir.appendingPathComponent(name)
+            if let sz = (try? fm.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.int64Value, sz > 512 {
+                return u
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func isVoicePackInstalledOnDisk(_ voiceID: String) -> Bool {
+        let fm = FileManager.default
+        let metaURL = voicePackDirectory(for: voiceID).appendingPathComponent("voice.json")
+        guard let metaSize = (try? fm.attributesOfItem(atPath: metaURL.path)[.size] as? NSNumber)?.int64Value,
+              metaSize >= 16 else {
+            return false
+        }
+        return voicePackAudioURL(for: voiceID, preferPreview: false) != nil
+    }
+
+    private nonisolated static func minimumValidBytes(for fileURL: URL) -> Int64 {
+        let ext = fileURL.pathExtension.lowercased()
+        return (ext == "json" || ext == "txt") ? 16 : 513
+    }
+
     func refreshInstalledState() {
         var found: Set<String> = []
         let fm = FileManager.default
+
+        var korvaVoices: Set<String> = []
+        for v in LocalAIModelCatalog.korvaVoices where Self.isKorvaVoiceInstalledOnDisk(v.id) {
+            korvaVoices.insert(v.id)
+        }
+        installedKorvaVoiceIDs = korvaVoices
+
         for pack in LocalAIModelCatalog.allPacks {
             let dir = Self.packDirectory(for: pack.id)
             let allPresent = pack.files.allSatisfy { file in
@@ -322,10 +592,14 @@ final class LocalAIModelManager {
                 if pack.id == "pp-ocrv6-onnx" && file.relativePath == "inference.yml" {
                     return true
                 }
+                // Keep KorvaTTS recognized if the user replaced the default starter style with another Korva voice style.
+                if pack.id == "korva-tts-onnx" && file.relativePath == "voice_styles/ngoc_huyen.json" && !korvaVoices.isEmpty {
+                    return true
+                }
                 let fURL = dir.appendingPathComponent(file.relativePath)
                 guard let attrs = try? fm.attributesOfItem(atPath: fURL.path),
                       let sz = (attrs[.size] as? NSNumber)?.int64Value else { return false }
-                return sz > 512
+                return sz >= Self.minimumValidBytes(for: fURL)
             }
             if allPresent {
                 found.insert(pack.id)
@@ -338,6 +612,54 @@ final class LocalAIModelManager {
             voices.insert(v.id)
         }
         installedTTSVNVoiceIDs = voices
+
+        var installedVP: Set<String> = []
+        let builtInVoicePackIDs = Set(LocalAIModelCatalog.downloadableVoicePacks.map(\.id))
+        for vp in LocalAIModelCatalog.downloadableVoicePacks where Self.isVoicePackInstalledOnDisk(vp.id) {
+            installedVP.insert(vp.id)
+        }
+
+        var imported: [LocalAIVoicePack] = []
+        if let subdirs = try? fm.contentsOfDirectory(
+            at: Self.customVoicePacksRootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for dirURL in subdirs {
+                let vid = dirURL.lastPathComponent
+                guard !builtInVoicePackIDs.contains(vid) else { continue }
+                guard Self.isVoicePackInstalledOnDisk(vid) else { continue }
+                let metaURL = dirURL.appendingPathComponent("voice.json")
+                if let data = try? Data(contentsOf: metaURL),
+                   let decoded = try? JSONDecoder().decode(LocalAIVoicePack.self, from: data) {
+                    imported.append(decoded)
+                    installedVP.insert(decoded.id)
+                } else if let audioURL = Self.voicePackAudioURL(for: vid, preferPreview: false) {
+                    let sz = (try? fm.attributesOfItem(atPath: audioURL.path)[.size] as? NSNumber)?.int64Value ?? 1024
+                    let fallbackPack = LocalAIVoicePack(
+                        id: vid,
+                        displayName: vid,
+                        subtitle: "Giọng tùy chỉnh đã nhập từ thiết bị",
+                        language: "vi",
+                        gender: "custom",
+                        refText: "",
+                        refAudioURL: audioURL.absoluteString,
+                        previewAudioURL: audioURL.absoluteString,
+                        metadataURL: metaURL.absoluteString,
+                        totalKB: max(1, Int(sz / 1024)),
+                        isUserImported: true
+                    )
+                    imported.append(fallbackPack)
+                    installedVP.insert(vid)
+                }
+            }
+        }
+        userImportedVoicePacks = imported.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+        installedVoicePackIDs = installedVP
+
+        if let sel = selectedCustomVoicePackID, !installedVP.contains(sel) {
+            selectedCustomVoicePackID = nil
+        }
 
         if found.contains("pp-ocrv6-onnx") {
             let dictURL = Self.packDirectory(for: "pp-ocrv6-onnx").appendingPathComponent("inference.yml")
@@ -403,9 +725,10 @@ final class LocalAIModelManager {
                 for (idx, file) in pack.files.enumerated() {
                     if Task.isCancelled { return }
                     let dest = dir.appendingPathComponent(file.relativePath)
+                    let minValid = Self.minimumValidBytes(for: dest)
                     if let attrs = try? fm.attributesOfItem(atPath: dest.path),
                        let existingSize = (attrs[.size] as? NSNumber)?.int64Value,
-                       existingSize > 512,
+                       existingSize >= minValid,
                        existingSize >= Int64(Double(file.expectedBytes) * 0.85) {
                         completedBytes += max(file.expectedBytes, existingSize)
                         activeDownloads[pack.id] = min(0.99, Double(completedBytes) / Double(totalExpected))
@@ -417,7 +740,7 @@ final class LocalAIModelManager {
                     }
                     activeStatusText[pack.id] = "Tải \(idx + 1)/\(pack.files.count): \(file.relativePath)"
                     var req = URLRequest(url: remoteURL)
-                    req.timeoutInterval = 180
+                    req.timeoutInterval = 240
                     req.setValue("MeineiOS/5.39", forHTTPHeaderField: "User-Agent")
 
                     let (tmpURL, response) = try await URLSession.shared.download(for: req)
@@ -425,6 +748,7 @@ final class LocalAIModelManager {
                         try? fm.removeItem(at: tmpURL)
                         throw URLError(.badServerResponse)
                     }
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     if fm.fileExists(atPath: dest.path) {
                         try? fm.removeItem(at: dest)
                     }
@@ -481,6 +805,7 @@ final class LocalAIModelManager {
                         try? fm.removeItem(at: tmpURL)
                         throw URLError(.badServerResponse)
                     }
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     if fm.fileExists(atPath: dest.path) {
                         try? fm.removeItem(at: dest)
                     }
@@ -516,6 +841,363 @@ final class LocalAIModelManager {
         HapticTap.light()
     }
 
+    // MARK: KorvaTTS Individual Voice Styles (~271 KB JSON on-demand)
+
+    func downloadKorvaVoice(id voiceID: String) {
+        guard korvaVoiceDownloadTasks[voiceID] == nil else { return }
+        lastErrorByKorvaVoice[voiceID] = nil
+        activeKorvaVoiceDownloads[voiceID] = 0.05
+
+        let task = Task {
+            defer { korvaVoiceDownloadTasks[voiceID] = nil }
+            let fm = FileManager.default
+            let dest = Self.korvaVoiceStyleURL(for: voiceID)
+            do {
+                guard let remoteURL = URL(string: "\(LocalAIModelCatalog.korvaBaseURL)/voice_styles/\(voiceID).json") else {
+                    throw URLError(.badURL)
+                }
+                var req = URLRequest(url: remoteURL)
+                req.timeoutInterval = 90
+                req.setValue("MeineiOS/5.39", forHTTPHeaderField: "User-Agent")
+                activeKorvaVoiceDownloads[voiceID] = 0.35
+                let (tmpURL, response) = try await URLSession.shared.download(for: req)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    try? fm.removeItem(at: tmpURL)
+                    throw URLError(.badServerResponse)
+                }
+                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: dest.path) {
+                    try? fm.removeItem(at: dest)
+                }
+                try fm.moveItem(at: tmpURL, to: dest)
+                activeKorvaVoiceDownloads[voiceID] = nil
+                if installedPackIDs.contains("korva-tts-onnx") {
+                    preferredLocalTTSVoice = "korva:\(voiceID)"
+                }
+                refreshInstalledState()
+                HapticTap.success()
+            } catch {
+                activeKorvaVoiceDownloads[voiceID] = nil
+                if !Task.isCancelled {
+                    lastErrorByKorvaVoice[voiceID] = "Lỗi tải: \(error.localizedDescription)"
+                }
+            }
+        }
+        korvaVoiceDownloadTasks[voiceID] = task
+    }
+
+    func cancelKorvaVoiceDownload(id voiceID: String) {
+        korvaVoiceDownloadTasks[voiceID]?.cancel()
+        korvaVoiceDownloadTasks[voiceID] = nil
+        activeKorvaVoiceDownloads[voiceID] = nil
+    }
+
+    func removeKorvaVoice(id voiceID: String) {
+        cancelKorvaVoiceDownload(id: voiceID)
+        try? FileManager.default.removeItem(at: Self.korvaVoiceStyleURL(for: voiceID))
+        refreshInstalledState()
+        HapticTap.light()
+    }
+
+    // MARK: On-Demand Cloned Voice Packs & Custom Local Audio Import
+
+    private nonisolated static func rawFallbackURL(for urlString: String) -> String? {
+        let cdnPrefix = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/"
+        guard urlString.hasPrefix(cdnPrefix) else { return nil }
+        return "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/" + String(urlString.dropFirst(cdnPrefix.count))
+    }
+
+    private nonisolated static func downloadFileWithFallback(primaryURLString: String, timeout: TimeInterval = 90) async throws -> URL {
+        var candidates: [String] = [primaryURLString]
+        if let fallback = rawFallbackURL(for: primaryURLString) {
+            candidates.append(fallback)
+        }
+        var lastErr: Error = URLError(.badServerResponse)
+        for urlStr in candidates {
+            guard let remoteURL = URL(string: urlStr) else {
+                lastErr = URLError(.badURL)
+                continue
+            }
+            var req = URLRequest(url: remoteURL)
+            req.timeoutInterval = timeout
+            req.setValue("MeineiOS/5.39", forHTTPHeaderField: "User-Agent")
+            do {
+                let (tmpURL, response) = try await URLSession.shared.download(for: req)
+                if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                    return tmpURL
+                }
+                try? FileManager.default.removeItem(at: tmpURL)
+                lastErr = URLError(.badServerResponse)
+            } catch {
+                if Task.isCancelled { throw error }
+                lastErr = error
+            }
+        }
+        throw lastErr
+    }
+
+    func downloadVoicePack(_ pack: LocalAIVoicePack) {
+        guard !pack.isUserImported, voicePackDownloadTasks[pack.id] == nil else { return }
+        lastErrorByVoicePack[pack.id] = nil
+        activeVoicePackDownloads[pack.id] = 0.04
+
+        let task = Task {
+            defer { voicePackDownloadTasks[pack.id] = nil }
+            let fm = FileManager.default
+            let dir = Self.voicePackDirectory(for: pack.id)
+            let files: [(filename: String, url: String)] = [
+                ("voice.json", pack.metadataURL),
+                ("ref.wav", pack.refAudioURL),
+                ("preview.wav", pack.previewAudioURL)
+            ]
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                for (idx, item) in files.enumerated() {
+                    if Task.isCancelled { return }
+                    let dest = dir.appendingPathComponent(item.filename)
+                    let tmpURL = try await Self.downloadFileWithFallback(primaryURLString: item.url)
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: dest.path) {
+                        try? fm.removeItem(at: dest)
+                    }
+                    try fm.moveItem(at: tmpURL, to: dest)
+                    activeVoicePackDownloads[pack.id] = Double(idx + 1) / Double(files.count)
+                }
+                activeVoicePackDownloads[pack.id] = nil
+                selectedCustomVoicePackID = pack.id
+                refreshInstalledState()
+                HapticTap.success()
+            } catch {
+                activeVoicePackDownloads[pack.id] = nil
+                if !Task.isCancelled {
+                    lastErrorByVoicePack[pack.id] = "Lỗi tải giọng: \(error.localizedDescription)"
+                }
+            }
+        }
+        voicePackDownloadTasks[pack.id] = task
+    }
+
+    func cancelVoicePackDownload(id voiceID: String) {
+        voicePackDownloadTasks[voiceID]?.cancel()
+        voicePackDownloadTasks[voiceID] = nil
+        activeVoicePackDownloads[voiceID] = nil
+    }
+
+    func removeVoicePack(id voiceID: String) {
+        cancelVoicePackDownload(id: voiceID)
+        if activePreviewVoicePackID == voiceID {
+            stopVoicePackPreview()
+        }
+        try? FileManager.default.removeItem(at: Self.voicePackDirectory(for: voiceID))
+        if selectedCustomVoicePackID == voiceID {
+            selectedCustomVoicePackID = nil
+        }
+        refreshInstalledState()
+        HapticTap.light()
+    }
+
+    private nonisolated static func transcodeAudioToMono24kWAV(
+        sourceURL: URL,
+        destinationURL: URL,
+        maxSeconds: Double = 15.0
+    ) throws {
+        let inputFile = try AVAudioFile(forReading: sourceURL)
+        let inFormat = inputFile.processingFormat
+        guard let outFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 24_000,
+            channels: 1,
+            interleaved: true
+        ), let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
+            throw NSError(domain: "MeineLocalAI", code: -10, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ chuyển đổi WAV."])
+        }
+
+        let outFile = try AVAudioFile(
+            forWriting: destinationURL,
+            settings: outFormat.settings,
+            commonFormat: .pcmFormatInt16,
+            interleaved: true
+        )
+
+        let maxOutFrames = AVAudioFramePosition(maxSeconds * 24_000.0)
+        var writtenFrames: AVAudioFramePosition = 0
+        let readCap: AVAudioFrameCount = 8_192
+        let outCap: AVAudioFrameCount = 8_192
+        guard let readBuf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: readCap),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: outCap) else {
+            throw NSError(domain: "MeineLocalAI", code: -11, userInfo: [NSLocalizedDescriptionKey: "Không cấp phát được bộ đệm chuyển đổi âm thanh."])
+        }
+
+        var inputEOF = false
+        while writtenFrames < maxOutFrames {
+            outBuf.frameLength = 0
+            var convError: NSError?
+            let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+                if inputEOF {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                do {
+                    readBuf.frameLength = 0
+                    try inputFile.read(into: readBuf, frameCount: readCap)
+                    if readBuf.frameLength == 0 {
+                        inputEOF = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    outStatus.pointee = .haveData
+                    return readBuf
+                } catch {
+                    inputEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+            }
+            if let convError { throw convError }
+            if outBuf.frameLength > 0 {
+                let remaining = maxOutFrames - writtenFrames
+                if AVAudioFramePosition(outBuf.frameLength) > remaining {
+                    outBuf.frameLength = AVAudioFrameCount(remaining)
+                }
+                try outFile.write(from: outBuf)
+                writtenFrames += AVAudioFramePosition(outBuf.frameLength)
+            }
+            if status == .endOfStream || status == .error || (outBuf.frameLength == 0 && inputEOF) {
+                break
+            }
+        }
+        guard writtenFrames > 0 else {
+            throw NSError(domain: "MeineLocalAI", code: -12, userInfo: [NSLocalizedDescriptionKey: "Tệp âm thanh trống hoặc không giải mã được."])
+        }
+    }
+
+    @discardableResult
+    func importCustomVoicePack(
+        audioURL: URL,
+        displayName: String,
+        refText: String = ""
+    ) throws -> LocalAIVoicePack {
+        let accessed = audioURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { audioURL.stopAccessingSecurityScopedResource() }
+        }
+
+        let fm = FileManager.default
+        let attrs = try fm.attributesOfItem(atPath: audioURL.path)
+        let rawSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard rawSize > 512 else {
+            throw NSError(domain: "MeineLocalAI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Tệp âm thanh quá nhỏ hoặc không hợp lệ."])
+        }
+
+        let cleanName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = cleanName.isEmpty
+            ? audioURL.deletingPathExtension().lastPathComponent
+            : cleanName
+        let voiceID = "custom-\(UUID().uuidString.prefix(8).lowercased())"
+        let dir = Self.voicePackDirectory(for: voiceID)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let ext = audioURL.pathExtension.lowercased()
+        let refWavURL = dir.appendingPathComponent("ref.wav")
+        let previewWavURL = dir.appendingPathComponent("preview.wav")
+        let storedRefURL: URL
+        let storedPreviewURL: URL
+
+        if ext == "wav" {
+            try fm.copyItem(at: audioURL, to: refWavURL)
+            try fm.copyItem(at: audioURL, to: previewWavURL)
+            storedRefURL = refWavURL
+            storedPreviewURL = previewWavURL
+        } else {
+            do {
+                try Self.transcodeAudioToMono24kWAV(sourceURL: audioURL, destinationURL: refWavURL, maxSeconds: 15.0)
+                try fm.copyItem(at: refWavURL, to: previewWavURL)
+                storedRefURL = refWavURL
+                storedPreviewURL = previewWavURL
+            } catch {
+                try? fm.removeItem(at: refWavURL)
+                try? fm.removeItem(at: previewWavURL)
+                let safeExt = ["m4a", "mp3", "aac", "flac", "ogg"].contains(ext) ? ext : "m4a"
+                let fallbackRef = dir.appendingPathComponent("ref.\(safeExt)")
+                let fallbackPreview = dir.appendingPathComponent("preview.\(safeExt)")
+                try fm.copyItem(at: audioURL, to: fallbackRef)
+                try fm.copyItem(at: audioURL, to: fallbackPreview)
+                storedRefURL = fallbackRef
+                storedPreviewURL = fallbackPreview
+            }
+        }
+
+        let refBytes = (try? fm.attributesOfItem(atPath: storedRefURL.path)[.size] as? NSNumber)?.int64Value ?? rawSize
+        let prevBytes = (try? fm.attributesOfItem(atPath: storedPreviewURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let totalKB = max(1, Int((refBytes + prevBytes) / 1024))
+        let metaURL = dir.appendingPathComponent("voice.json")
+
+        let pack = LocalAIVoicePack(
+            id: voiceID,
+            displayName: finalName,
+            subtitle: "Giọng tùy chỉnh nhập từ thiết bị · \(storedRefURL.pathExtension.uppercased())",
+            language: "vi",
+            gender: "custom",
+            refText: refText.trimmingCharacters(in: .whitespacesAndNewlines),
+            refAudioURL: storedRefURL.absoluteString,
+            previewAudioURL: storedPreviewURL.absoluteString,
+            metadataURL: metaURL.absoluteString,
+            totalKB: totalKB,
+            isUserImported: true
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let metaData = try encoder.encode(pack)
+        try metaData.write(to: metaURL, options: .atomic)
+
+        selectedCustomVoicePackID = pack.id
+        refreshInstalledState()
+        HapticTap.success()
+        return pack
+    }
+
+    func playVoicePackPreview(id voiceID: String) {
+        if activePreviewVoicePackID == voiceID, let existing = voicePackPreviewPlayer, existing.isPlaying {
+            stopVoicePackPreview()
+            return
+        }
+        stopVoicePackPreview()
+        guard let audioURL = Self.voicePackAudioURL(for: voiceID, preferPreview: true) else {
+            lastErrorByVoicePack[voiceID] = "Không tìm thấy tệp âm thanh nghe thử."
+            return
+        }
+        AudioSessionCoordinator.shared.applySynchronously(.ttsDuckedMusic, owner: .system)
+        do {
+            let player = try AVAudioPlayer(contentsOf: audioURL)
+            let delegate = LocalAIVoicePreviewDelegate { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.activePreviewVoicePackID == voiceID else { return }
+                    self.activePreviewVoicePackID = nil
+                    self.voicePackPreviewPlayer = nil
+                    self.voicePackPreviewDelegate = nil
+                }
+            }
+            player.delegate = delegate
+            player.prepareToPlay()
+            player.play()
+            voicePackPreviewPlayer = player
+            voicePackPreviewDelegate = delegate
+            activePreviewVoicePackID = voiceID
+            lastErrorByVoicePack[voiceID] = nil
+            HapticTap.selection()
+        } catch {
+            lastErrorByVoicePack[voiceID] = "Không phát được mẫu giọng: \(error.localizedDescription)"
+        }
+    }
+
+    func stopVoicePackPreview() {
+        voicePackPreviewPlayer?.stop()
+        voicePackPreviewPlayer = nil
+        voicePackPreviewDelegate = nil
+        activePreviewVoicePackID = nil
+    }
+
     func cancelDownload(for packID: String) {
         downloadTasks[packID]?.cancel()
         downloadTasks[packID] = nil
@@ -528,6 +1210,10 @@ final class LocalAIModelManager {
         if packID == "ttsvn-vi-starter" {
             for v in LocalAIModelCatalog.ttsvnVoices {
                 cancelVoiceDownload(id: v.id)
+            }
+        } else if packID == "korva-tts-onnx" {
+            for v in LocalAIModelCatalog.korvaVoices {
+                cancelKorvaVoiceDownload(id: v.id)
             }
         }
         try? FileManager.default.removeItem(at: Self.packDirectory(for: packID))
@@ -542,6 +1228,8 @@ struct LocalAIModelsView: View {
     @Environment(AppModel.self) private var app
     @State private var selectedCategory: LocalAIModelCategory? = nil
     @State private var showAllTTSVNVoices: Bool = false
+    @State private var showAllKorvaVoices: Bool = false
+    @State private var showCustomVoicePacks: Bool = false
     @State private var showVoiceSamplesBrowser: Bool = false
     @State private var sampleSearchText: String = ""
     @State private var sampleEntries: [ZIPEntry] = []
@@ -549,6 +1237,12 @@ struct LocalAIModelsView: View {
     @State private var samplePlayer: AVAudioPlayer? = nil
     @State private var isSynthesizingDemo: Bool = false
     @State private var demoStatusMessage: String? = nil
+    @State private var showImportVoicePicker: Bool = false
+    @State private var pendingImportAudioURL: URL? = nil
+    @State private var showImportVoiceSheet: Bool = false
+    @State private var importVoiceName: String = ""
+    @State private var importVoiceRefText: String = ""
+    @State private var importVoiceError: String? = nil
 
     private var visiblePacks: [LocalAIModelPack] {
         guard let cat = selectedCategory else { return LocalAIModelCatalog.allPacks }
@@ -571,15 +1265,18 @@ struct LocalAIModelsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Kho Mô hình AI Cục bộ (On-Device)")
                                 .font(.headline)
-                            Text("VieNeu-TTS v3 · TTSVN 17 giọng · SenseVoice STT · Silero VAD · PP-OCRv6")
+                            Text("KorvaTTS 44.1 kHz · VieNeu v3 · TTSVN · HT-Demucs · SenseVoice · PP-OCRv6 · CTD")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                     HStack(spacing: 12) {
-                        Label("\(manager.installedPackIDs.count)/\(LocalAIModelCatalog.allPacks.count) gói · \(manager.installedTTSVNVoiceIDs.count) giọng TTSVN", systemImage: "checkmark.seal.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
+                        Label(
+                            "\(manager.installedPackIDs.count)/\(LocalAIModelCatalog.allPacks.count) gói · \(manager.installedTTSVNVoiceIDs.count) TTSVN · \(manager.installedKorvaVoiceIDs.count) Korva",
+                            systemImage: "checkmark.seal.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
                         Spacer()
                         Text(ByteCountFormatter.string(fromByteCount: manager.totalInstalledBytes, countStyle: .file))
                             .font(.caption.monospacedDigit())
@@ -702,6 +1399,9 @@ struct LocalAIModelsView: View {
             }
             .meineGlassListRow()
 
+            korvaVoicesSection(manager)
+            customVoicePacksSection(manager)
+
             Section("Thư viện 17 Giọng TTSVN (Tải lẻ 63.5 MB / giọng)") {
                 DisclosureGroup(
                     "Quản lý 17 giọng thuyết minh TTSVN (\(manager.installedTTSVNVoiceIDs.count)/17 đã cài)",
@@ -771,7 +1471,15 @@ struct LocalAIModelsView: View {
             .meineGlassListRow()
 
             Section("Giọng thuyết minh mặc định & Nghe thử") {
-                Picker("Giọng VieNeu / TTSVN", selection: $manager.preferredLocalTTSVoice) {
+                Picker("Giọng AI Cục bộ", selection: $manager.preferredLocalTTSVoice) {
+                    if manager.installedPackIDs.contains("korva-tts-onnx") || manager.hasAnyInstalledKorvaVoice {
+                        Section("KorvaTTS Việt-Anh (44.1 kHz)") {
+                            ForEach(LocalAIModelCatalog.korvaVoices, id: \.id) { v in
+                                let suffix = manager.installedKorvaVoiceIDs.contains(v.id) ? " ✓" : ""
+                                Text(v.displayName + suffix).tag("korva:\(v.id)")
+                            }
+                        }
+                    }
                     if manager.installedPackIDs.contains("vieneu-tts-v3-nano") || manager.installedTTSVNVoiceIDs.isEmpty {
                         Section("VieNeu-TTS v3 Nano (24kHz)") {
                             ForEach(LocalAIModelCatalog.vieNeuNanoVoices, id: \.self) { v in
@@ -787,7 +1495,9 @@ struct LocalAIModelsView: View {
                     }
                 }
 
-                let canRunLocalTTS = manager.hasAnyInstalledTTSVNVoice || manager.installedPackIDs.contains("vieneu-tts-v3-nano")
+                let canRunLocalTTS = manager.hasAnyInstalledTTSVNVoice
+                    || manager.installedPackIDs.contains("vieneu-tts-v3-nano")
+                    || manager.installedPackIDs.contains("korva-tts-onnx")
                 Button {
                     playLiveLocalTTSDemo(voiceOverride: nil)
                 } label: {
@@ -858,6 +1568,31 @@ struct LocalAIModelsView: View {
         .scrollContentBackground(.hidden)
         .navigationTitle("AI Cục bộ")
         .navigationBarTitleDisplayMode(.inline)
+        .fileImporter(
+            isPresented: $showImportVoicePicker,
+            allowedContentTypes: [
+                .audio,
+                .wav,
+                .mp3,
+                .mpeg4Audio
+            ],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                pendingImportAudioURL = url
+                importVoiceName = url.deletingPathExtension().lastPathComponent
+                importVoiceRefText = ""
+                importVoiceError = nil
+                showImportVoiceSheet = true
+            case .failure(let error):
+                app.showHUD("Không mở được tệp âm thanh: \(error.localizedDescription)")
+            }
+        }
+        .sheet(isPresented: $showImportVoiceSheet) {
+            importVoicePackSheet
+        }
         .onAppear {
             manager.refreshInstalledState()
             if manager.installedPackIDs.contains("vax-voice-samples") && sampleEntries.isEmpty {
@@ -868,7 +1603,248 @@ struct LocalAIModelsView: View {
             samplePlayer?.stop()
             samplePlayer = nil
             activeSampleName = nil
+            manager.stopVoicePackPreview()
         }
+    }
+
+    @ViewBuilder
+    private func korvaVoicesSection(_ manager: LocalAIModelManager) -> some View {
+        let baseInstalled = manager.installedPackIDs.contains("korva-tts-onnx")
+        Section("10 Giọng KorvaTTS (Tải rời)") {
+            DisclosureGroup(
+                "Quản lý 10 giọng KorvaTTS 44.1 kHz (\(manager.installedKorvaVoiceIDs.count)/10 đã cài)",
+                isExpanded: $showAllKorvaVoices
+            ) {
+                if !baseInstalled {
+                    Text("Tải gói nền KorvaTTS (~398 MB) ở danh sách trên trước khi phát thử giọng.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 2)
+                }
+                ForEach(LocalAIModelCatalog.korvaVoices, id: \.id) { voice in
+                    let installed = manager.installedKorvaVoiceIDs.contains(voice.id)
+                    let vProg = manager.activeKorvaVoiceDownloads[voice.id]
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(voice.displayName)
+                                .font(.subheadline.weight(installed ? .semibold : .regular))
+                            if let err = manager.lastErrorByKorvaVoice[voice.id] {
+                                Text(err).font(.caption2).foregroundStyle(.red)
+                            } else {
+                                Text(installed ? "Đã tải · 271 KB" : "271 KB · 44.1 kHz Việt-Anh")
+                                    .font(.caption2)
+                                    .foregroundStyle(installed ? app.theme.successColor : .secondary)
+                            }
+                        }
+                        Spacer()
+                        if let vProg {
+                            ProgressView(value: vProg)
+                                .frame(width: 56)
+                            Button {
+                                manager.cancelKorvaVoiceDownload(id: voice.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        } else if installed {
+                            if baseInstalled {
+                                Button {
+                                    manager.preferredLocalTTSVoice = "korva:\(voice.id)"
+                                    playLiveLocalTTSDemo(voiceOverride: "korva:\(voice.id)")
+                                } label: {
+                                    Image(systemName: "play.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Button(role: .destructive) {
+                                manager.removeKorvaVoice(id: voice.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        } else {
+                            Button {
+                                HapticTap.light()
+                                manager.downloadKorvaVoice(id: voice.id)
+                            } label: {
+                                Label("Tải", systemImage: "arrow.down.circle")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .meineGlassListRow()
+    }
+
+    @ViewBuilder
+    private func customVoicePacksSection(_ manager: LocalAIModelManager) -> some View {
+        let allPacks = manager.allAvailableVoicePacks
+        Section("Kho giọng đọc tải rời (Voice Packs & Clone)") {
+            DisclosureGroup(
+                "Quản lý giọng Clone & tùy chỉnh (\(manager.installedVoicePackIDs.count)/\(allPacks.count) đã cài)",
+                isExpanded: $showCustomVoicePacks
+            ) {
+                ForEach(allPacks) { vp in
+                    let installed = manager.installedVoicePackIDs.contains(vp.id)
+                    let isSelected = manager.selectedCustomVoicePackID == vp.id
+                    let vpProg = manager.activeVoicePackDownloads[vp.id]
+                    let isPlayingPreview = manager.activePreviewVoicePackID == vp.id
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(vp.displayName)
+                                        .font(.subheadline.weight(installed ? .semibold : .regular))
+                                    if isSelected {
+                                        Image(systemName: "checkmark.seal.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                    }
+                                }
+                                Text(vp.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                if let err = manager.lastErrorByVoicePack[vp.id] {
+                                    Text(err).font(.caption2).foregroundStyle(.red)
+                                } else {
+                                    Text(installed ? "Đã cài · \(vp.formattedSize)" : "\(vp.formattedSize) · Tải rời khi cần")
+                                        .font(.caption2)
+                                        .foregroundStyle(installed ? app.theme.successColor : .secondary)
+                                }
+                            }
+                            Spacer(minLength: 4)
+
+                            if let vpProg {
+                                ProgressView(value: vpProg)
+                                    .frame(width: 52)
+                                Button {
+                                    manager.cancelVoicePackDownload(id: vp.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            } else if installed {
+                                Button {
+                                    manager.playVoicePackPreview(id: vp.id)
+                                } label: {
+                                    Image(systemName: isPlayingPreview ? "stop.circle.fill" : "play.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    HapticTap.selection()
+                                    manager.selectedCustomVoicePackID = isSelected ? nil : vp.id
+                                } label: {
+                                    Text(isSelected ? "Đang chọn" : "Chọn")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
+                                Button(role: .destructive) {
+                                    manager.removeVoicePack(id: vp.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            } else {
+                                Button {
+                                    HapticTap.light()
+                                    manager.downloadVoicePack(vp)
+                                } label: {
+                                    Label("Tải", systemImage: "arrow.down.circle")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 3)
+                }
+
+                Button {
+                    HapticTap.light()
+                    showImportVoicePicker = true
+                } label: {
+                    Label("Nhập mẫu giọng riêng (.wav, .m4a, .mp3)", systemImage: "square.and.arrow.down.on.square")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .padding(.top, 4)
+            }
+        }
+        .meineGlassListRow()
+    }
+
+    private var importVoicePackSheet: some View {
+        NavigationStack {
+            Form {
+                Section("Thông tin mẫu giọng") {
+                    TextField("Tên hiển thị (VD: Giọng đọc của tôi)", text: $importVoiceName)
+                    TextField("Nội dung câu mẫu (tùy chọn)", text: $importVoiceRefText, axis: .vertical)
+                        .lineLimit(2...4)
+                }
+                if let url = pendingImportAudioURL {
+                    Section("Tệp đã chọn") {
+                        Text(url.lastPathComponent)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let importVoiceError {
+                    Section {
+                        Text(importVoiceError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("Nhập giọng tùy chỉnh")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Huỷ") {
+                        showImportVoiceSheet = false
+                        pendingImportAudioURL = nil
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") {
+                        guard let url = pendingImportAudioURL else { return }
+                        do {
+                            let pack = try LocalAIModelManager.shared.importCustomVoicePack(
+                                audioURL: url,
+                                displayName: importVoiceName,
+                                refText: importVoiceRefText
+                            )
+                            showImportVoiceSheet = false
+                            pendingImportAudioURL = nil
+                            app.showHUD("Đã nhập giọng \(pack.displayName)")
+                        } catch {
+                            importVoiceError = error.localizedDescription
+                        }
+                    }
+                    .disabled(pendingImportAudioURL == nil)
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 
     private func loadVoiceSampleEntries() {

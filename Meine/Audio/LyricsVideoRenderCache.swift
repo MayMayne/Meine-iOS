@@ -142,7 +142,7 @@ final class LyricsVideoRenderCache: @unchecked Sendable {
 
     // MARK: - Tileable Film Grain Sprites
 
-    func grainTile(variant: Int) -> CGImage {
+    func grainTile(variant: Int) -> CGImage? {
         let idx = variant & 3
         grainLock.lock()
         if let existing = grainTiles[idx] {
@@ -151,7 +151,9 @@ final class LyricsVideoRenderCache: @unchecked Sendable {
         }
         grainLock.unlock()
 
-        let generated = Self.buildGrainTile(variant: idx)
+        guard let generated = Self.buildGrainTile(variant: idx) else {
+            return nil
+        }
 
         grainLock.lock()
         if let raced = grainTiles[idx] {
@@ -163,11 +165,11 @@ final class LyricsVideoRenderCache: @unchecked Sendable {
         return generated
     }
 
-    private static func buildGrainTile(variant: Int) -> CGImage {
+    private static func buildGrainTile(variant: Int) -> CGImage? {
         let side = 256
         guard let ctx = makeBitmapContext(width: side, height: side),
               let raw = ctx.data else {
-            preconditionFailure("LyricsVideoRenderCache: failed to allocate 256x256 grain tile")
+            return nil
         }
         let bpr = ctx.bytesPerRow
         let ptr = raw.bindMemory(to: UInt8.self, capacity: bpr * side)
@@ -202,10 +204,7 @@ final class LyricsVideoRenderCache: @unchecked Sendable {
                 }
             }
         }
-        guard let image = ctx.makeImage() else {
-            preconditionFailure("LyricsVideoRenderCache: failed to create 256x256 grain tile CGImage")
-        }
-        return image
+        return ctx.makeImage()
     }
 
     // MARK: - Bounded LRU Sprite Cache

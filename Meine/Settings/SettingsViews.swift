@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -11,11 +12,17 @@ enum SettingsRoute: Hashable {
     case network
     case history
     case appearance
+    case tabMenuOrder
+    case appIcons
     case playerReader
     case ai
     case localAI
     case security
     case cache
+    case trash
+    case wifiServer
+    case performance
+    case toolsHub
     case backup
     case linkedStorage
 }
@@ -24,7 +31,16 @@ struct SettingsRootView: View {
     @Environment(AppModel.self) private var app
     @State private var settingsPath: [SettingsRoute] = []
     @State private var localAI = LocalAIModelManager.shared
+    @State private var trashManager = LocalTrashManager.shared
+    @State private var wifiServer = LocalWiFiWebDAVServer.shared
+    @State private var thermalGovernor = ThermalGovernor.shared
+    @State private var currentAppIconName: String? = UIApplication.shared.alternateIconName
     @State private var networkSummary: String = MeineNetworkRoutingManager.shared.statusSummary()
+
+    private var activeAppIcon: MeineAlternateAppIcon {
+        guard let name = currentAppIconName else { return .primary }
+        return MeineAlternateAppIcon(rawValue: name) ?? .primary
+    }
 
     var body: some View {
         NavigationStack(path: $settingsPath) {
@@ -59,6 +75,20 @@ struct SettingsRootView: View {
                     )
 
                     settingsRow(
+                        route: .tabMenuOrder,
+                        symbol: "rectangle.3.group.bubble.left",
+                        title: "Thứ tự & Ẩn/Hiện Tab chính",
+                        detail: "\(app.orderedVisibleRootTabs.count)/\(MeineRootTab.allCases.count) tab"
+                    )
+
+                    settingsRow(
+                        route: .appIcons,
+                        symbol: "app.dashed",
+                        title: "Biểu tượng ứng dụng",
+                        detail: activeAppIcon.displayName
+                    )
+
+                    settingsRow(
                         route: .playerReader,
                         symbol: "play.rectangle.on.rectangle",
                         title: "Trình phát & Trình đọc",
@@ -77,6 +107,42 @@ struct SettingsRootView: View {
                         symbol: "cpu.fill",
                         title: "AI Cục bộ (Offline)",
                         detail: "\(localAI.installedPackIDs.count)/\(LocalAIModelCatalog.allPacks.count) mô hình"
+                    )
+                }
+                .meineGlassListRow()
+
+                Section("Công cụ, Tệp & Hệ thống") {
+                    settingsRow(
+                        route: .toolsHub,
+                        symbol: "wrench.and.screwdriver.fill",
+                        title: "Hộp công cụ Offline",
+                        detail: app.hiddenRootTabs.contains(.tools) ? "Tab đang ẩn" : "16 công cụ",
+                        subtitle: app.hiddenRootTabs.contains(.tools)
+                            ? "Đang ẩn trên thanh Tab · Mở nhanh 16 công cụ cục bộ"
+                            : "Ảnh, PDF, Video, Audio, QR, JSON, Markdown & SQLite"
+                    )
+
+                    settingsRow(
+                        route: .trash,
+                        symbol: "trash.fill",
+                        title: "Thùng rác (30 ngày)",
+                        detail: trashManager.itemCount > 0 ? trashManager.formattedTotalSize : "",
+                        subtitle: "\(trashManager.itemCount) mục · Tự dọn sau 30 ngày"
+                    )
+
+                    settingsRow(
+                        route: .wifiServer,
+                        symbol: "wifi",
+                        title: "Máy chủ Wi-Fi / WebDAV",
+                        detail: wifiServer.isRunning ? "Đang bật" : "",
+                        subtitle: wifiServer.serverURLString ?? "Truyền file không dây qua trình duyệt & WebDAV"
+                    )
+
+                    settingsRow(
+                        route: .performance,
+                        symbol: "gauge.with.dots.needle.67percent",
+                        title: "Hiệu năng, Nhiệt độ & RAM",
+                        detail: thermalGovernor.userMode.title
                     )
 
                     settingsRow(
@@ -141,6 +207,7 @@ struct SettingsRootView: View {
             }
             .onAppear {
                 networkSummary = MeineNetworkRoutingManager.shared.statusSummary()
+                currentAppIconName = UIApplication.shared.alternateIconName
             }
             .onReceive(NotificationCenter.default.publisher(for: MeineNetworkRoutingManager.didChangeNotification)) { _ in
                 networkSummary = MeineNetworkRoutingManager.shared.statusSummary()
@@ -161,6 +228,10 @@ struct SettingsRootView: View {
                         .hidesMeineTabBar()
                 case .appearance:
                     AppearanceMaterialSettingsView()
+                case .tabMenuOrder:
+                    TabMenuOrderSettingsView()
+                case .appIcons:
+                    AlternateAppIconsSettingsView()
                 case .playerReader:
                     PlayerReaderSettingsView()
                 case .ai:
@@ -174,6 +245,15 @@ struct SettingsRootView: View {
                         .hidesMeineTabBar()
                 case .cache:
                     CacheQuotaView()
+                case .trash:
+                    TrashBinView()
+                case .wifiServer:
+                    WiFiWebDAVServerView()
+                case .performance:
+                    PerformanceThermalSettingsView()
+                case .toolsHub:
+                    MeineToolsHubBuilder.makeView(embedInNavigationStack: false)
+                        .hidesMeineTabBar()
                 case .backup:
                     BackupRestoreView()
                 case .linkedStorage:
@@ -188,7 +268,8 @@ struct SettingsRootView: View {
         route: SettingsRoute,
         symbol: String,
         title: String,
-        detail: String
+        detail: String,
+        subtitle: String? = nil
     ) -> some View {
         NavigationLink(value: route) {
             HStack(spacing: 14) {
@@ -199,30 +280,82 @@ struct SettingsRootView: View {
                     cornerRadius: app.theme.controlCornerRadius
                 )
 
-                Text(title)
-                    .font(.system(.body, design: app.theme.uiTemplate.labelFontDesign).weight(.medium))
-                    .foregroundStyle(app.theme.inkColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(.body, design: app.theme.uiTemplate.labelFontDesign).weight(.medium))
+                        .foregroundStyle(app.theme.inkColor)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .lineLimit(2)
+                    }
+                }
 
-                Spacer()
+                Spacer(minLength: 6)
 
-                Text(detail)
-                    .font(.subheadline)
-                    .foregroundStyle(app.theme.secondaryInkColor)
-                    .lineLimit(1)
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(.subheadline)
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                        .lineLimit(1)
+                }
             }
             .padding(.vertical, 6)
             .frame(minHeight: 48)
         }
-        .accessibilityLabel("\(title), \(detail)")
+        .accessibilityLabel(subtitle.map { "\(title), \($0)" } ?? "\(title), \(detail)")
     }
 }
 
 private struct AppearanceMaterialSettingsView: View {
+    @Environment(AppModel.self) private var app
+    @State private var currentIconName: String? = UIApplication.shared.alternateIconName
+
+    private var activeAppIcon: MeineAlternateAppIcon {
+        guard let name = currentIconName else { return .primary }
+        return MeineAlternateAppIcon(rawValue: name) ?? .primary
+    }
+
     var body: some View {
         ScrollView {
-            MeineAppearanceStudioView(showTitleHeader: false)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+            VStack(spacing: 14) {
+                NavigationLink(value: SettingsRoute.appIcons) {
+                    HStack(spacing: 14) {
+                        Image(activeAppIcon.previewAssetName)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 46, height: 46)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
+                            )
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Biểu tượng ứng dụng")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(app.theme.inkColor)
+                            Text("Đang dùng: \(activeAppIcon.displayName) · \(MeineAlternateAppIcon.allCases.count) phong cách")
+                                .font(.caption)
+                                .foregroundStyle(app.theme.secondaryInkColor)
+                        }
+
+                        Spacer()
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(app.theme.secondaryInkColor.opacity(0.75))
+                    }
+                    .padding(14)
+                    .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+                }
+                .buttonStyle(.plain)
+
+                MeineAppearanceStudioView(showTitleHeader: false)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
         .scrollContentBackground(.hidden)
         .background(Color.clear)
@@ -230,6 +363,9 @@ private struct AppearanceMaterialSettingsView: View {
         .navigationTitle("Giao diện & Chất liệu")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
+        .onAppear {
+            currentIconName = UIApplication.shared.alternateIconName
+        }
     }
 }
 
@@ -1919,6 +2055,7 @@ struct PlayerReaderSettingsView: View {
     }
 
     private let cinemaRates: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+    private let holdToSpeedRates: [Float] = [1.25, 1.5, 2.0, 2.5, 3.0, 4.0]
 
     var body: some View {
         @Bindable var app = app
@@ -2001,6 +2138,12 @@ struct PlayerReaderSettingsView: View {
                         }
                     }
 
+                    Picker("Tốc độ nhấn giữ", selection: $app.cinemaDefaults.holdToSpeedRate) {
+                        ForEach(holdToSpeedRates, id: \.self) { rate in
+                            Text(String(format: "%.2gx", rate)).tag(rate)
+                        }
+                    }
+
                     Picker("Âm thanh rạp (DSP / EQ)", selection: $app.cinemaAudioMode) {
                         ForEach(CinemaAudioMode.allCases) { mode in
                             Text(mode.title).tag(mode)
@@ -2012,6 +2155,21 @@ struct PlayerReaderSettingsView: View {
                             Text(mode.title).tag(mode.rawValue)
                         }
                     }
+
+                    Toggle("Phụ đề HDR", isOn: $app.cinemaDefaults.hdrSubtitleEnabled)
+                        .tint(app.theme.filledAccentColor)
+
+                    Picker("Tốc độ khung hình MicroDVD (.sub)", selection: $app.cinemaDefaults.microDVDFPSRaw) {
+                        ForEach(MicroDVDFPSOption.allCases) { opt in
+                            Text(opt.title).tag(opt.rawValue)
+                        }
+                    }
+
+                    Toggle("Nhớ tốc độ phát theo từng phim", isOn: $app.cinemaDefaults.rememberPerSeriesPlaybackSpeed)
+                        .tint(app.theme.filledAccentColor)
+
+                    Toggle("Nhớ lựa chọn phụ đề", isOn: $app.cinemaDefaults.rememberSubtitleSelection)
+                        .tint(app.theme.filledAccentColor)
 
                     Toggle("Lọc quảng cáo HLS", isOn: $app.cinemaHLSAdBlockEnabled)
                         .tint(app.theme.filledAccentColor)
@@ -2497,7 +2655,31 @@ struct PlayerReaderSettingsView: View {
                         }
                     }
 
-                    DisclosureGroup("Giãn dòng, độ đậm & tự cuộn") {
+                    DisclosureGroup("Giãn dòng, lề trang, độ đậm & tự cuộn") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Lề ngang")
+                                Spacer()
+                                Text("\(Int(app.novelReaderDefaults.horizontalMargin)) pt")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.novelReaderDefaults.horizontalMargin, in: 8...56, step: 2)
+                                .tint(app.theme.filledAccentColor)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Lề dọc")
+                                Spacer()
+                                Text("\(Int(app.novelReaderDefaults.verticalMargin)) pt")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $app.novelReaderDefaults.verticalMargin, in: 8...64, step: 2)
+                                .tint(app.theme.filledAccentColor)
+                        }
+
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Text("Giãn dòng")
@@ -2737,7 +2919,7 @@ struct CacheQuotaView: View {
                             Text(
                                 app.activeLinkedStorageProfile.map {
                                     "\($0.kind.shortTitle) · \($0.policy == .linkedOnly ? "Chỉ lưu trên kho" : "Lưu kép")"
-                                } ?? "WebDAV, Nextcloud, Alist, S3/R2 hoặc Tệp iPhone"
+                                } ?? "WebDAV, Nextcloud, Alist, S3/R2, SFTP/FTP/NFS hoặc Tệp iPhone"
                             )
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -2819,12 +3001,17 @@ struct LinkedStorageSettingsView: View {
     @State private var draftName: String = ""
     @State private var draftPolicy: LinkedStoragePolicy = .mirror
     @State private var draftEndpoint: String = ""
+    @State private var draftPort: String = ""
+    @State private var draftTLSMode: String = "explicitTLS"
+    @State private var draftShareName: String = ""
     @State private var draftBasePath: String = "/MeineDownloads"
     @State private var draftBucket: String = ""
     @State private var draftRegion: String = "auto"
     @State private var draftS3VirtualHosted: Bool = false
     @State private var draftUsername: String = ""
     @State private var draftPassword: String = ""
+    @State private var draftPrivateKeyPEM: String = ""
+    @State private var draftKeyPassphrase: String = ""
     @State private var draftToken: String = ""
     @State private var draftRefreshToken: String = ""
     @State private var draftTokenExpiresAt: Date? = nil
@@ -2920,7 +3107,7 @@ struct LinkedStorageSettingsView: View {
                     }
                 } label: {
                     Label(
-                        showAddForm ? (editingProfileID == nil ? "Thu gọn biểu mẫu thêm kho" : "Hủy sửa kho") : "Thêm kho Drive / Cloud mới",
+                        showAddForm ? (editingProfileID == nil ? "Thu gọn biểu mẫu thêm kho" : "Hủy sửa kho") : "Thêm kho Drive / Cloud / NAS mới",
                         systemImage: showAddForm ? "chevron.up.circle" : "plus.circle.fill"
                     )
                 }
@@ -2936,7 +3123,7 @@ struct LinkedStorageSettingsView: View {
                     .onChange(of: draftKind) { _, nextKind in
                         applyKindDefaults(nextKind)
                     }
-                    TextField("Tên gợi nhớ (VD: Google Drive Cá Nhân, PikPak, R2)", text: $draftName)
+                    TextField("Tên gợi nhớ (VD: Google Drive, NAS SFTP, FTP, NFS)", text: $draftName)
                     Picker("Chính sách lưu", selection: $draftPolicy) {
                         ForEach(LinkedStoragePolicy.allCases) { pol in
                             Text(pol.title).tag(pol)
@@ -3131,10 +3318,85 @@ struct LinkedStorageSettingsView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         SecureField("Secret Access Key", text: $draftSecretKey)
+
+                    case .sftp:
+                        TextField("Host / Địa chỉ IP (VD: 192.168.1.50 hoặc sftp.domain.com)", text: $draftEndpoint)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Cổng (mặc định: 22)", text: $draftPort)
+                            .keyboardType(.numberPad)
+                        TextField("Thư mục đích (VD: /MeineDownloads hoặc /)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Tên đăng nhập SSH (VD: root, ubuntu)", text: $draftUsername)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Mật khẩu SSH (tuỳ chọn nếu dùng Private Key)", text: $draftPassword)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Private Key PEM (OpenSSH / Ed25519 — tuỳ chọn)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextEditor(text: $draftPrivateKeyPEM)
+                                .font(.system(.caption2, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .frame(minHeight: 78)
+                                .padding(6)
+                                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        SecureField("Passphrase của Private Key (tuỳ chọn)", text: $draftKeyPassphrase)
+
+                    case .ftp:
+                        TextField("Host / Địa chỉ IP (VD: 192.168.1.50 hoặc ftp.domain.com)", text: $draftEndpoint)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Picker("Chế độ bảo mật TLS", selection: $draftTLSMode) {
+                            Text("Plain").tag("plain")
+                            Text("Explicit FTPS").tag("explicitTLS")
+                            Text("Implicit FTPS").tag("implicitTLS")
+                        }
+                        .onChange(of: draftTLSMode) { oldMode, newMode in
+                            guard editingProfileID == nil else { return }
+                            let oldDefault = oldMode == "implicitTLS" ? "990" : "21"
+                            if draftPort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftPort == oldDefault {
+                                draftPort = newMode == "implicitTLS" ? "990" : "21"
+                            }
+                        }
+                        TextField("Cổng (mặc định: \(draftTLSMode == "implicitTLS" ? "990" : "21"))", text: $draftPort)
+                            .keyboardType(.numberPad)
+                        TextField("Thư mục đích (VD: /MeineDownloads hoặc /)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Tên đăng nhập (để trống: anonymous)", text: $draftUsername)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Mật khẩu FTP", text: $draftPassword)
+
+                    case .nfs:
+                        TextField("Host / Địa chỉ IP NAS (VD: 192.168.1.50)", text: $draftEndpoint)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Cổng NFSv3 (mặc định: 2049)", text: $draftPort)
+                            .keyboardType(.numberPad)
+                        TextField("Đường dẫn Export / Share (VD: /volume1/media)", text: $draftShareName)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Thư mục con đích (VD: /MeineDownloads)", text: $draftBasePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        HStack(spacing: 12) {
+                            TextField("UID (mặc định: 0)", text: $draftUsername)
+                                .keyboardType(.numberPad)
+                            TextField("GID (mặc định: 0)", text: $draftPassword)
+                                .keyboardType(.numberPad)
+                        }
                     }
 
                     if editingProfileID != nil {
-                        Text("Để trống để giữ mật khẩu cũ.")
+                        Text("Để trống mật khẩu / khóa để giữ thông tin cũ.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -3204,6 +3466,14 @@ struct LinkedStorageSettingsView: View {
             if draftEndpoint.isEmpty { draftEndpoint = "https://webdav.pcloud.com" }
         case .megaAlist:
             if draftBasePath == "/MeineDownloads" { draftBasePath = "/mega" }
+        case .sftp:
+            draftPort = "22"
+        case .ftp:
+            draftTLSMode = "explicitTLS"
+            draftPort = "21"
+        case .nfs:
+            draftPort = "2049"
+            if draftShareName.isEmpty { draftShareName = "/export" }
         default:
             break
         }
@@ -3215,6 +3485,9 @@ struct LinkedStorageSettingsView: View {
         draftName = profile.name
         draftPolicy = profile.policy
         draftEndpoint = profile.endpointURL ?? ""
+        draftPort = profile.port.map(String.init) ?? ""
+        draftTLSMode = profile.tlsMode ?? "explicitTLS"
+        draftShareName = profile.shareName ?? ""
         draftBasePath = profile.remoteBasePath
         draftBucket = profile.bucket ?? ""
         draftRegion = profile.region ?? "auto"
@@ -3228,6 +3501,8 @@ struct LinkedStorageSettingsView: View {
         let existingSec = LinkedStorageVault.load(for: profile.id)
         draftUsername = existingSec?.username ?? ""
         draftPassword = ""
+        draftPrivateKeyPEM = ""
+        draftKeyPassphrase = ""
         draftToken = ""
         draftRefreshToken = ""
         draftTokenExpiresAt = existingSec?.tokenExpiresAt
@@ -3270,6 +3545,27 @@ struct LinkedStorageSettingsView: View {
             if draftKind == .pcloud { return draftProviderRegion == "eu" ? "https://ewebdav.pcloud.com" : "https://webdav.pcloud.com" }
             return nil
         }()
+        let isRemoteProtocol = (draftKind == .sftp || draftKind == .ftp || draftKind == .nfs)
+        let parsedPort: Int? = {
+            guard isRemoteProtocol else { return nil }
+            let trimmed = draftPort.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let explicit = Int(trimmed), (1...65_535).contains(explicit) {
+                return explicit
+            }
+            switch draftKind {
+            case .sftp: return 22
+            case .ftp: return draftTLSMode == "implicitTLS" ? 990 : 21
+            case .nfs: return 2049
+            default: return nil
+            }
+        }()
+        let cleanShareName: String? = {
+            guard draftKind == .nfs else { return nil }
+            let trimmed = draftShareName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+        let cleanPrivateKey = draftPrivateKeyPEM.trimmingCharacters(in: .whitespacesAndNewlines)
+
         let profile = LinkedStorageProfile(
             id: editingProfileID ?? UUID().uuidString,
             name: cleanName.isEmpty ? draftKind.shortTitle : cleanName,
@@ -3285,7 +3581,10 @@ struct LinkedStorageSettingsView: View {
             s3VirtualHostedStyle: draftKind == .s3 ? draftS3VirtualHosted : false,
             oauthClientID: draftOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines),
             accountEmail: draftAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines),
-            providerRegion: draftKind == .pcloud ? draftProviderRegion : nil
+            providerRegion: draftKind == .pcloud ? draftProviderRegion : nil,
+            port: parsedPort,
+            tlsMode: draftKind == .ftp ? draftTLSMode : nil,
+            shareName: cleanShareName
         )
         let secret = LinkedStorageSecret(
             username: draftUsername.isEmpty ? existingSecret?.username : draftUsername,
@@ -3295,7 +3594,9 @@ struct LinkedStorageSettingsView: View {
             secretAccessKey: draftSecretKey.isEmpty ? existingSecret?.secretAccessKey : draftSecretKey,
             refreshToken: draftRefreshToken.isEmpty ? existingSecret?.refreshToken : draftRefreshToken,
             tokenExpiresAt: draftTokenExpiresAt ?? existingSecret?.tokenExpiresAt,
-            oauthClientID: draftOAuthClientID.isEmpty ? existingSecret?.oauthClientID : draftOAuthClientID
+            oauthClientID: draftOAuthClientID.isEmpty ? existingSecret?.oauthClientID : draftOAuthClientID,
+            privateKeyPEM: cleanPrivateKey.isEmpty ? existingSecret?.privateKeyPEM : cleanPrivateKey,
+            keyPassphrase: draftKeyPassphrase.isEmpty ? existingSecret?.keyPassphrase : draftKeyPassphrase
         )
         return (profile, secret)
     }
@@ -3319,7 +3620,7 @@ struct LinkedStorageSettingsView: View {
     private func saveDraftProfile() {
         let (profile, secret) = buildDraft()
         if profile.kind.requiresEndpoint, (profile.endpointURL ?? "").isEmpty {
-            testFeedback = (false, "Nhập URL máy chủ.")
+            testFeedback = (false, "Nhập Host / URL máy chủ.")
             return
         }
         if profile.kind == .localBookmark, profile.bookmarkBase64 == nil {
@@ -3337,6 +3638,18 @@ struct LinkedStorageSettingsView: View {
                 return
             }
         }
+        if profile.kind == .sftp {
+            if (secret.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                testFeedback = (false, "Nhập tên đăng nhập SSH cho SFTP.")
+                return
+            }
+        }
+        if profile.kind == .nfs {
+            if (profile.shareName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                testFeedback = (false, "Nhập đường dẫn Export / Share cho NFS (VD: /volume1/media).")
+                return
+            }
+        }
         if profile.kind == .pikpak && !PikPakAuthSession.shared.hasSignedInSession {
             testFeedback = (false, "Cần đăng nhập PikPak.")
             return
@@ -3351,12 +3664,17 @@ struct LinkedStorageSettingsView: View {
         editingProfileID = nil
         draftName = ""
         draftEndpoint = ""
+        draftPort = ""
+        draftTLSMode = "explicitTLS"
+        draftShareName = ""
         draftBasePath = "/MeineDownloads"
         draftBucket = ""
         draftRegion = "auto"
         draftS3VirtualHosted = false
         draftUsername = ""
         draftPassword = ""
+        draftPrivateKeyPEM = ""
+        draftKeyPassphrase = ""
         draftToken = ""
         draftRefreshToken = ""
         draftTokenExpiresAt = nil
@@ -4338,5 +4656,642 @@ struct HistoryPrivacySettingsView: View {
         app.showHUD(clearExisting ? "Đã chặn lưu và xoá lịch sử cũ" : "Đã chặn lưu lịch sử mới")
     }
 }
+
+// MARK: - 11. Customizable Root Tab Menu Order & Visibility (`TabMenuOrderSettingsView`)
+
+struct TabMenuOrderSettingsView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.editMode) private var editMode
+
+    private var normalizedOrder: [MeineRootTab] {
+        var seen = Set<MeineRootTab>()
+        var result: [MeineRootTab] = []
+        for t in app.rootTabOrder where seen.insert(t).inserted {
+            result.append(t)
+        }
+        for t in MeineRootTab.defaultOrder where seen.insert(t).inserted {
+            result.append(t)
+        }
+        return result
+    }
+
+    var body: some View {
+        @Bindable var app = app
+        let ordered = normalizedOrder
+        let visible = app.orderedVisibleRootTabs
+
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Xem trước thanh Tab (\(visible.count) mục)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(app.theme.secondaryInkColor)
+
+                    HStack(spacing: 4) {
+                        ForEach(visible) { tab in
+                            VStack(spacing: 4) {
+                                Image(systemName: tab.activeSymbol)
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                                Text(tab.title)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(app.theme.inkColor)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .meineGlassListRow()
+
+            Section {
+                ForEach(Array(ordered.enumerated()), id: \.element.id) { index, tab in
+                    let isVisible = !app.hiddenRootTabs.contains(tab)
+                    HStack(spacing: 12) {
+                        MeineIconBadge(
+                            systemName: tab.activeSymbol,
+                            tint: isVisible ? app.theme.filledAccentColor : app.theme.secondaryInkColor,
+                            size: 34,
+                            cornerRadius: app.theme.controlCornerRadius
+                        )
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(tab.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(app.theme.inkColor)
+                                if !tab.canBeHidden {
+                                    Image(systemName: "lock.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(app.theme.secondaryInkColor)
+                                }
+                            }
+                            Text(
+                                !tab.canBeHidden
+                                    ? "Tab cố định · Luôn hiển thị để giữ điều hướng"
+                                    : (isVisible ? "Đang hiện trên thanh Tab chính" : "Đang ẩn · Vẫn mở được trong Menu & Cài đặt")
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                            .lineLimit(2)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if editMode?.wrappedValue.isEditing != true {
+                            HStack(spacing: 4) {
+                                Button {
+                                    moveTab(from: index, offset: -1)
+                                } label: {
+                                    Image(systemName: "chevron.up")
+                                        .font(.caption.weight(.bold))
+                                        .frame(width: 28, height: 28)
+                                        .background(app.theme.chipUnselectedFill, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(index == 0)
+                                .opacity(index == 0 ? 0.35 : 1.0)
+                                .accessibilityLabel("Đưa \(tab.title) lên trên")
+
+                                Button {
+                                    moveTab(from: index, offset: 1)
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                        .font(.caption.weight(.bold))
+                                        .frame(width: 28, height: 28)
+                                        .background(app.theme.chipUnselectedFill, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(index >= ordered.count - 1)
+                                .opacity(index >= ordered.count - 1 ? 0.35 : 1.0)
+                                .accessibilityLabel("Đưa \(tab.title) xuống dưới")
+                            }
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { !app.hiddenRootTabs.contains(tab) },
+                            set: { show in
+                                guard tab.canBeHidden else { return }
+                                HapticTap.selection()
+                                var nextHidden = app.hiddenRootTabs
+                                if show {
+                                    nextHidden.remove(tab)
+                                } else {
+                                    nextHidden.insert(tab)
+                                }
+                                app.hiddenRootTabs = nextHidden
+                            }
+                        )) {
+                            EmptyView()
+                        }
+                        .labelsHidden()
+                        .tint(app.theme.filledAccentColor)
+                        .disabled(!tab.canBeHidden)
+                        .accessibilityLabel("Hiển thị tab \(tab.title)")
+                    }
+                    .padding(.vertical, 3)
+                }
+                .onMove { source, destination in
+                    var updated = ordered
+                    updated.move(fromOffsets: source, toOffset: destination)
+                    app.rootTabOrder = updated
+                    HapticTap.selection()
+                }
+            } header: {
+                Text("Thứ tự & Hiển thị Tab chính")
+            } footer: {
+                Text("Nhấn Sửa để kéo thả sắp xếp trực tiếp, hoặc dùng mũi tên lên/xuống. Tab Nguồn và Cài đặt được khóa cố định để bạn luôn có thể điều hướng.")
+            }
+            .meineGlassListRow()
+
+            Section {
+                Toggle(isOn: $app.rememberLastOpenedTab) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Nhớ tab mở gần nhất")
+                            .font(.subheadline.weight(.medium))
+                        Text("Tự động mở lại tab bạn đang dùng ở phiên trước khi khởi chạy ứng dụng.")
+                            .font(.caption2)
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                    }
+                }
+                .tint(app.theme.filledAccentColor)
+
+                Button {
+                    HapticTap.success()
+                    app.rootTabOrder = MeineRootTab.defaultOrder
+                    app.hiddenRootTabs = []
+                    app.rememberLastOpenedTab = true
+                    app.showHUD("Đã khôi phục thứ tự Tab mặc định")
+                } label: {
+                    Label("Khôi phục thứ tự mặc định", systemImage: "arrow.counterclockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                }
+            } header: {
+                Text("Hành vi khởi động")
+            }
+            .meineGlassListRow()
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(Color.clear)
+        .meineTransparentNavigation()
+        .navigationTitle("Thứ tự & Ẩn/Hiện Tab")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                EditButton()
+            }
+        }
+        .hidesMeineTabBar()
+    }
+
+    private func moveTab(from index: Int, offset: Int) {
+        var updated = normalizedOrder
+        let target = index + offset
+        guard updated.indices.contains(index), updated.indices.contains(target) else { return }
+        updated.swapAt(index, target)
+        app.rootTabOrder = updated
+        HapticTap.selection()
+    }
+}
+
+// MARK: - 12. Alternate App Icons Picker (`AlternateAppIconsSettingsView`)
+
+struct AlternateAppIconsSettingsView: View {
+    @Environment(AppModel.self) private var app
+    @State private var activeIconName: String? = UIApplication.shared.alternateIconName
+    @State private var isApplying = false
+    @State private var statusMessage: String? = nil
+    @State private var errorMessage: String? = nil
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14)
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 12) {
+                    MeineIconBadge(
+                        systemName: "app.dashed",
+                        tint: app.theme.filledAccentColor,
+                        size: 42,
+                        cornerRadius: app.theme.controlCornerRadius + 2
+                    )
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Tùy biến biểu tượng màn hình chính")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(app.theme.inkColor)
+                        Text("Chọn 1 trong \(MeineAlternateAppIcon.allCases.count) phong cách biểu tượng cho Meine trên Màn hình chính iOS.")
+                            .font(.caption)
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+
+                if let statusMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(app.theme.successColor)
+                        Text(statusMessage)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(app.theme.inkColor)
+                        Spacer()
+                    }
+                    .padding(12)
+                    .meineSurface(.scrollCard, cornerRadius: 14, border: app.theme.successColor.opacity(0.45))
+                }
+
+                if let errorMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(app.theme.warningColor)
+                        Text(errorMessage)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(app.theme.inkColor)
+                        Spacer()
+                    }
+                    .padding(12)
+                    .meineSurface(.scrollCard, cornerRadius: 14, border: app.theme.warningColor.opacity(0.45))
+                }
+
+                LazyVGrid(columns: columns, spacing: 14) {
+                    ForEach(MeineAlternateAppIcon.allCases) { icon in
+                        let isSelected = activeIconName == icon.alternateIconName
+                        Button {
+                            applyIcon(icon)
+                        } label: {
+                            VStack(spacing: 10) {
+                                ZStack(alignment: .topTrailing) {
+                                    Image(icon.previewAssetName)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 82, height: 82)
+                                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                .strokeBorder(
+                                                    isSelected ? app.theme.filledAccentColor : app.theme.hairlineBorderColor,
+                                                    lineWidth: isSelected ? 2.2 : 0.8
+                                                )
+                                        )
+                                        .shadow(color: Color.black.opacity(0.18), radius: 8, y: 4)
+
+                                    if isSelected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                            .background(Circle().fill(.ultraThinMaterial))
+                                            .offset(x: 6, y: -6)
+                                    }
+                                }
+                                .padding(.top, 4)
+
+                                Text(icon.displayName)
+                                    .font(.subheadline.weight(isSelected ? .bold : .semibold))
+                                    .foregroundStyle(isSelected ? app.theme.filledAccentColor : app.theme.inkColor)
+                                    .lineLimit(1)
+
+                                Text(isSelected ? "Đang sử dụng" : "Chạm để áp dụng")
+                                    .font(.caption2)
+                                    .foregroundStyle(app.theme.secondaryInkColor)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .padding(.horizontal, 10)
+                            .meineSurface(
+                                .scrollCard,
+                                cornerRadius: app.theme.cardCornerRadius,
+                                border: isSelected ? app.theme.filledAccentColor.opacity(0.75) : app.theme.hairlineBorderColor
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isApplying)
+                        .accessibilityLabel("\(icon.displayName)\(isSelected ? ", đang sử dụng" : "")")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color.clear)
+        .meineTransparentNavigation()
+        .navigationTitle("Biểu tượng ứng dụng")
+        .navigationBarTitleDisplayMode(.inline)
+        .hidesMeineTabBar()
+        .onAppear {
+            activeIconName = UIApplication.shared.alternateIconName
+        }
+    }
+
+    private func applyIcon(_ icon: MeineAlternateAppIcon) {
+        guard !isApplying else { return }
+        guard UIApplication.shared.supportsAlternateIcons else {
+            HapticTap.warning()
+            statusMessage = nil
+            errorMessage = "Thiết bị hoặc cấu hình hiện tại không hỗ trợ đổi biểu tượng ứng dụng."
+            return
+        }
+        if activeIconName == icon.alternateIconName {
+            HapticTap.selection()
+            statusMessage = "Đang dùng biểu tượng \"\(icon.displayName)\"."
+            errorMessage = nil
+            return
+        }
+        isApplying = true
+        errorMessage = nil
+        Task { @MainActor in
+            defer { isApplying = false }
+            do {
+                try await UIApplication.shared.setAlternateIconName(icon.alternateIconName)
+                activeIconName = UIApplication.shared.alternateIconName
+                statusMessage = "Đã đổi biểu tượng thành \"\(icon.displayName)\"."
+                HapticTap.success()
+                app.showHUD("Đã đổi biểu tượng: \(icon.displayName)")
+            } catch {
+                statusMessage = nil
+                errorMessage = "Không thể đổi biểu tượng: \(error.localizedDescription)"
+                HapticTap.warning()
+            }
+        }
+    }
+}
+
+// MARK: - 13. Performance, Thermal & RAM Settings (`PerformanceThermalSettingsView`)
+
+struct PerformanceThermalSettingsView: View {
+    @Environment(AppModel.self) private var app
+    @State private var governor = ThermalGovernor.shared
+    @State private var memoryFootprintBytes: Int64 = Self.measureMemoryFootprintBytes()
+    @State private var totalPhysicalBytes: Int64 = Int64(min(ProcessInfo.processInfo.physicalMemory, UInt64(Int64.max)))
+    @State private var isPurging = false
+    @State private var lastPurgeFeedback: String? = nil
+
+    private var tierMeta: (title: String, subtitle: String, symbol: String, color: Color) {
+        switch governor.tier {
+        case .nominal:
+            return ("Mát mẻ · Bình thường", "Hiệu ứng & bộ đệm hoạt động ở mức tiêu chuẩn", "thermometer.low", app.theme.successColor)
+        case .moderate:
+            return ("Ấm nhẹ · Giảm tải nền", "Đã tự hạ nhịp nền và giới hạn tải ảnh song song", "thermometer.medium", .yellow)
+        case .throttled:
+            return ("Nóng · Tự động hạ xung", "Đang giới hạn FPS lời bài hát & cắt bớt cache HLS", "thermometer.high", app.theme.warningColor)
+        case .critical:
+            return ("Quá nhiệt · Bảo vệ khẩn cấp", "Ưu tiên giữ ứng dụng ổn định, dừng tác vụ nền nặng", "flame.fill", app.theme.destructiveColor)
+        }
+    }
+
+    private var memoryRatio: Double {
+        guard totalPhysicalBytes > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(memoryFootprintBytes) / Double(totalPhysicalBytes)))
+    }
+
+    var body: some View {
+        @Bindable var governor = governor
+        let meta = tierMeta
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                // Live Thermal & RAM Status Card
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(meta.color.opacity(0.16))
+                                .frame(width: 48, height: 48)
+                            Image(systemName: meta.symbol)
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(meta.color)
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(meta.title)
+                                .font(.headline.weight(.bold))
+                                .foregroundStyle(app.theme.inkColor)
+                            Text(meta.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(app.theme.secondaryInkColor)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 10) {
+                        statusChip(
+                            symbol: governor.isLowPowerMode ? "battery.25percent" : "bolt.fill",
+                            label: governor.isLowPowerMode ? "Nguồn điện thấp: BẬT" : "Nguồn điện thấp: TẮT",
+                            tint: governor.isLowPowerMode ? app.theme.warningColor : app.theme.successColor
+                        )
+                        statusChip(
+                            symbol: "photo.stack",
+                            label: "Tải ảnh: \(ThermalGovernor.maxConcurrentCoverLoads) luồng",
+                            tint: app.theme.filledAccentColor
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label("RAM ứng dụng đang dùng", systemImage: "memorychip")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.inkColor)
+                            Spacer()
+                            Text("\(OfflineDownloadManager.formatBytes(memoryFootprintBytes)) / \(OfflineDownloadManager.formatBytes(totalPhysicalBytes))")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
+                        ProgressView(value: memoryRatio)
+                            .tint(memoryRatio > 0.35 ? app.theme.warningColor : app.theme.filledAccentColor)
+                    }
+                }
+                .padding(16)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: meta.color.opacity(0.35))
+
+                // User Thermal Mode Picker
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Chế độ hiệu năng & tản nhiệt")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(app.theme.inkColor)
+
+                    Picker("Chế độ nhiệt độ", selection: $governor.userMode) {
+                        Text("Tự động").tag(ThermalGovernor.UserThermalMode.auto)
+                        Text("Mát máy").tag(ThermalGovernor.UserThermalMode.coolSaver)
+                        Text("Hiệu năng").tag(ThermalGovernor.UserThermalMode.performance)
+                    }
+                    .pickerStyle(.segmented)
+
+                    VStack(spacing: 8) {
+                        ForEach(ThermalGovernor.UserThermalMode.allCases) { mode in
+                            let selected = governor.userMode == mode
+                            Button {
+                                HapticTap.selection()
+                                governor.userMode = mode
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(selected ? app.theme.filledAccentColor : app.theme.secondaryInkColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(modeDisplayTitle(mode))
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(app.theme.inkColor)
+                                        Text(mode.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(app.theme.secondaryInkColor)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(10)
+                                .background(
+                                    selected ? app.theme.filledAccentColor.opacity(0.12) : app.theme.chipUnselectedFill,
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(
+                                            selected ? app.theme.filledAccentColor.opacity(0.6) : Color.clear,
+                                            lineWidth: 1.0
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(16)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+
+                // Instant RAM & Cache Purge Card
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Dọn bộ nhớ tức thì")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(app.theme.inkColor)
+                    Text("Xóa ảnh đã giải mã trong RAM, phân đoạn HLS nóng, bộ đệm proxy cục bộ và thông báo các mô-đun đang nghỉ giải phóng tài nguyên.")
+                        .font(.caption)
+                        .foregroundStyle(app.theme.secondaryInkColor)
+
+                    Button {
+                        purgeMemoryNow()
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isPurging {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(app.theme.filledAccentInkColor)
+                            } else {
+                                Image(systemName: "sparkles.rectangle.stack")
+                            }
+                            Text("Giải phóng bộ nhớ RAM & Cache ngay")
+                                .font(.subheadline.weight(.bold))
+                        }
+                        .foregroundStyle(app.theme.filledAccentInkColor)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(app.theme.filledAccentColor, in: app.theme.pillShape())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isPurging)
+
+                    if let lastPurgeFeedback {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(app.theme.successColor)
+                            Text(lastPurgeFeedback)
+                                .font(.caption)
+                                .foregroundStyle(app.theme.secondaryInkColor)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(16)
+                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color.clear)
+        .meineTransparentNavigation()
+        .navigationTitle("Hiệu năng, Nhiệt độ & RAM")
+        .navigationBarTitleDisplayMode(.inline)
+        .hidesMeineTabBar()
+        .task {
+            while !Task.isCancelled {
+                governor.refreshSystemState()
+                memoryFootprintBytes = Self.measureMemoryFootprintBytes()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func modeDisplayTitle(_ mode: ThermalGovernor.UserThermalMode) -> String {
+        switch mode {
+        case .auto: return "Tự động"
+        case .coolSaver: return "Tiết kiệm pin & Mát máy"
+        case .performance: return "Hiệu năng tối đa"
+        }
+    }
+
+    private func statusChip(symbol: String, label: String, tint: Color) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.caption2.weight(.bold))
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(tint.opacity(0.14), in: Capsule())
+    }
+
+    private func purgeMemoryNow() {
+        guard !isPurging else { return }
+        isPurging = true
+        let before = Self.measureMemoryFootprintBytes()
+        HapticTap.medium()
+        ThermalGovernor.shared.purgeAllMemoryNow()
+        URLCache.shared.removeAllCachedResponses()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(160))
+            let after = Self.measureMemoryFootprintBytes()
+            memoryFootprintBytes = after
+            let freed = max(0, before - after)
+            if freed > 0 {
+                lastPurgeFeedback = "Đã giải phóng ~\(OfflineDownloadManager.formatBytes(freed)) · Còn \(OfflineDownloadManager.formatBytes(after))"
+            } else {
+                lastPurgeFeedback = "Đã dọn sạch bộ đệm RAM · Đang dùng \(OfflineDownloadManager.formatBytes(after))"
+            }
+            HapticTap.success()
+            app.showHUD("Đã giải phóng bộ nhớ RAM & Cache")
+            isPurging = false
+        }
+    }
+
+    private static func measureMemoryFootprintBytes() -> Int64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) { infoPtr in
+            infoPtr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard kerr == KERN_SUCCESS else { return 0 }
+        return Int64(min(info.phys_footprint, UInt64(Int64.max)))
+    }
+}
+
 
 

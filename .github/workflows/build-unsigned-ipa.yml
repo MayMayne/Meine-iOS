@@ -232,6 +232,11 @@ jobs:
             echo "=== MeineWidgets.appex entitlements ==="
             codesign -d --entitlements - "$APP_DIR/PlugIns/MeineWidgets.appex" 2>&1 || true
           fi
+          if [ -d "$APP_DIR/PlugIns/MeineShareExtension.appex" ]; then
+            codesign --force --sign - --entitlements MeineShareExtension/MeineShareExtension.entitlements "$APP_DIR/PlugIns/MeineShareExtension.appex"
+            echo "=== MeineShareExtension.appex entitlements ==="
+            codesign -d --entitlements - "$APP_DIR/PlugIns/MeineShareExtension.appex" 2>&1 || true
+          fi
           codesign --force --sign - --entitlements Meine/Meine.entitlements "$APP_DIR"
           echo "=== Meine.app entitlements ==="
           codesign -d --entitlements - "$APP_DIR" 2>&1 || true

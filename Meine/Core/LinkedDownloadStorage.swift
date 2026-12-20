@@ -16,6 +16,9 @@ enum LinkedStorageTargetKind: String, Codable, CaseIterable, Identifiable, Senda
     case alist
     case megaAlist
     case s3
+    case sftp
+    case ftp
+    case nfs
     case localDocuments
     case localBookmark
 
@@ -39,6 +42,9 @@ enum LinkedStorageTargetKind: String, Codable, CaseIterable, Identifiable, Senda
         case .alist: return "Alist / OpenList"
         case .megaAlist: return "MEGA / TeraBox (qua Alist)"
         case .s3: return "S3 / Cloudflare R2 / MinIO"
+        case .sftp: return "SFTP / SSH (Cổng 22)"
+        case .ftp: return "FTP / FTPS (Cổng 21/990)"
+        case .nfs: return "NFSv3 / NAS (Cổng 2049)"
         case .localDocuments: return "Tệp iPhone · MeineDownloads"
         case .localBookmark: return "Thư mục ngoài (Files / iCloud / USB)"
         }
@@ -57,6 +63,9 @@ enum LinkedStorageTargetKind: String, Codable, CaseIterable, Identifiable, Senda
         case .alist: return "Alist"
         case .megaAlist: return "MEGA / TeraBox"
         case .s3: return "S3 / R2"
+        case .sftp: return "SFTP"
+        case .ftp: return "FTP / FTPS"
+        case .nfs: return "NFS"
         case .localDocuments: return "Tệp iPhone"
         case .localBookmark: return "Thư mục Files"
         }
@@ -75,6 +84,9 @@ enum LinkedStorageTargetKind: String, Codable, CaseIterable, Identifiable, Senda
         case .alist: return "opticaldiscdrive.fill"
         case .megaAlist: return "externaldrive.fill.badge.wifi"
         case .s3: return "externaldrive.connected.to.line.below.fill"
+        case .sftp: return "lock.shield.fill"
+        case .ftp: return "network"
+        case .nfs: return "externaldrive.connected.to.line.below.fill"
         case .localDocuments: return "folder.fill"
         case .localBookmark: return "externaldrive.badge.plus"
         }
@@ -84,7 +96,7 @@ enum LinkedStorageTargetKind: String, Codable, CaseIterable, Identifiable, Senda
         switch self {
         case .localDocuments, .localBookmark, .googleDrive, .oneDrive, .dropbox, .pikpak:
             return false
-        case .webdav, .nextcloud, .alist, .megaAlist, .s3, .yandexDisk, .pcloud:
+        case .webdav, .nextcloud, .alist, .megaAlist, .s3, .sftp, .ftp, .nfs, .yandexDisk, .pcloud:
             return true
         }
     }
@@ -159,6 +171,9 @@ struct LinkedStorageProfile: Codable, Identifiable, Equatable, Hashable, Sendabl
     var oauthClientID: String?
     var accountEmail: String?
     var providerRegion: String?
+    var port: Int?
+    var tlsMode: String?
+    var shareName: String?
 
     init(
         id: String = UUID().uuidString,
@@ -176,7 +191,10 @@ struct LinkedStorageProfile: Codable, Identifiable, Equatable, Hashable, Sendabl
         s3VirtualHostedStyle: Bool = false,
         oauthClientID: String? = nil,
         accountEmail: String? = nil,
-        providerRegion: String? = nil
+        providerRegion: String? = nil,
+        port: Int? = nil,
+        tlsMode: String? = nil,
+        shareName: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -194,6 +212,9 @@ struct LinkedStorageProfile: Codable, Identifiable, Equatable, Hashable, Sendabl
         self.oauthClientID = oauthClientID
         self.accountEmail = accountEmail
         self.providerRegion = providerRegion
+        self.port = port
+        self.tlsMode = tlsMode
+        self.shareName = shareName
     }
 
     init(from decoder: Decoder) throws {
@@ -214,6 +235,21 @@ struct LinkedStorageProfile: Codable, Identifiable, Equatable, Hashable, Sendabl
         oauthClientID = try c.decodeIfPresent(String.self, forKey: .oauthClientID)
         accountEmail = try c.decodeIfPresent(String.self, forKey: .accountEmail)
         providerRegion = try c.decodeIfPresent(String.self, forKey: .providerRegion)
+        port = try c.decodeIfPresent(Int.self, forKey: .port)
+        tlsMode = try c.decodeIfPresent(String.self, forKey: .tlsMode)
+        shareName = try c.decodeIfPresent(String.self, forKey: .shareName)
+    }
+
+    private static func extractHostLabel(from raw: String?) -> String {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let host = URL(string: trimmed)?.host, !host.isEmpty {
+            return host
+        }
+        if !trimmed.contains("://"), let host = URL(string: "sftp://\(trimmed)")?.host, !host.isEmpty {
+            return host
+        }
+        return trimmed
     }
 
     var summarySubtitle: String {
@@ -249,6 +285,25 @@ struct LinkedStorageProfile: Codable, Identifiable, Equatable, Hashable, Sendabl
             let b = (bucket ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let host = endpointURL.flatMap { URL(string: $0)?.host } ?? "S3"
             return b.isEmpty ? host : "\(host)/\(b)"
+        case .sftp:
+            let host = Self.extractHostLabel(from: endpointURL)
+            let portSuffix = port.map { ":\($0)" } ?? ""
+            let suffix = base.isEmpty ? "/" : (base.hasPrefix("/") ? base : "/\(base)")
+            return host.isEmpty ? "SFTP · \(suffix)" : "SFTP · \(host)\(portSuffix)\(suffix)"
+        case .ftp:
+            let host = Self.extractHostLabel(from: endpointURL)
+            let portSuffix = port.map { ":\($0)" } ?? ""
+            let isTLS = (tlsMode?.lowercased().contains("tls") == true)
+                || (endpointURL?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("ftps") == true)
+                || (endpointURL?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("ftpes") == true)
+            let proto = isTLS ? "FTPS" : "FTP"
+            let suffix = base.isEmpty ? "/" : (base.hasPrefix("/") ? base : "/\(base)")
+            return host.isEmpty ? "\(proto) · \(suffix)" : "\(proto) · \(host)\(portSuffix)\(suffix)"
+        case .nfs:
+            let host = Self.extractHostLabel(from: endpointURL)
+            let cleanShare = (shareName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let exportLabel = !cleanShare.isEmpty ? cleanShare : (base.isEmpty ? "/" : base)
+            return host.isEmpty ? "NFSv3 · \(exportLabel)" : "NFSv3 · \(host):\(exportLabel)"
         }
     }
 }
@@ -262,6 +317,8 @@ struct LinkedStorageSecret: Codable, Equatable, Sendable {
     var refreshToken: String?
     var tokenExpiresAt: Date?
     var oauthClientID: String?
+    var privateKeyPEM: String?
+    var keyPassphrase: String?
 
     init(
         username: String? = nil,
@@ -271,7 +328,9 @@ struct LinkedStorageSecret: Codable, Equatable, Sendable {
         secretAccessKey: String? = nil,
         refreshToken: String? = nil,
         tokenExpiresAt: Date? = nil,
-        oauthClientID: String? = nil
+        oauthClientID: String? = nil,
+        privateKeyPEM: String? = nil,
+        keyPassphrase: String? = nil
     ) {
         self.username = username
         self.password = password
@@ -281,10 +340,26 @@ struct LinkedStorageSecret: Codable, Equatable, Sendable {
         self.refreshToken = refreshToken
         self.tokenExpiresAt = tokenExpiresAt
         self.oauthClientID = oauthClientID
+        self.privateKeyPEM = privateKeyPEM
+        self.keyPassphrase = keyPassphrase
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        username = try c.decodeIfPresent(String.self, forKey: .username)
+        password = try c.decodeIfPresent(String.self, forKey: .password)
+        token = try c.decodeIfPresent(String.self, forKey: .token)
+        accessKeyID = try c.decodeIfPresent(String.self, forKey: .accessKeyID)
+        secretAccessKey = try c.decodeIfPresent(String.self, forKey: .secretAccessKey)
+        refreshToken = try c.decodeIfPresent(String.self, forKey: .refreshToken)
+        tokenExpiresAt = try c.decodeIfPresent(Date.self, forKey: .tokenExpiresAt)
+        oauthClientID = try c.decodeIfPresent(String.self, forKey: .oauthClientID)
+        privateKeyPEM = try c.decodeIfPresent(String.self, forKey: .privateKeyPEM)
+        keyPassphrase = try c.decodeIfPresent(String.self, forKey: .keyPassphrase)
     }
 
     var isEmpty: Bool {
-        [username, password, token, accessKeyID, secretAccessKey, refreshToken]
+        [username, password, token, accessKeyID, secretAccessKey, refreshToken, privateKeyPEM, keyPassphrase]
             .allSatisfy { ($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 }
@@ -597,7 +672,7 @@ enum AWSSigV4Signer {
         let canonicalHeaders = sortedKeys.map { "\($0):\(lowerHeaders[$0] ?? "")\n" }.joined()
         let signedHeadersStr = sortedKeys.joined(separator: ";")
 
-        let canonicalURI = awsEncodePath(url.path.isEmpty ? "/" : url.path)
+        let canonicalURI = canonicalPath(from: url)
         let canonicalQuery = canonicalQueryString(from: url)
 
         let canonicalRequest = [
@@ -652,13 +727,23 @@ enum AWSSigV4Signer {
         return parts.map { awsEncodeComponent(String($0)) }.joined(separator: "/")
     }
 
+    private static func canonicalPath(from url: URL) -> String {
+        let compsPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.path
+        var raw = (compsPath?.isEmpty == false ? compsPath : nil) ?? (url.path.isEmpty ? "/" : url.path)
+        if url.hasDirectoryPath && !raw.hasSuffix("/") {
+            raw += "/"
+        }
+        return awsEncodePath(raw)
+    }
+
     /// Builds an S3/R2/MinIO object URL using exact RFC 3986 segment encoding matching SigV4 canonical URI signing.
     static func buildS3ObjectURL(
         endpoint: URL,
         bucket: String,
         basePath: String,
         relativePath: String,
-        virtualHostedStyle: Bool = false
+        virtualHostedStyle: Bool = false,
+        isFolder: Bool = false
     ) -> (url: URL, canonicalKey: String) {
         let cleanBucket = bucket.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let baseSegs = LinkedStoragePathBuilder.normalizeBasePath(basePath)
@@ -669,7 +754,10 @@ enum AWSSigV4Signer {
             .map(String.init)
             .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
         let keySegments = baseSegs + relSegs
-        let canonicalKey = keySegments.joined(separator: "/")
+        var canonicalKey = keySegments.joined(separator: "/")
+        if isFolder && !canonicalKey.isEmpty && !canonicalKey.hasSuffix("/") {
+            canonicalKey += "/"
+        }
 
         var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) ?? URLComponents()
         var pathSegments: [String] = []
@@ -679,7 +767,11 @@ enum AWSSigV4Signer {
             pathSegments.append(cleanBucket)
         }
         pathSegments.append(contentsOf: keySegments)
-        comps.percentEncodedPath = "/" + pathSegments.map { awsEncodeComponent($0) }.joined(separator: "/")
+        var encodedPath = "/" + pathSegments.map { awsEncodeComponent($0) }.joined(separator: "/")
+        if isFolder && !encodedPath.hasSuffix("/") {
+            encodedPath += "/"
+        }
+        comps.percentEncodedPath = encodedPath
         return (comps.url ?? endpoint, canonicalKey)
     }
 
@@ -735,7 +827,7 @@ enum AWSSigV4Signer {
         }
         let canonicalQuery = queryParts.joined(separator: "&")
 
-        let canonicalURI = awsEncodePath(url.path.isEmpty ? "/" : url.path)
+        let canonicalURI = canonicalPath(from: url)
         let canonicalHeaders = "host:\(hostHeader)\n"
         let canonicalRequest = [
             "GET",
@@ -1017,6 +1109,32 @@ actor LinkedStorageExporter {
                 onProgress: onProgress
             )
 
+        case .sftp:
+            let cfg = try Self.makeSFTPConfig(profile: profile, secret: secret)
+            let remotePath = Self.remoteProtocolUploadPath(basePath: cfg.basePath, relativePath: relativePath)
+            let client = SFTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.upload(localURL: localFileURL, to: remotePath, onProgress: onProgress)
+            return remotePath
+
+        case .ftp:
+            let cfg = try Self.makeFTPConfig(profile: profile, secret: secret)
+            let remotePath = Self.remoteProtocolUploadPath(basePath: cfg.basePath, relativePath: relativePath)
+            let client = FTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.upload(localURL: localFileURL, to: remotePath, onProgress: onProgress)
+            return remotePath
+
+        case .nfs:
+            let cfg = try Self.makeNFSConfig(profile: profile, secret: secret)
+            let cleanBase = LinkedStoragePathBuilder.normalizeBasePath(profile.remoteBasePath)
+            let nfsBase = (cleanBase.isEmpty || cleanBase == cfg.exportPath) ? "/" : cleanBase
+            let remotePath = Self.remoteProtocolUploadPath(basePath: nfsBase, relativePath: relativePath)
+            let client = NFSClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.upload(localURL: localFileURL, to: remotePath, onProgress: onProgress)
+            return remotePath
+
         case .googleDrive, .oneDrive, .dropbox, .pikpak, .yandexDisk, .pcloud:
             return try await CloudStorageRouter.shared.upload(
                 localFileURL: localFileURL,
@@ -1028,13 +1146,31 @@ actor LinkedStorageExporter {
         }
     }
 
-    /// Performs a real connectivity + write/delete probe (or quota/listing probe for PikPak) to verify permissions before saving.
+    /// Performs a real connectivity + write/delete probe (or native protocol probe for PikPak/SFTP/FTP/NFS) to verify permissions before saving.
     func testConnection(profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> String {
-        if profile.kind == .pikpak {
+        switch profile.kind {
+        case .pikpak:
             let quota = try await PikPakEngine.shared.fetchQuota()
             let used = OfflineDownloadManager.formatBytes(quota.usageBytes)
             let limit = OfflineDownloadManager.formatBytes(quota.limitBytes)
             return "Kết nối PikPak thành công (\(used) / \(limit))"
+        case .sftp:
+            let cfg = try Self.makeSFTPConfig(profile: profile, secret: secret)
+            let client = SFTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            return try await client.testConnection()
+        case .ftp:
+            let cfg = try Self.makeFTPConfig(profile: profile, secret: secret)
+            let client = FTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            return try await client.testConnection()
+        case .nfs:
+            let cfg = try Self.makeNFSConfig(profile: profile, secret: secret)
+            let client = NFSClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            return try await client.testConnection()
+        default:
+            break
         }
         let probeData = Data("Meine Linked Storage Probe · \(Date().timeIntervalSince1970)\n".utf8)
         let tmp = FileManager.default.temporaryDirectory
@@ -1051,6 +1187,142 @@ actor LinkedStorageExporter {
         )
         await cleanupProbe(relativePath: probeRel, writtenPath: writtenPath, profile: profile, secret: secret)
         return "Kết nối ghi & xoá thành công (\(writtenPath))"
+    }
+
+    // MARK: - SFTP / FTP / NFS Config Builders (Bypassing HTTP-Only Validation)
+
+    nonisolated static func parseRemoteProtocolEndpoint(
+        _ raw: String?,
+        defaultScheme: String
+    ) throws -> (url: URL, host: String) {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ExportError.invalidEndpoint("Thiếu địa chỉ máy chủ (\(defaultScheme.uppercased()))")
+        }
+        let candidate = trimmed.contains("://") ? trimmed : "\(defaultScheme)://\(trimmed)"
+        guard let url = URL(string: candidate),
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            throw ExportError.invalidEndpoint("Địa chỉ \(defaultScheme.uppercased()) không hợp lệ: \(trimmed)")
+        }
+        return (url, host)
+    }
+
+    nonisolated static func makeSFTPConfig(
+        profile: LinkedStorageProfile,
+        secret: LinkedStorageSecret?
+    ) throws -> SFTPConnectionConfig {
+        let (url, host) = try parseRemoteProtocolEndpoint(profile.endpointURL, defaultScheme: "sftp")
+        let explicitPort = profile.port.flatMap { UInt16(exactly: $0) }
+        let urlPort = url.port.flatMap { UInt16(exactly: $0) }
+        let resolvedPort = explicitPort ?? urlPort ?? 22
+        let rawUser = (secret?.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = !rawUser.isEmpty ? rawUser : (url.user ?? "root")
+        let keyCandidate = [secret?.privateKeyPEM, secret?.token]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let basePath = !profile.remoteBasePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? profile.remoteBasePath
+            : (url.path.isEmpty ? "/" : url.path)
+        return SFTPConnectionConfig(
+            host: host,
+            port: resolvedPort,
+            username: user,
+            password: secret?.password ?? url.password,
+            privateKeyPEMOrSeed: keyCandidate,
+            basePath: basePath
+        )
+    }
+
+    nonisolated static func makeFTPConfig(
+        profile: LinkedStorageProfile,
+        secret: LinkedStorageSecret?
+    ) throws -> FTPConnectionConfig {
+        let (url, host) = try parseRemoteProtocolEndpoint(profile.endpointURL, defaultScheme: "ftp")
+        let scheme = (url.scheme ?? "ftp").lowercased()
+        let explicitMode = profile.tlsMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mode: FTPSecurityMode
+        switch explicitMode {
+        case "implicittls", "implicit", "tls_implicit":
+            mode = .implicitTLS
+        case "explicittls", "explicit", "tls", "ftps", "ftpes", "auth_tls":
+            mode = .explicitTLS
+        case "plain", "none", "ftp":
+            mode = .plain
+        default:
+            if scheme == "ftps" {
+                mode = (profile.port == 990 || url.port == 990) ? .implicitTLS : .explicitTLS
+            } else if scheme == "ftpes" {
+                mode = .explicitTLS
+            } else {
+                mode = .plain
+            }
+        }
+        let explicitPort = profile.port.flatMap { UInt16(exactly: $0) }
+        let urlPort = url.port.flatMap { UInt16(exactly: $0) }
+        let resolvedPort = explicitPort ?? urlPort ?? mode.defaultPort
+        let rawUser = (secret?.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = !rawUser.isEmpty ? rawUser : (url.user ?? "anonymous")
+        let pass = secret?.password ?? url.password ?? "meine@ios"
+        let basePath = !profile.remoteBasePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? profile.remoteBasePath
+            : (url.path.isEmpty ? "/" : url.path)
+        return FTPConnectionConfig(
+            host: host,
+            port: resolvedPort,
+            username: user,
+            password: pass,
+            securityMode: mode,
+            allowUntrustedCertificates: true,
+            basePath: basePath
+        )
+    }
+
+    nonisolated static func makeNFSConfig(
+        profile: LinkedStorageProfile,
+        secret: LinkedStorageSecret?
+    ) throws -> NFSConnectionConfig {
+        let (url, host) = try parseRemoteProtocolEndpoint(profile.endpointURL, defaultScheme: "nfs")
+        let explicitPort = profile.port.flatMap { UInt16(exactly: $0) }
+        let urlPort = url.port.flatMap { UInt16(exactly: $0) }
+        let resolvedPort = explicitPort ?? urlPort ?? 2049
+        let cleanShare = (profile.shareName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let exportPath: String
+        if !cleanShare.isEmpty {
+            exportPath = cleanShare
+        } else if !url.path.isEmpty && url.path != "/" {
+            exportPath = url.path
+        } else if !profile.remoteBasePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            exportPath = profile.remoteBasePath
+        } else {
+            exportPath = "/"
+        }
+        let uid = UInt32(secret?.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+        let gid = UInt32(secret?.password?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+        return NFSConnectionConfig(
+            host: host,
+            port: resolvedPort,
+            mountPort: nil,
+            exportPath: exportPath,
+            uid: uid,
+            gid: gid
+        )
+    }
+
+    nonisolated static func remoteProtocolUploadPath(basePath: String, relativePath: String) -> String {
+        let cleanBase = LinkedStoragePathBuilder.normalizeBasePath(basePath)
+        let cleanRel = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        if cleanRel.isEmpty {
+            return cleanBase.isEmpty ? "/" : cleanBase
+        }
+        if cleanBase.isEmpty || cleanBase == "/" {
+            return "/\(cleanRel)"
+        }
+        let relWithSlash = "/\(cleanRel)"
+        if relWithSlash == cleanBase || relWithSlash.hasPrefix(cleanBase + "/") {
+            return relWithSlash
+        }
+        return "\(cleanBase)/\(cleanRel)"
     }
 
     // MARK: - Endpoint Validation
@@ -1448,12 +1720,16 @@ actor LinkedStorageExporter {
                 let chunk = try fh.read(upToCount: partSize) ?? Data()
                 if chunk.isEmpty { break }
 
-                var partComps = URLComponents(url: objectURL, resolvingAgainstBaseURL: false)!
+                guard var partComps = URLComponents(url: objectURL, resolvingAgainstBaseURL: false) else {
+                    throw ExportError.invalidEndpoint(objectURL.absoluteString)
+                }
                 partComps.queryItems = [
                     URLQueryItem(name: "partNumber", value: "\(partNumber)"),
                     URLQueryItem(name: "uploadId", value: uploadID)
                 ]
-                guard let partURL = partComps.url else { break }
+                guard let partURL = partComps.url else {
+                    throw ExportError.invalidEndpoint(objectURL.absoluteString)
+                }
 
                 let chunkHash = useUnsignedPayload ? "UNSIGNED-PAYLOAD" : AWSSigV4Signer.sha256Hex(of: chunk)
                 var partReq = URLRequest(url: partURL)
@@ -1491,9 +1767,13 @@ actor LinkedStorageExporter {
             completeXML += "</CompleteMultipartUpload>"
             let xmlData = Data(completeXML.utf8)
 
-            var compComps = URLComponents(url: objectURL, resolvingAgainstBaseURL: false)!
+            guard var compComps = URLComponents(url: objectURL, resolvingAgainstBaseURL: false) else {
+                throw ExportError.invalidEndpoint(objectURL.absoluteString)
+            }
             compComps.queryItems = [URLQueryItem(name: "uploadId", value: uploadID)]
-            let compURL = compComps.url!
+            guard let compURL = compComps.url else {
+                throw ExportError.invalidEndpoint(objectURL.absoluteString)
+            }
 
             var compReq = URLRequest(url: compURL)
             compReq.httpMethod = "POST"
@@ -1624,6 +1904,24 @@ actor LinkedStorageExporter {
                     del.setValue(v, forHTTPHeaderField: k)
                 }
                 _ = try? await MeineNetwork.ephemeralSession.data(for: del)
+            }
+        case .sftp:
+            if let cfg = try? Self.makeSFTPConfig(profile: profile, secret: secret) {
+                let client = SFTPClient(config: cfg)
+                defer { Task { await client.disconnect() } }
+                try? await client.delete(path: writtenPath, isDirectory: false)
+            }
+        case .ftp:
+            if let cfg = try? Self.makeFTPConfig(profile: profile, secret: secret) {
+                let client = FTPClient(config: cfg)
+                defer { Task { await client.disconnect() } }
+                try? await client.delete(path: writtenPath, isDirectory: false)
+            }
+        case .nfs:
+            if let cfg = try? Self.makeNFSConfig(profile: profile, secret: secret) {
+                let client = NFSClient(config: cfg)
+                defer { Task { await client.disconnect() } }
+                try? await client.delete(path: writtenPath, isDirectory: false)
             }
         case .googleDrive, .oneDrive, .dropbox, .pikpak, .yandexDisk, .pcloud:
             try? await CloudStorageRouter.shared.deleteRemotePath(writtenPath, profile: profile, secret: secret)

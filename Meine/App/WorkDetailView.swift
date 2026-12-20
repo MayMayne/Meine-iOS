@@ -585,9 +585,10 @@ struct WorkDetailView: View {
 
     private func genreStrip(_ genres: [String], kind: MediaKind) -> some View {
         let pillShape = app.theme.pillShape()
+        let uniqueGenres = Array(NSOrderedSet(array: genres).compactMap { $0 as? String })
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(genres, id: \.self) { genre in
+                ForEach(uniqueGenres, id: \.self) { genre in
                     NavigationLink(value: Route.genre(genre, kind, sourceID.rawValue)) {
                         HStack(spacing: 5) {
                             Text(genre)
@@ -709,7 +710,8 @@ struct WorkDetailView: View {
                         .font(.subheadline.weight(.semibold))
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(credits.cast, id: \.self) { person in
+                            let uniqueCast = Array(NSOrderedSet(array: credits.cast).compactMap { $0 as? String })
+                            ForEach(uniqueCast, id: \.self) { person in
                                 HStack(spacing: 6) {
                                     Circle()
                                         .fill(sourceAccent.opacity(0.18))

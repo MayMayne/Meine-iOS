@@ -74,7 +74,7 @@ struct MangaReaderView: View {
     }
 
     private enum MangaModal: Identifiable {
-        case mode, zone, filter, scroll, chapters, translate, fontStudio, glossary
+        case mode, zone, filter, scroll, chapters, bookmarks, translate, fontStudio, glossary
         case webView(URL)
         case reverseImageSearch(UIImage)
 
@@ -85,6 +85,7 @@ struct MangaReaderView: View {
             case .filter: return "filter"
             case .scroll: return "scroll"
             case .chapters: return "chapters"
+            case .bookmarks: return "bookmarks"
             case .translate: return "translate"
             case .fontStudio: return "fontStudio"
             case .glossary: return "glossary"
@@ -249,6 +250,28 @@ struct MangaReaderView: View {
 
     private var activeMangaContextKey: String {
         app.mangaContextKey(for: activeItem)
+    }
+
+    private var mangaWorkKey: String {
+        let workID: String
+        if let sid = item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            workID = sid
+        } else if let activeSID = activeItem.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !activeSID.isEmpty {
+            workID = activeSID
+        } else {
+            workID = item.id
+        }
+        return "\(sourceID.rawValue)::\(workID)"
+    }
+
+    private var mangaWorkTitle: String {
+        if let st = activeItem.seriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !st.isEmpty {
+            return st
+        }
+        if let st = item.seriesTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !st.isEmpty {
+            return st
+        }
+        return item.title
     }
 
     private var activeMangaContext: StoryAIContext {
@@ -529,6 +552,20 @@ struct MangaReaderView: View {
                 .environment(app)
             case .chapters:
                 chapterListSheet
+            case .bookmarks:
+                ReaderBookmarksManagerSheet(
+                    workKey: mangaWorkKey,
+                    workTitle: mangaWorkTitle,
+                    currentChapterID: activeItem.id,
+                    currentChapterTitle: activeItem.title,
+                    currentPageIndex: pageIndex,
+                    currentParagraphIndex: 0,
+                    currentPreviewText: "Trang \(pageIndex + 1)/\(max(pageCount, 1)) · \(activeItem.title)",
+                    onJump: { bookmark in
+                        jumpToMangaBookmark(bookmark)
+                    }
+                )
+                .meineSheetPresentation()
             case .webView(let url):
                 SourceWebViewSheet(
                     url: url,
@@ -1509,6 +1546,22 @@ struct MangaReaderView: View {
                             .presentationCompactAdaptation(.popover)
                     }
 
+                    MangaPageBookmarkButton(
+                        tracker: pageTracker,
+                        workKey: mangaWorkKey,
+                        workTitle: mangaWorkTitle,
+                        chapterID: activeItem.id,
+                        chapterTitle: activeItem.title,
+                        pageCount: pageCount,
+                        activeCyan: activeCyan,
+                        onOpenBookmarks: {
+                            activeModal = .bookmarks
+                        },
+                        onFeedback: { msg in
+                            app.showHUD(msg)
+                        }
+                    )
+
                     IconButton(
                         systemName: "camera.viewfinder",
                         tooltip: "Tìm nguồn ảnh trang này",
@@ -1667,6 +1720,12 @@ struct MangaReaderView: View {
 
                         Spacer(minLength: 4)
 
+                        MangaBookmarksListButton(
+                            workKey: mangaWorkKey,
+                            activeCyan: activeCyan
+                        ) {
+                            activeModal = .bookmarks
+                        }
                         IconButton(
                             systemName: "timer",
                             tooltip: "Tự cuộn & Hẹn giờ tắt",
@@ -2183,22 +2242,30 @@ struct MangaReaderView: View {
             VStack(alignment: .leading, spacing: 8) {
                 let localMgr = LocalAIModelManager.shared
                 let ppInstalled = localMgr.installedPackIDs.contains("pp-ocrv6-onnx")
+                let ctdInstalled = localMgr.installedPackIDs.contains("comic-text-detector-onnx")
+                let anyLocalOCRReady = ppInstalled || ctdInstalled
                 let selectedOCRMode = MangaOCREngineMode(rawValue: mangaOCREngineRaw) ?? .autoHybrid
+                let ocrBadgeText: String = {
+                    if ppInstalled && ctdInstalled { return "PP-OCRv6 + CTD" }
+                    if ppInstalled { return "PP-OCRv6 Sẵn sàng" }
+                    if ctdInstalled { return "CTD + Vision" }
+                    return selectedOCRMode.shortBadge
+                }()
                 HStack(spacing: 8) {
                     Text("Bộ nhận diện chữ (OCR)")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     HStack(spacing: 4) {
-                        Image(systemName: ppInstalled ? "checkmark.seal.fill" : "cpu")
+                        Image(systemName: anyLocalOCRReady ? "checkmark.seal.fill" : "cpu")
                             .font(.caption2)
-                        Text(ppInstalled ? "PP-OCRv6 Sẵn sàng" : selectedOCRMode.shortBadge)
+                        Text(ocrBadgeText)
                             .font(.caption2.weight(.semibold))
                     }
-                    .foregroundStyle(ppInstalled ? app.theme.successColor : .secondary)
+                    .foregroundStyle(anyLocalOCRReady ? app.theme.successColor : .secondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(
-                        (ppInstalled ? app.theme.successColor : Color.secondary).opacity(0.14),
+                        (anyLocalOCRReady ? app.theme.successColor : Color.secondary).opacity(0.14),
                         in: Capsule()
                     )
                 }
@@ -2265,6 +2332,59 @@ struct MangaReaderView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.red)
                         }
+                    }
+                }
+
+                if ctdInstalled {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.caption)
+                            .foregroundStyle(app.theme.successColor)
+                        Text("Comic Text Detector (CTD · 93.8 MB ONNX) đã sẵn sàng")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.successColor)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(app.theme.successColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else if let dlProg = localMgr.activeDownloads["comic-text-detector-onnx"] {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: dlProg)
+                            .tint(app.theme.filledAccentColor)
+                        Text(localMgr.activeStatusText["comic-text-detector-onnx"] ?? "Đang tải Comic Text Detector…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 2)
+                } else {
+                    Button {
+                        HapticTap.medium()
+                        if let pack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "comic-text-detector-onnx" }) {
+                            localMgr.downloadPack(pack)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.down.circle.fill")
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Tải gói Comic Text Detector (93.8 MB ONNX)")
+                                    .font(.caption.weight(.semibold))
+                                Text("Phát hiện khung thoại 1024px bổ trợ Vision & PP-OCRv6")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(app.theme.filledAccentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    if let err = localMgr.lastErrorByPack["comic-text-detector-onnx"], !err.isEmpty {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
                     }
                 }
             }
@@ -2854,8 +2974,9 @@ struct MangaReaderView: View {
         if initialURL.isFileURL {
             return initialURL.path
         }
+        let supportedExts = ["cbz", "zip", "pdf", "cbr", "cb7", "cbt", "rar", "7z", "tar"]
         let lowerExt = initialURL.pathExtension.lowercased()
-        let isArchiveOrPDF = ["cbz", "zip", "pdf"].contains(lowerExt)
+        let isArchiveOrPDF = supportedExts.contains(lowerExt)
         let isDrive = DrivePublicResolver.isGoogleDriveDownloadURL(initialURL)
         let isDeferredCloud = CloudDriveResolver.isDeferredCloudURL(initialURL)
         guard isArchiveOrPDF || isDrive || isDeferredCloud else { return nil }
@@ -2866,7 +2987,7 @@ struct MangaReaderView: View {
         let dir = cachesDir.appendingPathComponent("MeineMangaArchives", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        for candidateExt in (isArchiveOrPDF ? [lowerExt] : ["pdf", "cbz"]) {
+        for candidateExt in (isArchiveOrPDF ? [lowerExt] : ["pdf", "cbz", "cbr", "cb7", "cbt", "rar", "7z", "tar"]) {
             let existing = dir.appendingPathComponent("\(StableHash.sha256Hex(of: rawStream)).\(candidateExt)")
             if let attrs = try? FileManager.default.attributesOfItem(atPath: existing.path),
                let sz = attrs[.size] as? Int64, sz > 512 {
@@ -2923,8 +3044,25 @@ struct MangaReaderView: View {
         let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         if ct.contains("text/html") { return nil }
         let isPDF = ct.contains("pdf") || data.prefix(4) == Data("%PDF".utf8)
+        let isRAR = ct.contains("rar") || ct.contains("cbr") || data.prefix(6) == Data([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07])
+        let is7z = ct.contains("7z") || ct.contains("cb7") || data.prefix(6) == Data([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+        let isTAR = ct.contains("tar") || ct.contains("cbt")
+            || (data.count >= 262 && data.subdata(in: (data.startIndex + 257)..<(data.startIndex + 262)) == Data("ustar".utf8))
         let isZIP = ct.contains("zip") || ct.contains("cbz") || data.prefix(2) == Data([0x50, 0x4B])
-        let finalExt = isPDF ? "pdf" : (isZIP ? "cbz" : fallbackExt)
+        let finalExt: String
+        if isPDF {
+            finalExt = "pdf"
+        } else if isRAR {
+            finalExt = "cbr"
+        } else if is7z {
+            finalExt = "cb7"
+        } else if isTAR {
+            finalExt = "cbt"
+        } else if isZIP {
+            finalExt = "cbz"
+        } else {
+            finalExt = fallbackExt
+        }
         let dest = dir.appendingPathComponent("\(StableHash.sha256Hex(of: rawStream)).\(finalExt)")
         do {
             try data.write(to: dest, options: .atomic)
@@ -3334,7 +3472,29 @@ struct MangaReaderView: View {
         await nextChap.cache.updateWindow(around: 0, autoCrop: autoCrop)
     }
 
-    private func switchToChapter(_ targetIndex: Int, startAtLastPage: Bool, forceRefresh: Bool = false) async {
+    private func jumpToMangaBookmark(_ bookmark: ReaderBookmark) {
+        let targetPage = max(0, bookmark.pageIndex)
+        if activeItem.id == bookmark.chapterID {
+            jumpToPage(targetPage)
+            app.showHUD("Đã nhảy tới Trang \(targetPage + 1)")
+            return
+        }
+        if let targetChapIdx = seriesChapters.firstIndex(where: { $0.id == bookmark.chapterID }) {
+            Task {
+                await switchToChapter(targetChapIdx, startAtLastPage: false, targetPageIndex: targetPage)
+            }
+        } else {
+            jumpToPage(targetPage)
+            app.showHUD("Đã nhảy tới Trang \(targetPage + 1)")
+        }
+    }
+
+    private func switchToChapter(
+        _ targetIndex: Int,
+        startAtLastPage: Bool,
+        forceRefresh: Bool = false,
+        targetPageIndex: Int? = nil
+    ) async {
         guard seriesChapters.indices.contains(targetIndex) else { return }
         persist()
         lookaheadTask?.cancel()
@@ -3360,16 +3520,36 @@ struct MangaReaderView: View {
         }
         activeChapterIndex = targetIndex
         loadedChapters = [targetChap]
-        let startPage = startAtLastPage ? max(0, targetChap.pageCount - 1) : 0
+        let startPage: Int
+        if let requestedPage = targetPageIndex {
+            startPage = min(max(requestedPage, 0), max(0, targetChap.pageCount - 1))
+        } else {
+            startPage = startAtLastPage ? max(0, targetChap.pageCount - 1) : 0
+        }
         pageIndex = startPage
         scrollBox.offset = 0
         scrollBox.anchorAtChromeShow = 0
         refreshCachedContextDigest()
         armInitialVisiblePageGate(for: targetChap, startPage: startPage, generation: gen)
         if mode == .webtoon && targetChap.pageCount > 0 {
-            webtoonJumpID = MangaChapterPageID(chapterID: targetChap.item.id, pageIndex: startPage)
+            let jumpID = MangaChapterPageID(chapterID: targetChap.item.id, pageIndex: startPage)
+            if startPage > 0 {
+                suppressWebtoonAppearUntil = Date().addingTimeInterval(0.65)
+            }
+            webtoonJumpID = jumpID
+            if startPage > 0 {
+                Task {
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    guard chapterStreamGeneration == gen else { return }
+                    webtoonJumpID = jumpID
+                }
+            }
         }
-        app.showHUD(targetChap.item.title)
+        if let requestedPage = targetPageIndex {
+            app.showHUD("\(targetChap.item.title) · Trang \(requestedPage + 1)")
+        } else {
+            app.showHUD(targetChap.item.title)
+        }
     }
 
     private func evictDistantChapters(around currentIdx: Int) {
@@ -3550,6 +3730,92 @@ private struct MangaMinimalPageBadge: View {
             }
             .padding(.trailing, max(safeTrailing, 14) + 6)
             .padding(.bottom, max(safeBottom, 12) + 6)
+        }
+    }
+}
+
+private struct MangaPageBookmarkButton: View {
+    var tracker: MangaPageTracker
+    var workKey: String
+    var workTitle: String
+    var chapterID: String
+    var chapterTitle: String
+    var pageCount: Int
+    var activeCyan: Color
+    var onOpenBookmarks: () -> Void
+    var onFeedback: (String) -> Void
+
+    var body: some View {
+        let store = ReaderAnnotationsStore.shared
+        let currentPage = min(max(tracker.pageIndex, 0), max(pageCount - 1, 0))
+        let isBookmarked = store.isPageBookmarked(
+            workKey: workKey,
+            chapterID: chapterID,
+            pageIndex: currentPage,
+            paragraphIndex: 0
+        )
+        IconButton(
+            systemName: isBookmarked ? "bookmark.fill" : "bookmark.badge.plus",
+            tooltip: isBookmarked
+                ? "Bỏ dấu trang Trang \(currentPage + 1) (Nhấn giữ để mở danh sách)"
+                : "Đánh dấu Trang \(currentPage + 1) (Nhấn giữ để mở danh sách)",
+            isActive: isBookmarked,
+            hierarchical: false,
+            activeColor: activeCyan,
+            foregroundColor: .white,
+            onLongPress: {
+                onOpenBookmarks()
+            }
+        ) {
+            let added = store.togglePageBookmark(
+                workKey: workKey,
+                workTitle: workTitle,
+                chapterID: chapterID,
+                chapterTitle: chapterTitle,
+                pageIndex: currentPage,
+                paragraphIndex: 0,
+                previewText: "Trang \(currentPage + 1)/\(max(pageCount, 1)) · \(chapterTitle)",
+                label: "Trang \(currentPage + 1)"
+            )
+            if added {
+                HapticTap.success()
+                onFeedback("Đã đánh dấu Trang \(currentPage + 1)")
+            } else {
+                HapticTap.light()
+                onFeedback("Đã bỏ dấu trang Trang \(currentPage + 1)")
+            }
+        }
+    }
+}
+
+private struct MangaBookmarksListButton: View {
+    var workKey: String
+    var activeCyan: Color
+    var action: () -> Void
+
+    var body: some View {
+        let count = ReaderAnnotationsStore.shared.bookmarks(for: workKey).count
+        IconButton(
+            systemName: count > 0 ? "bookmark.circle.fill" : "bookmark.circle",
+            tooltip: "Dấu trang theo trang (\(count))",
+            isActive: count > 0,
+            hierarchical: false,
+            activeColor: activeCyan,
+            foregroundColor: .white,
+            action: action
+        )
+        .overlay(alignment: .topTrailing) {
+            if count > 0 {
+                Text(count > 99 ? "99+" : "\(count)")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1.5)
+                    .background(activeCyan, in: Capsule())
+                    .offset(x: -2, y: 4)
+                    .allowsHitTesting(false)
+            }
         }
     }
 }

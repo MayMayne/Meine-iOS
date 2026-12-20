@@ -152,6 +152,23 @@ enum CustomFontManager {
         let role: MangaFontRole
         let packTag: String
         let visualProfile: FontVisualProfile
+        let postScriptName: String
+
+        init(
+            fileName: String,
+            displayName: String,
+            role: MangaFontRole,
+            packTag: String,
+            visualProfile: FontVisualProfile,
+            postScriptName: String = ""
+        ) {
+            self.fileName = fileName
+            self.displayName = displayName
+            self.role = role
+            self.packTag = packTag
+            self.visualProfile = visualProfile
+            self.postScriptName = postScriptName
+        }
     }
 
     static let bundledComicSpecs: [BundledComicFontSpec] = [
@@ -161,21 +178,24 @@ enum CustomFontManager {
             displayName: "Pulp Fiction Comic",
             role: .dialogue,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .regular)
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .regular),
+            postScriptName: "UEE-CCPulpFictionMedium"
         ),
         BundledComicFontSpec(
             fileName: "ComicDialogue_MikeKunkel.ttf",
             displayName: "Mike Kunkel Comic",
             role: .dialogue,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .regular)
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .regular),
+            postScriptName: "UEE-CCMikeKunkel-Regular"
         ),
         BundledComicFontSpec(
             fileName: "ComicDialogue_ArtistsAlley.ttf",
             displayName: "Artists Alley Comic",
             role: .dialogue,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .regular, isCondensed: true, isAllCaps: true)
+            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .regular, isCondensed: true, isAllCaps: true),
+            postScriptName: "UEE-ArtistsAlleyBB"
         ),
         // Shout (Hét · Hành động)
         BundledComicFontSpec(
@@ -183,14 +203,16 @@ enum CustomFontManager {
             displayName: "Cartoon Shout",
             role: .shout,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isAllCaps: true)
+            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isAllCaps: true),
+            postScriptName: "UEE-BDCartoonShout"
         ),
         BundledComicFontSpec(
             fileName: "ComicShout_Bangers.ttf",
             displayName: "Bangers Action",
             role: .shout,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isCondensed: true, isAllCaps: true)
+            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isCondensed: true, isAllCaps: true),
+            postScriptName: "UEE-Bangers-Regular"
         ),
         // Thought / Whisper (Suy nghĩ · Thì thầm) — Casino Hand first (clean mixed-case readability)
         BundledComicFontSpec(
@@ -198,14 +220,16 @@ enum CustomFontManager {
             displayName: "Casino Hand",
             role: .thought,
             packTag: "SJ",
-            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .light)
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .light),
+            postScriptName: "SJ-CasinoHand"
         ),
         BundledComicFontSpec(
             fileName: "ComicThought_NeetsHand.ttf",
             displayName: "Neets Hand",
             role: .thought,
             packTag: "SJ",
-            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .light, isItalic: true)
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .light, isItalic: true),
+            postScriptName: "SJNeetsHand"
         ),
         // Narration (Dẫn chuyện · Khung vuông) — Fleche first (true mixed-case Vietnamese)
         BundledComicFontSpec(
@@ -213,14 +237,16 @@ enum CustomFontManager {
             displayName: "Fleche Narrative",
             role: .narration,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular)
+            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular),
+            postScriptName: "UEE-FlecheW00-Medium"
         ),
         BundledComicFontSpec(
             fileName: "ComicNarration_Amsterdam.ttf",
             displayName: "Amsterdam Editorial",
             role: .narration,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular, isCondensed: true, isAllCaps: true)
+            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular, isCondensed: true, isAllCaps: true),
+            postScriptName: "UEE-Amsterdam"
         ),
         // Horror (Kinh dị · Đe doạ)
         BundledComicFontSpec(
@@ -228,14 +254,16 @@ enum CustomFontManager {
             displayName: "Evil Doings Italic",
             role: .horror,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .horror, weight: .heavy, isItalic: true)
+            visualProfile: FontVisualProfile(strokeStyle: .horror, weight: .heavy, isItalic: true),
+            postScriptName: "UEE-CCEvilDoings-Italic"
         ),
         BundledComicFontSpec(
             fileName: "ComicHorror_TwistedSystem.ttf",
             displayName: "Twisted System",
             role: .horror,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .horror, weight: .heavy)
+            visualProfile: FontVisualProfile(strokeStyle: .horror, weight: .heavy),
+            postScriptName: "UEE-TwistedSystem-Regular"
         ),
         // Cute / Chibi (Chibi · Dễ thương) — Redpaws first (true mixed-case Vietnamese)
         BundledComicFontSpec(
@@ -243,14 +271,16 @@ enum CustomFontManager {
             displayName: "SJ Redpaws",
             role: .cute,
             packTag: "SJ",
-            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .bold)
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .bold),
+            postScriptName: "SJRedpawsRegular"
         ),
         BundledComicFontSpec(
             fileName: "ComicCute_Bouncy.ttf",
             displayName: "SJ Bouncy",
             role: .cute,
             packTag: "SJ",
-            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .bold, isAllCaps: true)
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .bold, isAllCaps: true),
+            postScriptName: "SJBOUNCY"
         ),
         // System / Game (Hệ thống · Game)
         BundledComicFontSpec(
@@ -258,14 +288,16 @@ enum CustomFontManager {
             displayName: "Disposable Droid",
             role: .system,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .pixel, weight: .regular)
+            visualProfile: FontVisualProfile(strokeStyle: .pixel, weight: .regular),
+            postScriptName: "UEE-DisposableDroidBB"
         ),
         BundledComicFontSpec(
             fileName: "ComicSystem_PressStart2P.ttf",
             displayName: "Press Start 2P",
             role: .system,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .pixel, weight: .bold, isAllCaps: true)
+            visualProfile: FontVisualProfile(strokeStyle: .pixel, weight: .bold, isAllCaps: true),
+            postScriptName: "UEE-PressStart2P"
         ),
         // SFX (Hiệu ứng SFX)
         BundledComicFontSpec(
@@ -273,20 +305,23 @@ enum CustomFontManager {
             displayName: "BlamBlam SFX",
             role: .sfx,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isAllCaps: true, hasOutline: true)
+            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isAllCaps: true, hasOutline: true),
+            postScriptName: "UEE-BlamBlamBB"
         ),
         BundledComicFontSpec(
             fileName: "ComicSFX_KillCrazy.ttf",
             displayName: "KillCrazy SFX",
             role: .sfx,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isAllCaps: true, hasOutline: true)
+            visualProfile: FontVisualProfile(strokeStyle: .brush, weight: .heavy, isItalic: true, isAllCaps: true, hasOutline: true),
+            postScriptName: "UEE-KillCrazyBB"
         )
     ]
 
     private final class BundledFontCacheBox: @unchecked Sendable {
         let lock = NSLock()
         var loaded = false
+        var glyphInspectionScheduled = false
         var records: [CustomFontRecord] = []
         var defaultByRole: [MangaFontRole: CustomFontRecord] = [:]
         var byPostScriptName: [String: CustomFontRecord] = [:]
@@ -294,6 +329,30 @@ enum CustomFontManager {
     }
 
     private static let bundledCache = BundledFontCacheBox()
+
+    private static let uiAppFontFileNames: Set<String> = {
+        guard let list = Bundle.main.object(forInfoDictionaryKey: "UIAppFonts") as? [String] else {
+            return []
+        }
+        return Set(list.map { ($0 as NSString).lastPathComponent.lowercased() })
+    }()
+
+    private static let fontInspectionQueue = DispatchQueue(label: "app.meine.fonts.inspect", qos: .utility)
+
+    private static func bundledFontURL(for fileName: String, in bundle: Bundle = .main) -> URL? {
+        let stem = (fileName as NSString).deletingPathExtension
+        let ext = (fileName as NSString).pathExtension
+        return bundle.url(forResource: stem, withExtension: ext)
+            ?? bundle.url(forResource: stem, withExtension: ext, subdirectory: "Fonts")
+    }
+
+    private static func registerFontIfNeeded(at url: URL, fileName: String) {
+        if uiAppFontFileNames.contains(fileName.lowercased()) {
+            return
+        }
+        var regErr: Unmanaged<CFError>?
+        _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &regErr)
+    }
 
     static func fontsDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -303,8 +362,8 @@ enum CustomFontManager {
         return dir
     }
 
-    /// Registers all bundled comic fonts (`Meine/Fonts/*.ttf`) via `CTFontManagerRegisterFontsForURL`
-    /// and caches their real runtime PostScript names + Vietnamese glyph metrics.
+    /// Idempotently registers bundled comic fonts (skipping any already declared in `Info.plist` `UIAppFonts`)
+    /// without synchronously probing 134 Vietnamese glyphs across TTF files on the Main Thread during cold launch.
     @discardableResult
     static func registerBundledComicFonts() -> [CustomFontRecord] {
         bundledCache.lock.lock()
@@ -322,26 +381,29 @@ enum CustomFontManager {
 
         let bundle = Bundle.main
         for spec in bundledComicSpecs {
-            let stem = (spec.fileName as NSString).deletingPathExtension
-            let ext = (spec.fileName as NSString).pathExtension
-            guard let url = bundle.url(forResource: stem, withExtension: ext)
-                    ?? bundle.url(forResource: stem, withExtension: ext, subdirectory: "Fonts") else {
+            let alreadyInInfoPlist = uiAppFontFileNames.contains(spec.fileName.lowercased())
+            if !alreadyInInfoPlist {
+                guard let url = bundledFontURL(for: spec.fileName, in: bundle) else {
+                    continue
+                }
+                registerFontIfNeeded(at: url, fileName: spec.fileName)
+            } else if bundledFontURL(for: spec.fileName, in: bundle) == nil {
                 continue
             }
-            var regErr: Unmanaged<CFError>?
-            _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &regErr)
 
-            guard let inspected = inspectFontFile(at: url) else { continue }
+            let psName = spec.postScriptName.isEmpty
+                ? (spec.fileName as NSString).deletingPathExtension
+                : spec.postScriptName
             let rec = CustomFontRecord(
                 displayName: spec.displayName,
-                postScriptName: inspected.postScriptName,
+                postScriptName: psName,
                 fileName: spec.fileName,
-                vietnameseCoverage: inspected.vietnameseCoverage,
-                supportsVietnamese: inspected.supportsVietnamese,
+                vietnameseCoverage: 1.0,
+                supportsVietnamese: true,
                 isBundled: true,
                 suggestedRole: spec.role,
-                isAllCapsOnly: inspected.isAllCapsOnly,
-                uppercaseCoverage: inspected.uppercaseCoverage,
+                isAllCapsOnly: spec.visualProfile.isAllCaps,
+                uppercaseCoverage: 1.0,
                 packTag: spec.packTag
             )
             discovered.append(rec)
@@ -353,17 +415,69 @@ enum CustomFontManager {
         }
 
         bundledCache.lock.lock()
-        bundledCache.loaded = true
-        bundledCache.records = discovered
-        bundledCache.defaultByRole = roleDefaults
-        bundledCache.byPostScriptName = byPS
-        bundledCache.visualProfileByPS = profileByPS
+        if !bundledCache.loaded {
+            bundledCache.loaded = true
+            bundledCache.records = discovered
+            bundledCache.defaultByRole = roleDefaults
+            bundledCache.byPostScriptName = byPS
+            bundledCache.visualProfileByPS = profileByPS
+        }
+        let result = bundledCache.records
         bundledCache.lock.unlock()
-        return discovered
+        return result
+    }
+
+    private static func scheduleComicGlyphInspectionIfNeeded() {
+        let shouldRun: Bool = bundledCache.lock.withLock {
+            guard bundledCache.loaded, !bundledCache.glyphInspectionScheduled else { return false }
+            bundledCache.glyphInspectionScheduled = true
+            return true
+        }
+        guard shouldRun else { return }
+        fontInspectionQueue.async {
+            var discovered: [CustomFontRecord] = []
+            var roleDefaults: [MangaFontRole: CustomFontRecord] = [:]
+            var byPS: [String: CustomFontRecord] = [:]
+            var profileByPS: [String: FontVisualProfile] = [:]
+            let bundle = Bundle.main
+            for spec in bundledComicSpecs {
+                guard let url = bundledFontURL(for: spec.fileName, in: bundle),
+                      let inspected = inspectFontFile(at: url) else {
+                    continue
+                }
+                let rec = CustomFontRecord(
+                    displayName: spec.displayName,
+                    postScriptName: inspected.postScriptName,
+                    fileName: spec.fileName,
+                    vietnameseCoverage: inspected.vietnameseCoverage,
+                    supportsVietnamese: inspected.supportsVietnamese,
+                    isBundled: true,
+                    suggestedRole: spec.role,
+                    isAllCapsOnly: inspected.isAllCapsOnly,
+                    uppercaseCoverage: inspected.uppercaseCoverage,
+                    packTag: spec.packTag
+                )
+                discovered.append(rec)
+                byPS[rec.postScriptName] = rec
+                profileByPS[rec.postScriptName] = spec.visualProfile
+                if roleDefaults[spec.role] == nil {
+                    roleDefaults[spec.role] = rec
+                }
+            }
+            guard !discovered.isEmpty else { return }
+            bundledCache.lock.withLock {
+                bundledCache.records = discovered
+                bundledCache.defaultByRole = roleDefaults
+                bundledCache.byPostScriptName = byPS
+                bundledCache.visualProfileByPS = profileByPS
+            }
+        }
     }
 
     static func bundledComicFonts() -> [CustomFontRecord] {
-        registerBundledComicFonts()
+        let records = registerBundledComicFonts()
+        scheduleComicGlyphInspectionIfNeeded()
+        return records
     }
 
     // MARK: - Bundled Vietnamese-Ready Studio Lyric Fonts (OFL Google Fonts)
@@ -439,14 +553,11 @@ enum CustomFontManager {
         let bundle = Bundle.main
         for spec in curatedLyricFonts {
             guard let fileName = spec.fileName else { continue }
-            let stem = (fileName as NSString).deletingPathExtension
-            let ext = (fileName as NSString).pathExtension
-            guard let url = bundle.url(forResource: stem, withExtension: ext)
-                    ?? bundle.url(forResource: stem, withExtension: ext, subdirectory: "Fonts") else {
+            if uiAppFontFileNames.contains(fileName.lowercased()) { continue }
+            guard let url = bundledFontURL(for: fileName, in: bundle) else {
                 continue
             }
-            var regErr: Unmanaged<CFError>?
-            _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &regErr)
+            registerFontIfNeeded(at: url, fileName: fileName)
         }
         lyricFontsRegistered = true
     }
@@ -553,48 +664,55 @@ enum CustomFontManager {
             displayName: "Be Vietnam Black (Nổi bật)",
             role: .shout,
             packTag: "VN",
-            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .heavy, isAllCaps: true)
+            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .heavy, isAllCaps: true),
+            postScriptName: "BeVietnamPro-Black"
         ),
         BundledComicFontSpec(
             fileName: "Lyric_BeVietnamPro-Bold.ttf",
             displayName: "Be Vietnam Bold (Thoại đậm)",
             role: .dialogue,
             packTag: "VN",
-            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .bold)
+            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .bold),
+            postScriptName: "BeVietnamPro-Bold"
         ),
         BundledComicFontSpec(
             fileName: "Lyric_Anton-Regular.ttf",
             displayName: "Anton Display (Tiêu đề)",
             role: .shout,
             packTag: "VN",
-            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .heavy, isCondensed: true, isAllCaps: true)
+            visualProfile: FontVisualProfile(strokeStyle: .sans, weight: .heavy, isCondensed: true, isAllCaps: true),
+            postScriptName: "Anton-Regular"
         ),
         BundledComicFontSpec(
             fileName: "Lyric_PatrickHand-Regular.ttf",
             displayName: "Patrick Hand (Viết tay)",
             role: .dialogue,
             packTag: "VN",
-            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .regular)
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .regular),
+            postScriptName: "PatrickHand-Regular"
         ),
         BundledComicFontSpec(
             fileName: "Lyric_PlayfairDisplay-VF.ttf",
             displayName: "Playfair Serif (Dẫn chuyện)",
             role: .narration,
             packTag: "VN",
-            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular)
+            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .regular),
+            postScriptName: "PlayfairDisplay-Regular"
         ),
         BundledComicFontSpec(
             fileName: "Lyric_LoraItalic-VF.ttf",
             displayName: "Lora Italic (Nghiêng · Suy nghĩ)",
             role: .thought,
             packTag: "VN",
-            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .light, isItalic: true)
+            visualProfile: FontVisualProfile(strokeStyle: .serif, weight: .light, isItalic: true),
+            postScriptName: "Lora-Italic"
         )
     ]
 
     private final class DisplayCache: @unchecked Sendable {
         let lock = NSLock()
         var loaded = false
+        var glyphInspectionScheduled = false
         var records: [CustomFontRecord] = []
         var byPostScriptName: [String: CustomFontRecord] = [:]
         var visualProfileByPS: [String: FontVisualProfile] = [:]
@@ -617,25 +735,29 @@ enum CustomFontManager {
         var profileByPS: [String: FontVisualProfile] = [:]
         let bundle = Bundle.main
         for spec in bundledMangaDisplaySpecs {
-            let stem = (spec.fileName as NSString).deletingPathExtension
-            let ext = (spec.fileName as NSString).pathExtension
-            guard let url = bundle.url(forResource: stem, withExtension: ext)
-                    ?? bundle.url(forResource: stem, withExtension: ext, subdirectory: "Fonts") else {
+            let alreadyInInfoPlist = uiAppFontFileNames.contains(spec.fileName.lowercased())
+            if !alreadyInInfoPlist {
+                guard let url = bundledFontURL(for: spec.fileName, in: bundle) else {
+                    continue
+                }
+                registerFontIfNeeded(at: url, fileName: spec.fileName)
+            } else if bundledFontURL(for: spec.fileName, in: bundle) == nil {
                 continue
             }
-            var regErr: Unmanaged<CFError>?
-            _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &regErr)
-            guard let inspected = inspectFontFile(at: url) else { continue }
+
+            let psName = spec.postScriptName.isEmpty
+                ? (spec.fileName as NSString).deletingPathExtension
+                : spec.postScriptName
             let rec = CustomFontRecord(
                 displayName: spec.displayName,
-                postScriptName: inspected.postScriptName,
+                postScriptName: psName,
                 fileName: spec.fileName,
-                vietnameseCoverage: inspected.vietnameseCoverage,
-                supportsVietnamese: inspected.supportsVietnamese,
+                vietnameseCoverage: 1.0,
+                supportsVietnamese: true,
                 isBundled: true,
                 suggestedRole: spec.role,
-                isAllCapsOnly: inspected.isAllCapsOnly,
-                uppercaseCoverage: inspected.uppercaseCoverage,
+                isAllCapsOnly: spec.visualProfile.isAllCaps,
+                uppercaseCoverage: 1.0,
                 packTag: spec.packTag
             )
             discovered.append(rec)
@@ -644,17 +766,63 @@ enum CustomFontManager {
         }
 
         displayCache.lock.lock()
-        displayCache.loaded = true
-        displayCache.records = discovered
-        displayCache.byPostScriptName = byPS
-        displayCache.visualProfileByPS = profileByPS
+        if !displayCache.loaded {
+            displayCache.loaded = true
+            displayCache.records = discovered
+            displayCache.byPostScriptName = byPS
+            displayCache.visualProfileByPS = profileByPS
+        }
+        let result = displayCache.records
         displayCache.lock.unlock()
-        return discovered
+        return result
+    }
+
+    private static func scheduleDisplayGlyphInspectionIfNeeded() {
+        let shouldRun: Bool = displayCache.lock.withLock {
+            guard displayCache.loaded, !displayCache.glyphInspectionScheduled else { return false }
+            displayCache.glyphInspectionScheduled = true
+            return true
+        }
+        guard shouldRun else { return }
+        fontInspectionQueue.async {
+            var discovered: [CustomFontRecord] = []
+            var byPS: [String: CustomFontRecord] = [:]
+            var profileByPS: [String: FontVisualProfile] = [:]
+            let bundle = Bundle.main
+            for spec in bundledMangaDisplaySpecs {
+                guard let url = bundledFontURL(for: spec.fileName, in: bundle),
+                      let inspected = inspectFontFile(at: url) else {
+                    continue
+                }
+                let rec = CustomFontRecord(
+                    displayName: spec.displayName,
+                    postScriptName: inspected.postScriptName,
+                    fileName: spec.fileName,
+                    vietnameseCoverage: inspected.vietnameseCoverage,
+                    supportsVietnamese: inspected.supportsVietnamese,
+                    isBundled: true,
+                    suggestedRole: spec.role,
+                    isAllCapsOnly: inspected.isAllCapsOnly,
+                    uppercaseCoverage: inspected.uppercaseCoverage,
+                    packTag: spec.packTag
+                )
+                discovered.append(rec)
+                byPS[rec.postScriptName] = rec
+                profileByPS[rec.postScriptName] = spec.visualProfile
+            }
+            guard !discovered.isEmpty else { return }
+            displayCache.lock.withLock {
+                displayCache.records = discovered
+                displayCache.byPostScriptName = byPS
+                displayCache.visualProfileByPS = profileByPS
+            }
+        }
     }
 
     static func allMangaSelectableFonts(userFonts: [CustomFontRecord]) -> [CustomFontRecord] {
         let comic = bundledComicFonts()
         let display = registerBundledMangaDisplayFonts()
+        scheduleDisplayGlyphInspectionIfNeeded()
         var seen = Set<String>()
         var out: [CustomFontRecord] = []
         for rec in comic + display + userFonts {

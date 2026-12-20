@@ -33,9 +33,6 @@ struct MeineApp: App {
     init() {
         MeineSecurityHardening.activateReleaseProtections()
         MeineNetworkRoutingManager.shared.apply(clearDeadHosts: false)
-        CustomFontManager.registerBundledComicFonts()
-        CustomFontManager.registerBundledMangaDisplayFonts()
-        CustomFontManager.registerBundledLyricFonts()
         _ = MeineWidgetIntentRegistry.registerAll()
         BackgroundTranslateScheduler.registerIfNeeded { task in
             let once = BGTaskCompletionOnce(task)
@@ -172,31 +169,150 @@ extension View {
     }
 }
 
-// MARK: - Root 4-Tab Native iOS Shell (Single Hoisted Canvas + Leaf-Isolated Transient Overlays)
+// MARK: - Shared Tools Hub Builder & Lazy Shorts PiP Gate
+
+private struct ToolsLyricsEditorDestination: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let active = app.activeAudioItem
+        let initialLyrics: String = {
+            guard let active,
+                  app.activeLyrics.trackID == active.id,
+                  !app.activeLyrics.lines.isEmpty else {
+                return ""
+            }
+            return app.activeLyrics.lines.map { line in
+                if app.activeLyrics.isSynced {
+                    return "\(LRCTimestampTools.formatTimestamp(line.time))\(line.text)"
+                }
+                return line.text
+            }.joined(separator: "\n")
+        }()
+        LyricsEditorSheet(
+            trackTitle: active?.title ?? "Lời bài hát",
+            trackArtist: active?.artist ?? active?.subtitle,
+            trackID: active?.id ?? "standalone",
+            localAudioURL: app.audioEngine.resolvedLocalEngineURL,
+            initialText: initialLyrics,
+            currentTimeProvider: {
+                MainActor.assumeIsolated { app.audioEngine.effectiveAudioSeconds }
+            },
+            onApplyLyrics: { _, parsed in
+                MainActor.assumeIsolated {
+                    if let active {
+                        app.activeLyrics.update(
+                            trackID: active.id,
+                            title: active.title,
+                            artist: active.artist ?? active.subtitle,
+                            lines: parsed.lines,
+                            syncMode: parsed.syncMode,
+                            format: parsed.format,
+                            aiTranslations: [:],
+                            showAITranslation: app.activeLyrics.showAITranslation,
+                            timeOffset: app.activeLyrics.timeOffset
+                        )
+                    }
+                    app.showHUD("Đã áp dụng lời bài hát")
+                }
+            }
+        )
+        .toolbar(.hidden, for: .navigationBar)
+        .hidesMeineTabBar()
+    }
+}
+
+@MainActor
+enum MeineToolsHubBuilder {
+    static func makeView(embedInNavigationStack: Bool) -> ToolsHubView {
+        ToolsHubView(
+            embedInNavigationStack: embedInNavigationStack,
+            videoToolsDestination: { AnyView(OfflineVideoToolsView()) },
+            mediaConverterDestination: { AnyView(OfflineMediaConverterView()) },
+            fileManagerDestination: { AnyView(LocalFileManagerView()) },
+            trashDestination: { AnyView(TrashBinView()) },
+            wifiServerDestination: { AnyView(WiFiWebDAVServerView()) },
+            lyricsEditorDestination: { AnyView(ToolsLyricsEditorDestination()) }
+        )
+    }
+}
+
+@MainActor
+@Observable
+private final class ShortsSessionGate {
+    static let shared = ShortsSessionGate()
+    var hasActivatedShorts: Bool = false
+}
+
+private struct ShortsPiPRestoreHost: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        @Bindable var shortsPool = ShortsPlayerPool.shared
+        let shouldMountAnchor = shortsPool.isPiPActive
+            || shortsPool.isFullscreenRestorePresented
+            || shortsPool.pendingPiPStart
+            || shortsPool.activeItemID != nil
+            || !shortsPool.activeFeedItems.isEmpty
+
+        ZStack {
+            if shouldMountAnchor {
+                ShortsPiPAnchorView(pool: shortsPool)
+                    .frame(width: 90, height: 160)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onChange(of: app.pendingCrossSourceSearch) { _, pending in
+            guard let pending = pending?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty else { return }
+            if shortsPool.isFullscreenRestorePresented {
+                shortsPool.isFullscreenRestorePresented = false
+            }
+        }
+        .fullScreenCover(isPresented: $shortsPool.isFullscreenRestorePresented) {
+            if let sid = shortsPool.activeSourceID,
+               let first = shortsPool.activeFeedItems.first {
+                NavigationStack {
+                    ShortsFeedView(
+                        sourceID: sid,
+                        items: shortsPool.activeFeedItems,
+                        startID: shortsPool.activeItemID ?? first.id,
+                        initialLockedSeriesTitle: shortsPool.activeLockedSeriesTitle,
+                        isFullScreenCover: true
+                    )
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Root 5-Tab Native iOS Shell (Single Hoisted Canvas + Leaf-Isolated Transient Overlays)
 
 struct RootTabView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
     @State private var tabBarChrome = TabBarChromeState()
+    @State private var shortsGate = ShortsSessionGate.shared
 
     var body: some View {
         @Bindable var app = app
         @Bindable var cinemaSession = app.cinemaSession
-        @Bindable var shortsPool = ShortsPlayerPool.shared
         @Bindable var pikpakVerifier = PikPakVerificationCoordinator.shared
         ZStack {
             MetallicCanvasBackground()
 
             TabView(selection: $tab) {
                 HomeView()
-                    .tag(0)
+                    .tag(MeineRootTab.home.legacyTag)
                 VaultView()
-                    .tag(1)
+                    .tag(MeineRootTab.vault.legacyTag)
                 RecentsView()
-                    .tag(2)
+                    .tag(MeineRootTab.recents.legacyTag)
+                MeineToolsHubBuilder.makeView(embedInNavigationStack: true)
+                    .tag(MeineRootTab.tools.legacyTag)
                 SettingsRootView()
-                    .tag(3)
+                    .tag(MeineRootTab.settings.legacyTag)
             }
             .background(Color.clear)
         }
@@ -214,17 +330,29 @@ struct RootTabView: View {
             BackgroundAudioTickerHost()
             // Permanent non-interactive full-opacity window docks tucked cleanly behind MetallicCanvasBackground
             // so AVPictureInPictureController always has valid hardware-composited frames when leaving the app!
-            ZStack {
-                CinemaPiPAnchorView(session: app.cinemaSession)
-                    .frame(width: 160, height: 90)
-                ShortsPiPAnchorView(pool: shortsPool)
-                    .frame(width: 90, height: 160)
+            CinemaPiPAnchorView(session: app.cinemaSession)
+                .frame(width: 160, height: 90)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            if shortsGate.hasActivatedShorts {
+                ShortsPiPRestoreHost()
             }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        }
+        .onAppear {
+            let target = app.activeRootTab
+            let targetTab = MeineRootTab.fromLegacyTag(target)
+            if app.orderedVisibleRootTabs.contains(targetTab) {
+                if tab != target {
+                    tab = target
+                }
+            } else if let fallback = app.orderedVisibleRootTabs.first?.legacyTag {
+                if tab != fallback { tab = fallback }
+                if app.activeRootTab != fallback { app.activeRootTab = fallback }
+            }
         }
         .task {
             ClipboardAutoImportCoordinator.shared.checkAndAutoImportOnForeground(app: app)
+            app.drainShareExtensionInbox()
         }
         .onChange(of: tab) { _, next in
             if app.activeRootTab != next {
@@ -237,25 +365,31 @@ struct RootTabView: View {
                 tab = targetTab
             }
         }
+        .onChange(of: app.hiddenRootTabs) { _, _ in
+            let currentTab = MeineRootTab.fromLegacyTag(tab)
+            if !app.orderedVisibleRootTabs.contains(currentTab),
+               let fallback = app.orderedVisibleRootTabs.first?.legacyTag {
+                tab = fallback
+                app.activeRootTab = fallback
+            }
+        }
         .onChange(of: app.pendingCrossSourceSearch) { _, pending in
             guard let pending = pending?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty else { return }
             if app.cinemaSession.isFullscreenPresented {
                 app.cinemaSession.isFullscreenPresented = false
             }
-            if shortsPool.isFullscreenRestorePresented {
-                shortsPool.isFullscreenRestorePresented = false
-            }
             if app.presentMiniPlayer {
                 app.presentMiniPlayer = false
             }
-            if tab != 0 {
-                tab = 0
-                app.activeRootTab = 0
+            if tab != MeineRootTab.home.legacyTag {
+                tab = MeineRootTab.home.legacyTag
+                app.activeRootTab = MeineRootTab.home.legacyTag
             }
         }
         .onChange(of: scenePhase) { _, phase in
             app.cinemaSession.handleScenePhase(phase)
             if phase == .active {
+                app.drainShareExtensionInbox()
                 ClipboardAutoImportCoordinator.shared.checkAndAutoImportOnForeground(app: app)
                 Task(priority: .utility) {
                     await app.syncDocumentsLibrarySources(force: false)
@@ -269,6 +403,39 @@ struct RootTabView: View {
                 app.persistSoon()
             }
         }
+        .alert(
+            "Xóa bản gốc cục bộ?",
+            isPresented: Binding(
+                get: { app.pendingShareUploadDeletePrompt != nil },
+                set: { presented in
+                    if !presented {
+                        app.pendingShareUploadDeletePrompt = nil
+                    }
+                }
+            ),
+            presenting: app.pendingShareUploadDeletePrompt
+        ) { prompt in
+            Button("Xóa vào Thùng rác", role: .destructive) {
+                var movedCount = 0
+                for path in prompt.localPathsToDelete {
+                    let url = URL(fileURLWithPath: path)
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        if (try? LocalTrashManager.shared.moveToTrash(at: url)) != nil {
+                            movedCount += 1
+                        }
+                    }
+                }
+                app.pendingShareUploadDeletePrompt = nil
+                if movedCount > 0 {
+                    app.showHUD("Đã chuyển \(movedCount) tệp vào Thùng rác (30 ngày)")
+                }
+            }
+            Button("Giữ lại", role: .cancel) {
+                app.pendingShareUploadDeletePrompt = nil
+            }
+        } message: { prompt in
+            Text("Đã tải '\(prompt.fileName)' lên \(prompt.serverName). Bạn có muốn xóa bản gốc cục bộ không?")
+        }
         .fullScreenCover(isPresented: $app.presentMiniPlayer) {
             if let sid = app.activeAudioSourceID, let track = app.activeAudioItem {
                 NavigationStack {
@@ -280,20 +447,6 @@ struct RootTabView: View {
             if let sid = app.cinemaSession.activeSourceID, let item = app.cinemaSession.activeItem {
                 NavigationStack {
                     CinemaPlayerView(sourceID: sid, item: item, isFullScreenCover: true)
-                }
-            }
-        }
-        .fullScreenCover(isPresented: $shortsPool.isFullscreenRestorePresented) {
-            if let sid = shortsPool.activeSourceID,
-               let first = shortsPool.activeFeedItems.first {
-                NavigationStack {
-                    ShortsFeedView(
-                        sourceID: sid,
-                        items: shortsPool.activeFeedItems,
-                        startID: shortsPool.activeItemID ?? first.id,
-                        initialLockedSeriesTitle: shortsPool.activeLockedSeriesTitle,
-                        isFullScreenCover: true
-                    )
                 }
             }
         }
@@ -440,14 +593,15 @@ private struct MeineFloatingTabBar: View {
     @Binding var selection: Int
     @Namespace private var tabNS
 
-    private let items: [(tag: Int, title: String, symbol: String, activeSymbol: String)] = [
-        (0, "Nguồn", "square.grid.2x2", "square.grid.2x2.fill"),
-        (1, "Thư viện", "books.vertical", "books.vertical.fill"),
-        (2, "Tiến trình", "play.circle", "play.circle.fill"),
-        (3, "Cài đặt", "gearshape", "gearshape.fill")
-    ]
+    private var items: [(tag: Int, title: String, symbol: String, activeSymbol: String)] {
+        app.orderedVisibleRootTabs.map { tab in
+            (tag: tab.legacyTag, title: tab.title, symbol: tab.symbol, activeSymbol: tab.activeSymbol)
+        }
+    }
 
     var body: some View {
+        let visibleItems = items
+        let isDense = visibleItems.count >= 5
         let tpl = app.theme.uiTemplate
         let dark = colorScheme == .dark
         let accent = app.theme.filledAccentColor
@@ -457,8 +611,8 @@ private struct MeineFloatingTabBar: View {
         let crtAmber: Color = dark ? Color(hex: "#FFB000") : Color(hex: "#995A00")
 
         MeineGlassContainer(spacing: 8) {
-            HStack(spacing: 4) {
-                ForEach(items, id: \.tag) { item in
+            HStack(spacing: isDense ? 2 : 4) {
+                ForEach(visibleItems, id: \.tag) { item in
                     let isSelected = selection == item.tag
                     Button {
                         HapticTap.forTemplate(tpl)
@@ -487,7 +641,7 @@ private struct MeineFloatingTabBar: View {
                                 .font(.system(.caption2, design: app.theme.effectiveLabelFontDesign).weight(isSelected ? .bold : .medium))
                                 .foregroundStyle(isSelected ? activeInk : inactiveInk)
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.80)
+                                .minimumScaleFactor(0.75)
 
                             if tpl == .hiFiStudio || tpl == .darkElevation {
                                 Circle()
@@ -505,6 +659,7 @@ private struct MeineFloatingTabBar: View {
                                     .rotationEffect(.degrees(45))
                             }
                         }
+                        .padding(.horizontal, isDense ? 2 : 4)
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .background {
                             if isSelected {
@@ -636,7 +791,7 @@ private struct MeineFloatingTabBar: View {
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, isDense ? 6 : 8)
             .padding(.vertical, 6)
             .meineSurface(.floatingChrome, cornerRadius: 26, border: app.theme.hairlineBorderColor, minBackdropOpacity: 0.14)
         }
@@ -706,12 +861,14 @@ private struct MiniBarProgressLine: View {
 
 private struct MiniBarLiveLyricSubtitle: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.scenePhase) private var scenePhase
     var fallbackText: String
     var experience: AudioExperienceKind = .music
 
     var body: some View {
+        let isTimelinePaused = !app.audioEngine.playing || scenePhase != .active
         if experience.isSpokenWord {
-            TimelineView(.periodic(from: .now, by: 1.0)) { _ in
+            TimelineView(.animation(minimumInterval: 1.0, paused: isTimelinePaused)) { _ in
                 let subtitleText: String = {
                     if app.audioEngine.isBuffering { return "Đang tải…" }
                     if experience == .liveRadio || app.audioEngine.duration <= 0 {
@@ -729,13 +886,14 @@ private struct MiniBarLiveLyricSubtitle: View {
                     .lineLimit(1)
             }
         } else if app.audioEngine.playing && app.activeLyrics.isSynced {
-            TimelineView(.periodic(from: .now, by: 0.45)) { _ in
+            TimelineView(.animation(minimumInterval: 0.45, paused: isTimelinePaused)) { _ in
                 let idx = app.activeLyrics.activeLineIndex(at: app.audioEngine.effectiveAudioSeconds)
                 let liveLine = app.activeLyrics.line(at: idx)?.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let displayed = (liveLine?.isEmpty == false) ? liveLine! : fallbackText
+                let hasLiveLine = liveLine.map { !$0.isEmpty } ?? false
+                let displayed = hasLiveLine ? (liveLine ?? fallbackText) : fallbackText
                 Text(displayed)
-                    .font(.caption2.weight(liveLine?.isEmpty == false ? .medium : .regular))
-                    .foregroundStyle(liveLine?.isEmpty == false ? app.theme.filledAccentColor : Color.secondary)
+                    .font(.caption2.weight(hasLiveLine ? .medium : .regular))
+                    .foregroundStyle(hasLiveLine ? app.theme.filledAccentColor : Color.secondary)
                     .lineLimit(1)
             }
         } else {
@@ -937,6 +1095,7 @@ private enum HomeSheet: Identifiable {
     case reverseImageSearch
     case personalSourceEditor(SourceID)
     case musicWidgetStudio(MusicWidgetConfig?)
+    case toolsHub
 
     var id: String {
         switch self {
@@ -955,6 +1114,7 @@ private enum HomeSheet: Identifiable {
         case .reverseImageSearch: return "reverseImageSearch"
         case .personalSourceEditor(let sid): return "personalEdit-\(sid.rawValue)"
         case .musicWidgetStudio(let cfg): return "musicWidgetStudio-\(cfg?.id ?? "new")"
+        case .toolsHub: return "toolsHub"
         }
     }
 }
@@ -1141,6 +1301,16 @@ struct HomeView: View {
             PersonalSourceBuilderSheet(existingSourceID: sid)
         case .musicWidgetStudio(let editing):
             MusicWidgetStudioSheet(editingWidget: editing)
+        case .toolsHub:
+            NavigationStack {
+                MeineToolsHubBuilder.makeView(embedInNavigationStack: false)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Đóng") { activeSheet = nil }
+                        }
+                    }
+            }
+            .presentationDragIndicator(.visible)
         }
     }
 
@@ -2701,7 +2871,11 @@ struct HomeView: View {
                             .buttonStyle(.plain)
                         }
 
-                        ForEach(selectedGenreNames, id: \.self) { gName in
+                        let uniqueSelectedGenres: [String] = {
+                            var seen = Set<String>()
+                            return selectedGenreNames.filter { seen.insert($0).inserted }
+                        }()
+                        ForEach(uniqueSelectedGenres, id: \.self) { gName in
                             Button {
                                 HapticTap.selection()
                                 removeSelectedGenre(gName, for: source, activeUpstreamIDs: activeUpstreamIDs, supportsBrowse: supportsBrowse)
@@ -2999,6 +3173,17 @@ struct HomeView: View {
                 activeSheet = .reverseImageSearch
             } label: {
                 Label("Tìm kiếm bằng hình ảnh", systemImage: "camera.viewfinder")
+            }
+
+            Button {
+                HapticTap.light()
+                if !app.hiddenRootTabs.contains(.tools) {
+                    app.activeRootTab = MeineRootTab.tools.legacyTag
+                } else {
+                    activeSheet = .toolsHub
+                }
+            } label: {
+                Label("Hộp Công cụ Offline", systemImage: "wrench.and.screwdriver")
             }
 
             Menu {
@@ -5996,7 +6181,11 @@ private struct SDUIBlock: View {
             let unselectedInk: Color = dark ? Color.white.opacity(0.88) : Color(hex: "#1C1E26")
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(categories, id: \.self) { cat in
+                    let uniqueCategories: [String] = {
+                        var seen = Set<String>()
+                        return categories.filter { seen.insert($0).inserted }
+                    }()
+                    ForEach(uniqueCategories, id: \.self) { cat in
                         let selected = selectedCategory == cat
                         Button {
                             HapticTap.selection()
@@ -6269,7 +6458,11 @@ private struct SDUIBlock: View {
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
-                        ForEach(genres, id: \.self) { g in
+                        let uniqueGenres: [String] = {
+                            var seen = Set<String>()
+                            return genres.filter { seen.insert($0).inserted }
+                        }()
+                        ForEach(uniqueGenres, id: \.self) { g in
                             let isAllTag = g.caseInsensitiveCompare("Tất cả") == .orderedSame
                                 || g.caseInsensitiveCompare("All") == .orderedSame
                             if isAllTag {
@@ -6649,6 +6842,7 @@ struct PlayerHost: View {
                 CinemaPlayerView(sourceID: sourceID, item: item)
             case .shorts:
                 ShortsFeedView(sourceID: sourceID, items: shorts, startID: item.id)
+                    .onAppear { ShortsSessionGate.shared.hasActivatedShorts = true }
             }
         }
         .toolbar(.hidden, for: .tabBar)
@@ -7383,7 +7577,17 @@ struct CollectionDetailView: View {
                 if col.items.isEmpty {
                     Text("Danh sách trống").foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(col.items.enumerated()), id: \.element) { idx, ref in
+                    let indexedRefs: [(offset: Int, ref: ItemRef, uniqueID: String)] = {
+                        var counts: [ItemRef: Int] = [:]
+                        return col.items.enumerated().map { idx, ref in
+                            let occ = counts[ref, default: 0]
+                            counts[ref] = occ + 1
+                            return (idx, ref, "\(ref.sourceID.rawValue)::\(ref.itemID.rawValue)#\(occ)")
+                        }
+                    }()
+                    ForEach(indexedRefs, id: \.uniqueID) { entry in
+                        let idx = entry.offset
+                        let ref = entry.ref
                         if let item = app.item(sourceID: ref.sourceID, itemID: ref.itemID.rawValue) {
                             if col.kind == .music {
                                 let dlStatus = app.downloads.status(sourceID: ref.sourceID, itemID: item.id)
@@ -7515,7 +7719,10 @@ struct CollectionDetailView: View {
                     startID: firstShort.item.id,
                     initialLockedSeriesTitle: col.title
                 )
-                .onAppear { app.enterMediaPlayer() }
+                .onAppear {
+                    ShortsSessionGate.shared.hasActivatedShorts = true
+                    app.enterMediaPlayer()
+                }
                 .onDisappear { app.leaveMediaPlayer() }
             }
         }

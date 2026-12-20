@@ -271,6 +271,285 @@ private final class CinemaPiPDelegateProxy: NSObject, AVPictureInPictureControll
     }
 }
 
+/// Lightweight overlay rendering external, dual, hardsub OCR, and Live AI subtitles cleanly inside System PiP.
+/// Prefers attaching directly to iOS's hosted PiP `UIWindow` (`PGHostedWindow`) with an automatic `AVPlayerLayer` sublayer fallback.
+@MainActor
+private final class CinemaPiPCaptionWindowOverlay {
+    private let containerView: UIView = {
+        let v = UIView()
+        v.backgroundColor = .clear
+        v.isUserInteractionEnabled = false
+        v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        return v
+    }()
+
+    private let pillView: UIView = {
+        let v = UIView()
+        v.backgroundColor = UIColor.black.withAlphaComponent(0.74)
+        v.layer.cornerRadius = 8
+        v.layer.cornerCurve = .continuous
+        v.layer.borderWidth = 0.5
+        v.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.isUserInteractionEnabled = false
+        return v
+    }()
+
+    private let stackView: UIStackView = {
+        let s = UIStackView()
+        s.axis = .vertical
+        s.alignment = .center
+        s.spacing = 2
+        s.translatesAutoresizingMaskIntoConstraints = false
+        s.isUserInteractionEnabled = false
+        return s
+    }()
+
+    private let primaryLabel: UILabel = {
+        let l = UILabel()
+        l.numberOfLines = 3
+        l.textAlignment = .center
+        l.textColor = .white
+        l.font = .systemFont(ofSize: 13, weight: .semibold)
+        l.lineBreakMode = .byTruncatingTail
+        l.layer.shadowColor = UIColor.black.cgColor
+        l.layer.shadowOpacity = 0.95
+        l.layer.shadowRadius = 2.0
+        l.layer.shadowOffset = CGSize(width: 0, height: 1)
+        return l
+    }()
+
+    private let secondaryLabel: UILabel = {
+        let l = UILabel()
+        l.numberOfLines = 2
+        l.textAlignment = .center
+        l.textColor = UIColor(red: 0.99, green: 0.90, blue: 0.54, alpha: 0.95)
+        l.font = .systemFont(ofSize: 11, weight: .medium)
+        l.lineBreakMode = .byTruncatingTail
+        l.layer.shadowColor = UIColor.black.cgColor
+        l.layer.shadowOpacity = 0.95
+        l.layer.shadowRadius = 2.0
+        l.layer.shadowOffset = CGSize(width: 0, height: 1)
+        return l
+    }()
+
+    private weak var attachedWindow: UIWindow?
+    private weak var attachedFallbackLayer: CALayer?
+    private var fallbackBackdropLayer: CALayer?
+    private var fallbackTextLayer: CATextLayer?
+    private var lastPrimary: String = ""
+    private var lastSecondary: String? = nil
+    private var lastHDR: Bool = false
+
+    init() {
+        stackView.addArrangedSubview(primaryLabel)
+        stackView.addArrangedSubview(secondaryLabel)
+        pillView.addSubview(stackView)
+        containerView.addSubview(pillView)
+
+        NSLayoutConstraint.activate([
+            stackView.topAnchor.constraint(equalTo: pillView.topAnchor, constant: 4),
+            stackView.bottomAnchor.constraint(equalTo: pillView.bottomAnchor, constant: -4),
+            stackView.leadingAnchor.constraint(equalTo: pillView.leadingAnchor, constant: 8),
+            stackView.trailingAnchor.constraint(equalTo: pillView.trailingAnchor, constant: -8),
+
+            pillView.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
+            pillView.leadingAnchor.constraint(greaterThanOrEqualTo: containerView.leadingAnchor, constant: 8),
+            pillView.trailingAnchor.constraint(lessThanOrEqualTo: containerView.trailingAnchor, constant: -8),
+            pillView.bottomAnchor.constraint(equalTo: containerView.safeAreaLayoutGuide.bottomAnchor, constant: -8)
+        ])
+        pillView.isHidden = true
+    }
+
+    private func findActivePiPWindow(excludingLayerWindow: UIWindow?) -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        var fallbackCandidate: UIWindow? = nil
+        for scene in scenes {
+            for win in scene.windows where !win.isHidden && win.alpha > 0.01 {
+                let winClass = NSStringFromClass(type(of: win))
+                if winClass.contains("PGHostedWindow") || winClass.contains("PictureInPicture") || winClass.contains("PiP") {
+                    return win
+                }
+                if let rootVC = win.rootViewController {
+                    let vcClass = NSStringFromClass(type(of: rootVC))
+                    if vcClass.contains("PGHosted") || vcClass.contains("AVPictureInPicture") || vcClass.contains("PGPictureInPicture") {
+                        return win
+                    }
+                }
+                if !win.isKeyWindow && win !== excludingLayerWindow && win.bounds.width > 60 && win.bounds.width < 520 && win.bounds.height > 40 && win.bounds.height < 420 {
+                    fallbackCandidate = fallbackCandidate ?? win
+                }
+            }
+        }
+        return fallbackCandidate
+    }
+
+    func show(primary: String, secondary: String?, hdr: Bool, fallbackLayer: AVPlayerLayer) {
+        let cleanPrimary = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSecondary = secondary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSecondary = (cleanSecondary?.isEmpty == false && cleanSecondary != cleanPrimary) ? cleanSecondary : nil
+
+        lastPrimary = cleanPrimary
+        lastSecondary = effectiveSecondary
+        lastHDR = hdr
+
+        guard !cleanPrimary.isEmpty || effectiveSecondary != nil else {
+            clear()
+            return
+        }
+
+        if let pipWindow = findActivePiPWindow(excludingLayerWindow: fallbackLayer.delegate as? UIWindow ?? (fallbackLayer.delegate as? UIView)?.window) {
+            removeFallbackLayers()
+            if attachedWindow !== pipWindow || containerView.superview !== pipWindow {
+                containerView.removeFromSuperview()
+                containerView.frame = pipWindow.bounds
+                pipWindow.addSubview(containerView)
+                attachedWindow = pipWindow
+            } else {
+                containerView.frame = pipWindow.bounds
+            }
+            pipWindow.bringSubviewToFront(containerView)
+
+            let dynamicSize = max(11.0, min(16.0, pipWindow.bounds.width * 0.052))
+            primaryLabel.font = .systemFont(ofSize: dynamicSize, weight: hdr ? .bold : .semibold)
+            secondaryLabel.font = .systemFont(ofSize: max(10.0, dynamicSize * 0.84), weight: .medium)
+            primaryLabel.textColor = hdr ? UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0) : UIColor.white
+            secondaryLabel.textColor = hdr
+                ? UIColor(red: 1.0, green: 0.94, blue: 0.62, alpha: 1.0)
+                : UIColor(red: 0.99, green: 0.90, blue: 0.54, alpha: 0.92)
+            pillView.backgroundColor = UIColor.black.withAlphaComponent(hdr ? 0.82 : 0.72)
+            pillView.layer.borderColor = UIColor.white.withAlphaComponent(hdr ? 0.28 : 0.14).cgColor
+
+            if !cleanPrimary.isEmpty {
+                primaryLabel.text = cleanPrimary
+                primaryLabel.isHidden = false
+            } else {
+                primaryLabel.text = nil
+                primaryLabel.isHidden = true
+            }
+            if let sec = effectiveSecondary {
+                secondaryLabel.text = sec
+                secondaryLabel.isHidden = false
+            } else {
+                secondaryLabel.text = nil
+                secondaryLabel.isHidden = true
+            }
+            pillView.isHidden = false
+        } else {
+            // Fallback: render directly on AVPlayerLayer if PGHostedWindow has not appeared yet
+            containerView.removeFromSuperview()
+            attachedWindow = nil
+            renderFallbackLayer(primary: cleanPrimary, secondary: effectiveSecondary, hdr: hdr, on: fallbackLayer)
+        }
+    }
+
+    func reattachIfNeeded(fallbackLayer: AVPlayerLayer) {
+        guard !lastPrimary.isEmpty || (lastSecondary?.isEmpty == false) else { return }
+        show(primary: lastPrimary, secondary: lastSecondary, hdr: lastHDR, fallbackLayer: fallbackLayer)
+    }
+
+    func clear() {
+        lastPrimary = ""
+        lastSecondary = nil
+        pillView.isHidden = true
+        primaryLabel.text = nil
+        secondaryLabel.text = nil
+        fallbackBackdropLayer?.isHidden = true
+    }
+
+    func detach() {
+        clear()
+        containerView.removeFromSuperview()
+        attachedWindow = nil
+        removeFallbackLayers()
+    }
+
+    private func removeFallbackLayers() {
+        fallbackBackdropLayer?.removeFromSuperlayer()
+        fallbackBackdropLayer = nil
+        fallbackTextLayer = nil
+        attachedFallbackLayer = nil
+    }
+
+    private func renderFallbackLayer(primary: String, secondary: String?, hdr: Bool, on layer: AVPlayerLayer) {
+        let combined: String
+        if !primary.isEmpty, let sec = secondary, !sec.isEmpty {
+            combined = "\(primary)\n\(sec)"
+        } else if !primary.isEmpty {
+            combined = primary
+        } else if let sec = secondary {
+            combined = sec
+        } else {
+            fallbackBackdropLayer?.isHidden = true
+            return
+        }
+
+        let bounds = layer.bounds
+        guard bounds.width > 20, bounds.height > 20 else { return }
+
+        let backdrop: CALayer
+        let textLayer: CATextLayer
+        if let existingBackdrop = fallbackBackdropLayer,
+           let existingText = fallbackTextLayer,
+           attachedFallbackLayer === layer {
+            backdrop = existingBackdrop
+            textLayer = existingText
+        } else {
+            removeFallbackLayers()
+            let bg = CALayer()
+            bg.cornerRadius = 7
+            bg.masksToBounds = false
+            let tl = CATextLayer()
+            let scale = (layer.delegate as? UIView)?.window?.windowScene?.screen.scale
+                ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen.scale
+                ?? 2.0
+            tl.contentsScale = scale
+            tl.alignmentMode = .center
+            tl.isWrapped = true
+            tl.truncationMode = .end
+            tl.shadowColor = UIColor.black.cgColor
+            tl.shadowOpacity = 0.95
+            tl.shadowRadius = 2
+            tl.shadowOffset = CGSize(width: 0, height: 1)
+            bg.addSublayer(tl)
+            layer.addSublayer(bg)
+            fallbackBackdropLayer = bg
+            fallbackTextLayer = tl
+            attachedFallbackLayer = layer
+            backdrop = bg
+            textLayer = tl
+        }
+
+        let fontSize = max(11.0, min(16.0, bounds.width * 0.048))
+        let font = UIFont.systemFont(ofSize: fontSize, weight: hdr ? .bold : .semibold)
+        let maxTextW = max(60, bounds.width - 28)
+        let measured = (combined as NSString).boundingRect(
+            with: CGSize(width: maxTextW, height: bounds.height * 0.42),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font],
+            context: nil
+        )
+        let boxW = min(bounds.width - 16, ceil(measured.width) + 16)
+        let boxH = min(bounds.height * 0.45, ceil(measured.height) + 10)
+        let boxX = (bounds.width - boxW) * 0.5
+        let boxY = max(6, bounds.height - boxH - 10)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdrop.isHidden = false
+        backdrop.backgroundColor = UIColor.black.withAlphaComponent(hdr ? 0.80 : 0.70).cgColor
+        backdrop.borderWidth = hdr ? 0.7 : 0.4
+        backdrop.borderColor = UIColor.white.withAlphaComponent(hdr ? 0.28 : 0.14).cgColor
+        backdrop.frame = CGRect(x: boxX, y: boxY, width: boxW, height: boxH)
+        textLayer.font = font
+        textLayer.fontSize = fontSize
+        textLayer.foregroundColor = UIColor.white.cgColor
+        textLayer.string = combined
+        textLayer.frame = CGRect(x: 8, y: 5, width: max(10, boxW - 16), height: max(10, boxH - 10))
+        CATransaction.commit()
+    }
+}
+
 @MainActor
 @Observable
 final class CinemaSessionManager {
@@ -315,6 +594,9 @@ final class CinemaSessionManager {
     var aspectMode: CinemaAspectMode = .fit
     var videoSize: CGSize = CGSize(width: 16, height: 9)
     var miniCorner: MiniPlayerCorner = .bottomTrailing
+    var currentPiPCaptionPrimary: String = ""
+    var currentPiPCaptionSecondary: String? = nil
+    var isPiPHDRSubtitle: Bool = false
     /// Fast-start transcoded Google Drive progressive streams (`*.c.drive.google.com/videoplayback`) cached per item so MiniPlayer & quality menu persist seamlessly.
     var driveFastPlaybackByItemID: [String: DrivePlaybackResult] = [:]
     /// Per-item user Drive quality override: `nil` = Smart Auto, `-1` = Raw Original file, `> 0` = explicit Drive `itag` (37/22/59/18/999).
@@ -329,6 +611,11 @@ final class CinemaSessionManager {
     @ObservationIgnored var pendingSeekDeadline: Date? = nil
     /// Non-nil while a navigation-pushed `CinemaPlayerView` is live on screen so PiP restore never opens a duplicate `fullScreenCover`.
     @ObservationIgnored var activeNavigationPlayerToken: UUID? = nil
+
+    /// Live caption resolver evaluated by `CinemaSessionManager`'s PiP loop so external/dual/AI captions keep updating even if `CinemaPlayerView` is dismissed during PiP.
+    @ObservationIgnored var pipCaptionProvider: (@MainActor (Double) -> (primary: String, secondary: String?, hdr: Bool))? = nil
+    @ObservationIgnored private let pipCaptionOverlay = CinemaPiPCaptionWindowOverlay()
+    @ObservationIgnored private var pipCaptionLoopTask: Task<Void, Never>? = nil
 
     @ObservationIgnored private var prewarmedNextItemID: String? = nil
     @ObservationIgnored private var prewarmTask: Task<Void, Never>? = nil
@@ -554,6 +841,64 @@ final class CinemaSessionManager {
         isFullscreenPresented = true
     }
 
+    func updatePiPCaption(primary: String, secondary: String?, hdr: Bool = false) {
+        let cleanPrimary = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSec = secondary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSec = (rawSec?.isEmpty == false && rawSec != cleanPrimary) ? rawSec : nil
+
+        if currentPiPCaptionPrimary != cleanPrimary {
+            currentPiPCaptionPrimary = cleanPrimary
+        }
+        if currentPiPCaptionSecondary != cleanSec {
+            currentPiPCaptionSecondary = cleanSec
+        }
+        if isPiPHDRSubtitle != hdr {
+            isPiPHDRSubtitle = hdr
+        }
+
+        guard isPiPActive else {
+            pipCaptionOverlay.detach()
+            return
+        }
+
+        if !cleanPrimary.isEmpty || cleanSec != nil {
+            host.setAVLegibleSuppressesPlayerRendering(true)
+            pipCaptionOverlay.show(primary: cleanPrimary, secondary: cleanSec, hdr: hdr, fallbackLayer: playerLayer)
+        } else {
+            pipCaptionOverlay.clear()
+            if host.hasSelectedAVLegibleTrack {
+                host.setAVLegibleSuppressesPlayerRendering(false)
+            }
+        }
+    }
+
+    private func startPiPCaptionLoopIfNeeded() {
+        pipCaptionLoopTask?.cancel()
+        pipCaptionLoopTask = Task { @MainActor [weak self] in
+            var tickCount = 0
+            while !Task.isCancelled {
+                guard let self, self.isPiPActive else { break }
+                if let provider = self.pipCaptionProvider {
+                    let cap = provider(self.host.currentSeconds())
+                    self.updatePiPCaption(primary: cap.primary, secondary: cap.secondary, hdr: cap.hdr)
+                } else if !self.currentPiPCaptionPrimary.isEmpty || (self.currentPiPCaptionSecondary?.isEmpty == false) {
+                    if tickCount < 10 {
+                        self.pipCaptionOverlay.reattachIfNeeded(fallbackLayer: self.playerLayer)
+                    }
+                } else if self.host.hasSelectedAVLegibleTrack {
+                    self.host.setAVLegibleSuppressesPlayerRendering(false)
+                }
+                tickCount += 1
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+    }
+
+    private func stopPiPCaptionLoop() {
+        pipCaptionLoopTask?.cancel()
+        pipCaptionLoopTask = nil
+    }
+
     func stopPiPIfActive() {
         pendingPiPStart = false
         pendingPiPStartDeadline = nil
@@ -562,9 +907,15 @@ final class CinemaSessionManager {
             pip.stopPictureInPicture()
         }
         isPiPActive = false
+        stopPiPCaptionLoop()
+        pipCaptionOverlay.detach()
+        host.setAVLegibleSuppressesPlayerRendering(true)
     }
 
     private func tearDownPiPController() {
+        stopPiPCaptionLoop()
+        pipCaptionOverlay.detach()
+        host.setAVLegibleSuppressesPlayerRendering(true)
         pipPossibleObs?.invalidate()
         pipPossibleObs = nil
         pipActiveObs?.invalidate()
@@ -591,6 +942,10 @@ final class CinemaSessionManager {
         pendingPiPStart = false
         pendingPiPStartDeadline = nil
         usingWebPlayer = false
+        pipCaptionProvider = nil
+        currentPiPCaptionPrimary = ""
+        currentPiPCaptionSecondary = nil
+        isPiPHDRSubtitle = false
         if let done = pendingPiPRestoreCompletion {
             pendingPiPRestoreCompletion = nil
             done(false)
@@ -616,10 +971,24 @@ final class CinemaSessionManager {
         // Detach Metal CoreImage AVVideoComposition before backgrounding/PiP to prevent iOS background GPU crash!
         host.suspendVideoCompositionForBackground()
         publishCinemaNowPlayingInfo()
+
+        if let provider = pipCaptionProvider {
+            let cap = provider(host.currentSeconds())
+            updatePiPCaption(primary: cap.primary, secondary: cap.secondary, hdr: cap.hdr)
+        } else if !currentPiPCaptionPrimary.isEmpty || (currentPiPCaptionSecondary?.isEmpty == false) {
+            updatePiPCaption(primary: currentPiPCaptionPrimary, secondary: currentPiPCaptionSecondary, hdr: isPiPHDRSubtitle)
+        } else if host.hasSelectedAVLegibleTrack {
+            // Allow Apple's native AVPlayer PiP caption renderer for embedded legible tracks when no external/AI cue is active.
+            host.setAVLegibleSuppressesPlayerRendering(false)
+        }
+        startPiPCaptionLoopIfNeeded()
     }
 
     func handlePiPDidStop() {
         isPiPActive = false
+        stopPiPCaptionLoop()
+        pipCaptionOverlay.detach()
+        host.setAVLegibleSuppressesPlayerRendering(true)
         if UIApplication.shared.applicationState == .active {
             host.restoreVideoCompositionIfNeeded(isPiPActive: false)
         }
@@ -1037,6 +1406,52 @@ final class PersistentVideoHostUIView: UIView {
         setNeedsLayout()
     }
 
+    #if canImport(VLCKitSPM)
+    static func applyVLCAspectMode(_ mode: CinemaAspectMode, to vlcPlayer: VLCMediaPlayer, containerSize: CGSize) {
+        switch mode {
+        case .fit:
+            if vlcPlayer.videoAspectRatio != nil {
+                vlcPlayer.videoAspectRatio = nil
+            }
+            if vlcPlayer.videoFitMode != .smaller {
+                vlcPlayer.videoFitMode = .smaller
+            }
+        case .smartCrop:
+            if vlcPlayer.videoAspectRatio != nil {
+                vlcPlayer.videoAspectRatio = nil
+            }
+            if vlcPlayer.videoFitMode != .width {
+                vlcPlayer.videoFitMode = .width
+            }
+        case .fill:
+            if vlcPlayer.videoAspectRatio != nil {
+                vlcPlayer.videoAspectRatio = nil
+            }
+            if vlcPlayer.videoFitMode != .larger {
+                vlcPlayer.videoFitMode = .larger
+            }
+        case .stretch:
+            let w = max(1, Int(containerSize.width.rounded()))
+            let h = max(1, Int(containerSize.height.rounded()))
+            let targetRatio: String? = (w > 1 && h > 1) ? "\(w):\(h)" : nil
+            if vlcPlayer.videoAspectRatio != targetRatio {
+                vlcPlayer.videoAspectRatio = targetRatio
+            }
+            if vlcPlayer.videoFitMode != .smaller {
+                vlcPlayer.videoFitMode = .smaller
+            }
+        case .ratio4x3, .ratio5x4, .ratio16x9, .ratio16x10, .ratio18x9, .ratio21x9, .ratio239x1:
+            let targetRatio = mode.vlcAspectRatioString
+            if vlcPlayer.videoAspectRatio != targetRatio {
+                vlcPlayer.videoAspectRatio = targetRatio
+            }
+            if vlcPlayer.videoFitMode != .smaller {
+                vlcPlayer.videoFitMode = .smaller
+            }
+        }
+    }
+    #endif
+
     override func layoutSubviews() {
         super.layoutSubviews()
         guard let session else { return }
@@ -1061,19 +1476,22 @@ final class PersistentVideoHostUIView: UIView {
                 if abs(vidRatio - viewRatio) < 0.05 {
                     surf.frame = bounds
                 } else {
-                    let scale = min(max(viewW / vidW, viewH / vidH), min(viewW / vidW, viewH / vidH) * 1.18)
-                    let targetW = vidW * scale
-                    let targetH = vidH * scale
-                    surf.frame = CGRect(
-                        x: (viewW - targetW) * 0.5,
-                        y: (viewH - targetH) * 0.5,
-                        width: targetW,
-                        height: targetH
-                    )
+                    surf.frame = AspectFitCalculator.smartCropRect(video: videoSize, container: bounds.size)
                 }
             case .fill:
                 layer.videoGravity = .resizeAspectFill
                 surf.frame = bounds
+            case .stretch:
+                layer.videoGravity = .resize
+                surf.frame = bounds
+            case .ratio4x3, .ratio5x4, .ratio16x9, .ratio16x10, .ratio18x9, .ratio21x9, .ratio239x1:
+                if let ratio = aspectMode.explicitAspectRatio {
+                    layer.videoGravity = .resize
+                    surf.frame = AspectFitCalculator.forcedAspectRect(ratio: ratio, container: bounds.size)
+                } else {
+                    layer.videoGravity = .resizeAspect
+                    surf.frame = bounds
+                }
             }
             CATransaction.commit()
         } else {
@@ -1081,6 +1499,9 @@ final class PersistentVideoHostUIView: UIView {
             if drawable.superview === self {
                 drawable.frame = bounds
             }
+            #if canImport(VLCKitSPM)
+            Self.applyVLCAspectMode(aspectMode, to: session.host.vlcPlayer, containerSize: bounds.size)
+            #endif
         }
     }
 }
@@ -1154,15 +1575,7 @@ struct PersistentVideoSurfaceView: UIViewRepresentable {
                 view.addSubview(drawable)
             }
             session.host.attachVLCDrawable(drawable)
-            let targetFit: VLCMediaPlayer.VideoFitMode
-            switch aspectMode {
-            case .fit: targetFit = .smaller
-            case .smartCrop: targetFit = .width
-            case .fill: targetFit = .larger
-            }
-            if session.host.vlcPlayer.videoFitMode != targetFit {
-                session.host.vlcPlayer.videoFitMode = targetFit
-            }
+            PersistentVideoHostUIView.applyVLCAspectMode(aspectMode, to: session.host.vlcPlayer, containerSize: view.bounds.size)
             #endif
         }
     }

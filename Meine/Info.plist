@@ -31,11 +31,16 @@
 	<key>NSFaceIDUsageDescription</key>
 	<string>Meine dùng Face ID để mở khóa nguồn riêng tư và kho danh sách mã hóa trên thiết bị này.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Meine kết nối máy chủ AI và TTS trong mạng LAN nội bộ khi bạn tự cấu hình địa chỉ IP.</string>
+	<string>Meine dùng mạng cục bộ cho máy chủ truyền tệp Wi-Fi/WebDAV, máy chủ LAN (SFTP/FTP/NFS/WebDAV) và AI nội bộ.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_http._tcp</string>
+		<string>_webdav._tcp</string>
+	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Meine dùng thư viện ảnh khi bạn chọn ảnh/video nền cho trang chủ, ảnh bìa hoặc Lyrics Video Studio.</string>
+	<string>Meine dùng thư viện ảnh khi bạn chọn ảnh/video cho nền trang chủ, Lyrics Video Studio và hộp công cụ ảnh/video offline.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Meine lưu thiệp trích dẫn lời bài hát và Lyrics Video bạn xuất vào Ảnh.</string>
+	<string>Meine lưu Live Photo, GIF, ảnh đã xử lý và Lyrics Video bạn xuất vào Thư viện Ảnh.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Meine dùng nhận dạng giọng nói để tạo phụ đề trực tiếp từ luồng âm thanh nội bộ của phim.</string>
 	<key>UIBackgroundModes</key>
@@ -140,6 +145,7 @@
 			<array>
 				<string>public.zip-archive</string>
 				<string>com.macitbetter.cbz-archive</string>
+				<string>app.meine.comic-archive</string>
 				<string>com.adobe.pdf</string>
 				<string>public.image</string>
 			</array>
@@ -152,6 +158,8 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>org.idpf.epub-container</string>
+				<string>app.meine.ebook-extended</string>
+				<string>org.fictionbook.fb2</string>
 				<string>org.openxmlformats.wordprocessingml.document</string>
 				<string>public.rtf</string>
 				<string>public.html</string>
@@ -223,6 +231,51 @@
 		<dict>
 			<key>UTTypeConformsTo</key>
 			<array>
+				<string>public.archive</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Extended Comic &amp; Archive</string>
+			<key>UTTypeIdentifier</key>
+			<string>app.meine.comic-archive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>cbr</string>
+					<string>cb7</string>
+					<string>cbt</string>
+					<string>rar</string>
+					<string>7z</string>
+					<string>tar</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Kindle / Extended Ebook</string>
+			<key>UTTypeIdentifier</key>
+			<string>app.meine.ebook-extended</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mobi</string>
+					<string>azw</string>
+					<string>azw3</string>
+					<string>kf8</string>
+					<string>sqlite</string>
+					<string>sqlite3</string>
+					<string>db</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
 				<string>public.xml</string>
 			</array>
 			<key>UTTypeDescription</key>
@@ -251,6 +304,7 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>srt</string>
+					<string>sub</string>
 					<string>ass</string>
 					<string>ssa</string>
 					<string>vtt</string>

@@ -37,7 +37,7 @@ struct ZIPEntry: Codable, Hashable, Sendable, Identifiable {
             || LocalFolderScanner.novelExts.contains(ext)
             || LocalFolderScanner.subtitleExts.contains(ext)
             || ext == "lrc" || ext == "ttml" || ext == "yrc" || ext == "elrc"
-            || ext == "pdf" || ext == "cbz"
+            || ext == "pdf" || ext == "cbz" || ext == "cbr" || ext == "cb7" || ext == "cbt"
     }
 }
 
@@ -915,12 +915,15 @@ enum LocalFolderScanner {
         "tta", "wv", "mka", "amr", "ac3", "eac3", "dts", "mp2", "mid", "midi",
         "spx", "tak"
     ]
-    static let comicArchiveExts: Set<String> = ["cbz", "zip", "pdf"]
+    static let comicArchiveExts: Set<String> = [
+        "cbz", "zip", "pdf", "cbr", "cb7", "cbt", "rar", "7z", "tar"
+    ]
     static let imageExts: Set<String> = [
         "jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "gif", "bmp", "tiff", "tif", "jp2"
     ]
     static let novelExts: Set<String> = [
-        "epub", "txt", "md", "markdown", "docx", "fb2", "rtf", "html", "htm", "xhtml"
+        "epub", "txt", "md", "markdown", "docx", "fb2", "rtf", "html", "htm", "xhtml",
+        "mobi", "azw", "azw3", "kf8"
     ]
     static let subtitleExts: Set<String> = [
         "srt", "ass", "ssa", "vtt", "sbv", "smi", "sami", "sub", "ttml", "dfxp"
@@ -1123,11 +1126,41 @@ enum LocalFolderScanner {
             }
         }
 
+        if FB2EnhancedParser.isFB2File(fileURL) {
+            let parsedFB2 = try? FB2EnhancedParser.parse(at: fileURL)
+            let chapters = parsedFB2?.chapters ?? DocumentTextExtractor.extractChapters(from: fileURL)
+            let resolvedTitle: String = {
+                if let metaTitle = parsedFB2?.metadata.title.trimmingCharacters(in: .whitespacesAndNewlines), !metaTitle.isEmpty {
+                    return metaTitle
+                }
+                let lowerName = fileURL.lastPathComponent.lowercased()
+                if lowerName.hasSuffix(".fb2.zip") {
+                    let stripped = String(fileURL.lastPathComponent.dropLast(".fb2.zip".count))
+                    return stripped.isEmpty ? parsed.title : stripped
+                }
+                return parsed.title
+            }()
+            return CatalogItem(
+                id: "local-nov-\(stableID(fileURL))",
+                title: resolvedTitle,
+                subtitle: "\(max(chapters.count, 1)) chương · FB2",
+                kind: .novel,
+                symbol: "text.book.closed",
+                author: parsedFB2?.metadata.author,
+                badge: "FB2",
+                localArchivePath: fileURL.path,
+                chapters: chapters
+            )
+        }
+
         if comicArchiveExts.contains(ext) {
+            let isStreamingZip = (ext == "cbz" || ext == "zip")
             return CatalogItem(
                 id: "local-cbz-\(stableID(fileURL))",
                 title: parsed.title,
-                subtitle: "Kho nén \(ext.uppercased()) · Stream không giải nén",
+                subtitle: isStreamingZip
+                    ? "Kho nén \(ext.uppercased()) · Stream không giải nén"
+                    : "Kho nén \(ext.uppercased()) · Giải nén tự động",
                 kind: .manga,
                 symbol: "book.pages",
                 badge: ext.uppercased(),
@@ -1137,6 +1170,21 @@ enum LocalFolderScanner {
         }
 
         if novelExts.contains(ext) {
+            if ["mobi", "azw", "azw3", "kf8"].contains(ext),
+               let parsedMOBI = try? MOBIAndKF8Parser.parse(at: fileURL) {
+                let metaTitle = parsedMOBI.metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                return CatalogItem(
+                    id: "local-nov-\(stableID(fileURL))",
+                    title: metaTitle.isEmpty ? parsed.title : metaTitle,
+                    subtitle: "\(max(parsedMOBI.chapters.count, 1)) chương · \(ext.uppercased())",
+                    kind: .novel,
+                    symbol: "text.book.closed",
+                    author: parsedMOBI.metadata.author,
+                    badge: ext.uppercased(),
+                    localArchivePath: fileURL.path,
+                    chapters: parsedMOBI.chapters
+                )
+            }
             let chapters = DocumentTextExtractor.extractChapters(from: fileURL)
             return CatalogItem(
                 id: "local-nov-\(stableID(fileURL))",
@@ -1552,6 +1600,21 @@ enum LocalFolderScanner {
                 continue
             }
 
+            if fileURL.lastPathComponent.lowercased().hasSuffix(".fb2.zip") {
+                let rawName = fileURL.lastPathComponent
+                let cleanTitle = String(rawName.dropLast(".fb2.zip".count))
+                items.append(CatalogItem(
+                    id: "local-nov-\(stableID(fileURL, relativeTo: folderURL))",
+                    title: cleanTitle.isEmpty ? parsed.title : cleanTitle,
+                    subtitle: entry.isEvictedICloud ? "FB2 · iCloud" : "Sách FB2 · Nạp khi mở",
+                    kind: .novel,
+                    symbol: "text.book.closed",
+                    badge: "FB2",
+                    localArchivePath: fileURL.path
+                ))
+                continue
+            }
+
             if comicArchiveExts.contains(ext) {
                 if ext == "zip", !entry.isEvictedICloud {
                     let fSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
@@ -1572,15 +1635,19 @@ enum LocalFolderScanner {
                         continue
                     }
                 }
+                let isStreamingZip = (ext == "cbz" || ext == "zip")
                 let siblingCover = sidecarIndex.coverByDir[dirKey] ?? sidecarIndex.posterByDir[dirKey]
-                let coverStr = siblingCover?.absoluteString ?? LocalFileAccessBroker.archiveCoverURLString(kind: "cbz", archivePath: fileURL.path)
+                let coverStr = siblingCover?.absoluteString
+                    ?? (isStreamingZip ? LocalFileAccessBroker.archiveCoverURLString(kind: "cbz", archivePath: fileURL.path) : nil)
                 let groupSeriesID: String? = (parsed.episode != nil || parsed.season != nil)
                     ? "local-series-\(stableID(parent, relativeTo: folderURL))-\(parsed.title.lowercased())"
                     : nil
                 items.append(CatalogItem(
                     id: "local-cbz-\(stableID(fileURL, relativeTo: folderURL))",
                     title: parsed.title,
-                    subtitle: "Kho nén \(ext.uppercased()) · Stream không giải nén",
+                    subtitle: isStreamingZip
+                        ? "Kho nén \(ext.uppercased()) · Stream không giải nén"
+                        : "Kho nén \(ext.uppercased()) · Giải nén tự động",
                     kind: .manga,
                     symbol: "book.pages",
                     coverURL: coverStr,
@@ -2043,19 +2110,33 @@ enum TextEncodingDecoder {
     }
 }
 
-/// Universal offline document & ebook extractor supporting EPUB, DOCX, FB2, RTF, HTML/XHTML, PDF, TXT, MD, CSV, JSON, LOG.
+/// Universal offline document & ebook extractor supporting EPUB, MOBI, AZW3/KF8, DOCX, FB2/FB2.ZIP, RTF, HTML/XHTML, PDF, TXT, MD, CSV, JSON, LOG.
 enum DocumentTextExtractor {
     static func extractChapters(from fileURL: URL) -> [TextChapter] {
         let ext = fileURL.pathExtension.lowercased()
+        if FB2EnhancedParser.isFB2File(fileURL) {
+            if let parsed = try? FB2EnhancedParser.parse(at: fileURL), !parsed.chapters.isEmpty {
+                return parsed.chapters
+            }
+            if ext == "fb2", let data = try? Data(contentsOf: fileURL) {
+                return extractFB2(from: data)
+            }
+            return []
+        }
         switch ext {
         case "epub":
             return (try? EPUBTOCParser.lazyIndexChapters(at: fileURL)) ?? []
+        case "mobi", "azw", "azw3", "kf8":
+            return (try? MOBIAndKF8Parser.parse(at: fileURL).chapters) ?? []
         case "docx":
             if let text = extractDOCX(from: fileURL), !text.isEmpty {
                 return HeuristicChapterSplitter.split(text)
             }
             return []
         case "fb2":
+            if let parsed = try? FB2EnhancedParser.parse(at: fileURL), !parsed.chapters.isEmpty {
+                return parsed.chapters
+            }
             guard let data = try? Data(contentsOf: fileURL) else { return [] }
             return extractFB2(from: data)
         case "rtf":
@@ -2072,6 +2153,27 @@ enum DocumentTextExtractor {
             guard let data = try? Data(contentsOf: fileURL),
                   let text = TextEncodingDecoder.decode(data) else { return [] }
             return HeuristicChapterSplitter.split(text)
+        }
+    }
+
+    static func extractTitle(from fileURL: URL) -> String? {
+        if FB2EnhancedParser.isFB2File(fileURL) {
+            if let title = try? FB2EnhancedParser.parse(at: fileURL).metadata.title.trimmingCharacters(in: .whitespacesAndNewlines),
+               !title.isEmpty {
+                return title
+            }
+            return nil
+        }
+        let ext = fileURL.pathExtension.lowercased()
+        switch ext {
+        case "mobi", "azw", "azw3", "kf8":
+            if let title = try? MOBIAndKF8Parser.parse(at: fileURL).metadata.title.trimmingCharacters(in: .whitespacesAndNewlines),
+               !title.isEmpty {
+                return title
+            }
+            return nil
+        default:
+            return nil
         }
     }
 
@@ -2110,6 +2212,9 @@ enum DocumentTextExtractor {
     // MARK: - FB2 (FictionBook XML)
 
     static func extractFB2(from data: Data) -> [TextChapter] {
+        if let parsed = try? FB2EnhancedParser.parse(data: data), !parsed.chapters.isEmpty {
+            return parsed.chapters
+        }
         guard let raw = TextEncodingDecoder.decode(data) else { return [] }
         // Isolate <body>...</body> if present (skip binary cover attachments)
         let bodyXML: String
@@ -3051,15 +3156,18 @@ enum LazyZIPArchiveEngine {
                 continue
             }
 
-            if LocalFolderScanner.novelExts.contains(ext) {
+            if fileName.lowercased().hasSuffix(".fb2.zip") || LocalFolderScanner.novelExts.contains(ext) {
+                let isFB2Zip = fileName.lowercased().hasSuffix(".fb2.zip")
+                let badgeLabel = isFB2Zip ? "FB2" : ext.uppercased()
+                let titleText = isFB2Zip ? String(fileName.dropLast(".fb2.zip".count)) : parsed.title
                 items.append(CatalogItem(
                     id: "lazy-nov-\(idHash)",
-                    title: parsed.title,
-                    subtitle: "Sách \(ext.uppercased()) · ZIP trực tiếp",
+                    title: titleText.isEmpty ? parsed.title : titleText,
+                    subtitle: "Sách \(badgeLabel) · ZIP trực tiếp",
                     kind: .novel,
                     symbol: "text.book.closed",
                     streamURL: vURL,
-                    badge: ext.uppercased(),
+                    badge: badgeLabel,
                     tags: ["LazyZIP"]
                 ))
                 continue
@@ -3124,7 +3232,13 @@ enum LazyZIPArchiveEngine {
             throw MeineError.invalidSource
         }
         let ext = (entryName as NSString).pathExtension
-        let safeExt = ext.isEmpty ? "bin" : ext.replacingOccurrences(of: #"[^A-Za-z0-9]"#, with: "", options: .regularExpression)
+        let safeExt: String
+        if entryName.lowercased().hasSuffix(".fb2.zip") {
+            safeExt = "fb2.zip"
+        } else {
+            let cleaned = ext.replacingOccurrences(of: #"[^A-Za-z0-9]"#, with: "", options: .regularExpression)
+            safeExt = cleaned.isEmpty ? "bin" : cleaned
+        }
         let hash = String(StableHash.sha256Hex(of: "\(archiveURL.path)::\(entryName)").prefix(24))
         let destURL = cacheDirectory.appendingPathComponent("\(hash).\(safeExt)")
 

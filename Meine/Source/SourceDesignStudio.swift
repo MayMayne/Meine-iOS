@@ -528,7 +528,7 @@ struct SourceDesignStudioSheet: View {
 
                 HStack(spacing: 2) {
                     Button {
-                        guard index > 0 else { return }
+                        guard sections.indices.contains(index), index > 0 else { return }
                         HapticTap.selection()
                         withAnimation(.snappy(duration: 0.22)) {
                             sections.swapAt(index, index - 1)
@@ -545,7 +545,7 @@ struct SourceDesignStudioSheet: View {
                     .accessibilityLabel("Đưa \(defaultHeading) lên trên")
 
                     Button {
-                        guard index + 1 < sections.count else { return }
+                        guard sections.indices.contains(index), index + 1 < sections.count else { return }
                         HapticTap.selection()
                         withAnimation(.snappy(duration: 0.22)) {
                             sections.swapAt(index, index + 1)
@@ -570,8 +570,9 @@ struct SourceDesignStudioSheet: View {
                         .accessibilityLabel("Luôn hiển thị kho nội dung chính")
                 } else {
                     Toggle("", isOn: Binding(
-                        get: { sections[index].isEnabled },
+                        get: { sections.indices.contains(index) ? sections[index].isEnabled : section.isEnabled },
                         set: { newVal in
+                            guard sections.indices.contains(index) else { return }
                             HapticTap.selection()
                             sections[index].isEnabled = newVal
                         }
@@ -585,8 +586,11 @@ struct SourceDesignStudioSheet: View {
                 TextField(
                     "Đổi tiêu đề (mặc định: \(defaultHeading))",
                     text: Binding(
-                        get: { sections[index].customTitle ?? "" },
-                        set: { sections[index].customTitle = $0 }
+                        get: { sections.indices.contains(index) ? (sections[index].customTitle ?? "") : (section.customTitle ?? "") },
+                        set: { newVal in
+                            guard sections.indices.contains(index) else { return }
+                            sections[index].customTitle = newVal
+                        }
                     )
                 )
                 .font(.caption)

@@ -32,6 +32,32 @@ struct CloudVaultBrowserView: View {
     @State private var renameDraft = ""
     @State private var itemToDelete: CloudStorageItem?
 
+    // Extended Tools, Cross-Server Transfer & Local Checksum sheets
+    @State private var wifiServer = LocalWiFiWebDAVServer.shared
+    @State private var trashManager = LocalTrashManager.shared
+    @State private var activeToolSheet: CloudToolSheet?
+    @State private var crossServerCopyTarget: CrossServerTransferRequest?
+    @State private var checksumTarget: LocalChecksumRequest?
+
+    private enum CloudToolSheet: String, Identifiable {
+        case wifiServer
+        case localFiles
+        case trash
+
+        var id: String { rawValue }
+    }
+
+    private struct CrossServerTransferRequest: Identifiable {
+        let id = UUID()
+        let item: CloudStorageItem
+        let profile: LinkedStorageProfile
+    }
+
+    private struct LocalChecksumRequest: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
     private var selectedProfile: LinkedStorageProfile? {
         if let id = selectedProfileID,
            let match = app.linkedStorageProfiles.first(where: { $0.id == id }) {
@@ -52,6 +78,9 @@ struct CloudVaultBrowserView: View {
         VStack(alignment: .leading, spacing: 14) {
             // 1. Storage Account Selector Strip + Quick Add Button
             storageSelectorStrip
+
+            // 1b. Quick Server & Local File Tool Shortcuts (Wi-Fi WebDAV, Local File Manager, 30-Day Trash)
+            fileToolsToolbarStrip
 
             // 2. Always-accessible PikPak Torrent / Magnet Drop Card (when PikPak selected OR signed in)
             if isPikPakSelected || PikPakAuthSession.shared.hasSignedInSession {
@@ -74,6 +103,45 @@ struct CloudVaultBrowserView: View {
                 }
             } else {
                 emptyCloudVaultCard
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Menu {
+                    Button {
+                        HapticTap.light()
+                        activeToolSheet = .wifiServer
+                    } label: {
+                        Label(
+                            wifiServer.isRunning ? "Máy chủ Wi-Fi / WebDAV (Đang bật)" : "Máy chủ Wi-Fi / WebDAV",
+                            systemImage: wifiServer.isRunning ? "wifi" : "wifi.router"
+                        )
+                    }
+
+                    Button {
+                        HapticTap.light()
+                        activeToolSheet = .localFiles
+                    } label: {
+                        Label("Quản lý File cục bộ", systemImage: "folder.badge.gearshape")
+                    }
+
+                    Button {
+                        HapticTap.light()
+                        activeToolSheet = .trash
+                    } label: {
+                        Label(
+                            trashManager.itemCount > 0 ? "Thùng rác (30 ngày · \(trashManager.itemCount))" : "Thùng rác (30 ngày)",
+                            systemImage: "trash"
+                        )
+                    }
+                } label: {
+                    Image(systemName: wifiServer.isRunning ? "wifi.circle.fill" : "externaldrive.badge.wifi")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(wifiServer.isRunning ? app.theme.successColor : .primary)
+                        .frame(minWidth: 38, minHeight: 38)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Công cụ tệp & máy chủ")
             }
         }
         .onAppear {
@@ -114,16 +182,57 @@ struct CloudVaultBrowserView: View {
             }
             .environment(app)
         }
+        .sheet(item: $activeToolSheet, onDismiss: {
+            Task { await reloadCurrentDirectory() }
+        }) { tool in
+            NavigationStack {
+                Group {
+                    switch tool {
+                    case .wifiServer:
+                        WiFiWebDAVServerView()
+                    case .localFiles:
+                        LocalFileManagerView()
+                    case .trash:
+                        TrashBinView()
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Đóng") { activeToolSheet = nil }
+                            .fontWeight(.semibold)
+                    }
+                }
+            }
+            .environment(app)
+        }
+        .sheet(item: $crossServerCopyTarget, onDismiss: {
+            Task { await reloadCurrentDirectory() }
+        }) { req in
+            CrossServerCopySheet(
+                sourceEndpoint: .cloudProfile(req.profile),
+                sourcePath: req.item.path,
+                sourceExtraID: req.item.extraID,
+                fileName: req.item.name,
+                fileSize: req.item.sizeBytes
+            )
+            .environment(app)
+        }
+        .sheet(item: $checksumTarget) { req in
+            FileChecksumSheet(fileURL: req.url)
+                .environment(app)
+        }
         .sheet(isPresented: $showPikPakSignIn) {
-            PikPakWebAuthSheet(
-                title: "Đăng nhập PikPak",
-                subtitle: "Đăng nhập PikPak",
-                startURL: URL(string: "https://mypikpak.com/drive/all")!
-            ) { succeeded in
-                guard succeeded else { return }
-                let label = PikPakAuthSession.shared.currentSession()?.emailOrLabel
-                ensurePikPakProfileExists(email: label)
-                Task { await reloadCurrentDirectory() }
+            if let pikpakStartURL = URL(string: "https://mypikpak.com/drive/all") {
+                PikPakWebAuthSheet(
+                    title: "Đăng nhập PikPak",
+                    subtitle: "Đăng nhập PikPak",
+                    startURL: pikpakStartURL
+                ) { succeeded in
+                    guard succeeded else { return }
+                    let label = PikPakAuthSession.shared.currentSession()?.emailOrLabel
+                    ensurePikPakProfileExists(email: label)
+                    Task { await reloadCurrentDirectory() }
+                }
             }
         }
         .fileImporter(
@@ -167,22 +276,103 @@ struct CloudVaultBrowserView: View {
             }
             Button("Huỷ", role: .cancel) { itemToRename = nil }
         }
-        .alert("Xoá khỏi kho đám mây?", isPresented: Binding(
+        .alert(selectedProfile?.kind == .localDocuments ? "Chuyển vào Thùng rác?" : "Xoá khỏi kho đám mây?", isPresented: Binding(
             get: { itemToDelete != nil },
             set: { if !$0 { itemToDelete = nil } }
         )) {
-            Button("Xoá", role: .destructive) {
+            Button(selectedProfile?.kind == .localDocuments ? "Chuyển vào Thùng rác" : "Xoá", role: .destructive) {
                 guard let target = itemToDelete, let profile = selectedProfile else { return }
                 itemToDelete = nil
                 Task { await performDelete(item: target, profile: profile) }
             }
             Button("Huỷ", role: .cancel) { itemToDelete = nil }
         } message: {
-            Text("Xoá \"\(itemToDelete?.name ?? "")\" khỏi \(selectedProfile?.name ?? "kho đám mây")?")
+            if selectedProfile?.kind == .localDocuments {
+                Text("Chuyển \"\(itemToDelete?.name ?? "")\" vào Thùng rác (có thể khôi phục trong 30 ngày)?")
+            } else {
+                Text("Xoá \"\(itemToDelete?.name ?? "")\" khỏi \(selectedProfile?.name ?? "kho đám mây")?")
+            }
         }
     }
 
     // MARK: - 1. Storage Account Switcher
+
+    private var fileToolsToolbarStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    HapticTap.light()
+                    activeToolSheet = .wifiServer
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: wifiServer.isRunning ? "wifi" : "wifi.router")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(wifiServer.isRunning ? app.theme.successColor : app.theme.filledAccentColor)
+                        Text("Máy chủ Wi-Fi / WebDAV")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.inkColor)
+                            .lineLimit(1)
+                        if wifiServer.isRunning {
+                            Circle()
+                                .fill(app.theme.successColor)
+                                .frame(width: 7, height: 7)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 36)
+                    .background(app.theme.surfaceCardFill, in: app.theme.pillShape())
+                    .overlay(
+                        app.theme.pillShape()
+                            .strokeBorder(wifiServer.isRunning ? app.theme.successColor.opacity(0.45) : app.theme.hairlineBorderColor, lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    HapticTap.light()
+                    activeToolSheet = .localFiles
+                } label: {
+                    Label("Quản lý File cục bộ", systemImage: "folder.badge.gearshape")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(app.theme.inkColor)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .background(app.theme.surfaceCardFill, in: app.theme.pillShape())
+                        .overlay(app.theme.pillShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    HapticTap.light()
+                    activeToolSheet = .trash
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "trash")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(trashManager.itemCount > 0 ? .orange : app.theme.secondaryInkColor)
+                        Text("Thùng rác (30 ngày)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.inkColor)
+                            .lineLimit(1)
+                        if trashManager.itemCount > 0 {
+                            Text("\(trashManager.itemCount)")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.orange, in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 36)
+                    .background(app.theme.surfaceCardFill, in: app.theme.pillShape())
+                    .overlay(app.theme.pillShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
 
     private var storageSelectorStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -455,7 +645,7 @@ struct CloudVaultBrowserView: View {
                 }
             }
 
-            if profile.kind != .pikpak && profile.kind != .s3 {
+            if profile.kind != .pikpak {
                 Button {
                     HapticTap.light()
                     showUploadPicker = true
@@ -620,6 +810,22 @@ struct CloudVaultBrowserView: View {
                     } label: {
                         Label("Phát / Mở ngay", systemImage: "play.fill")
                     }
+
+                    Button {
+                        HapticTap.light()
+                        crossServerCopyTarget = CrossServerTransferRequest(item: item, profile: profile)
+                    } label: {
+                        Label("Sao chép / Di chuyển tới Server khác...", systemImage: "arrow.left.arrow.right.circle")
+                    }
+
+                    if profile.kind == .localDocuments || profile.kind == .localBookmark {
+                        Button {
+                            HapticTap.light()
+                            Task { await openChecksumForLocalItem(item, profile: profile) }
+                        } label: {
+                            Label("Kiểm tra mã băm (Checksum)", systemImage: "checkmark.shield")
+                        }
+                    }
                 } else {
                     Button {
                         mountFolderAsSource(profile: profile, customPath: item.path, customName: item.name)
@@ -636,7 +842,7 @@ struct CloudVaultBrowserView: View {
                 Button(role: .destructive) {
                     itemToDelete = item
                 } label: {
-                    Label("Xoá khỏi kho", systemImage: "trash")
+                    Label(profile.kind == .localDocuments ? "Chuyển vào Thùng rác" : "Xoá khỏi kho", systemImage: "trash")
                 }
             } label: {
                 Image(systemName: "ellipsis")
@@ -717,7 +923,7 @@ struct CloudVaultBrowserView: View {
             Text("Kết nối Kho Lưu Trữ Đám Mây")
                 .font(.headline.weight(.bold))
                 .foregroundStyle(app.theme.inkColor)
-            Text("Drive, OneDrive, Dropbox, PikPak, WebDAV, S3…")
+            Text("Drive, OneDrive, Dropbox, PikPak, WebDAV, S3, SFTP, FTP, NFS…")
                 .font(.caption)
                 .foregroundStyle(app.theme.secondaryInkColor)
                 .multilineTextAlignment(.center)
@@ -924,8 +1130,26 @@ struct CloudVaultBrowserView: View {
         do {
             let secret = LinkedStorageVault.load(for: profile.id)
             try await CloudStorageRouter.shared.delete(item: item, profile: profile, secret: secret)
-            app.showHUD("Đã xoá \(item.name)")
+            if profile.kind == .localDocuments {
+                app.showHUD("Đã chuyển \"\(item.name)\" vào Thùng rác (30 ngày)")
+            } else {
+                app.showHUD("Đã xoá \(item.name)")
+            }
             await reloadCurrentDirectory()
+        } catch {
+            app.showHUD(error.localizedDescription)
+        }
+    }
+
+    private func openChecksumForLocalItem(_ item: CloudStorageItem, profile: LinkedStorageProfile) async {
+        do {
+            let secret = LinkedStorageVault.load(for: profile.id)
+            let ticket = try await CloudStorageRouter.shared.resolveStream(item: item, profile: profile, secret: secret)
+            guard ticket.url.isFileURL else {
+                app.showHUD("Chỉ hỗ trợ tính mã băm trực tiếp cho tệp cục bộ.")
+                return
+            }
+            checksumTarget = LocalChecksumRequest(url: ticket.url)
         } catch {
             app.showHUD(error.localizedDescription)
         }
@@ -974,7 +1198,7 @@ struct CloudVaultBrowserView: View {
                 case .nextcloud: return .nextcloudPublic
                 case .alist, .megaAlist: return .alist
                 case .s3: return .s3Public
-                case .webdav: return .webdav
+                case .webdav, .sftp, .ftp, .nfs: return .webdav
                 case .localDocuments, .localBookmark: return .local
                 case .pikpak: return .pikpak
                 }

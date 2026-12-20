@@ -578,42 +578,60 @@ final class HeadlessWebViewFetcher: NSObject {
         private var activeNavigation: WKNavigation?
         private var navGeneration: UInt64 = 0
 
+        private var isExplicitlyStoppingNavigation = false
+
         init(index: Int, isCanvasSlot: Bool) {
             self.index = index
             self.isCanvasSlot = isCanvasSlot
             super.init()
         }
 
+        private func resumeNavigationContinuation(returning value: Bool) {
+            activeNavigation = nil
+            isExplicitlyStoppingNavigation = false
+            guard let cont = navContinuation else { return }
+            navContinuation = nil
+            cont.resume(returning: value)
+        }
+
         func cancelPendingNavigation() {
             navGeneration &+= 1
-            activeNavigation = nil
-            navContinuation?.resume(returning: false)
-            navContinuation = nil
+            isExplicitlyStoppingNavigation = true
+            webView?.stopLoading()
+            resumeNavigationContinuation(returning: false)
         }
 
         func loadAndAwaitFinish(_ wv: WKWebView, request: URLRequest, timeoutSeconds: Double) async -> Bool {
             navGeneration &+= 1
             let gen = navGeneration
-            return await withTaskGroup(of: Bool.self) { group in
-                group.addTask { @MainActor in
-                    await withCheckedContinuation { cont in
-                        self.navContinuation?.resume(returning: false)
-                        self.navContinuation = cont
-                        self.activeNavigation = wv.load(request)
+            resumeNavigationContinuation(returning: false)
+            let timeoutNs = UInt64(max(0.6, timeoutSeconds) * 1_000_000_000)
+
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    guard !Task.isCancelled, self.navGeneration == gen else {
+                        cont.resume(returning: false)
+                        return
+                    }
+                    self.isExplicitlyStoppingNavigation = false
+                    self.navContinuation = cont
+                    self.activeNavigation = wv.load(request)
+
+                    Task { @MainActor [weak self, weak wv] in
+                        try? await Task.sleep(nanoseconds: timeoutNs)
+                        guard let self, self.navGeneration == gen, self.navContinuation != nil else { return }
+                        self.isExplicitlyStoppingNavigation = true
+                        wv?.stopLoading()
+                        self.resumeNavigationContinuation(returning: false)
                     }
                 }
-                group.addTask {
-                    try? await Task.sleep(nanoseconds: UInt64(max(0.6, timeoutSeconds) * 1_000_000_000))
-                    return false
+            } onCancel: {
+                Task { @MainActor [weak self, weak wv] in
+                    guard let self, self.navGeneration == gen else { return }
+                    self.isExplicitlyStoppingNavigation = true
+                    wv?.stopLoading()
+                    self.resumeNavigationContinuation(returning: false)
                 }
-                let first = await group.next() ?? false
-                group.cancelAll()
-                if self.navGeneration == gen {
-                    self.navContinuation?.resume(returning: false)
-                    self.navContinuation = nil
-                    self.activeNavigation = nil
-                }
-                return first
             }
         }
 
@@ -630,31 +648,23 @@ final class HeadlessWebViewFetcher: NSObject {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard activeNavigation == nil || navigation === activeNavigation else { return }
-            activeNavigation = nil
-            navContinuation?.resume(returning: true)
-            navContinuation = nil
+            resumeNavigationContinuation(returning: true)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             guard activeNavigation == nil || navigation === activeNavigation else { return }
-            if (error as NSError).code == NSURLErrorCancelled { return }
-            activeNavigation = nil
-            navContinuation?.resume(returning: false)
-            navContinuation = nil
+            if (error as NSError).code == NSURLErrorCancelled && !isExplicitlyStoppingNavigation { return }
+            resumeNavigationContinuation(returning: false)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             guard activeNavigation == nil || navigation === activeNavigation else { return }
-            if (error as NSError).code == NSURLErrorCancelled { return }
-            activeNavigation = nil
-            navContinuation?.resume(returning: false)
-            navContinuation = nil
+            if (error as NSError).code == NSURLErrorCancelled && !isExplicitlyStoppingNavigation { return }
+            resumeNavigationContinuation(returning: false)
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            activeNavigation = nil
-            navContinuation?.resume(returning: false)
-            navContinuation = nil
+            resumeNavigationContinuation(returning: false)
         }
     }
 
@@ -2405,6 +2415,42 @@ private final class WeakSourceWebMessageProxy: NSObject, WKScriptMessageHandler 
     }
 }
 
+private final class WeakSourceDisplayLinkProxy: NSObject {
+    weak var target: SourceWebViewController?
+    init(target: SourceWebViewController) {
+        self.target = target
+    }
+    @objc func tick(_ link: CADisplayLink) {
+        MainActor.assumeIsolated {
+            if let target {
+                target.handleAutoScrollTick(link)
+            } else {
+                link.invalidate()
+            }
+        }
+    }
+}
+
+private final class AutoScrollDisplayLinkBox: @unchecked Sendable {
+    var displayLink: CADisplayLink?
+    var lifecycleObservers: [NSObjectProtocol] = []
+
+    func invalidate() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    deinit {
+        displayLink?.invalidate()
+        displayLink = nil
+        let nc = NotificationCenter.default
+        for obs in lifecycleObservers {
+            nc.removeObserver(obs)
+        }
+        lifecycleObservers.removeAll()
+    }
+}
+
 private struct SourcePopupWKWebViewRepresentable: UIViewRepresentable {
     let webView: WKWebView
     func makeUIView(context: Context) -> WKWebView { webView }
@@ -2434,8 +2480,37 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
     weak var webView: WKWebView?
     private var observations: [NSKeyValueObservation] = []
     private var popupTitleObservation: NSKeyValueObservation?
-    private var displayLink: CADisplayLink?
+    private let autoScrollBox = AutoScrollDisplayLinkBox()
     private var subpixelCarry: Double = 0
+
+    override init() {
+        super.init()
+        let nc = NotificationCenter.default
+        let bgObs = nc.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.autoScrollBox.displayLink?.isPaused = true
+            }
+        }
+        let fgObs = nc.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.autoScrollBox.displayLink?.isPaused = !self.isAutoScrolling
+            }
+        }
+        autoScrollBox.lifecycleObservers = [bgObs, fgObs]
+    }
+
+    deinit {
+        autoScrollBox.invalidate()
+    }
 
     var activeUserAgent: String {
         isDesktopMode ? WebViewCookieBridge.desktopSafariUA : LiveMangaSourceEngine.browserUA
@@ -2611,15 +2686,16 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
         isAutoScrolling = enabled
         subpixelCarry = 0
         if enabled {
-            if displayLink == nil {
-                let link = CADisplayLink(target: self, selector: #selector(handleAutoScrollTick(_:)))
+            if autoScrollBox.displayLink == nil {
+                let proxy = WeakSourceDisplayLinkProxy(target: self)
+                let link = CADisplayLink(target: proxy, selector: #selector(WeakSourceDisplayLinkProxy.tick(_:)))
                 link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
                 link.add(to: .main, forMode: .common)
-                displayLink = link
+                autoScrollBox.displayLink = link
             }
+            autoScrollBox.displayLink?.isPaused = false
         } else {
-            displayLink?.invalidate()
-            displayLink = nil
+            autoScrollBox.invalidate()
         }
     }
 
@@ -2627,7 +2703,7 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
         autoScrollSpeed = min(max(autoScrollSpeed + delta, 16), 200)
     }
 
-    @objc private func handleAutoScrollTick(_ link: CADisplayLink) {
+    fileprivate func handleAutoScrollTick(_ link: CADisplayLink) {
         guard isAutoScrolling, let sv = webView?.scrollView else { return }
         if sv.isTracking || sv.isDragging || sv.isDecelerating || sv.isZooming || sv.isZoomBouncing {
             subpixelCarry = 0
@@ -3042,6 +3118,13 @@ private struct SourceWKWebViewRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: SourceWebViewController.streamHandlerName)
+    }
 }
 
 // MARK: - Dedicated Google Drive Sign-In & Preview Player Sheets (Isolated WKWebsiteDataStore)
@@ -3296,13 +3379,22 @@ struct GoogleDrivePreviewPlayerSheet: View {
     @State private var showSignIn = false
     @State private var isSignedIn = GoogleDriveAuthSession.shared.hasSignedInSession
 
-    private var previewURL: URL {
-        GoogleDriveAuthSession.previewURL(fileID: fileID, resourceKey: resourceKey)
-            ?? URL(string: "https://drive.google.com/file/d/\(fileID)/preview")!
+    private var previewURL: URL? {
+        if let url = GoogleDriveAuthSession.previewURL(fileID: fileID, resourceKey: resourceKey) {
+            return url
+        }
+        let encodedID = fileID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""
+        guard !encodedID.isEmpty,
+              let fallback = URL(string: "https://drive.google.com/file/d/\(encodedID)/preview") else {
+            return nil
+        }
+        return fallback
     }
 
-    private var externalViewURL: URL {
-        var comps = URLComponents(string: "https://drive.google.com/file/d/\(fileID)/view")
+    private var externalViewURL: URL? {
+        let encodedID = fileID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""
+        guard !encodedID.isEmpty else { return previewURL }
+        var comps = URLComponents(string: "https://drive.google.com/file/d/\(encodedID)/view")
         if let rk = resourceKey, !rk.isEmpty {
             comps?.queryItems = [URLQueryItem(name: "resourcekey", value: rk)]
         }
@@ -3318,13 +3410,21 @@ struct GoogleDrivePreviewPlayerSheet: View {
                         .tint(.accentColor)
                 }
 
-                GoogleDriveWKWebViewRepresentable(
-                    initialURL: previewURL,
-                    controller: controller,
-                    enableInlinePlayback: true
-                )
-                .background(Color.black)
-                .ignoresSafeArea(edges: .bottom)
+                if let url = previewURL {
+                    GoogleDriveWKWebViewRepresentable(
+                        initialURL: url,
+                        controller: controller,
+                        enableInlinePlayback: true
+                    )
+                    .background(Color.black)
+                    .ignoresSafeArea(edges: .bottom)
+                } else {
+                    ContentUnavailableView(
+                        "Liên kết Google Drive không hợp lệ",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text("Mã tệp không hợp lệ để mở trình phát xem trước.")
+                    )
+                }
             }
             .navigationTitle(title.isEmpty ? "Trình phát Google Drive" : title)
             .navigationBarTitleDisplayMode(.inline)
@@ -3350,12 +3450,14 @@ struct GoogleDrivePreviewPlayerSheet: View {
                     }
                     .accessibilityLabel("Tải lại")
 
-                    Button {
-                        openURL(externalViewURL)
-                    } label: {
-                        Image(systemName: "safari")
+                    if let extURL = externalViewURL {
+                        Button {
+                            openURL(extURL)
+                        } label: {
+                            Image(systemName: "safari")
+                        }
+                        .accessibilityLabel("Mở bằng Safari / Drive")
                     }
-                    .accessibilityLabel("Mở bằng Safari / Drive")
                 }
             }
             .sheet(isPresented: $showSignIn) {

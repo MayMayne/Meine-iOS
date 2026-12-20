@@ -3152,15 +3152,16 @@ struct MeineAppearanceStudioView: View {
         }
         .onChange(of: wallpaperItem) { _, picked in
             guard let picked else { return }
-            Task {
+            let appModel = app
+            Task.detached(priority: .userInitiated) {
                 if let data = try? await picked.loadTransferable(type: Data.self),
                    let img = UIImage(data: data) {
                     HomeWallpaperStore.saveWallpaperData(data)
                     let prepared = img.preparingForDisplay() ?? img
                     await MainActor.run {
-                        app.theme.homeWallpaperImage = prepared
-                        app.theme.homeBackdropMode = .personalPhoto
-                        app.persistSoon()
+                        appModel.theme.homeWallpaperImage = prepared
+                        appModel.theme.homeBackdropMode = .personalPhoto
+                        appModel.persistSoon()
                     }
                 }
             }
@@ -7125,28 +7126,26 @@ struct WidescreenSmartBackdrop: View {
                 let isPortraitOrSquare = resolvedImage.size.width < resolvedImage.size.height * 1.05
                 let usePosterAmbientLayout = (requireDistinctBackdrop && cleanBackdropURL == nil) || isPortraitOrSquare
                 if usePosterAmbientLayout {
-                    Color.clear
-                        .overlay {
-                            Image(uiImage: resolvedImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .scaleEffect(1.12)
-                                .blur(radius: 14)
-                                .opacity(0.56)
-                                .allowsHitTesting(false)
-                        }
-                        .clipped()
-                        .allowsHitTesting(false)
-
-                    Color.black.opacity(0.30)
-                        .allowsHitTesting(false)
+                    LinearGradient(
+                        colors: [
+                            Color(hex: "#181D2B").opacity(0.92),
+                            Color(hex: "#0D1018").opacity(0.96),
+                            Color(hex: "#141824").opacity(0.92)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .allowsHitTesting(false)
 
                     Image(uiImage: resolvedImage)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .frame(maxWidth: max(24, width - 16), maxHeight: max(24, height - 10))
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .shadow(color: .black.opacity(0.44), radius: 5, y: 2)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                        )
                         .allowsHitTesting(false)
                 } else {
                     Color.clear
@@ -8682,6 +8681,51 @@ final class ThermalGovernor {
         }
     }
 
+    enum UserThermalMode: String, CaseIterable, Identifiable, Codable, Sendable {
+        case auto
+        case coolSaver
+        case performance
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .auto: return "Tự động"
+            case .coolSaver: return "Mát máy · Tiết kiệm pin"
+            case .performance: return "Hiệu năng cao"
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .auto: return "Tự điều chỉnh theo nhiệt độ & Chế độ nguồn điện thấp"
+            case .coolSaver: return "Giảm một nửa hiệu ứng nền & tải ngầm để máy luôn mát"
+            case .performance: return "Ưu tiên độ mượt tối đa (vẫn tự giảm khi máy quá nóng)"
+            }
+        }
+    }
+
+    private static let userModeDefaultsKey = "meine.thermalGovernor.userMode"
+
+    nonisolated static func effectiveTier(
+        thermalState: ProcessInfo.ThermalState,
+        isLowPowerMode: Bool,
+        userMode: UserThermalMode
+    ) -> Tier {
+        let base = Tier.compute(thermalState: thermalState, isLowPowerMode: isLowPowerMode)
+        switch userMode {
+        case .auto:
+            return base
+        case .coolSaver:
+            return max(base, .moderate)
+        case .performance:
+            if thermalState == .serious || thermalState == .critical {
+                return base
+            }
+            return .nominal
+        }
+    }
+
     typealias ReliefHandler = @Sendable (_ tier: Tier, _ didEnterBackground: Bool) -> Void
 
     private final class AtomicState: @unchecked Sendable {
@@ -8695,9 +8739,11 @@ final class ThermalGovernor {
     }
 
     private static let atomicState: AtomicState = {
-        let initial = Tier.compute(
+        let savedMode = UserThermalMode(rawValue: UserDefaults.standard.string(forKey: userModeDefaultsKey) ?? "") ?? .auto
+        let initial = effectiveTier(
             thermalState: ProcessInfo.processInfo.thermalState,
-            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            userMode: savedMode
         )
         return AtomicState(initial: initial)
     }()
@@ -8706,6 +8752,13 @@ final class ThermalGovernor {
 
     private(set) var tier: Tier
     private(set) var isLowPowerMode: Bool
+    var userMode: UserThermalMode {
+        didSet {
+            guard oldValue != userMode else { return }
+            UserDefaults.standard.set(userMode.rawValue, forKey: Self.userModeDefaultsKey)
+            refreshSystemState()
+        }
+    }
 
     /// Fast lock-protected read from any actor / background thread (`~15ns`, zero MainActor hop).
     nonisolated static var currentTier: Tier {
@@ -8753,11 +8806,14 @@ final class ThermalGovernor {
     }
 
     private init() {
+        let savedMode = UserThermalMode(rawValue: UserDefaults.standard.string(forKey: Self.userModeDefaultsKey) ?? "") ?? .auto
         let lpm = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let computed = Tier.compute(
+        let computed = Self.effectiveTier(
             thermalState: ProcessInfo.processInfo.thermalState,
-            isLowPowerMode: lpm
+            isLowPowerMode: lpm,
+            userMode: savedMode
         )
+        self.userMode = savedMode
         self.isLowPowerMode = lpm
         self.tier = computed
         Self.atomicState.lock.withLock {
@@ -8805,11 +8861,21 @@ final class ThermalGovernor {
         }
     }
 
+    /// Immediately purges decoded image pipelines, HLS hot segments, local proxy caches,
+    /// and notifies all registered subsystem relief handlers.
+    func purgeAllMemoryNow() {
+        CoverImagePipeline.clearMemory()
+        HLSHotSegmentCache.shared.trimForThermalPressure(keepMaxSegments: 0)
+        LocalHLSProxyServer.shared.purgeDecodedCaches()
+        Self.dispatchRelief(tier: .critical, didEnterBackground: false)
+    }
+
     func refreshSystemState() {
         let lpm = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let next = Tier.compute(
+        let next = Self.effectiveTier(
             thermalState: ProcessInfo.processInfo.thermalState,
-            isLowPowerMode: lpm
+            isLowPowerMode: lpm,
+            userMode: userMode
         )
         if isLowPowerMode != lpm {
             isLowPowerMode = lpm

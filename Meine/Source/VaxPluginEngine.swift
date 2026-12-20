@@ -1432,8 +1432,8 @@ final class VaxJSRuntime: @unchecked Sendable {
     private final class PooledContextEntry: @unchecked Sendable {
         let key: String
         let queue: DispatchQueue
-        let vm: JSVirtualMachine
-        let context: JSContext
+        var vm: JSVirtualMachine?
+        var context: JSContext?
         let domRegistry: VaxDOMRegistry
         let metaBox: VaxContextMetaBox
         var lastUsedAt: Date
@@ -1447,6 +1447,17 @@ final class VaxJSRuntime: @unchecked Sendable {
             self.domRegistry = domRegistry
             self.metaBox = metaBox
             self.lastUsedAt = Date()
+        }
+
+        func teardownOnQueue() {
+            queue.async { [self] in
+                self.domRegistry.clear()
+                if let jsRef = self.context?.jsGlobalContextRef {
+                    JSGarbageCollect(jsRef)
+                }
+                self.context = nil
+                self.vm = nil
+            }
         }
     }
 
@@ -1513,8 +1524,10 @@ final class VaxJSRuntime: @unchecked Sendable {
         ) { [weak self] _ in
             self?.evictAllPooledContexts()
         }
-        ThermalGovernor.registerReliefHandler { [weak self] _, _ in
-            self?.evictAllPooledContexts()
+        ThermalGovernor.registerReliefHandler { [weak self] tier, didEnterBackground in
+            if didEnterBackground || tier >= .throttled {
+                self?.evictAllPooledContexts()
+            }
         }
         MeineNetworkRoutingManager.shared.registerSessionRebuildHandler { [weak self] in
             guard let self else { return }
@@ -1578,19 +1591,31 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
     }
 
-    func evictAllPooledContexts() {
-        lock.withLock {
-            contextPool.removeAll()
+    private func retirePoolEntries(_ entries: [PooledContextEntry]) {
+        for entry in entries {
+            entry.teardownOnQueue()
         }
+    }
+
+    func evictAllPooledContexts() {
+        let evicted: [PooledContextEntry] = lock.withLock {
+            let all = contextPool.values.flatMap { $0 }
+            contextPool.removeAll()
+            return all
+        }
+        retirePoolEntries(evicted)
         VaxShortGETCache.shared.clearAll()
     }
 
     /// Clears short-lived HTTP GET responses and pooled JSContexts after WebView authentication/cookie sync.
     func clearHTTPAndContextCaches() {
-        lock.withLock {
+        let evicted: [PooledContextEntry] = lock.withLock {
             smallHTTPGETCache.removeAll()
+            let all = contextPool.values.flatMap { $0 }
             contextPool.removeAll()
+            return all
         }
+        retirePoolEntries(evicted)
         VaxShortGETCache.shared.clearAll()
         VaxUpstreamEngine.clearAuthChallenges()
     }
@@ -1601,18 +1626,24 @@ final class VaxJSRuntime: @unchecked Sendable {
             let clean = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return }
             let localFile = diskPath(for: clean)
-            lock.withLock {
+            let evicted: [PooledContextEntry] = lock.withLock {
                 scriptCache.removeValue(forKey: clean)
+                let all = contextPool.values.flatMap { $0 }
                 contextPool.removeAll()
+                return all
             }
+            retirePoolEntries(evicted)
             try? FileManager.default.removeItem(at: localFile)
             return
         }
-        lock.withLock {
+        let evicted: [PooledContextEntry] = lock.withLock {
             scriptCache.removeAll()
             smallHTTPGETCache.removeAll()
+            let all = contextPool.values.flatMap { $0 }
             contextPool.removeAll()
+            return all
         }
+        retirePoolEntries(evicted)
         if let files = try? FileManager.default.contentsOfDirectory(at: diskDir, includingPropertiesForKeys: nil) {
             for f in files where ["js", "meta"].contains(f.pathExtension.lowercased()) {
                 try? FileManager.default.removeItem(at: f)
@@ -2263,7 +2294,7 @@ final class VaxJSRuntime: @unchecked Sendable {
         }
     }
 
-    private func evictOldestIdleSlotLocked() {
+    private func evictOldestIdleSlotLocked() -> PooledContextEntry? {
         var victimKey: String?
         var victimIdx: Int?
         var oldestDate = Date.distantFuture
@@ -2276,12 +2307,17 @@ final class VaxJSRuntime: @unchecked Sendable {
                 }
             }
         }
-        if let vk = victimKey, let vi = victimIdx {
-            contextPool[vk]?.remove(at: vi)
-            if contextPool[vk]?.isEmpty == true {
+        if let vk = victimKey, let vi = victimIdx,
+           var arr = contextPool[vk], arr.indices.contains(vi) {
+            let removed = arr.remove(at: vi)
+            if arr.isEmpty {
                 contextPool.removeValue(forKey: vk)
+            } else {
+                contextPool[vk] = arr
             }
+            return removed
         }
+        return nil
     }
 
     private func acquireOrCreatePoolEntry(script: String, isForeground: Bool = true) -> PooledContextEntry? {
@@ -2364,7 +2400,8 @@ final class VaxJSRuntime: @unchecked Sendable {
         let created = PooledContextEntry(key: key, queue: queue, vm: vm, context: ctx, domRegistry: domRegistry, metaBox: metaBox)
         created.inFlightCount = 1
 
-        return lock.withLock {
+        var retired: [PooledContextEntry] = []
+        let chosen: PooledContextEntry = lock.withLock {
             var slots = contextPool[key] ?? []
             if slots.count >= slotCap,
                let leastBusy = (isForeground ? slots[...] : slots.prefix(slotCap)).min(by: {
@@ -2373,16 +2410,19 @@ final class VaxJSRuntime: @unchecked Sendable {
                }) {
                 leastBusy.inFlightCount += 1
                 leastBusy.lastUsedAt = Date()
+                retired.append(created)
                 return leastBusy
             }
             let totalSlots = contextPool.values.reduce(0) { $0 + $1.count }
-            if totalSlots >= maxPooledContexts {
-                evictOldestIdleSlotLocked()
+            if totalSlots >= maxPooledContexts, let evicted = evictOldestIdleSlotLocked() {
+                retired.append(evicted)
             }
             slots.append(created)
             contextPool[key] = slots
             return created
         }
+        retirePoolEntries(retired)
+        return chosen
     }
 
     /// Returns the most recent JS exception message captured for `script` (used for diagnostics when a plugin returns empty/nil).
@@ -2426,9 +2466,13 @@ final class VaxJSRuntime: @unchecked Sendable {
                             cont.resume(returning: nil)
                             return
                         }
+                        guard let jsContext = entry.context else {
+                            cont.resume(returning: nil)
+                            return
+                        }
                         entry.metaBox.setCancellationToken(token)
                         entry.metaBox.clearException()
-                        let res = self.callFunction(in: entry.context, name: fn, args: args)
+                        let res = self.callFunction(in: jsContext, name: fn, args: args)
                         cont.resume(returning: token.isCancelled ? nil : res)
                     }
                 }
@@ -2508,6 +2552,10 @@ final class VaxJSRuntime: @unchecked Sendable {
                             box.resume(emptyResult)
                             return
                         }
+                        guard let jsContext = entry.context else {
+                            box.resume(emptyResult)
+                            return
+                        }
                         entry.metaBox.setCancellationToken(token)
                         entry.metaBox.clearException()
                         var out: [String?] = []
@@ -2517,7 +2565,7 @@ final class VaxJSRuntime: @unchecked Sendable {
                                 box.resume(emptyResult)
                                 return
                             }
-                            out.append(self.callFunction(in: entry.context, name: step.fn, args: step.args))
+                            out.append(self.callFunction(in: jsContext, name: step.fn, args: step.args))
                         }
                         box.resume(token.isCancelled ? emptyResult : out)
                     }
@@ -5215,13 +5263,18 @@ private final class VaxNovelWebViewExtractor: NSObject, WKNavigationDelegate {
 
     private var activeWebView: WKWebView?
     private var continuation: CheckedContinuation<String?, Never>?
+    private var pollingTask: Task<Void, Never>?
     private var targetSelector: String = ""
     private var token: UInt64 = 0
+    private var activeTokenFinished: Bool = false
 
     private override init() { super.init() }
 
     private func finish(with html: String?, expectedToken: UInt64? = nil) {
         if let expectedToken, expectedToken != token { return }
+        activeTokenFinished = true
+        pollingTask?.cancel()
+        pollingTask = nil
         if let wv = activeWebView {
             wv.navigationDelegate = nil
             wv.stopLoading()
@@ -5238,6 +5291,7 @@ private final class VaxNovelWebViewExtractor: NSObject, WKNavigationDelegate {
         finish(with: nil)
         token &+= 1
         let myToken = token
+        activeTokenFinished = false
         targetSelector = selector
 
         let cfg = WKWebViewConfiguration()
@@ -5282,13 +5336,22 @@ private final class VaxNovelWebViewExtractor: NSObject, WKNavigationDelegate {
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
+                guard !Task.isCancelled, self.token == myToken, !self.activeTokenFinished else {
+                    self.finish(with: nil, expectedToken: myToken)
+                    cont.resume(returning: nil)
+                    return
+                }
                 self.continuation = cont
                 wv.load(req)
-                Task { @MainActor [weak self] in
+                self.pollingTask = Task { @MainActor [weak self] in
                     let deadline = Date().addingTimeInterval(max(3.5, timeoutSeconds))
-                    while Date() < deadline {
+                    while Date() < deadline && !Task.isCancelled {
                         try? await Task.sleep(for: .milliseconds(350))
-                        guard let self, self.token == myToken, let currentWV = self.activeWebView else { return }
+                        guard let self, self.token == myToken, !self.activeTokenFinished else { return }
+                        guard let currentWV = self.activeWebView else {
+                            self.finish(with: nil, expectedToken: myToken)
+                            return
+                        }
                         if let arr = (try? await currentWV.evaluateJavaScript(probeJS)) as? [Any], arr.count >= 2 {
                             let pageTitle = (arr[0] as? String) ?? ""
                             let extracted = ((arr[1] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5318,6 +5381,17 @@ private final class VaxNovelWebViewExtractor: NSObject, WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard webView === activeWebView else { return }
         if (error as NSError).code == NSURLErrorCancelled { return }
+        finish(with: nil, expectedToken: token)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === activeWebView else { return }
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        finish(with: nil, expectedToken: token)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === activeWebView else { return }
         finish(with: nil, expectedToken: token)
     }
 }
@@ -7440,10 +7514,19 @@ final class UniversalNativeStreamDecryptor: @unchecked Sendable {
     private let lock = NSLock()
     private var cache: [String: CacheEntry] = [:]
     private var inFlight: [String: Task<UnwrappedStream?, Never>] = [:]
+    private static let maxCacheEntries = 256
     private static let positiveTTL: TimeInterval = 240.0
     private static let negativeTTL: TimeInterval = 25.0
 
-    private init() {}
+    private init() {
+        ThermalGovernor.registerReliefHandler { [weak self] tier, didEnterBackground in
+            if didEnterBackground || tier >= .critical {
+                self?.lock.withLock {
+                    self?.cache.removeAll(keepingCapacity: false)
+                }
+            }
+        }
+    }
 
     /// Pure WebKit MSE/EME embed hosts that cannot be unwrapped via plain HTTP HTML inspection.
     static func isMSEOnlyWebEmbedHost(_ rawURL: String) -> Bool {
@@ -7456,6 +7539,8 @@ final class UniversalNativeStreamDecryptor: @unchecked Sendable {
     }
 
     // MARK: 1. Single-Pass O(N) Dean Edwards P.A.C.K.E.R (`eval(function(p,a,c,k,e,d)...)`) Native Unpacker (<0.1ms)
+
+    private static let maxPackerInputChars = 200_000
 
     private static let packerRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)\s*\{[\s\S]*?\}\s*\(\s*(['"])((?:\\.|(?!\1)[\s\S])*)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(['"])((?:\\.|(?!\5)[\s\S])*)\5\s*\.split\(\s*['"]\|['"]\s*\)"#,
@@ -7519,10 +7604,12 @@ final class UniversalNativeStreamDecryptor: @unchecked Sendable {
     }
 
     static func unpackDeanEdwardsPacker(_ source: String) -> [String] {
-        guard source.contains("p,a,c,k,e,") || source.contains("p, a, c, k, e,"),
+        guard source.utf8.count <= maxPackerInputChars,
+              source.contains("p,a,c,k,e,") || source.contains("p, a, c, k, e,"),
               let rx = packerRegex else { return [] }
         let ns = source as NSString
-        let matches = rx.matches(in: source, range: NSRange(location: 0, length: min(ns.length, 600_000)))
+        guard ns.length <= maxPackerInputChars else { return [] }
+        let matches = rx.matches(in: source, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return [] }
 
         var results: [String] = []
@@ -7964,6 +8051,16 @@ final class UniversalNativeStreamDecryptor: @unchecked Sendable {
                         self.cache[cacheKey] = CacheEntry(stream: resolved, expiresAt: now.addingTimeInterval(ttl))
                         if self.cache.count > 96 {
                             self.cache = self.cache.filter { $0.value.expiresAt > now }
+                        }
+                        if self.cache.count > Self.maxCacheEntries {
+                            let overflow = self.cache.count - Self.maxCacheEntries
+                            let oldestKeys = self.cache
+                                .sorted { $0.value.expiresAt < $1.value.expiresAt }
+                                .prefix(overflow)
+                                .map(\.key)
+                            for k in oldestKeys {
+                                self.cache.removeValue(forKey: k)
+                            }
                         }
                     }
                 }

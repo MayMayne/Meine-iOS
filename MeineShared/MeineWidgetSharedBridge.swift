@@ -166,22 +166,21 @@ enum MeineWidgetAppGroup {
             if !clean.isEmpty && !out.contains(clean) { out.append(clean) }
         }
         if isExtension {
-            // Case 1: Sideloadly/SideStore puts TeamID AFTER `.widgets`: `app.meine.ios.widgets.TEAMID` -> `app.meine.ios.TEAMID`
-            if let range = trimmed.range(of: ".widgets.", options: .caseInsensitive) {
-                let withoutWidgets = trimmed[..<range.lowerBound] + "." + trimmed[range.upperBound...]
-                push(String(withoutWidgets))
-                push(String(trimmed[..<range.lowerBound]))
-            }
-            // Case 2: Standard / AltStore / ESign suffix `.widgets` or `.MeineWidgets`
-            if let dotIdx = trimmed.lastIndex(of: ".") {
-                let prefix = String(trimmed[..<dotIdx])
-                if !prefix.hasSuffix(".widgets") {
-                    push(prefix)
+            for extToken in [".widgets", ".share", ".meineshare", ".meinewidgets"] {
+                if let range = trimmed.range(of: "\(extToken).", options: .caseInsensitive) {
+                    let withoutExt = trimmed[..<range.lowerBound] + "." + trimmed[range.upperBound...]
+                    push(String(withoutExt))
+                    push(String(trimmed[..<range.lowerBound]))
+                }
+                if let range = trimmed.range(of: extToken, options: .caseInsensitive) {
+                    push(String(trimmed[..<range.lowerBound]))
                 }
             }
-            // Case 3: Strip trailing TeamID component too if present (e.g. `app.meine.ios.TEAMID`)
-            if let range = trimmed.range(of: ".widgets", options: .caseInsensitive) {
-                push(String(trimmed[..<range.lowerBound]))
+            if let dotIdx = trimmed.lastIndex(of: ".") {
+                let prefix = String(trimmed[..<dotIdx])
+                if !prefix.hasSuffix(".widgets") && !prefix.hasSuffix(".share") {
+                    push(prefix)
+                }
             }
         }
         push(trimmed)

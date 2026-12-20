@@ -2770,6 +2770,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                     resolvedMedia = cleaned.cleanedPlaylist
                     if !isScrub && (cleaned.removedSegments > 0 || !cleaned.learnedSignatures.isEmpty) {
                         stateLock.lock()
+                        if statsByPlaylist.count > 64 { statsByPlaylist.removeAll(keepingCapacity: true) }
                         statsByPlaylist[effectiveBase.absoluteString] = (cleaned.removedSegments, cleaned.removedSeconds)
                         var sigs = learnedSignaturesByHost[hostKey] ?? []
                         for s in cleaned.learnedSignatures { sigs.insert(s) }
@@ -4549,6 +4550,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 cleanedMedia = cleaned.cleanedPlaylist
                 if cleaned.removedSegments > 0 || !cleaned.learnedSignatures.isEmpty {
                     stateLock.lock()
+                    if statsByPlaylist.count > 64 { statsByPlaylist.removeAll(keepingCapacity: true) }
                     // Deduplicate per variant playlist URI so ABR bitrate switches never double-count blocked segments
                     statsByPlaylist[effectiveBase.absoluteString] = (cleaned.removedSegments, cleaned.removedSeconds)
                     var sigs = learnedSignaturesByHost[hostKey] ?? []

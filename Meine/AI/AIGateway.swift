@@ -97,7 +97,7 @@ enum AIModelCapability: String, Codable, Sendable, CaseIterable {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return .text }
         let speechTokens = [
-            "tts", "ttsvn", "vieneu", "speech", "kokoro", "piper", "xtts", "eleven_",
+            "tts", "ttsvn", "vieneu", "korva", "speech", "kokoro", "piper", "xtts", "eleven_",
             "neural", "playai-tts", "cosyvoice", "fish-speech",
             "orpheus", "chatterbox", "bark", "audio-preview", "voice"
         ]

@@ -1115,12 +1115,19 @@ actor MangaRingBufferCache {
         if let archivePath, !archivePath.isEmpty {
             let url = LocalFileAccessBroker.relocateSandboxPathIfNeeded(URL(fileURLWithPath: archivePath))
             _ = await LocalFileAccessHelper.ensureLocalReady(url, timeoutSeconds: 15)
-            if url.pathExtension.lowercased() == "pdf" {
+            let ext = url.pathExtension.lowercased()
+            if ext == "pdf" {
                 if let doc = MangaPDFRenderer.openDocument(at: url), doc.numberOfPages > 0 {
                     self.pdfURL = url
                     self.pdfDocumentBox = SendablePDFBox(doc)
                     self.pdfPageCount = doc.numberOfPages
                     return doc.numberOfPages
+                }
+            } else if ["cbr", "cb7", "cbt", "rar", "7z", "tar"].contains(ext) {
+                if let extractedURLs = try? await ExtendedComicArchiveEngine.extractComicImages(from: url),
+                   !extractedURLs.isEmpty {
+                    self.pageURLs = extractedURLs.map { $0.absoluteString }
+                    return extractedURLs.count
                 }
             } else if let entries = LocalFileAccessBroker.shared.withCoordinatedRead(at: url, { coordURL in
                 try ZIPStreamArchive.sortedImageEntries(at: coordURL)
@@ -1128,9 +1135,13 @@ actor MangaRingBufferCache {
                 self.archiveURL = url
                 self.archiveEntries = entries
                 return entries.count
+            } else if let extractedURLs = try? await ExtendedComicArchiveEngine.extractComicImages(from: url),
+                      !extractedURLs.isEmpty {
+                self.pageURLs = extractedURLs.map { $0.absoluteString }
+                return extractedURLs.count
             }
         }
-        return pageURLs.count
+        return self.pageURLs.count
     }
 
     func totalPages() -> Int {
@@ -1170,9 +1181,12 @@ actor MangaRingBufferCache {
         let alreadyCropped: Bool
         if let running = inFlight[index], running.cropped == autoCrop {
             if pageURLs.indices.contains(index) {
-                let (cleanURL, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(pageURLs[index])
-                if !cleanURL.isEmpty {
-                    await MangaPageDownloadCoordinator.shared.promotePriority(for: cleanURL)
+                let rawPageURL = pageURLs[index]
+                if !rawPageURL.lowercased().hasPrefix("file://") && !rawPageURL.hasPrefix("/") {
+                    let (cleanURL, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawPageURL)
+                    if !cleanURL.isEmpty {
+                        await MangaPageDownloadCoordinator.shared.promotePriority(for: cleanURL)
+                    }
                 }
             }
             alreadyCropped = running.cropped
@@ -1262,6 +1276,9 @@ actor MangaRingBufferCache {
                 continue
             }
             let rawURL = pageURLs[idx]
+            if rawURL.lowercased().hasPrefix("file://") || rawURL.hasPrefix("/") {
+                continue
+            }
             let token = UUID()
             let task = Task.detached(priority: .utility) { [weak self] in
                 await Self.prewarmSingleRawPage(rawURL, highPriority: false)
@@ -1384,6 +1401,20 @@ actor MangaRingBufferCache {
                               !Task.isCancelled {
                         fetchedBytes = data
                         writeVerifiedRawKey = rawURL
+                    }
+                } else if rawURL.lowercased().hasPrefix("file://") || rawURL.hasPrefix("/") {
+                    let localFileURL: URL? = rawURL.hasPrefix("/")
+                        ? URL(fileURLWithPath: rawURL)
+                        : (URL(string: rawURL) ?? MediaLocator.url(for: rawURL))
+                    if let localFileURL {
+                        let resolvedURL = LocalFileAccessBroker.relocateSandboxPathIfNeeded(localFileURL)
+                        if FileManager.default.fileExists(atPath: resolvedURL.path) {
+                            fetchedBytes = (try? Data(contentsOf: resolvedURL))
+                                ?? LocalFileAccessBroker.shared.readDataCoordinated(at: resolvedURL)
+                        } else {
+                            _ = await LocalFileAccessHelper.ensureLocalReady(resolvedURL, timeoutSeconds: 10)
+                            fetchedBytes = LocalFileAccessBroker.shared.readDataCoordinated(at: resolvedURL)
+                        }
                     }
                 } else {
                     let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)

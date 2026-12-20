@@ -257,6 +257,9 @@ final class CinemaWebVideoBridge {
             case .fit: return "fit"
             case .smartCrop: return "smartCrop"
             case .fill: return "fill"
+            case .stretch: return "stretch"
+            case .ratio4x3, .ratio5x4, .ratio16x9, .ratio16x10, .ratio18x9, .ratio21x9, .ratio239x1:
+                return aspectMode.rawValue
             }
         }()
 
@@ -310,7 +313,13 @@ final class CinemaWebVideoBridge {
             switch aspectMode {
             case .fit: scale = 1.0
             case .smartCrop: scale = min(coverOverContain, 1.18)
-            case .fill: scale = coverOverContain
+            case .fill, .stretch: scale = coverOverContain
+            case .ratio4x3, .ratio5x4, .ratio16x9, .ratio16x10, .ratio18x9, .ratio21x9, .ratio239x1:
+                if let explicit = aspectMode.explicitAspectRatio {
+                    scale = max(1.0, min(coverOverContain, max(Double(explicit) / vidAR, vidAR / Double(explicit))))
+                } else {
+                    scale = 1.0
+                }
             }
         }
         if !scale.isFinite || scale < 1.0 { scale = 1.0 }
@@ -1763,6 +1772,9 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         case .fit: return "fit"
         case .smartCrop: return "smartCrop"
         case .fill: return "fill"
+        case .stretch: return "stretch"
+        case .ratio4x3, .ratio5x4, .ratio16x9, .ratio16x10, .ratio18x9, .ratio21x9, .ratio239x1:
+            return mode.rawValue
         }
     }
 

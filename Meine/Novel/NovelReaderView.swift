@@ -3,6 +3,7 @@ import MediaPlayer
 import Observation
 import SwiftUI
 import Translation
+import UIKit
 import UniformTypeIdentifiers
 
 struct NovelReaderView: View {
@@ -26,6 +27,7 @@ struct NovelReaderView: View {
     }
     @State private var pageIndex = 0
     @State private var textKitPages: [TextKitPage] = []
+    @State private var rawViewportSize: CGSize = CGSize(width: 393, height: 852)
     @State private var readerViewportSize: CGSize = CGSize(width: 340, height: 640)
     @State private var bodies: [String] = []
     // Wattpad-Style Continuous Multi-Chapter Vertical Scroll State
@@ -40,6 +42,8 @@ struct NovelReaderView: View {
     @State private var chromeVisible = true
     @State private var fontScale: Double = 19
     @State private var lineSpacing: Double = 9
+    @State private var horizontalMargin: Double = 24.0
+    @State private var verticalMargin: Double = 20.0
     @State private var textOpacity: Double = 0.94
     @State private var useCustomTextColor = false
     @State private var customTextColor: Color = Color(hex: "#1E1E1E")
@@ -47,10 +51,35 @@ struct NovelReaderView: View {
     @State private var autoScroll = false
     @State private var autoScrollSpeed: Double = 36
 
+    private struct NovelAnnotationDraft: Identifiable, Hashable {
+        let id = UUID()
+        let existing: ReaderAnnotation?
+        let chapterID: String
+        let chapterTitle: String
+        let paragraphIndex: Int
+        let excerpt: String
+        let initialKind: ReaderAnnotationKind
+        let initialColor: ReaderHighlightColor
+    }
+
     // In-context unified drawer (single sheet to prevent sibling .sheet collisions)
-    private enum NovelDrawer: String, Identifiable {
-        case chapters, display, translate, tts, ambient, webView
-        var id: String { rawValue }
+    private enum NovelDrawer: Identifiable {
+        case chapters, display, translate, tts, ambient, webView, annotations, bookmarks
+        case annotationEditor(NovelAnnotationDraft)
+
+        var id: String {
+            switch self {
+            case .chapters: return "chapters"
+            case .display: return "display"
+            case .translate: return "translate"
+            case .tts: return "tts"
+            case .ambient: return "ambient"
+            case .webView: return "webView"
+            case .annotations: return "annotations"
+            case .bookmarks: return "bookmarks"
+            case .annotationEditor(let draft): return "annotationEditor-\(draft.id.uuidString)"
+            }
+        }
     }
 
     @State private var activeDrawer: NovelDrawer?
@@ -261,18 +290,63 @@ struct NovelReaderView: View {
                         .presentationDetents([.medium, .large])
                         .presentationDragIndicator(.visible)
                         .meineSheetPresentation()
+                case .annotations:
+                    ReaderAnnotationsManagerSheet(
+                        workKey: readerWorkKey,
+                        workTitle: item.title,
+                        onJump: { annotation in
+                            jumpToNovelAnnotation(annotation)
+                        }
+                    )
+                    .meineSheetPresentation()
+                case .bookmarks:
+                    ReaderBookmarksManagerSheet(
+                        workKey: readerWorkKey,
+                        workTitle: item.title,
+                        currentChapterID: currentChapterID,
+                        currentChapterTitle: currentChapterTitle,
+                        currentPageIndex: currentBookmarkPageIndex,
+                        currentParagraphIndex: paragraphIndex,
+                        currentPreviewText: currentParagraphPreviewText,
+                        onJump: { bookmark in
+                            jumpToNovelBookmark(bookmark)
+                        }
+                    )
+                    .meineSheetPresentation()
+                case .annotationEditor(let draft):
+                    ReaderAnnotationEditorSheet(
+                        existing: draft.existing,
+                        workKey: readerWorkKey,
+                        workTitle: item.title,
+                        chapterID: draft.chapterID,
+                        chapterTitle: draft.chapterTitle,
+                        paragraphIndex: draft.paragraphIndex,
+                        excerpt: draft.excerpt,
+                        initialKind: draft.initialKind,
+                        initialColor: draft.initialColor,
+                        onSave: { saved in
+                            app.showHUD("Đã lưu \(saved.kind.title.lowercased())")
+                        },
+                        onDelete: { _ in
+                            app.showHUD("Đã xóa đánh dấu")
+                        }
+                    )
+                    .meineSheetPresentation()
                 default:
+                    let isAmbient: Bool = {
+                        if case .ambient = drawer { return true }
+                        return false
+                    }()
                     DrawerChrome {
                         switch drawer {
-                        case .chapters: EmptyView()
                         case .display: displayDrawer
                         case .translate: translateDrawer
                         case .tts: ttsDrawer
                         case .ambient: ambientDrawer
-                        case .webView: EmptyView()
+                        default: EmptyView()
                         }
                     }
-                    .presentationDetents(drawer == .ambient ? [.medium] : [.medium, .large])
+                    .presentationDetents(isAmbient ? [.medium] : [.medium, .large])
                     .presentationDragIndicator(.visible)
                     .meineSheetPresentation()
                 }
@@ -345,6 +419,14 @@ struct NovelReaderView: View {
             }
             .onChange(of: lineSpacing) { _, _ in
                 rebuildTextKitPages(anchorParagraph: paragraphIndex)
+                saveNovelReaderDefaults()
+            }
+            .onChange(of: horizontalMargin) { _, _ in
+                updateViewportSize(rawViewportSize)
+                saveNovelReaderDefaults()
+            }
+            .onChange(of: verticalMargin) { _, _ in
+                updateViewportSize(rawViewportSize)
                 saveNovelReaderDefaults()
             }
             .onChange(of: textOpacity) { _, _ in saveNovelReaderDefaults() }
@@ -437,13 +519,47 @@ struct NovelReaderView: View {
 
     private func topBar(horizontalPadding: CGFloat) -> some View {
         let isLightPaper = app.theme.hsbInk != .light
+        let annotationStore = ReaderAnnotationsStore.shared
+        let workAnnotationsCount = annotationStore.annotations(for: readerWorkKey).count
+        let workBookmarksCount = annotationStore.bookmarks(for: readerWorkKey).count
         return MeineGlassContainer(spacing: 8) {
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 IconButton(systemName: "chevron.backward", tooltip: "Quay lại") {
                     persist()
                     dismiss()
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
+                IconButton(
+                    systemName: "highlighter",
+                    tooltip: "Tô sáng & Ghi chú (\(workAnnotationsCount))",
+                    isActive: workAnnotationsCount > 0
+                ) {
+                    activeDrawer = .annotations
+                }
+                .overlay(alignment: .topTrailing) {
+                    badgedCountPill(
+                        workAnnotationsCount,
+                        tint: app.theme.filledAccentColor,
+                        ink: app.theme.filledAccentInkColor
+                    )
+                }
+                IconButton(
+                    systemName: workBookmarksCount > 0 ? "bookmark.circle.fill" : "bookmark.circle",
+                    tooltip: "Dấu trang theo trang (\(workBookmarksCount)) · Nhấn giữ để đánh dấu nhanh",
+                    isActive: workBookmarksCount > 0,
+                    onLongPress: {
+                        toggleCurrentPositionBookmark()
+                    }
+                ) {
+                    activeDrawer = .bookmarks
+                }
+                .overlay(alignment: .topTrailing) {
+                    badgedCountPill(
+                        workBookmarksCount,
+                        tint: app.theme.filledAccentColor,
+                        ink: app.theme.filledAccentInkColor
+                    )
+                }
                 IconButton(systemName: "textformat.size", tooltip: "Hiển thị & Màu nền") {
                     activeDrawer = .display
                 }
@@ -466,7 +582,7 @@ struct NovelReaderView: View {
                 }
             }
             .foregroundStyle(app.theme.hsbInkColor)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .meinePlayerGlass(
                 in: app.theme.uiTemplate.pillShape(),
@@ -684,6 +800,244 @@ struct NovelReaderView: View {
         CustomFontManager.resolvedFont(choice: app.theme.customFontName, size: fontScale)
     }
 
+    private var readerWorkKey: String {
+        let workID: String
+        if let sid = item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            workID = sid
+        } else {
+            workID = item.id
+        }
+        return "\(sourceID.rawValue)::\(workID)"
+    }
+
+    private var currentChapterID: String {
+        chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].id : item.id
+    }
+
+    private var currentChapterTitle: String {
+        chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : item.title
+    }
+
+    private var currentParagraphPreviewText: String {
+        if paragraphs.indices.contains(paragraphIndex) {
+            return paragraphs[paragraphIndex]
+        }
+        return currentChapterTitle
+    }
+
+    private var currentBookmarkPageIndex: Int {
+        if pageMode {
+            return max(0, pageIndex)
+        }
+        if !textKitPages.isEmpty {
+            return CharacterAnchorLock.pageIndex(forParagraph: paragraphIndex, in: textKitPages)
+        }
+        return 0
+    }
+
+    private func toggleCurrentPositionBookmark() {
+        let targetPageIdx = currentBookmarkPageIndex
+        let added = ReaderAnnotationsStore.shared.togglePageBookmark(
+            workKey: readerWorkKey,
+            workTitle: item.title,
+            chapterID: currentChapterID,
+            chapterTitle: currentChapterTitle,
+            pageIndex: targetPageIdx,
+            paragraphIndex: paragraphIndex,
+            previewText: currentParagraphPreviewText
+        )
+        if added {
+            HapticTap.success()
+            app.showHUD("Đã đánh dấu Trang \(targetPageIdx + 1) · Đoạn \(paragraphIndex + 1)")
+        } else {
+            HapticTap.light()
+            app.showHUD("Đã bỏ dấu trang đoạn \(paragraphIndex + 1)")
+        }
+    }
+
+    private func jumpToNovelAnnotation(_ annotation: ReaderAnnotation) {
+        if let targetIdx = chapters.firstIndex(where: { $0.id == annotation.chapterID }) {
+            jumpToChapter(targetIdx, startParagraph: annotation.paragraphIndex)
+            app.showHUD("Đã nhảy tới \(annotation.chapterTitle) · Đoạn \(annotation.paragraphIndex + 1)")
+        } else {
+            jumpToChapter(chapterIndex, startParagraph: annotation.paragraphIndex)
+        }
+    }
+
+    private func jumpToNovelBookmark(_ bookmark: ReaderBookmark) {
+        let targetIdx = chapters.firstIndex(where: { $0.id == bookmark.chapterID }) ?? chapterIndex
+        if targetIdx == chapterIndex && pageMode && !textKitPages.isEmpty {
+            let clampedPage = min(max(bookmark.pageIndex, 0), textKitPages.count - 1)
+            pageIndex = clampedPage
+            paragraphIndex = textKitPages[clampedPage].startParagraphIndex
+            persist()
+            app.showHUD("Đã nhảy tới \(bookmark.resolvedLabel)")
+            return
+        }
+        jumpToChapter(targetIdx, startParagraph: bookmark.paragraphIndex)
+        if pageMode && !textKitPages.isEmpty {
+            let clampedPage = min(max(bookmark.pageIndex, 0), textKitPages.count - 1)
+            if bookmark.paragraphIndex == 0 && clampedPage > 0 {
+                pageIndex = clampedPage
+            }
+        }
+        app.showHUD("Đã nhảy tới \(bookmark.resolvedLabel)")
+    }
+
+    private static func deduplicatedPreservingOrder(_ items: [String]) -> [String] {
+        var seen = Set<String>()
+        return items.filter { seen.insert($0).inserted }
+    }
+
+    @ViewBuilder
+    private func badgedCountPill(_ count: Int, tint: Color, ink: Color) -> some View {
+        if count > 0 {
+            Text(count > 99 ? "99+" : "\(count)")
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(ink)
+                .padding(.horizontal, 4.5)
+                .padding(.vertical, 1.5)
+                .background(tint, in: Capsule())
+                .offset(x: -2, y: 4)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func paragraphContextMenu(
+        paragraph: String,
+        chapIdx: Int,
+        pIdx: Int,
+        pageIdxForBookmark: Int,
+        existingAnnotations: [ReaderAnnotation]
+    ) -> some View {
+        let chapID = chapters.indices.contains(chapIdx) ? chapters[chapIdx].id : item.id
+        let chapTitle = chapters.indices.contains(chapIdx) ? chapters[chapIdx].title : item.title
+        let store = ReaderAnnotationsStore.shared
+        let isBookmarked = store.isPageBookmarked(
+            workKey: readerWorkKey,
+            chapterID: chapID,
+            pageIndex: pageIdxForBookmark,
+            paragraphIndex: pIdx
+        )
+
+        Button {
+            HapticTap.success()
+            store.addAnnotation(
+                workKey: readerWorkKey,
+                workTitle: item.title,
+                chapterID: chapID,
+                chapterTitle: chapTitle,
+                paragraphIndex: pIdx,
+                excerpt: paragraph,
+                kind: .highlight,
+                color: .amber
+            )
+            app.showHUD("Đã tô sáng đoạn \(pIdx + 1)")
+        } label: {
+            Label("Tô sáng (Highlight)", systemImage: "highlighter")
+        }
+
+        Button {
+            HapticTap.success()
+            store.addAnnotation(
+                workKey: readerWorkKey,
+                workTitle: item.title,
+                chapterID: chapID,
+                chapterTitle: chapTitle,
+                paragraphIndex: pIdx,
+                excerpt: paragraph,
+                kind: .underline,
+                color: .sky
+            )
+            app.showHUD("Đã gạch chân đoạn \(pIdx + 1)")
+        } label: {
+            Label("Gạch chân (Underline)", systemImage: "underline")
+        }
+
+        Button {
+            HapticTap.light()
+            activeDrawer = .annotationEditor(NovelAnnotationDraft(
+                existing: nil,
+                chapterID: chapID,
+                chapterTitle: chapTitle,
+                paragraphIndex: pIdx,
+                excerpt: paragraph,
+                initialKind: .note,
+                initialColor: .amber
+            ))
+        } label: {
+            Label("Thêm ghi chú (Note)", systemImage: "note.text.badge.plus")
+        }
+
+        if let existing = existingAnnotations.first {
+            Button {
+                HapticTap.light()
+                activeDrawer = .annotationEditor(NovelAnnotationDraft(
+                    existing: existing,
+                    chapterID: chapID,
+                    chapterTitle: chapTitle,
+                    paragraphIndex: pIdx,
+                    excerpt: existing.excerpt,
+                    initialKind: existing.kind,
+                    initialColor: existing.color
+                ))
+            } label: {
+                Label("Sửa đánh dấu & màu…", systemImage: "paintbrush")
+            }
+        } else {
+            Button {
+                HapticTap.light()
+                activeDrawer = .annotationEditor(NovelAnnotationDraft(
+                    existing: nil,
+                    chapterID: chapID,
+                    chapterTitle: chapTitle,
+                    paragraphIndex: pIdx,
+                    excerpt: paragraph,
+                    initialKind: .highlight,
+                    initialColor: .amber
+                ))
+            } label: {
+                Label("Chọn màu & kiểu đánh dấu…", systemImage: "paintpalette")
+            }
+        }
+
+        Divider()
+
+        Button {
+            let added = store.togglePageBookmark(
+                workKey: readerWorkKey,
+                workTitle: item.title,
+                chapterID: chapID,
+                chapterTitle: chapTitle,
+                pageIndex: pageIdxForBookmark,
+                paragraphIndex: pIdx,
+                previewText: paragraph
+            )
+            if added {
+                HapticTap.success()
+                app.showHUD("Đã đánh dấu Trang \(pageIdxForBookmark + 1) · Đoạn \(pIdx + 1)")
+            } else {
+                HapticTap.light()
+                app.showHUD("Đã bỏ dấu trang đoạn \(pIdx + 1)")
+            }
+        } label: {
+            Label(
+                isBookmarked ? "Bỏ dấu trang đoạn này" : "Đánh dấu đoạn/trang này",
+                systemImage: isBookmarked ? "bookmark.slash" : "bookmark.badge.plus"
+            )
+        }
+
+        Button {
+            HapticTap.light()
+            UIPasteboard.general.string = paragraph
+            app.showHUD("Đã sao chép đoạn văn")
+        } label: {
+            Label("Sao chép đoạn văn", systemImage: "doc.on.doc")
+        }
+    }
+
     private var scrollReader: some View {
         let activeIndices = loadedChapterIndices.isEmpty
             ? (chapters.indices.contains(chapterIndex) ? [chapterIndex] : [])
@@ -692,7 +1046,7 @@ struct NovelReaderView: View {
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    Color.clear.frame(height: 68)
+                    Color.clear.frame(height: CGFloat(48 + verticalMargin))
 
                     // Top Previous Chapter pill when user started mid-book
                     if let firstIdx = activeIndices.first, firstIdx > 0, chapters.indices.contains(firstIdx - 1) {
@@ -795,9 +1149,9 @@ struct NovelReaderView: View {
                         }
                     }
 
-                    Color.clear.frame(height: 96)
+                    Color.clear.frame(height: CGFloat(76 + verticalMargin))
                 }
-                .padding(.horizontal, 24)
+                .padding(.horizontal, CGFloat(horizontalMargin))
                 .frame(maxWidth: 720)
                 .frame(maxWidth: .infinity)
                 .background(
@@ -838,8 +1192,8 @@ struct NovelReaderView: View {
                     let charsPerLine = max(16.0, floor(colW / (fontScale * 0.52)))
                     let estLines = ceil(Double(max(1, charCount)) / charsPerLine)
                     let estHeight = estLines * (fontScale * 1.24 + lineSpacing) + 16.0
-                    let topInset = chromeVisible ? 116.0 : 28.0
-                    let bottomInset = chromeVisible ? 104.0 : 28.0
+                    let topInset = chromeVisible ? (96.0 + verticalMargin) : (8.0 + verticalMargin)
+                    let bottomInset = chromeVisible ? (84.0 + verticalMargin) : (8.0 + verticalMargin)
                     let usableH = max(160.0, viewportH - topInset - bottomInset)
                     let anchorY: Double
                     if estHeight <= usableH * 0.62 {
@@ -877,6 +1231,13 @@ struct NovelReaderView: View {
         let isSpeakingNow = ttsDriver.isSpeaking
             && ttsDriver.activeChapterIndex == chapIdx
             && ttsDriver.activeParagraph == pIdx
+        let chapID = chapters.indices.contains(chapIdx) ? chapters[chapIdx].id : item.id
+        let matchingAnnotations = paragraph.hasPrefix("[MEINE_IMG]")
+            ? []
+            : ReaderAnnotationsStore.shared.annotations(for: readerWorkKey, chapterID: chapID, paragraphIndex: pIdx)
+        let scrollBookmarkPageIdx = (chapIdx == chapterIndex && !textKitPages.isEmpty)
+            ? CharacterAnchorLock.pageIndex(forParagraph: pIdx, in: textKitPages)
+            : 0
         Group {
             if paragraph.hasPrefix("[MEINE_IMG]") {
                 let imgURL = String(paragraph.dropFirst("[MEINE_IMG]".count)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -889,18 +1250,33 @@ struct NovelReaderView: View {
                 .frame(maxWidth: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
             } else {
-                Text(paragraph)
-                    .font(effectiveFont)
-                    .lineSpacing(lineSpacing)
-                    .foregroundStyle(effectiveInk)
-                    .opacity(paragraphOpacities[anchor] ?? 1.0)
-                    .padding(.horizontal, isSpeakingNow ? 10 : 0)
-                    .padding(.vertical, isSpeakingNow ? 6 : 0)
-                    .background(
-                        isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                Group {
+                    if matchingAnnotations.isEmpty {
+                        Text(paragraph)
+                    } else {
+                        Text(ReaderAnnotationsStore.attributedParagraph(paragraph, annotations: matchingAnnotations))
+                    }
+                }
+                .font(effectiveFont)
+                .lineSpacing(lineSpacing)
+                .foregroundStyle(effectiveInk)
+                .opacity(paragraphOpacities[anchor] ?? 1.0)
+                .padding(.horizontal, isSpeakingNow ? 10 : 0)
+                .padding(.vertical, isSpeakingNow ? 6 : 0)
+                .background(
+                    isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contextMenu {
+                    paragraphContextMenu(
+                        paragraph: paragraph,
+                        chapIdx: chapIdx,
+                        pIdx: pIdx,
+                        pageIdxForBookmark: scrollBookmarkPageIdx,
+                        existingAnnotations: matchingAnnotations
                     )
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         .id(anchor.domID)
@@ -1039,6 +1415,10 @@ struct NovelReaderView: View {
         }
         remoteChapterError = nil
         requestedAppendChapterIndices.removeAll()
+        let needsRemoteInflation = bodies.indices.contains(targetIndex)
+            && bodies[targetIndex].isEmpty
+            && (chapters[targetIndex].archiveEntryPath?.isEmpty == false)
+        pendingRestoredParagraphIndex = (startParagraph > 0 && needsRemoteInflation) ? startParagraph : nil
         inflateLazyChapterIfNeeded(index: targetIndex)
         let clampedP = max(0, min(startParagraph, max(paragraphsForChapter(targetIndex).count - 1, 0)))
         suppressTrackingUntil = Date().addingTimeInterval(0.50)
@@ -1067,6 +1447,7 @@ struct NovelReaderView: View {
                 )
             }
             : textKitPages
+        let chapID = currentChapterID
         return TabView(selection: Binding(
             get: { min(max(pageIndex, 0), max(pages.count - 1, 0)) },
             set: { nextPage in
@@ -1081,19 +1462,44 @@ struct NovelReaderView: View {
                 let anchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: page.startParagraphIndex)
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Color.clear.frame(height: 70)
+                        Color.clear.frame(height: CGFloat(50 + verticalMargin))
                         if idx == 0, chapters.indices.contains(chapterIndex) {
                             Text(chapters[chapterIndex].title)
                                 .font(.title3.weight(.semibold))
                                 .foregroundStyle(effectiveInk)
                         }
-                        if page.paragraphSlices.count > 1 || (ttsDriver.isSpeaking && !page.paragraphSlices.isEmpty) {
+                        if !page.paragraphSlices.isEmpty {
                             ForEach(Array(page.paragraphSlices.enumerated()), id: \.offset) { _, slice in
                                 let sliceAnchor = NovelParagraphAnchor(chapterIndex: chapterIndex, paragraphIndex: slice.paragraphIndex)
                                 let isSpeakingNow = ttsDriver.isSpeaking
                                     && ttsDriver.activeChapterIndex == chapterIndex
                                     && ttsDriver.activeParagraph == slice.paragraphIndex
-                                Text(slice.text)
+                                let matchingAnnotations = slice.text.hasPrefix("[MEINE_IMG]")
+                                    ? []
+                                    : ReaderAnnotationsStore.shared.annotations(
+                                        for: readerWorkKey,
+                                        chapterID: chapID,
+                                        paragraphIndex: slice.paragraphIndex
+                                    )
+                                if slice.text.hasPrefix("[MEINE_IMG]") {
+                                    let imgURL = String(slice.text.dropFirst("[MEINE_IMG]".count))
+                                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    CachedCoverImage(
+                                        urlString: imgURL,
+                                        fallbackSymbol: "photo",
+                                        contentMode: .fit,
+                                        maxPixelSize: 1200
+                                    )
+                                    .frame(maxWidth: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                                } else {
+                                    Group {
+                                        if matchingAnnotations.isEmpty {
+                                            Text(slice.text)
+                                        } else {
+                                            Text(ReaderAnnotationsStore.attributedParagraph(slice.text, annotations: matchingAnnotations))
+                                        }
+                                    }
                                     .font(effectiveFont)
                                     .lineSpacing(lineSpacing)
                                     .foregroundStyle(effectiveInk)
@@ -1105,23 +1511,53 @@ struct NovelReaderView: View {
                                         in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
                                     )
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contextMenu {
+                                        paragraphContextMenu(
+                                            paragraph: slice.text,
+                                            chapIdx: chapterIndex,
+                                            pIdx: slice.paragraphIndex,
+                                            pageIdxForBookmark: idx,
+                                            existingAnnotations: matchingAnnotations
+                                        )
+                                    }
+                                }
                             }
                         } else {
                             let isSpeakingNow = ttsDriver.isSpeaking
                                 && ttsDriver.activeChapterIndex == chapterIndex
                                 && ttsDriver.activeParagraph == page.startParagraphIndex
-                            Text(page.text)
-                                .font(effectiveFont)
-                                .lineSpacing(lineSpacing)
-                                .foregroundStyle(effectiveInk)
-                                .opacity(paragraphOpacities[anchor] ?? 1.0)
-                                .padding(.horizontal, isSpeakingNow ? 10 : 0)
-                                .padding(.vertical, isSpeakingNow ? 6 : 0)
-                                .background(
-                                    isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            let matchingAnnotations = ReaderAnnotationsStore.shared.annotations(
+                                for: readerWorkKey,
+                                chapterID: chapID,
+                                paragraphIndex: page.startParagraphIndex
+                            )
+                            Group {
+                                if matchingAnnotations.isEmpty {
+                                    Text(page.text)
+                                } else {
+                                    Text(ReaderAnnotationsStore.attributedParagraph(page.text, annotations: matchingAnnotations))
+                                }
+                            }
+                            .font(effectiveFont)
+                            .lineSpacing(lineSpacing)
+                            .foregroundStyle(effectiveInk)
+                            .opacity(paragraphOpacities[anchor] ?? 1.0)
+                            .padding(.horizontal, isSpeakingNow ? 10 : 0)
+                            .padding(.vertical, isSpeakingNow ? 6 : 0)
+                            .background(
+                                isSpeakingNow ? app.theme.filledAccentColor.opacity(0.16) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contextMenu {
+                                paragraphContextMenu(
+                                    paragraph: page.text,
+                                    chapIdx: chapterIndex,
+                                    pIdx: page.startParagraphIndex,
+                                    pageIdxForBookmark: idx,
+                                    existingAnnotations: matchingAnnotations
                                 )
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
                         HStack {
                             Spacer()
@@ -1130,9 +1566,9 @@ struct NovelReaderView: View {
                                 .foregroundStyle(app.theme.hsbSecondaryInkColor)
                         }
                         .padding(.top, 8)
-                        Color.clear.frame(height: 74)
+                        Color.clear.frame(height: CGFloat(54 + verticalMargin))
                     }
-                    .padding(.horizontal, 26)
+                    .padding(.horizontal, CGFloat(horizontalMargin))
                     .frame(maxWidth: 720)
                     .frame(maxWidth: .infinity)
                 }
@@ -1156,6 +1592,9 @@ struct NovelReaderView: View {
         )
         let activeChapterID: String? = chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].id : nil
         let trimmedQuery = chapterSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let annotationStore = ReaderAnnotationsStore.shared
+        let workAnnotationsCount = annotationStore.annotations(for: readerWorkKey).count
+        let workBookmarksCount = annotationStore.bookmarks(for: readerWorkKey).count
 
         return DrawerListChrome {
             VStack(spacing: 10) {
@@ -1171,6 +1610,69 @@ struct NovelReaderView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 6)
+
+                HStack(spacing: 8) {
+                    Button {
+                        HapticTap.light()
+                        activeDrawer = .annotations
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "highlighter")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                            Text("Tô sáng & Ghi chú")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            if workAnnotationsCount > 0 {
+                                Text("\(workAnnotationsCount)")
+                                    .font(.caption2.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(app.theme.filledAccentInkColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(app.theme.filledAccentColor, in: Capsule())
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        HapticTap.light()
+                        activeDrawer = .bookmarks
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bookmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                            Text("Dấu trang")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            if workBookmarksCount > 0 {
+                                Text("\(workBookmarksCount)")
+                                    .font(.caption2.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(app.theme.filledAccentInkColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(app.theme.filledAccentColor, in: Capsule())
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 20)
 
                 if chapters.count > 12 {
                     HStack(spacing: 8) {
@@ -1318,6 +1820,24 @@ struct NovelReaderView: View {
                         .labelsHidden()
                     Text("\(Int(lineSpacing))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
+
+                HStack {
+                    Text("Lề ngang")
+                    Spacer()
+                    Text("\(Int(horizontalMargin)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $horizontalMargin, in: 8...56, step: 2)
+                    .tint(app.theme.filledAccentColor)
+                    .accessibilityLabel("Lề ngang")
+
+                HStack {
+                    Text("Lề dọc")
+                    Spacer()
+                    Text("\(Int(verticalMargin)) pt").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Slider(value: $verticalMargin, in: 8...64, step: 2)
+                    .tint(app.theme.filledAccentColor)
+                    .accessibilityLabel("Lề dọc")
 
                 Toggle("Màu chữ tùy chỉnh", isOn: $useCustomTextColor)
                     .tint(app.theme.filledAccentColor)
@@ -1536,18 +2056,20 @@ struct NovelReaderView: View {
                                 }
                             }
                         }
-                        if let activeProv = textProviders.first(where: { $0.id == app.activeAIProviderID }) ?? textProviders.first,
-                           activeProv.textModels.count > 1 {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(activeProv.textModels, id: \.self) { modelID in
-                                        MeineChoiceChip(
-                                            title: modelID,
-                                            isSelected: activeProv.effectiveTextModel == modelID
-                                        ) {
-                                            var updated = activeProv
-                                            updated.selectedModel = modelID
-                                            app.upsertAIProvider(updated, setActiveIfFirst: false)
+                        if let activeProv = textProviders.first(where: { $0.id == app.activeAIProviderID }) ?? textProviders.first {
+                            let uniqueTextModels = Self.deduplicatedPreservingOrder(activeProv.textModels)
+                            if uniqueTextModels.count > 1 {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(uniqueTextModels, id: \.self) { modelID in
+                                            MeineChoiceChip(
+                                                title: modelID,
+                                                isSelected: activeProv.effectiveTextModel == modelID
+                                            ) {
+                                                var updated = activeProv
+                                                updated.selectedModel = modelID
+                                                app.upsertAIProvider(updated, setActiveIfFirst: false)
+                                            }
                                         }
                                     }
                                 }
@@ -2032,16 +2554,19 @@ struct NovelReaderView: View {
                         }
 
                         if let activeProv = app.activeTTSProviderInstance {
-                            if activeProv.speechModels.count > 1 && !AppModel.isSyntheticBuiltInLocalProviderID(activeProv.id) {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(activeProv.speechModels, id: \.self) { modelID in
-                                            let selected = activeProv.effectiveSpeechModel == modelID
-                                            MeineChoiceChip(title: modelID, isSelected: selected) {
-                                                var updated = activeProv
-                                                updated.selectedSpeechModel = modelID
-                                                app.upsertAIProvider(updated, setActiveIfFirst: false)
-                                                if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
+                            if !AppModel.isSyntheticBuiltInLocalProviderID(activeProv.id) {
+                                let uniqueSpeechModels = Self.deduplicatedPreservingOrder(activeProv.speechModels)
+                                if uniqueSpeechModels.count > 1 {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 8) {
+                                            ForEach(uniqueSpeechModels, id: \.self) { modelID in
+                                                let selected = activeProv.effectiveSpeechModel == modelID
+                                                MeineChoiceChip(title: modelID, isSelected: selected) {
+                                                    var updated = activeProv
+                                                    updated.selectedSpeechModel = modelID
+                                                    app.upsertAIProvider(updated, setActiveIfFirst: false)
+                                                    if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
+                                                }
                                             }
                                         }
                                     }
@@ -2409,10 +2934,15 @@ struct NovelReaderView: View {
     }
 
     private func updateViewportSize(_ size: CGSize) {
-        let contentW = min(max(size.width - 52, 180), 668)
-        let contentH = max(size.height - 180, 240)
-        let next = CGSize(width: contentW, height: contentH)
-        if abs(next.width - readerViewportSize.width) > 4 || abs(next.height - readerViewportSize.height) > 4 {
+        if size.width > 0 && size.height > 0 {
+            rawViewportSize = size
+        }
+        let next = CharacterAnchorLock.contentPageSize(
+            viewportSize: rawViewportSize,
+            horizontalMargin: horizontalMargin,
+            verticalMargin: verticalMargin
+        )
+        if abs(next.width - readerViewportSize.width) > 1 || abs(next.height - readerViewportSize.height) > 1 {
             readerViewportSize = next
             rebuildTextKitPages(anchorParagraph: paragraphIndex)
         }
@@ -2454,6 +2984,8 @@ struct NovelReaderView: View {
         let d = app.novelReaderDefaults
         fontScale = d.fontScale
         lineSpacing = d.lineSpacing
+        horizontalMargin = d.horizontalMargin
+        verticalMargin = d.verticalMargin
         textOpacity = d.textOpacity
         pageMode = d.pageMode
         autoScrollSpeed = d.autoScrollSpeed
@@ -2472,6 +3004,8 @@ struct NovelReaderView: View {
         var d = app.novelReaderDefaults
         d.fontScale = fontScale
         d.lineSpacing = lineSpacing
+        d.horizontalMargin = horizontalMargin
+        d.verticalMargin = verticalMargin
         d.textOpacity = textOpacity
         d.pageMode = pageMode
         d.autoScrollSpeed = autoScrollSpeed
@@ -2542,15 +3076,18 @@ struct NovelReaderView: View {
         lastPluginChapterError = nil
         requestedAppendChapterIndices.removeAll()
         if cachedSystemVoices.isEmpty {
-            cachedSystemVoices = AVSpeechSynthesisVoice.speechVoices().sorted { lhs, rhs in
-                let lVi = lhs.language.hasPrefix("vi")
-                let rVi = rhs.language.hasPrefix("vi")
-                if lVi != rVi { return lVi }
-                if lhs.quality.rawValue != rhs.quality.rawValue {
-                    return lhs.quality.rawValue > rhs.quality.rawValue
+            var seenVoiceIDs = Set<String>()
+            cachedSystemVoices = AVSpeechSynthesisVoice.speechVoices()
+                .filter { seenVoiceIDs.insert($0.identifier).inserted }
+                .sorted { lhs, rhs in
+                    let lVi = lhs.language.hasPrefix("vi")
+                    let rVi = rhs.language.hasPrefix("vi")
+                    if lVi != rVi { return lVi }
+                    if lhs.quality.rawValue != rhs.quality.rawValue {
+                        return lhs.quality.rawValue > rhs.quality.rawValue
+                    }
+                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
                 }
-                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-            }
         }
         if app.novelAmbientSound != .off {
             lastSelectedAmbient = app.novelAmbientSound
@@ -2558,6 +3095,11 @@ struct NovelReaderView: View {
         }
         guard !didRestore else { return }
         applyNovelReaderDefaults()
+        readerViewportSize = CharacterAnchorLock.contentPageSize(
+            viewportSize: rawViewportSize,
+            horizontalMargin: horizontalMargin,
+            verticalMargin: verticalMargin
+        )
         let filePath = resolvedNovelFilePath()
         if let path = filePath, path.lowercased().hasSuffix(".epub") {
             epubEntries = try? ZIPStreamArchive.indexEntries(at: URL(fileURLWithPath: path))
@@ -3533,12 +4075,16 @@ private struct NovelWorkProgressBar: View {
     }
 }
 
-/// Fetches & caches remote novel files (EPUB, TXT, HTML, JSON chapter payloads) off-MainActor for Gutendex, OPDS, REST, and Web novel sources.
+/// Fetches & caches remote novel files (EPUB, MOBI, AZW3/KF8, FB2, DOCX, RTF, PDF, TXT, HTML, JSON chapter payloads) off-MainActor for Gutendex, OPDS, REST, and Web novel sources.
 enum RemoteNovelTextLoader {
     struct LoadResult: Sendable {
         var chapters: [TextChapter]
         var cachedEPUBPath: String?
     }
+
+    private static let extendedDocumentExts: [String] = [
+        "mobi", "azw3", "azw", "kf8", "fb2.zip", "fb2", "docx", "rtf", "pdf"
+    ]
 
     private static let cacheDir: URL = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -3572,6 +4118,15 @@ enum RemoteNovelTextLoader {
             if FileManager.default.fileExists(atPath: epubCacheURL.path),
                let chs = try? EPUBTOCParser.lazyIndexChapters(at: epubCacheURL), !chs.isEmpty {
                 return LoadResult(chapters: chs, cachedEPUBPath: epubCacheURL.path)
+            }
+            for cachedExt in extendedDocumentExts {
+                let docCacheURL = cacheDir.appendingPathComponent("\(key).\(cachedExt)")
+                if FileManager.default.fileExists(atPath: docCacheURL.path) {
+                    let chs = DocumentTextExtractor.extractChapters(from: docCacheURL)
+                    if !chs.isEmpty {
+                        return LoadResult(chapters: chs, cachedEPUBPath: nil)
+                    }
+                }
             }
             let textCacheURL = cacheDir.appendingPathComponent("\(key).txt")
             if FileManager.default.fileExists(atPath: textCacheURL.path),
@@ -3609,8 +4164,28 @@ enum RemoteNovelTextLoader {
                 return LoadResult(chapters: [], cachedEPUBPath: nil)
             }
 
-            let contentType = ((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            let isZipMagic = data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04
+            let httpResp = resp as? HTTPURLResponse
+            let contentType = (httpResp?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let contentDisposition = (httpResp?.value(forHTTPHeaderField: "Content-Disposition") ?? "").lowercased()
+            let isZipMagic = data.prefix(4) == Data([0x50, 0x4B, 0x03, 0x04])
+
+            // Detect remote MOBI, AZW3/KF8, FB2/FB2.ZIP, DOCX, RTF, PDF before EPUB/HTML fallbacks
+            if let detectedDocExt = detectExtendedDocumentExtension(
+                originalURL: url,
+                effectiveURL: effectiveURL,
+                contentType: contentType,
+                contentDisposition: contentDisposition,
+                data: data,
+                isZipMagic: isZipMagic
+            ) {
+                let docCacheURL = cacheDir.appendingPathComponent("\(key).\(detectedDocExt)")
+                try? data.write(to: docCacheURL, options: .atomic)
+                let extracted = DocumentTextExtractor.extractChapters(from: docCacheURL)
+                if !extracted.isEmpty {
+                    return LoadResult(chapters: extracted, cachedEPUBPath: nil)
+                }
+            }
+
             if isZipMagic || contentType.contains("epub") || effectiveURL.pathExtension.lowercased() == "epub" {
                 try? data.write(to: epubCacheURL, options: .atomic)
                 if let chs = try? EPUBTOCParser.lazyIndexChapters(at: epubCacheURL), !chs.isEmpty {
@@ -3676,6 +4251,74 @@ enum RemoteNovelTextLoader {
             }
             return LoadResult(chapters: split, cachedEPUBPath: nil)
         }.value
+    }
+
+    private static func detectExtendedDocumentExtension(
+        originalURL: URL,
+        effectiveURL: URL,
+        contentType: String,
+        contentDisposition: String,
+        data: Data,
+        isZipMagic: Bool
+    ) -> String? {
+        let candidateNames = [
+            effectiveURL.lastPathComponent.lowercased(),
+            originalURL.lastPathComponent.lowercased(),
+            contentDisposition
+        ]
+        for name in candidateNames {
+            if name.contains(".fb2.zip") {
+                return "fb2.zip"
+            }
+        }
+        let directExts: [String] = ["mobi", "azw3", "azw", "kf8", "fb2", "docx", "rtf", "pdf"]
+        for urlCandidate in [effectiveURL, originalURL] {
+            let ext = urlCandidate.pathExtension.lowercased()
+            if directExts.contains(ext) {
+                return ext
+            }
+        }
+        for ext in directExts where contentDisposition.contains(".\(ext)") {
+            return ext
+        }
+
+        // Magic-byte inspection (handles extensionless cloud/Drive/OPDS URLs cleanly)
+        if data.prefix(4) == Data("%PDF".utf8) || contentType.contains("application/pdf") {
+            return "pdf"
+        }
+        if data.prefix(5) == Data("{\\rtf".utf8) || contentType.contains("rtf") {
+            return "rtf"
+        }
+        if data.count >= 68 {
+            let pdbSlice = data.subdata(in: (data.startIndex + 60)..<(data.startIndex + 68))
+            if let ident = String(data: pdbSlice, encoding: .ascii),
+               ident == "BOOKMOBI" || ident == "TEXtREAd" {
+                return "mobi"
+            }
+        }
+        if contentType.contains("x-mobipocket-ebook") || contentType.contains("vnd.amazon.ebook") {
+            return "mobi"
+        }
+        if contentType.contains("fictionbook") {
+            return isZipMagic ? "fb2.zip" : "fb2"
+        }
+        if contentType.contains("wordprocessingml") {
+            return "docx"
+        }
+        if isZipMagic {
+            if let entries = try? ZIPStreamArchive.indexEntries(in: data) {
+                if entries.contains(where: { $0.name.lowercased() == "word/document.xml" }) {
+                    return "docx"
+                }
+                if entries.contains(where: { !$0.isDirectory && !$0.isSystemJunk && $0.name.lowercased().hasSuffix(".fb2") }) {
+                    return "fb2.zip"
+                }
+            }
+        } else if let head = String(data: data.prefix(512), encoding: .utf8) ?? String(data: data.prefix(512), encoding: .isoLatin1),
+                  head.lowercased().contains("<fictionbook") {
+            return "fb2"
+        }
+        return nil
     }
 
     private static func isProbableErrorOrChallengeHTML(_ lowerHTML: String) -> Bool {

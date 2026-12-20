@@ -3217,6 +3217,8 @@ struct ShortsFeedView: View {
 
     private func playbackClock() async {
         while !Task.isCancelled {
+            var isActivelyPlaying = false
+            var isBufferingActive = false
             if let currentID = activeEntryID, !currentID.isEmpty {
                 let nowSec = pool.seconds
                 if !playbackClockState.isScrubbing {
@@ -3229,10 +3231,12 @@ struct ShortsFeedView: View {
                     playbackClockState.duration = knownDur
                 }
                 let playingNow = pool.isPlaying()
+                isActivelyPlaying = playingNow && !pausedIndicator
                 if playingNow {
                     resolutionStore.didAutoRetryExpired.remove(currentID)
                 }
                 let nextBuf = pool.isBuffering() && !pausedIndicator
+                isBufferingActive = nextBuf
                 if playbackClockState.isBuffering != nextBuf {
                     playbackClockState.isBuffering = nextBuf
                 }
@@ -3276,6 +3280,9 @@ struct ShortsFeedView: View {
                 }
             }
             let sleepNs: UInt64 = {
+                if !isActivelyPlaying && !isBufferingActive && !playbackClockState.isScrubbing {
+                    return 750_000_000
+                }
                 if cleanMode && !subtitleTTS.isEnabled && !playbackClockState.isScrubbing {
                     return 500_000_000
                 }
@@ -4511,9 +4518,15 @@ private struct ShortsSubtitleSettingsSheet: View {
                 vieNeuInstalled.append(AIVoicePreset(id: name, name: "\(name) (VieNeu v3)", subtitle: "VieNeu v3 Nano · Offline"))
             }
         }
+        var korvaInstalled: [AIVoicePreset] = []
+        if localMgr.installedPackIDs.contains("korva-tts-onnx") {
+            for v in LocalAIModelCatalog.korvaVoices where localMgr.installedKorvaVoiceIDs.contains(v.id) || LocalAIModelManager.isKorvaVoiceInstalledOnDisk(v.id) {
+                korvaInstalled.append(AIVoicePreset(id: v.id, name: "\(v.displayName) (KorvaTTS)", subtitle: "KorvaTTS 44.1kHz · Offline"))
+            }
+        }
         let prefersVieNeu = activeTTS.id == "localai.vieneu"
             || activeTTS.selectedSpeechModel.lowercased().contains("vieneu")
-        return prefersVieNeu ? (vieNeuInstalled + ttsvnInstalled) : (ttsvnInstalled + vieNeuInstalled)
+        return prefersVieNeu ? (vieNeuInstalled + korvaInstalled + ttsvnInstalled) : (korvaInstalled + ttsvnInstalled + vieNeuInstalled)
     }
 
     private func sanitizeLocalAIVoiceOverrideIfNeeded(for instance: AIProviderInstance) {
@@ -4523,6 +4536,7 @@ private struct ShortsSubtitleSettingsSheet: View {
         if installed.isEmpty {
             let isKnownLocal = LocalAIModelCatalog.ttsvnVoices.contains { $0.id.caseInsensitiveCompare(cur) == .orderedSame }
                 || LocalAIModelCatalog.vieNeuNanoVoices.contains { $0.caseInsensitiveCompare(cur) == .orderedSame }
+                || LocalAIModelCatalog.korvaVoices.contains { $0.id.caseInsensitiveCompare(cur) == .orderedSame }
             if !cur.isEmpty && !isKnownLocal {
                 app.cinemaDefaults.subtitleDubbingAIVoiceOverride = ""
                 app.persistSoon()

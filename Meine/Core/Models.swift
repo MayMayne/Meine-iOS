@@ -1347,6 +1347,9 @@ struct CinemaColorPreset: Codable, Hashable, Sendable, Identifiable {
     var vignette: Double       //  0.00 ...  0.65 (neutral: 0.0)
     var tintHex: String?       // optional artistic color cast hex (e.g. "#FF9E44")
     var tintStrength: Double   //  0.00 ...  0.35 (neutral: 0.0)
+    var gamma: Double          //  0.40 ...  2.20 (neutral: 1.0)
+    var exposure: Double       // -1.00 ... +1.00 (neutral: 0.0)
+    var sharpen: Double        //  0.00 ...  1.00 (neutral: 0.0)
 
     init(
         id: String = "custom.\(UUID().uuidString)",
@@ -1360,7 +1363,10 @@ struct CinemaColorPreset: Codable, Hashable, Sendable, Identifiable {
         hueShift: Double = 0.0,
         vignette: Double = 0.0,
         tintHex: String? = nil,
-        tintStrength: Double = 0.0
+        tintStrength: Double = 0.0,
+        gamma: Double = 1.0,
+        exposure: Double = 0.0,
+        sharpen: Double = 0.0
     ) {
         self.id = id
         self.name = name
@@ -1374,6 +1380,32 @@ struct CinemaColorPreset: Codable, Hashable, Sendable, Identifiable {
         self.vignette = min(max(vignette, 0.0), 0.65)
         self.tintHex = tintHex
         self.tintStrength = min(max(tintStrength, 0.0), 0.35)
+        self.gamma = min(max(gamma, 0.40), 2.20)
+        self.exposure = min(max(exposure, -1.0), 1.0)
+        self.sharpen = min(max(sharpen, 0.0), 1.0)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, symbol, isBuiltIn, brightness, contrast, saturation, warmth, hueShift, vignette, tintHex, tintStrength, gamma, exposure, sharpen
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        symbol = try c.decodeIfPresent(String.self, forKey: .symbol) ?? "slider.horizontal.3"
+        isBuiltIn = try c.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
+        brightness = min(max(try c.decodeIfPresent(Double.self, forKey: .brightness) ?? 0.0, -0.35), 0.35)
+        contrast = min(max(try c.decodeIfPresent(Double.self, forKey: .contrast) ?? 1.0, 0.55), 1.65)
+        saturation = min(max(try c.decodeIfPresent(Double.self, forKey: .saturation) ?? 1.0, 0.0), 2.0)
+        warmth = min(max(try c.decodeIfPresent(Double.self, forKey: .warmth) ?? 0.0, -1.0), 1.0)
+        hueShift = min(max(try c.decodeIfPresent(Double.self, forKey: .hueShift) ?? 0.0, -45.0), 45.0)
+        vignette = min(max(try c.decodeIfPresent(Double.self, forKey: .vignette) ?? 0.0, 0.0), 0.65)
+        tintHex = try c.decodeIfPresent(String.self, forKey: .tintHex)
+        tintStrength = min(max(try c.decodeIfPresent(Double.self, forKey: .tintStrength) ?? 0.0, 0.0), 0.35)
+        gamma = min(max(try c.decodeIfPresent(Double.self, forKey: .gamma) ?? 1.0, 0.40), 2.20)
+        exposure = min(max(try c.decodeIfPresent(Double.self, forKey: .exposure) ?? 0.0, -1.0), 1.0)
+        sharpen = min(max(try c.decodeIfPresent(Double.self, forKey: .sharpen) ?? 0.0, 0.0), 1.0)
     }
 
     var isNeutral: Bool {
@@ -1384,6 +1416,9 @@ struct CinemaColorPreset: Codable, Hashable, Sendable, Identifiable {
             && abs(hueShift) < 0.2
             && vignette < 0.01
             && (tintHex == nil || tintStrength < 0.005)
+            && abs(gamma - 1.0) < 0.01
+            && abs(exposure) < 0.01
+            && sharpen < 0.01
     }
 
     var previewHexes: [String] {
@@ -2142,6 +2177,15 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
     var subtitleDubbingAIVoiceOverride: String = ""
     var liveSTTLanguageRaw: String = "auto"
     var liveSTTAutoTranslate: Bool = true
+    var holdToSpeedRate: Float = 2.0
+    var hdrSubtitleEnabled: Bool = false
+    var microDVDFPSRaw: String = "auto"
+    var rememberPerSeriesPlaybackSpeed: Bool = true
+    var rememberSubtitleSelection: Bool = true
+    var subtitleFontChoiceRaw: String = "system"
+    var subtitleInkHex: String = "#FFFFFF"
+    var subtitleInkOpacity: Double = 1.0
+    var subtitleBoxHex: String = "#000000"
 
     init(
         engineMode: CinemaEngineMode = .auto,
@@ -2162,11 +2206,20 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         subtitleDubbingVoiceID: String = "",
         subtitleDubbingAIVoiceOverride: String = "",
         liveSTTLanguageRaw: String = "auto",
-        liveSTTAutoTranslate: Bool = true
+        liveSTTAutoTranslate: Bool = true,
+        holdToSpeedRate: Float = 2.0,
+        hdrSubtitleEnabled: Bool = false,
+        microDVDFPSRaw: String = "auto",
+        rememberPerSeriesPlaybackSpeed: Bool = true,
+        rememberSubtitleSelection: Bool = true,
+        subtitleFontChoiceRaw: String = "system",
+        subtitleInkHex: String = "#FFFFFF",
+        subtitleInkOpacity: Double = 1.0,
+        subtitleBoxHex: String = "#000000"
     ) {
         self.engineMode = engineMode
         self.aspectMode = aspectMode
-        self.playbackRate = min(max(playbackRate, 0.5), 2.5)
+        self.playbackRate = min(max(playbackRate, 0.25), 4.0)
         self.smartSkipEnabled = smartSkipEnabled
         self.iptvAutoReconnect = iptvAutoReconnect
         self.iptvPreferVLCForLive = iptvPreferVLCForLive
@@ -2183,6 +2236,15 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         self.subtitleDubbingAIVoiceOverride = subtitleDubbingAIVoiceOverride
         self.liveSTTLanguageRaw = liveSTTLanguageRaw.isEmpty ? "auto" : liveSTTLanguageRaw
         self.liveSTTAutoTranslate = liveSTTAutoTranslate
+        self.holdToSpeedRate = min(max(holdToSpeedRate, 1.25), 4.0)
+        self.hdrSubtitleEnabled = hdrSubtitleEnabled
+        self.microDVDFPSRaw = microDVDFPSRaw.isEmpty ? "auto" : microDVDFPSRaw
+        self.rememberPerSeriesPlaybackSpeed = rememberPerSeriesPlaybackSpeed
+        self.rememberSubtitleSelection = rememberSubtitleSelection
+        self.subtitleFontChoiceRaw = subtitleFontChoiceRaw.isEmpty ? "system" : subtitleFontChoiceRaw
+        self.subtitleInkHex = subtitleInkHex.isEmpty ? "#FFFFFF" : subtitleInkHex
+        self.subtitleInkOpacity = min(max(subtitleInkOpacity, 0.35), 1.0)
+        self.subtitleBoxHex = subtitleBoxHex.isEmpty ? "#000000" : subtitleBoxHex
     }
 
     enum CodingKeys: String, CodingKey {
@@ -2192,13 +2254,16 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         case subtitleDubbingEnabled, subtitleDubbingUseAI, subtitleDubbingRate
         case subtitleDubbingDuckingVolume, subtitleDubbingVoiceID, subtitleDubbingAIVoiceOverride
         case liveSTTLanguageRaw, liveSTTAutoTranslate
+        case holdToSpeedRate, hdrSubtitleEnabled, microDVDFPSRaw
+        case rememberPerSeriesPlaybackSpeed, rememberSubtitleSelection
+        case subtitleFontChoiceRaw, subtitleInkHex, subtitleInkOpacity, subtitleBoxHex
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         engineMode = try c.decodeIfPresent(CinemaEngineMode.self, forKey: .engineMode) ?? .auto
         aspectMode = try c.decodeIfPresent(CinemaAspectMode.self, forKey: .aspectMode) ?? .fit
-        playbackRate = min(max(try c.decodeIfPresent(Float.self, forKey: .playbackRate) ?? 1.0, 0.5), 2.5)
+        playbackRate = min(max(try c.decodeIfPresent(Float.self, forKey: .playbackRate) ?? 1.0, 0.25), 4.0)
         smartSkipEnabled = try c.decodeIfPresent(Bool.self, forKey: .smartSkipEnabled) ?? true
         iptvAutoReconnect = try c.decodeIfPresent(Bool.self, forKey: .iptvAutoReconnect) ?? true
         iptvPreferVLCForLive = try c.decodeIfPresent(Bool.self, forKey: .iptvPreferVLCForLive) ?? false
@@ -2216,6 +2281,16 @@ struct CinemaPlayerDefaults: Codable, Equatable, Sendable {
         let decodedLang = try c.decodeIfPresent(String.self, forKey: .liveSTTLanguageRaw) ?? "auto"
         liveSTTLanguageRaw = decodedLang.isEmpty ? "auto" : decodedLang
         liveSTTAutoTranslate = try c.decodeIfPresent(Bool.self, forKey: .liveSTTAutoTranslate) ?? true
+        holdToSpeedRate = min(max(try c.decodeIfPresent(Float.self, forKey: .holdToSpeedRate) ?? 2.0, 1.25), 4.0)
+        hdrSubtitleEnabled = try c.decodeIfPresent(Bool.self, forKey: .hdrSubtitleEnabled) ?? false
+        let fpsRaw = try c.decodeIfPresent(String.self, forKey: .microDVDFPSRaw) ?? "auto"
+        microDVDFPSRaw = fpsRaw.isEmpty ? "auto" : fpsRaw
+        rememberPerSeriesPlaybackSpeed = try c.decodeIfPresent(Bool.self, forKey: .rememberPerSeriesPlaybackSpeed) ?? true
+        rememberSubtitleSelection = try c.decodeIfPresent(Bool.self, forKey: .rememberSubtitleSelection) ?? true
+        subtitleFontChoiceRaw = try c.decodeIfPresent(String.self, forKey: .subtitleFontChoiceRaw) ?? "system"
+        subtitleInkHex = try c.decodeIfPresent(String.self, forKey: .subtitleInkHex) ?? "#FFFFFF"
+        subtitleInkOpacity = min(max(try c.decodeIfPresent(Double.self, forKey: .subtitleInkOpacity) ?? 1.0, 0.35), 1.0)
+        subtitleBoxHex = try c.decodeIfPresent(String.self, forKey: .subtitleBoxHex) ?? "#000000"
     }
 }
 
@@ -2296,6 +2371,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
     var textOpacity: Double = 1.0
     var pageMode: Bool = false
     var autoScrollSpeed: Double = 42.0
+    var horizontalMargin: Double = 24.0
+    var verticalMargin: Double = 20.0
     var translateEngineRaw: String = "aiGateway"
     var qtModeRaw: String = "pure"
     var qtAIFreedomPercent: Int = 50
@@ -2311,6 +2388,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         textOpacity: Double = 1.0,
         pageMode: Bool = false,
         autoScrollSpeed: Double = 42.0,
+        horizontalMargin: Double = 24.0,
+        verticalMargin: Double = 20.0,
         translateEngineRaw: String = "aiGateway",
         qtModeRaw: String = "pure",
         qtAIFreedomPercent: Int = 50,
@@ -2326,6 +2405,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         self.textOpacity = min(max(textOpacity, 0.55), 1.0)
         self.pageMode = pageMode
         self.autoScrollSpeed = min(max(autoScrollSpeed, 12.0), 160.0)
+        self.horizontalMargin = min(max(horizontalMargin, 8.0), 56.0)
+        self.verticalMargin = min(max(verticalMargin, 8.0), 64.0)
         self.translateEngineRaw = translateEngineRaw
         self.qtModeRaw = qtModeRaw
         self.qtAIFreedomPercent = min(max(qtAIFreedomPercent, 0), 100)
@@ -2338,6 +2419,7 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case fontScale, lineSpacing, textOpacity, pageMode, autoScrollSpeed
+        case horizontalMargin, verticalMargin
         case translateEngineRaw, translateModeRaw, qtModeRaw, qtAIFreedomPercent
         case ttsSpeed, ttsPitch, ttsDialogueModulation, ttsMixMusic, ttsUseGateway
     }
@@ -2351,6 +2433,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         textOpacity = min(max(try c.decodeIfPresent(Double.self, forKey: .textOpacity) ?? 1.0, 0.55), 1.0)
         pageMode = try c.decodeIfPresent(Bool.self, forKey: .pageMode) ?? false
         autoScrollSpeed = min(max(try c.decodeIfPresent(Double.self, forKey: .autoScrollSpeed) ?? 42.0, 12.0), 160.0)
+        horizontalMargin = min(max(try c.decodeIfPresent(Double.self, forKey: .horizontalMargin) ?? 24.0, 8.0), 56.0)
+        verticalMargin = min(max(try c.decodeIfPresent(Double.self, forKey: .verticalMargin) ?? 20.0, 8.0), 64.0)
         translateEngineRaw = try c.decodeIfPresent(String.self, forKey: .translateEngineRaw)
             ?? (try c.decodeIfPresent(String.self, forKey: .translateModeRaw))
             ?? "aiGateway"
@@ -2370,6 +2454,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         try c.encode(textOpacity, forKey: .textOpacity)
         try c.encode(pageMode, forKey: .pageMode)
         try c.encode(autoScrollSpeed, forKey: .autoScrollSpeed)
+        try c.encode(horizontalMargin, forKey: .horizontalMargin)
+        try c.encode(verticalMargin, forKey: .verticalMargin)
         try c.encode(translateEngineRaw, forKey: .translateEngineRaw)
         try c.encode(qtModeRaw, forKey: .qtModeRaw)
         try c.encode(qtAIFreedomPercent, forKey: .qtAIFreedomPercent)
@@ -2378,6 +2464,110 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         try c.encode(ttsDialogueModulation, forKey: .ttsDialogueModulation)
         try c.encode(ttsMixMusic, forKey: .ttsMixMusic)
         try c.encode(ttsUseGateway, forKey: .ttsUseGateway)
+    }
+}
+
+// MARK: - Root Tab Menu Ordering & Alternate App Icons
+
+enum MeineRootTab: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case home = "home"
+    case vault = "vault"
+    case recents = "recents"
+    case tools = "tools"
+    case settings = "settings"
+
+    var id: String { rawValue }
+
+    var legacyTag: Int {
+        switch self {
+        case .home: return 0
+        case .vault: return 1
+        case .recents: return 2
+        case .settings: return 3
+        case .tools: return 4
+        }
+    }
+
+    static func fromLegacyTag(_ tag: Int) -> MeineRootTab {
+        switch tag {
+        case 0: return .home
+        case 1: return .vault
+        case 2: return .recents
+        case 3: return .settings
+        case 4: return .tools
+        default: return .home
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .home: return "Nguồn"
+        case .vault: return "Thư viện"
+        case .recents: return "Tiến trình"
+        case .tools: return "Công cụ"
+        case .settings: return "Cài đặt"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .home: return "square.grid.2x2"
+        case .vault: return "books.vertical"
+        case .recents: return "clock.arrow.circlepath"
+        case .tools: return "wrench.and.screwdriver"
+        case .settings: return "gearshape"
+        }
+    }
+
+    var activeSymbol: String {
+        switch self {
+        case .home: return "square.grid.2x2.fill"
+        case .vault: return "books.vertical.fill"
+        case .recents: return "clock.arrow.circlepath"
+        case .tools: return "wrench.and.screwdriver.fill"
+        case .settings: return "gearshape.fill"
+        }
+    }
+
+    var canBeHidden: Bool {
+        self != .settings && self != .home
+    }
+
+    static let defaultOrder: [MeineRootTab] = [.home, .vault, .recents, .tools, .settings]
+}
+
+enum MeineAlternateAppIcon: String, CaseIterable, Identifiable, Codable, Sendable {
+    case primary = "AppIcon"
+    case midnight = "AppIconMidnight"
+    case obsidianGold = "AppIconObsidianGold"
+    case sakura = "AppIconSakura"
+    case emerald = "AppIconEmerald"
+    case sunset = "AppIconSunset"
+    case liquidGlass = "AppIconLiquidGlass"
+    case monochrome = "AppIconMonochrome"
+
+    var id: String { rawValue }
+
+    /// Pass directly to `UIApplication.shared.setAlternateIconName(_:)`.
+    var alternateIconName: String? {
+        self == .primary ? nil : rawValue
+    }
+
+    var displayName: String {
+        switch self {
+        case .primary: return "Mặc định"
+        case .midnight: return "Đêm OLED"
+        case .obsidianGold: return "Vàng Đen"
+        case .sakura: return "Hồng Anh Đào"
+        case .emerald: return "Ngọc Lục Bảo"
+        case .sunset: return "Hoàng Hôn"
+        case .liquidGlass: return "Kính Sương"
+        case .monochrome: return "Tối Giản"
+        }
+    }
+
+    var previewAssetName: String {
+        self == .primary ? "AppIconDefaultPreview" : "\(rawValue)Preview"
     }
 }
 

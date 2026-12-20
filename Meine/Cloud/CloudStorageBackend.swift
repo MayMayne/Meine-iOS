@@ -36,10 +36,10 @@ struct CloudStorageItem: Identifiable, Hashable, Sendable {
         if ["mp3", "m4a", "flac", "wav", "ogg", "opus", "aac", "aiff", "alac"].contains(ext) || mime.hasPrefix("audio/") {
             return .music
         }
-        if ["cbz", "cbr", "zip", "pdf"].contains(ext) {
+        if ["cbz", "cbr", "cb7", "cbt", "zip", "pdf"].contains(ext) {
             return .manga
         }
-        if ["epub", "txt", "md", "fb2", "html", "rtf"].contains(ext) || mime.hasPrefix("text/") {
+        if ["epub", "mobi", "azw", "azw3", "kf8", "fb2", "txt", "md", "html", "rtf"].contains(ext) || mime.hasPrefix("text/") {
             return .novel
         }
         return nil
@@ -141,7 +141,9 @@ final class CloudOAuthPKCECoordinator: NSObject, ASWebAuthenticationPresentation
             let scopes = includeReadAllGoogleDrive
                 ? "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly email"
                 : "https://www.googleapis.com/auth/drive.file email"
-            var comps = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
+            guard var comps = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth") else {
+                throw LinkedStorageExporter.ExportError.invalidEndpoint("Google OAuth")
+            }
             comps.queryItems = [
                 URLQueryItem(name: "client_id", value: cleanClientID),
                 URLQueryItem(name: "redirect_uri", value: redirectURI),
@@ -153,13 +155,19 @@ final class CloudOAuthPKCECoordinator: NSObject, ASWebAuthenticationPresentation
                 URLQueryItem(name: "prompt", value: "consent"),
                 URLQueryItem(name: "state", value: state)
             ]
-            authURL = comps.url!
-            tokenEndpoint = URL(string: "https://oauth2.googleapis.com/token")!
+            guard let builtAuth = comps.url,
+                  let builtToken = URL(string: "https://oauth2.googleapis.com/token") else {
+                throw LinkedStorageExporter.ExportError.invalidEndpoint("Google OAuth")
+            }
+            authURL = builtAuth
+            tokenEndpoint = builtToken
 
         case .oneDrive:
             callbackScheme = "meine"
             redirectURI = "meine://oauth/callback"
-            var comps = URLComponents(string: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize")!
+            guard var comps = URLComponents(string: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize") else {
+                throw LinkedStorageExporter.ExportError.invalidEndpoint("OneDrive OAuth")
+            }
             comps.queryItems = [
                 URLQueryItem(name: "client_id", value: cleanClientID),
                 URLQueryItem(name: "redirect_uri", value: redirectURI),
@@ -169,13 +177,19 @@ final class CloudOAuthPKCECoordinator: NSObject, ASWebAuthenticationPresentation
                 URLQueryItem(name: "code_challenge_method", value: "S256"),
                 URLQueryItem(name: "state", value: state)
             ]
-            authURL = comps.url!
-            tokenEndpoint = URL(string: "https://login.microsoftonline.com/common/oauth2/v2.0/token")!
+            guard let builtAuth = comps.url,
+                  let builtToken = URL(string: "https://login.microsoftonline.com/common/oauth2/v2.0/token") else {
+                throw LinkedStorageExporter.ExportError.invalidEndpoint("OneDrive OAuth")
+            }
+            authURL = builtAuth
+            tokenEndpoint = builtToken
 
         case .dropbox:
             callbackScheme = "meine"
             redirectURI = "meine://oauth/callback"
-            var comps = URLComponents(string: "https://www.dropbox.com/oauth2/authorize")!
+            guard var comps = URLComponents(string: "https://www.dropbox.com/oauth2/authorize") else {
+                throw LinkedStorageExporter.ExportError.invalidEndpoint("Dropbox OAuth")
+            }
             comps.queryItems = [
                 URLQueryItem(name: "client_id", value: cleanClientID),
                 URLQueryItem(name: "redirect_uri", value: redirectURI),
@@ -185,8 +199,12 @@ final class CloudOAuthPKCECoordinator: NSObject, ASWebAuthenticationPresentation
                 URLQueryItem(name: "code_challenge_method", value: "S256"),
                 URLQueryItem(name: "state", value: state)
             ]
-            authURL = comps.url!
-            tokenEndpoint = URL(string: "https://api.dropboxapi.com/oauth2/token")!
+            guard let builtAuth = comps.url,
+                  let builtToken = URL(string: "https://api.dropboxapi.com/oauth2/token") else {
+                throw LinkedStorageExporter.ExportError.invalidEndpoint("Dropbox OAuth")
+            }
+            authURL = builtAuth
+            tokenEndpoint = builtToken
 
         default:
             throw LinkedStorageExporter.ExportError.missingCredentials("Nhà cung cấp này không dùng OAuth PKCE")
@@ -234,12 +252,133 @@ final class CloudOAuthPKCECoordinator: NSObject, ASWebAuthenticationPresentation
     }
 }
 
-// MARK: - Unified Cloud Storage Router Actor (Browse, Stream, Upload, Mkdir, Rename, Delete, Quota)
+// MARK: - Streaming Disk Download Delegate (Zero-RAM Cross-Server & Cloud Downloads)
+
+private final class CloudRouterDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let destinationURL: URL
+    private let onProgress: (@Sendable (Double) -> Void)?
+    private var continuation: CheckedContinuation<URLResponse?, Error>?
+    private var pendingResult: Result<URLResponse?, Error>?
+    private var moveError: Error?
+    private var lastReported: Double = -1
+
+    init(destinationURL: URL, onProgress: (@Sendable (Double) -> Void)?) {
+        self.destinationURL = destinationURL
+        self.onProgress = onProgress
+    }
+
+    func attach(_ cont: CheckedContinuation<URLResponse?, Error>) {
+        let immediate: Result<URLResponse?, Error>? = lock.withLock {
+            if let ready = pendingResult {
+                pendingResult = nil
+                return ready
+            }
+            continuation = cont
+            return nil
+        }
+        if let immediate {
+            cont.resume(with: immediate)
+        }
+    }
+
+    private func finish(_ result: Result<URLResponse?, Error>) {
+        let cont: CheckedContinuation<URLResponse?, Error>? = lock.withLock {
+            if let c = continuation {
+                continuation = nil
+                return c
+            }
+            if pendingResult == nil {
+                pendingResult = result
+            }
+            return nil
+        }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let frac = min(0.99, max(0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+        let shouldSend = lock.withLock { () -> Bool in
+            if abs(frac - lastReported) >= 0.02 || frac >= 0.99 {
+                lastReported = frac
+                return true
+            }
+            return false
+        }
+        if shouldSend {
+            onProgress?(frac)
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            try fm.moveItem(at: location, to: destinationURL)
+        } catch {
+            lock.withLock { moveError = error }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            finish(.failure(error))
+            return
+        }
+        if let moveErr = lock.withLock({ moveError }) {
+            finish(.failure(moveErr))
+            return
+        }
+        finish(.success(task.response))
+    }
+}
+
+// MARK: - Unified Cloud Storage Router Actor (Browse, Stream, Upload, Download, Mkdir, Rename, Delete, Quota)
 
 actor CloudStorageRouter {
     static let shared = CloudStorageRouter()
 
     private var refreshInFlight: [String: Task<String, Error>] = [:]
+
+    // MARK: - Safe URL Builders (Zero Force-Unwraps)
+
+    private nonisolated static func requireURL(_ raw: String) throws -> URL {
+        guard let url = URL(string: raw) else {
+            throw LinkedStorageExporter.ExportError.invalidEndpoint(raw)
+        }
+        return url
+    }
+
+    private nonisolated static func requireURLComponents(_ raw: String) throws -> URLComponents {
+        guard let comps = URLComponents(string: raw) else {
+            throw LinkedStorageExporter.ExportError.invalidEndpoint(raw)
+        }
+        return comps
+    }
+
+    private nonisolated static func requireURLComponents(url: URL) throws -> URLComponents {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw LinkedStorageExporter.ExportError.invalidEndpoint(url.absoluteString)
+        }
+        return comps
+    }
+
+    private nonisolated static func finalizeURL(_ comps: URLComponents, label: String) throws -> URL {
+        guard let url = comps.url else {
+            throw LinkedStorageExporter.ExportError.invalidEndpoint(label)
+        }
+        return url
+    }
 
     // MARK: - Deferred Linked Stream URL Builder (`meine-cloud://linked?profileID=...&path=...`)
 
@@ -304,9 +443,9 @@ actor CloudStorageRouter {
         let task = Task<String, Error> {
             let tokenURL: URL
             switch kind {
-            case .googleDrive: tokenURL = URL(string: "https://oauth2.googleapis.com/token")!
-            case .oneDrive: tokenURL = URL(string: "https://login.microsoftonline.com/common/oauth2/v2.0/token")!
-            case .dropbox: tokenURL = URL(string: "https://api.dropboxapi.com/oauth2/token")!
+            case .googleDrive: tokenURL = try Self.requireURL("https://oauth2.googleapis.com/token")
+            case .oneDrive: tokenURL = try Self.requireURL("https://login.microsoftonline.com/common/oauth2/v2.0/token")
+            case .dropbox: tokenURL = try Self.requireURL("https://api.dropboxapi.com/oauth2/token")
             default:
                 throw LinkedStorageExporter.ExportError.missingCredentials("Không hỗ trợ làm mới OAuth")
             }
@@ -394,6 +533,21 @@ actor CloudStorageRouter {
             return try await listAlist(path: path, profile: profile, secret: secret)
         case .s3:
             return try await listS3(prefix: path, profile: profile, secret: secret)
+        case .sftp:
+            let cfg = try LinkedStorageExporter.makeSFTPConfig(profile: profile, secret: secret)
+            let client = SFTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            return try await client.list(path: path.isEmpty ? "/" : path, profileID: profile.id)
+        case .ftp:
+            let cfg = try LinkedStorageExporter.makeFTPConfig(profile: profile, secret: secret)
+            let client = FTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            return try await client.list(path: path.isEmpty ? "/" : path, profileID: profile.id)
+        case .nfs:
+            let cfg = try LinkedStorageExporter.makeNFSConfig(profile: profile, secret: secret)
+            let client = NFSClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            return try await client.list(path: path.isEmpty ? "/" : path, profileID: profile.id)
         }
     }
 
@@ -425,15 +579,126 @@ actor CloudStorageRouter {
             return try await LinkedStorageExporter.shared.uploadWebDAV(localFileURL: localFileURL, relativePath: relativePath, profile: profile, secret: secret, onProgress: onProgress)
         case .pikpak:
             throw LinkedStorageExporter.ExportError.remoteRejected(501, "PikPak chỉ nhận Magnet / .torrent trong Kho Cloud.")
-        default:
+        case .sftp, .ftp, .nfs, .s3, .webdav, .nextcloud, .alist, .megaAlist, .localDocuments, .localBookmark:
             return try await LinkedStorageExporter.shared.upload(localFileURL: localFileURL, relativePath: relativePath, profile: profile, secret: secret, onProgress: onProgress)
+        }
+    }
+
+    // MARK: - Download File (All Backends — Used by Cross-Server Copy/Move & Offline Export)
+
+    func download(
+        item: CloudStorageItem,
+        profile: LinkedStorageProfile,
+        secret: LinkedStorageSecret?,
+        to destinationURL: URL,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws {
+        let targetPath = (item.extraID?.isEmpty == false ? item.extraID : nil) ?? item.path
+        switch profile.kind {
+        case .sftp:
+            let cfg = try LinkedStorageExporter.makeSFTPConfig(profile: profile, secret: secret)
+            let client = SFTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.download(remotePath: item.path.isEmpty ? targetPath : item.path, to: destinationURL, onProgress: onProgress)
+            return
+
+        case .ftp:
+            let cfg = try LinkedStorageExporter.makeFTPConfig(profile: profile, secret: secret)
+            let client = FTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.download(remotePath: item.path.isEmpty ? targetPath : item.path, to: destinationURL, onProgress: onProgress)
+            return
+
+        case .nfs:
+            let cfg = try LinkedStorageExporter.makeNFSConfig(profile: profile, secret: secret)
+            let client = NFSClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.download(remotePath: item.path.isEmpty ? targetPath : item.path, to: destinationURL, onProgress: onProgress)
+            return
+
+        case .localDocuments, .localBookmark:
+            let ticket = try await resolveStream(item: item, profile: profile, secret: secret)
+            let accessed = ticket.url.startAccessingSecurityScopedResource()
+            defer { if accessed { ticket.url.stopAccessingSecurityScopedResource() } }
+            let fm = FileManager.default
+            try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            try fm.copyItem(at: ticket.url, to: destinationURL)
+            onProgress?(1.0)
+            return
+
+        case .googleDrive, .oneDrive, .dropbox, .pikpak, .yandexDisk, .pcloud, .webdav, .nextcloud, .alist, .megaAlist, .s3:
+            for attempt in 0..<2 {
+                let ticket = try await resolveStream(
+                    item: item,
+                    profile: profile,
+                    secret: secret,
+                    forceRefresh: attempt > 0
+                )
+                if ticket.url.isFileURL {
+                    let accessed = ticket.url.startAccessingSecurityScopedResource()
+                    defer { if accessed { ticket.url.stopAccessingSecurityScopedResource() } }
+                    let fm = FileManager.default
+                    try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: destinationURL.path) {
+                        try fm.removeItem(at: destinationURL)
+                    }
+                    try fm.copyItem(at: ticket.url, to: destinationURL)
+                    onProgress?(1.0)
+                    return
+                }
+
+                var req = URLRequest(url: ticket.url)
+                req.timeoutInterval = 600
+                for (k, v) in ticket.headers {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+
+                let delegate = CloudRouterDownloadDelegate(destinationURL: destinationURL, onProgress: onProgress)
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = 60
+                cfg.timeoutIntervalForResource = 3600
+                let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+                defer { session.invalidateAndCancel() }
+
+                let task = session.downloadTask(with: req)
+                let resp = try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { cont in
+                        delegate.attach(cont)
+                        task.resume()
+                    }
+                } onCancel: {
+                    task.cancel()
+                }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                if attempt == 0 && (code == 401 || code == 403) {
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    continue
+                }
+                guard (200..<300).contains(code) else {
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    throw LinkedStorageExporter.ExportError.remoteRejected(code, "Không tải được tệp từ \(profile.name)")
+                }
+                onProgress?(1.0)
+                return
+            }
         }
     }
 
     // MARK: - Resolve Playable Stream URL
 
     func resolveStream(item: CloudStorageItem, profile: LinkedStorageProfile, secret: LinkedStorageSecret?, forceRefresh: Bool = false) async throws -> CloudStorageStreamTicket {
-        try await resolveStream(remotePath: item.path, extraID: item.extraID, suggestedName: item.name, profile: profile, secret: secret, forceRefresh: forceRefresh)
+        try await resolveStream(
+            remotePath: item.path,
+            extraID: item.extraID,
+            suggestedName: item.name,
+            profile: profile,
+            secret: secret,
+            forceRefresh: forceRefresh,
+            knownSize: item.sizeBytes > 0 ? item.sizeBytes : nil
+        )
     }
 
     func resolveStream(
@@ -442,7 +707,8 @@ actor CloudStorageRouter {
         suggestedName: String? = nil,
         profile: LinkedStorageProfile,
         secret: LinkedStorageSecret?,
-        forceRefresh: Bool = false
+        forceRefresh: Bool = false,
+        knownSize: Int64? = nil
     ) async throws -> CloudStorageStreamTicket {
         switch profile.kind {
         case .localDocuments:
@@ -475,10 +741,9 @@ actor CloudStorageRouter {
 
         case .googleDrive:
             let fid = (extraID?.isEmpty == false ? extraID : nil) ?? remotePath
+            let encodedFID = AWSSigV4Signer.awsEncodeComponent(fid)
             let token = try await validOAuthAccessToken(profile: profile, secret: secret, forceRefresh: forceRefresh)
-            guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(fid)?alt=media&supportsAllDrives=true&acknowledgeAbuse=true") else {
-                throw LinkedStorageExporter.ExportError.invalidEndpoint(fid)
-            }
+            let url = try Self.requireURL("https://www.googleapis.com/drive/v3/files/\(encodedFID)?alt=media&supportsAllDrives=true&acknowledgeAbuse=true")
             let headers = ["Authorization": "Bearer \(token)"]
             CloudHTTPAuthRegistry.shared.register(urlPrefix: url.absoluteString, headers: headers, sourceID: "linked::\(profile.id)")
             return CloudStorageStreamTicket(url: url, headers: headers, suggestedFilename: suggestedName, expiresAt: Date().addingTimeInterval(45 * 60))
@@ -509,6 +774,42 @@ actor CloudStorageRouter {
 
         case .s3:
             return try await resolveS3Stream(canonicalKey: remotePath, suggestedName: suggestedName, profile: profile, secret: secret)
+
+        case .sftp:
+            let cfg = try LinkedStorageExporter.makeSFTPConfig(profile: profile, secret: secret)
+            let targetPath = remotePath.isEmpty ? (extraID ?? "/") : remotePath
+            let fallbackName = (targetPath as NSString).lastPathComponent
+            let fileName = (suggestedName?.isEmpty == false ? suggestedName : nil) ?? (fallbackName.isEmpty ? "media.bin" : fallbackName)
+            return try await RemoteProtocolLoopbackProxy.shared.registerStream(
+                backend: .sftp(cfg),
+                remotePath: targetPath,
+                fileName: fileName,
+                knownSize: knownSize
+            )
+
+        case .ftp:
+            let cfg = try LinkedStorageExporter.makeFTPConfig(profile: profile, secret: secret)
+            let targetPath = remotePath.isEmpty ? (extraID ?? "/") : remotePath
+            let fallbackName = (targetPath as NSString).lastPathComponent
+            let fileName = (suggestedName?.isEmpty == false ? suggestedName : nil) ?? (fallbackName.isEmpty ? "media.bin" : fallbackName)
+            return try await RemoteProtocolLoopbackProxy.shared.registerStream(
+                backend: .ftp(cfg),
+                remotePath: targetPath,
+                fileName: fileName,
+                knownSize: knownSize
+            )
+
+        case .nfs:
+            let cfg = try LinkedStorageExporter.makeNFSConfig(profile: profile, secret: secret)
+            let targetPath = remotePath.isEmpty ? (extraID ?? "/") : remotePath
+            let fallbackName = (targetPath as NSString).lastPathComponent
+            let fileName = (suggestedName?.isEmpty == false ? suggestedName : nil) ?? (fallbackName.isEmpty ? "media.bin" : fallbackName)
+            return try await RemoteProtocolLoopbackProxy.shared.registerStream(
+                backend: .nfs(cfg),
+                remotePath: targetPath,
+                fileName: fileName,
+                knownSize: knownSize
+            )
         }
     }
 
@@ -558,6 +859,11 @@ actor CloudStorageRouter {
             let used = Int64(json["used"]?.double ?? 0)
             let total = json["allocation"]?["allocated"]?.double.map(Int64.init)
             return CloudStorageQuota(usedBytes: used, totalBytes: total, accountLabel: profile.accountEmail)
+        case .nfs:
+            guard let cfg = try? LinkedStorageExporter.makeNFSConfig(profile: profile, secret: secret) else { return nil }
+            let client = NFSClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            return try? await client.quota()
         case .localDocuments:
             if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
                let vals = try? docs.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]) {
@@ -566,7 +872,7 @@ actor CloudStorageRouter {
                 return CloudStorageQuota(usedBytes: max(0, total - avail), totalBytes: total > 0 ? total : nil, accountLabel: "Bộ nhớ iPhone")
             }
             return nil
-        default:
+        case .sftp, .ftp, .s3, .webdav, .nextcloud, .alist, .megaAlist, .yandexDisk, .pcloud, .localBookmark:
             return nil
         }
     }
@@ -584,7 +890,7 @@ actor CloudStorageRouter {
         case .oneDrive:
             let token = try await validOAuthAccessToken(profile: profile, secret: secret)
             let endpoint = oneDriveChildrenEndpoint(path: inPath)
-            guard let url = URL(string: endpoint) else { throw LinkedStorageExporter.ExportError.invalidEndpoint(endpoint) }
+            let url = try Self.requireURL(endpoint)
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -603,7 +909,8 @@ actor CloudStorageRouter {
             let token = try await validOAuthAccessToken(profile: profile, secret: secret)
             let cleanBase = inPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let targetPath = cleanBase.isEmpty ? "/\(cleanName)" : "/\(cleanBase)/\(cleanName)"
-            var req = URLRequest(url: URL(string: "https://api.dropboxapi.com/2/files/create_folder_v2")!)
+            let url = try Self.requireURL("https://api.dropboxapi.com/2/files/create_folder_v2")
+            var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -616,9 +923,10 @@ actor CloudStorageRouter {
         case .webdav, .nextcloud, .yandexDisk, .pcloud:
             if profile.kind == .yandexDisk && isYandexREST(profile: profile, secret: secret) {
                 let target = joinPath(inPath, cleanName)
-                guard var comps = URLComponents(string: "https://cloud-api.yandex.net/v1/disk/resources") else { return }
+                var comps = try Self.requireURLComponents("https://cloud-api.yandex.net/v1/disk/resources")
                 comps.queryItems = [URLQueryItem(name: "path", value: target)]
-                var req = URLRequest(url: comps.url!)
+                let reqURL = try Self.finalizeURL(comps, label: target)
+                var req = URLRequest(url: reqURL)
                 req.httpMethod = "PUT"
                 req.setValue("OAuth \(secret?.token ?? "")", forHTTPHeaderField: "Authorization")
                 let (_, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
@@ -643,7 +951,8 @@ actor CloudStorageRouter {
             let origin = await LinkedStorageExporter.shared.alistOrigin(from: endpoint)
             let token = try await AlistTokenStore.shared.resolveToken(origin: origin, secret: secret)
             let target = joinPath(inPath, cleanName)
-            var req = URLRequest(url: URL(string: "\(origin)/api/fs/mkdir")!)
+            let mkdirURL = try Self.requireURL("\(origin)/api/fs/mkdir")
+            var req = URLRequest(url: mkdirURL)
             req.httpMethod = "POST"
             req.setValue(token, forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -653,26 +962,67 @@ actor CloudStorageRouter {
             guard (200..<300).contains(code) else {
                 throw LinkedStorageExporter.ExportError.remoteRejected(code, String(data: data.prefix(120), encoding: .utf8) ?? "")
             }
+        case .s3:
+            try await createS3Folder(name: cleanName, inPath: inPath, profile: profile, secret: secret)
+        case .sftp:
+            let cfg = try LinkedStorageExporter.makeSFTPConfig(profile: profile, secret: secret)
+            let target = joinPath(inPath, cleanName)
+            let client = SFTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.createFolder(path: target)
+        case .ftp:
+            let cfg = try LinkedStorageExporter.makeFTPConfig(profile: profile, secret: secret)
+            let target = joinPath(inPath, cleanName)
+            let client = FTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.createFolder(path: target)
+        case .nfs:
+            let cfg = try LinkedStorageExporter.makeNFSConfig(profile: profile, secret: secret)
+            let target = joinPath(inPath, cleanName)
+            let client = NFSClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.createFolder(path: target)
         case .localDocuments:
             guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-            let base = docs.appendingPathComponent(inPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")), isDirectory: true)
+            let defaultSub = LinkedStoragePathBuilder.normalizeBasePath(profile.relativeDocumentsSubpath ?? "MeineDownloads")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let rel = inPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let effectiveBase = rel.isEmpty ? (defaultSub.isEmpty ? "MeineDownloads" : defaultSub) : rel
+            let base = docs.appendingPathComponent(effectiveBase, isDirectory: true)
             try FileManager.default.createDirectory(at: base.appendingPathComponent(cleanName, isDirectory: true), withIntermediateDirectories: true)
-        default:
-            break
+        case .localBookmark:
+            guard let b64 = profile.bookmarkBase64, let data = Data(base64Encoded: b64) else {
+                throw LinkedStorageExporter.ExportError.invalidBookmark
+            }
+            var stale = false
+            guard let root = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+                throw LinkedStorageExporter.ExportError.invalidBookmark
+            }
+            let accessed = root.startAccessingSecurityScopedResource()
+            defer { if accessed { root.stopAccessingSecurityScopedResource() } }
+            let rel = inPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let base = rel.isEmpty ? root : root.appendingPathComponent(rel, isDirectory: true)
+            try FileManager.default.createDirectory(at: base.appendingPathComponent(cleanName, isDirectory: true), withIntermediateDirectories: true)
         }
     }
 
     func delete(item: CloudStorageItem, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws {
-        try await deleteRemotePath(item.extraID ?? item.path, profile: profile, secret: secret)
+        try await deleteRemotePath(item.extraID ?? item.path, profile: profile, secret: secret, isDirectory: item.isFolder)
     }
 
-    func deleteRemotePath(_ remotePath: String, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws {
+    func deleteRemotePath(
+        _ remotePath: String,
+        profile: LinkedStorageProfile,
+        secret: LinkedStorageSecret?,
+        isDirectory: Bool = false
+    ) async throws {
         switch profile.kind {
         case .pikpak:
             try await PikPakEngine.shared.deleteFiles(ids: [remotePath], permanently: false)
         case .googleDrive:
             let token = try await validOAuthAccessToken(profile: profile, secret: secret)
-            guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(remotePath)?supportsAllDrives=true") else { return }
+            let encodedID = AWSSigV4Signer.awsEncodeComponent(remotePath)
+            let url = try Self.requireURL("https://www.googleapis.com/drive/v3/files/\(encodedID)?supportsAllDrives=true")
             var req = URLRequest(url: url)
             req.httpMethod = "DELETE"
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -686,8 +1036,8 @@ actor CloudStorageRouter {
             let clean = remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let urlStr = remotePath.contains("/") || clean.contains(".")
                 ? "https://graph.microsoft.com/v1.0/me/drive/root:/\(AWSSigV4Signer.awsEncodePath(clean))"
-                : "https://graph.microsoft.com/v1.0/me/drive/items/\(clean)"
-            guard let url = URL(string: urlStr) else { return }
+                : "https://graph.microsoft.com/v1.0/me/drive/items/\(AWSSigV4Signer.awsEncodeComponent(clean))"
+            let url = try Self.requireURL(urlStr)
             var req = URLRequest(url: url)
             req.httpMethod = "DELETE"
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -699,7 +1049,8 @@ actor CloudStorageRouter {
         case .dropbox:
             let token = try await validOAuthAccessToken(profile: profile, secret: secret)
             let path = remotePath.hasPrefix("/") ? remotePath : "/\(remotePath)"
-            var req = URLRequest(url: URL(string: "https://api.dropboxapi.com/2/files/delete_v2")!)
+            let url = try Self.requireURL("https://api.dropboxapi.com/2/files/delete_v2")
+            var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -711,9 +1062,10 @@ actor CloudStorageRouter {
             }
         case .yandexDisk:
             if isYandexREST(profile: profile, secret: secret) {
-                var comps = URLComponents(string: "https://cloud-api.yandex.net/v1/disk/resources")!
+                var comps = try Self.requireURLComponents("https://cloud-api.yandex.net/v1/disk/resources")
                 comps.queryItems = [URLQueryItem(name: "path", value: remotePath.hasPrefix("/") ? remotePath : "/\(remotePath)")]
-                var req = URLRequest(url: comps.url!)
+                let url = try Self.finalizeURL(comps, label: remotePath)
+                var req = URLRequest(url: url)
                 req.httpMethod = "DELETE"
                 req.setValue("OAuth \(secret?.token ?? "")", forHTTPHeaderField: "Authorization")
                 _ = try? await MeineNetwork.ephemeralSession.data(for: req)
@@ -728,12 +1080,15 @@ actor CloudStorageRouter {
         case .pcloud:
             if isPCloudREST(profile: profile, secret: secret) {
                 let host = pcloudAPIHost(profile: profile)
-                var comps = URLComponents(string: "https://\(host)/deletefile")!
+                let endpointPath = isDirectory ? "deletefolderrecursive" : "deletefile"
+                let idParam = isDirectory ? "folderid" : "fileid"
+                var comps = try Self.requireURLComponents("https://\(host)/\(endpointPath)")
                 comps.queryItems = [
                     URLQueryItem(name: "access_token", value: secret?.token ?? ""),
-                    URLQueryItem(name: "fileid", value: remotePath)
+                    URLQueryItem(name: idParam, value: remotePath)
                 ]
-                _ = try? await MeineNetwork.ephemeralSession.data(from: comps.url!)
+                let url = try Self.finalizeURL(comps, label: "pCloud \(endpointPath)")
+                _ = try? await MeineNetwork.ephemeralSession.data(from: url)
                 return
             }
             let endpoint = try await LinkedStorageExporter.shared.resolvedWebDAVEndpoint(profile: profile, secret: secret)
@@ -756,28 +1111,41 @@ actor CloudStorageRouter {
             let ns = remotePath as NSString
             let dir = ns.deletingLastPathComponent.isEmpty ? "/" : ns.deletingLastPathComponent
             let name = ns.lastPathComponent
-            var req = URLRequest(url: URL(string: "\(origin)/api/fs/remove")!)
+            let rmURL = try Self.requireURL("\(origin)/api/fs/remove")
+            var req = URLRequest(url: rmURL)
             req.httpMethod = "POST"
             req.setValue(token, forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["dir": dir, "names": [name]])
             _ = try? await MeineNetwork.ephemeralSession.data(for: req)
         case .s3:
-            let endpoint = try await LinkedStorageExporter.shared.validatedRemoteURL(from: profile.endpointURL)
-            guard let bucket = profile.bucket, !bucket.isEmpty,
-                  let ak = secret?.accessKeyID, !ak.isEmpty,
-                  let sk = secret?.secretAccessKey, !sk.isEmpty else { return }
-            let built = AWSSigV4Signer.buildS3ObjectURL(endpoint: endpoint, bucket: bucket, basePath: "", relativePath: remotePath, virtualHostedStyle: profile.s3VirtualHostedStyle)
-            var del = URLRequest(url: built.url)
-            del.httpMethod = "DELETE"
-            for (k, v) in AWSSigV4Signer.signedHeaders(method: "DELETE", url: built.url, region: profile.region ?? "auto", accessKey: ak, secretKey: sk, payloadSHA256: AWSSigV4Signer.sha256Hex(of: Data())) {
-                del.setValue(v, forHTTPHeaderField: k)
-            }
-            _ = try? await MeineNetwork.ephemeralSession.data(for: del)
+            try await deleteS3Path(remotePath, isDirectory: isDirectory, profile: profile, secret: secret)
+        case .sftp:
+            let cfg = try LinkedStorageExporter.makeSFTPConfig(profile: profile, secret: secret)
+            let client = SFTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.delete(path: remotePath, isDirectory: isDirectory)
+        case .ftp:
+            let cfg = try LinkedStorageExporter.makeFTPConfig(profile: profile, secret: secret)
+            let client = FTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.delete(path: remotePath, isDirectory: isDirectory)
+        case .nfs:
+            let cfg = try LinkedStorageExporter.makeNFSConfig(profile: profile, secret: secret)
+            let client = NFSClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.delete(path: remotePath, isDirectory: isDirectory)
         case .localDocuments:
             if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                let target = docs.appendingPathComponent(remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
-                try? FileManager.default.removeItem(at: target)
+                let clean = remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let target = clean.hasPrefix("Documents/")
+                    ? docs.appendingPathComponent(String(clean.dropFirst("Documents/".count)))
+                    : docs.appendingPathComponent(clean)
+                if FileManager.default.fileExists(atPath: target.path) {
+                    try await MainActor.run {
+                        _ = try LocalTrashManager.shared.moveToTrash(at: target)
+                    }
+                }
             }
         case .localBookmark:
             break
@@ -792,7 +1160,9 @@ actor CloudStorageRouter {
         case .googleDrive:
             let token = try await validOAuthAccessToken(profile: profile, secret: secret)
             let fid = item.extraID ?? item.id
-            var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(fid)?supportsAllDrives=true")!)
+            let encodedFID = AWSSigV4Signer.awsEncodeComponent(fid)
+            let url = try Self.requireURL("https://www.googleapis.com/drive/v3/files/\(encodedFID)?supportsAllDrives=true")
+            var req = URLRequest(url: url)
             req.httpMethod = "PATCH"
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -805,7 +1175,9 @@ actor CloudStorageRouter {
         case .oneDrive:
             let token = try await validOAuthAccessToken(profile: profile, secret: secret)
             let iid = item.extraID ?? item.id
-            var req = URLRequest(url: URL(string: "https://graph.microsoft.com/v1.0/me/drive/items/\(iid)")!)
+            let encodedIID = AWSSigV4Signer.awsEncodeComponent(iid)
+            let url = try Self.requireURL("https://graph.microsoft.com/v1.0/me/drive/items/\(encodedIID)")
+            var req = URLRequest(url: url)
             req.httpMethod = "PATCH"
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -819,7 +1191,8 @@ actor CloudStorageRouter {
             let token = try await validOAuthAccessToken(profile: profile, secret: secret)
             let parent = (item.path as NSString).deletingLastPathComponent
             let dest = parent == "/" || parent.isEmpty ? "/\(cleanName)" : "\(parent)/\(cleanName)"
-            var req = URLRequest(url: URL(string: "https://api.dropboxapi.com/2/files/move_v2")!)
+            let url = try Self.requireURL("https://api.dropboxapi.com/2/files/move_v2")
+            var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -833,13 +1206,48 @@ actor CloudStorageRouter {
             let endpoint = try await LinkedStorageExporter.shared.validatedRemoteURL(from: profile.endpointURL)
             let origin = await LinkedStorageExporter.shared.alistOrigin(from: endpoint)
             let token = try await AlistTokenStore.shared.resolveToken(origin: origin, secret: secret)
-            var req = URLRequest(url: URL(string: "\(origin)/api/fs/rename")!)
+            let renameURL = try Self.requireURL("\(origin)/api/fs/rename")
+            var req = URLRequest(url: renameURL)
             req.httpMethod = "POST"
             req.setValue(token, forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": item.path, "name": cleanName])
             _ = try? await MeineNetwork.ephemeralSession.data(for: req)
-        default:
+        case .s3:
+            try await renameS3Item(item: item, to: cleanName, profile: profile, secret: secret)
+        case .sftp:
+            let cfg = try LinkedStorageExporter.makeSFTPConfig(profile: profile, secret: secret)
+            let parent = (item.path as NSString).deletingLastPathComponent
+            let dest = (parent == "/" || parent.isEmpty) ? "/\(cleanName)" : "\(parent)/\(cleanName)"
+            let client = SFTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.rename(from: item.path, to: dest)
+        case .ftp:
+            let cfg = try LinkedStorageExporter.makeFTPConfig(profile: profile, secret: secret)
+            let parent = (item.path as NSString).deletingLastPathComponent
+            let dest = (parent == "/" || parent.isEmpty) ? "/\(cleanName)" : "\(parent)/\(cleanName)"
+            let client = FTPClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.rename(from: item.path, to: dest)
+        case .nfs:
+            let cfg = try LinkedStorageExporter.makeNFSConfig(profile: profile, secret: secret)
+            let parent = (item.path as NSString).deletingLastPathComponent
+            let dest = (parent == "/" || parent.isEmpty) ? "/\(cleanName)" : "\(parent)/\(cleanName)"
+            let client = NFSClient(config: cfg)
+            defer { Task { await client.disconnect() } }
+            try await client.rename(from: item.path, to: dest)
+        case .localDocuments:
+            if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let clean = item.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let sourceURL = clean.hasPrefix("Documents/")
+                    ? docs.appendingPathComponent(String(clean.dropFirst("Documents/".count)))
+                    : docs.appendingPathComponent(clean)
+                let destURL = sourceURL.deletingLastPathComponent().appendingPathComponent(cleanName, isDirectory: item.isFolder)
+                if sourceURL.path != destURL.path {
+                    try FileManager.default.moveItem(at: sourceURL, to: destURL)
+                }
+            }
+        case .webdav, .nextcloud, .yandexDisk, .pcloud, .localBookmark:
             break
         }
     }
@@ -849,7 +1257,7 @@ actor CloudStorageRouter {
     private func listGoogleDrive(folderID: String, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> [CloudStorageItem] {
         var token = try await validOAuthAccessToken(profile: profile, secret: secret)
         for attempt in 0..<2 {
-            var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
+            var comps = try Self.requireURLComponents("https://www.googleapis.com/drive/v3/files")
             comps.queryItems = [
                 URLQueryItem(name: "q", value: "'\(folderID)' in parents and trashed = false"),
                 URLQueryItem(name: "fields", value: "files(id,name,mimeType,size,modifiedTime,thumbnailLink)"),
@@ -858,7 +1266,8 @@ actor CloudStorageRouter {
                 URLQueryItem(name: "supportsAllDrives", value: "true"),
                 URLQueryItem(name: "includeItemsFromAllDrives", value: "true")
             ]
-            var req = URLRequest(url: comps.url!)
+            let url = try Self.finalizeURL(comps, label: "Google Drive list")
+            var req = URLRequest(url: url)
             req.timeoutInterval = 20
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
@@ -896,13 +1305,14 @@ actor CloudStorageRouter {
 
     private func findOrCreateGoogleDriveFolder(name: String, parentID: String, token: String) async throws -> String {
         let escaped = name.replacingOccurrences(of: "'", with: "\\'")
-        var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
+        var comps = try Self.requireURLComponents("https://www.googleapis.com/drive/v3/files")
         comps.queryItems = [
             URLQueryItem(name: "q", value: "name = '\(escaped)' and '\(parentID)' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"),
             URLQueryItem(name: "fields", value: "files(id)"),
             URLQueryItem(name: "pageSize", value: "1")
         ]
-        var req = URLRequest(url: comps.url!)
+        let url = try Self.finalizeURL(comps, label: "Google Drive folder lookup")
+        var req = URLRequest(url: url)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         if let (data, resp) = try? await MeineNetwork.ephemeralSession.data(for: req),
            (resp as? HTTPURLResponse)?.statusCode == 200,
@@ -914,7 +1324,8 @@ actor CloudStorageRouter {
     }
 
     private func createGoogleDriveFolder(name: String, parentID: String, token: String) async throws -> String {
-        var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files?fields=id")!)
+        let url = try Self.requireURL("https://www.googleapis.com/drive/v3/files?fields=id")
+        var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -954,7 +1365,8 @@ actor CloudStorageRouter {
         }
 
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: localFileURL.path)[.size] as? Int64) ?? 0
-        var initReq = URLRequest(url: URL(string: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id")!)
+        let initURL = try Self.requireURL("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id")
+        var initReq = URLRequest(url: initURL)
         initReq.httpMethod = "POST"
         initReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         initReq.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
@@ -1021,7 +1433,7 @@ actor CloudStorageRouter {
     private func listOneDrive(path: String, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> [CloudStorageItem] {
         var token = try await validOAuthAccessToken(profile: profile, secret: secret)
         let endpoint = oneDriveChildrenEndpoint(path: path)
-        guard let url = URL(string: endpoint) else { throw LinkedStorageExporter.ExportError.invalidEndpoint(endpoint) }
+        let url = try Self.requireURL(endpoint)
         for attempt in 0..<2 {
             var req = URLRequest(url: url)
             req.timeoutInterval = 20
@@ -1065,12 +1477,12 @@ actor CloudStorageRouter {
         let token = try await validOAuthAccessToken(profile: profile, secret: secret)
         let urlStr: String
         if let itemID, !itemID.isEmpty {
-            urlStr = "https://graph.microsoft.com/v1.0/me/drive/items/\(itemID)"
+            urlStr = "https://graph.microsoft.com/v1.0/me/drive/items/\(AWSSigV4Signer.awsEncodeComponent(itemID))"
         } else {
             let clean = remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             urlStr = "https://graph.microsoft.com/v1.0/me/drive/root:/\(AWSSigV4Signer.awsEncodePath(clean))"
         }
-        guard let url = URL(string: urlStr) else { throw LinkedStorageExporter.ExportError.invalidEndpoint(urlStr) }
+        let url = try Self.requireURL(urlStr)
         var req = URLRequest(url: url)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
@@ -1098,9 +1510,7 @@ actor CloudStorageRouter {
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: localFileURL.path)[.size] as? Int64) ?? 0
 
         if fileSize <= 4 * 1024 * 1024 {
-            guard let putURL = URL(string: "https://graph.microsoft.com/v1.0/me/drive/root:/\(encoded):/content") else {
-                throw LinkedStorageExporter.ExportError.invalidEndpoint(cleanFull)
-            }
+            let putURL = try Self.requireURL("https://graph.microsoft.com/v1.0/me/drive/root:/\(encoded):/content")
             var req = URLRequest(url: putURL)
             req.httpMethod = "PUT"
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -1115,9 +1525,7 @@ actor CloudStorageRouter {
             return "/" + cleanFull
         }
 
-        guard let sessionInitURL = URL(string: "https://graph.microsoft.com/v1.0/me/drive/root:/\(encoded):/createUploadSession") else {
-            throw LinkedStorageExporter.ExportError.invalidEndpoint(cleanFull)
-        }
+        let sessionInitURL = try Self.requireURL("https://graph.microsoft.com/v1.0/me/drive/root:/\(encoded):/createUploadSession")
         var initReq = URLRequest(url: sessionInitURL)
         initReq.httpMethod = "POST"
         initReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -1164,8 +1572,9 @@ actor CloudStorageRouter {
     private func listDropbox(path: String, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> [CloudStorageItem] {
         var token = try await validOAuthAccessToken(profile: profile, secret: secret)
         let dbxPath = (path.isEmpty || path == "/") ? "" : (path.hasPrefix("/") ? path : "/\(path)")
+        let listURL = try Self.requireURL("https://api.dropboxapi.com/2/files/list_folder")
         for attempt in 0..<2 {
-            var req = URLRequest(url: URL(string: "https://api.dropboxapi.com/2/files/list_folder")!)
+            var req = URLRequest(url: listURL)
             req.httpMethod = "POST"
             req.timeoutInterval = 20
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -1208,7 +1617,8 @@ actor CloudStorageRouter {
     private func resolveDropboxStream(remotePath: String, suggestedName: String?, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> CloudStorageStreamTicket {
         let token = try await validOAuthAccessToken(profile: profile, secret: secret)
         let dbxPath = remotePath.hasPrefix("/") ? remotePath : "/\(remotePath)"
-        var req = URLRequest(url: URL(string: "https://api.dropboxapi.com/2/files/get_temporary_link")!)
+        let linkURL = try Self.requireURL("https://api.dropboxapi.com/2/files/get_temporary_link")
+        var req = URLRequest(url: linkURL)
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1236,7 +1646,8 @@ actor CloudStorageRouter {
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: localFileURL.path)[.size] as? Int64) ?? 0
 
         if fileSize <= 100 * 1024 * 1024 {
-            var req = URLRequest(url: URL(string: "https://content.dropboxapi.com/2/files/upload")!)
+            let uploadURL = try Self.requireURL("https://content.dropboxapi.com/2/files/upload")
+            var req = URLRequest(url: uploadURL)
             req.httpMethod = "POST"
             req.timeoutInterval = 600
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -1266,7 +1677,8 @@ actor CloudStorageRouter {
         defer { try? fh.close() }
         let firstChunk = try fh.read(upToCount: chunkSize) ?? Data()
 
-        var startReq = URLRequest(url: URL(string: "https://content.dropboxapi.com/2/files/upload_session/start")!)
+        let startURL = try Self.requireURL("https://content.dropboxapi.com/2/files/upload_session/start")
+        var startReq = URLRequest(url: startURL)
         startReq.httpMethod = "POST"
         startReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         startReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -1281,12 +1693,15 @@ actor CloudStorageRouter {
         var offset = Int64(firstChunk.count)
         onProgress?(min(0.95, Double(offset) / Double(max(1, fileSize))))
 
+        let finishURL = try Self.requireURL("https://content.dropboxapi.com/2/files/upload_session/finish")
+        let appendURL = try Self.requireURL("https://content.dropboxapi.com/2/files/upload_session/append_v2")
+
         while offset < fileSize {
             let chunk = try fh.read(upToCount: chunkSize) ?? Data()
             if chunk.isEmpty { break }
             let isLast = (offset + Int64(chunk.count)) >= fileSize
             if isLast {
-                var finishReq = URLRequest(url: URL(string: "https://content.dropboxapi.com/2/files/upload_session/finish")!)
+                var finishReq = URLRequest(url: finishURL)
                 finishReq.httpMethod = "POST"
                 finishReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                 finishReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -1305,7 +1720,7 @@ actor CloudStorageRouter {
                 offset += Int64(chunk.count)
                 break
             } else {
-                var appReq = URLRequest(url: URL(string: "https://content.dropboxapi.com/2/files/upload_session/append_v2")!)
+                var appReq = URLRequest(url: appendURL)
                 appReq.httpMethod = "POST"
                 appReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                 appReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -1343,12 +1758,13 @@ actor CloudStorageRouter {
             throw LinkedStorageExporter.ExportError.missingCredentials("Cần OAuth Token Yandex Disk hoặc dùng WebDAV + App Password")
         }
         let target = path.isEmpty ? "/" : (path.hasPrefix("/") ? path : "/\(path)")
-        var comps = URLComponents(string: "https://cloud-api.yandex.net/v1/disk/resources")!
+        var comps = try Self.requireURLComponents("https://cloud-api.yandex.net/v1/disk/resources")
         comps.queryItems = [
             URLQueryItem(name: "path", value: target),
             URLQueryItem(name: "limit", value: "200")
         ]
-        var req = URLRequest(url: comps.url!)
+        let reqURL = try Self.finalizeURL(comps, label: "Yandex list")
+        var req = URLRequest(url: reqURL)
         req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -1383,9 +1799,10 @@ actor CloudStorageRouter {
         guard let token = secret?.token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
             throw LinkedStorageExporter.ExportError.missingCredentials("Thiếu OAuth Token Yandex")
         }
-        var comps = URLComponents(string: "https://cloud-api.yandex.net/v1/disk/resources/download")!
+        var comps = try Self.requireURLComponents("https://cloud-api.yandex.net/v1/disk/resources/download")
         comps.queryItems = [URLQueryItem(name: "path", value: remotePath.hasPrefix("/") ? remotePath : "/\(remotePath)")]
-        var req = URLRequest(url: comps.url!)
+        let reqURL = try Self.finalizeURL(comps, label: "Yandex download")
+        var req = URLRequest(url: reqURL)
         req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -1408,20 +1825,24 @@ actor CloudStorageRouter {
             var cur = ""
             for s in segs.dropLast() {
                 cur += "/\(s)"
-                var mk = URLComponents(string: "https://cloud-api.yandex.net/v1/disk/resources")!
-                mk.queryItems = [URLQueryItem(name: "path", value: cur)]
-                var req = URLRequest(url: mk.url!)
-                req.httpMethod = "PUT"
-                req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
-                _ = try? await MeineNetwork.ephemeralSession.data(for: req)
+                if var mk = URLComponents(string: "https://cloud-api.yandex.net/v1/disk/resources") {
+                    mk.queryItems = [URLQueryItem(name: "path", value: cur)]
+                    if let mkURL = mk.url {
+                        var req = URLRequest(url: mkURL)
+                        req.httpMethod = "PUT"
+                        req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
+                        _ = try? await MeineNetwork.ephemeralSession.data(for: req)
+                    }
+                }
             }
         }
-        var comps = URLComponents(string: "https://cloud-api.yandex.net/v1/disk/resources/upload")!
+        var comps = try Self.requireURLComponents("https://cloud-api.yandex.net/v1/disk/resources/upload")
         comps.queryItems = [
             URLQueryItem(name: "path", value: target),
             URLQueryItem(name: "overwrite", value: "true")
         ]
-        var req = URLRequest(url: comps.url!)
+        let uploadInitURL = try Self.finalizeURL(comps, label: "Yandex upload")
+        var req = URLRequest(url: uploadInitURL)
         req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -1460,13 +1881,14 @@ actor CloudStorageRouter {
             throw LinkedStorageExporter.ExportError.missingCredentials("Cần Access Token pCloud hoặc WebDAV")
         }
         let host = pcloudAPIHost(profile: profile)
-        var comps = URLComponents(string: "https://\(host)/listfolder")!
+        var comps = try Self.requireURLComponents("https://\(host)/listfolder")
         let fid = (folderID.isEmpty || folderID == "/") ? "0" : folderID
         comps.queryItems = [
             URLQueryItem(name: "access_token", value: token),
             URLQueryItem(name: "folderid", value: fid)
         ]
-        let (data, resp) = try await MeineNetwork.ephemeralSession.data(from: comps.url!)
+        let listURL = try Self.finalizeURL(comps, label: "pCloud listfolder")
+        let (data, resp) = try await MeineNetwork.ephemeralSession.data(from: listURL)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code),
               let json = JSONValue.decodeFast(from: data),
@@ -1504,12 +1926,13 @@ actor CloudStorageRouter {
             throw LinkedStorageExporter.ExportError.missingCredentials("Thiếu Access Token pCloud")
         }
         let host = pcloudAPIHost(profile: profile)
-        var comps = URLComponents(string: "https://\(host)/getfilelink")!
+        var comps = try Self.requireURLComponents("https://\(host)/getfilelink")
         comps.queryItems = [
             URLQueryItem(name: "access_token", value: token),
             URLQueryItem(name: "fileid", value: fileID)
         ]
-        let (data, resp) = try await MeineNetwork.ephemeralSession.data(from: comps.url!)
+        let linkURL = try Self.finalizeURL(comps, label: "pCloud getfilelink")
+        let (data, resp) = try await MeineNetwork.ephemeralSession.data(from: linkURL)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code),
               let json = JSONValue.decodeFast(from: data),
@@ -1527,14 +1950,15 @@ actor CloudStorageRouter {
         }
         let host = pcloudAPIHost(profile: profile)
         let filename = (relativePath as NSString).lastPathComponent
-        var comps = URLComponents(string: "https://\(host)/uploadfile")!
+        var comps = try Self.requireURLComponents("https://\(host)/uploadfile")
         comps.queryItems = [
             URLQueryItem(name: "access_token", value: token),
             URLQueryItem(name: "folderid", value: "0"),
             URLQueryItem(name: "filename", value: filename),
             URLQueryItem(name: "nopartial", value: "1")
         ]
-        var req = URLRequest(url: comps.url!)
+        let uploadURL = try Self.finalizeURL(comps, label: "pCloud uploadfile")
+        var req = URLRequest(url: uploadURL)
         req.httpMethod = "PUT"
         req.timeoutInterval = 600
         let delegate = StreamingUploadProgressDelegate(range: 0.1...0.98, onProgress: onProgress)
@@ -1646,9 +2070,10 @@ actor CloudStorageRouter {
         let origin = await LinkedStorageExporter.shared.alistOrigin(from: endpoint)
         var token = try await AlistTokenStore.shared.resolveToken(origin: origin, secret: secret)
         let targetDir = path.isEmpty ? "/" : (path.hasPrefix("/") ? path : "/\(path)")
+        let listURL = try Self.requireURL("\(origin)/api/fs/list")
 
         for attempt in 0..<2 {
-            var req = URLRequest(url: URL(string: "\(origin)/api/fs/list")!)
+            var req = URLRequest(url: listURL)
             req.httpMethod = "POST"
             req.timeoutInterval = 20
             req.setValue(token, forHTTPHeaderField: "Authorization")
@@ -1700,7 +2125,8 @@ actor CloudStorageRouter {
         let endpoint = try await LinkedStorageExporter.shared.validatedRemoteURL(from: profile.endpointURL)
         let origin = await LinkedStorageExporter.shared.alistOrigin(from: endpoint)
         let token = try await AlistTokenStore.shared.resolveToken(origin: origin, secret: secret)
-        var req = URLRequest(url: URL(string: "\(origin)/api/fs/get")!)
+        let getURL = try Self.requireURL("\(origin)/api/fs/get")
+        var req = URLRequest(url: getURL)
         req.httpMethod = "POST"
         req.setValue(token, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1716,101 +2142,388 @@ actor CloudStorageRouter {
         return CloudStorageStreamTicket(url: url, headers: [:], suggestedFilename: suggestedName ?? json["data"]?["name"]?.string, expiresAt: Date().addingTimeInterval(30 * 60))
     }
 
-    // MARK: - Provider 8: S3 / Cloudflare R2 / MinIO (ListObjectsV2 + SigV4 Presigned GET)
+    // MARK: - Provider 8: S3 / Cloudflare R2 / MinIO (Paginated ListObjectsV2, Full CRUD + SigV4 Presigned GET)
 
-    private func listS3(prefix: String, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> [CloudStorageItem] {
+    private struct S3ResolvedCredentials {
+        let endpoint: URL
+        let bucket: String
+        let region: String
+        let accessKey: String
+        let secretKey: String
+        let virtualHostedStyle: Bool
+    }
+
+    private func resolveS3Credentials(profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> S3ResolvedCredentials {
         let endpoint = try await LinkedStorageExporter.shared.validatedRemoteURL(from: profile.endpointURL)
         let bucket = (profile.bucket ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !bucket.isEmpty else { throw LinkedStorageExporter.ExportError.invalidEndpoint("Thiếu tên Bucket S3") }
+        guard !bucket.isEmpty else {
+            throw LinkedStorageExporter.ExportError.invalidEndpoint("Thiếu tên Bucket S3")
+        }
         guard let ak = secret?.accessKeyID?.trimmingCharacters(in: .whitespacesAndNewlines), !ak.isEmpty,
               let sk = secret?.secretAccessKey?.trimmingCharacters(in: .whitespacesAndNewlines), !sk.isEmpty else {
             throw LinkedStorageExporter.ExportError.missingCredentials("Cần Access Key và Secret Key")
         }
-        let cleanPrefix = prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let s3Prefix = cleanPrefix.isEmpty ? "" : "\(cleanPrefix)/"
-        let baseBuilt = AWSSigV4Signer.buildS3ObjectURL(endpoint: endpoint, bucket: bucket, basePath: "", relativePath: "", virtualHostedStyle: profile.s3VirtualHostedStyle)
-        var comps = URLComponents(url: baseBuilt.url, resolvingAgainstBaseURL: false)!
-        var q = [
-            URLQueryItem(name: "delimiter", value: "/"),
-            URLQueryItem(name: "list-type", value: "2"),
-            URLQueryItem(name: "max-keys", value: "200")
-        ]
-        if !s3Prefix.isEmpty {
-            q.append(URLQueryItem(name: "prefix", value: s3Prefix))
-        }
-        comps.queryItems = q
-        guard let listURL = comps.url else { throw LinkedStorageExporter.ExportError.invalidEndpoint(endpoint.absoluteString) }
-        var req = URLRequest(url: listURL)
-        req.timeoutInterval = 20
-        let emptyHash = AWSSigV4Signer.sha256Hex(of: Data())
-        for (k, v) in AWSSigV4Signer.signedHeaders(method: "GET", url: listURL, region: profile.region ?? "auto", accessKey: ak, secretKey: sk, payloadSHA256: emptyHash) {
-            req.setValue(v, forHTTPHeaderField: k)
-        }
-        let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code) else {
-            throw LinkedStorageExporter.ExportError.remoteRejected(code, String(data: data.prefix(160), encoding: .utf8) ?? "")
-        }
-        let xml = String(data: data, encoding: .utf8) ?? ""
-        var out: [CloudStorageItem] = []
-
-        // Parse folders (<CommonPrefixes><Prefix>...</Prefix></CommonPrefixes>)
-        for block in allXMLBlocks(in: xml, localName: "CommonPrefixes") {
-            if let p = firstXMLTagValue(in: block, localName: "Prefix") {
-                let trimmed = p.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                if trimmed == cleanPrefix || trimmed.isEmpty { continue }
-                let name = (trimmed as NSString).lastPathComponent
-                out.append(CloudStorageItem(id: trimmed, name: name, path: trimmed, isFolder: true, sizeBytes: 0, modifiedAt: nil, mimeType: nil, thumbnailURL: nil, mediaKind: nil, profileID: profile.id, extraID: trimmed))
-            }
-        }
-        // Parse files (<Contents><Key>...</Key><Size>...</Size></Contents>)
-        for block in allXMLBlocks(in: xml, localName: "Contents") {
-            guard let key = firstXMLTagValue(in: block, localName: "Key"), !key.hasSuffix("/"), key != s3Prefix else { continue }
-            let name = (key as NSString).lastPathComponent
-            let size = Int64(firstXMLTagValue(in: block, localName: "Size") ?? "") ?? 0
-            out.append(
-                CloudStorageItem(
-                    id: key,
-                    name: name,
-                    path: key,
-                    isFolder: false,
-                    sizeBytes: size,
-                    modifiedAt: nil,
-                    mimeType: nil,
-                    thumbnailURL: nil,
-                    mediaKind: CloudStorageItem.classifyMediaKind(name: name, mimeType: nil),
-                    profileID: profile.id,
-                    extraID: key
-                )
-            )
-        }
-        return out.sorted { ($0.isFolder ? 0 : 1, $0.name.lowercased()) < ($1.isFolder ? 0 : 1, $1.name.lowercased()) }
+        let region = (profile.region ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+        return S3ResolvedCredentials(
+            endpoint: endpoint,
+            bucket: bucket,
+            region: region.isEmpty ? "auto" : region,
+            accessKey: ak,
+            secretKey: sk,
+            virtualHostedStyle: profile.s3VirtualHostedStyle
+        )
     }
 
-    private func resolveS3Stream(canonicalKey: String, suggestedName: String?, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> CloudStorageStreamTicket {
-        let endpoint = try await LinkedStorageExporter.shared.validatedRemoteURL(from: profile.endpointURL)
-        let bucket = (profile.bucket ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !bucket.isEmpty,
-              let ak = secret?.accessKeyID?.trimmingCharacters(in: .whitespacesAndNewlines), !ak.isEmpty,
-              let sk = secret?.secretAccessKey?.trimmingCharacters(in: .whitespacesAndNewlines), !sk.isEmpty else {
-            throw LinkedStorageExporter.ExportError.missingCredentials("Thiếu cấu hình Bucket / Access Key S3")
-        }
-        // Handle legacy stored paths ("s3://bucket/rel" or "/bucket/key") gracefully
-        var cleanKey = canonicalKey
+    private func normalizeS3Key(_ rawKey: String, bucket: String) -> String {
+        var cleanKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanKey.hasPrefix("s3://") {
             cleanKey = String(cleanKey.dropFirst("s3://".count))
-            if cleanKey.hasPrefix("\(bucket)/") { cleanKey = String(cleanKey.dropFirst(bucket.count + 1)) }
+            if cleanKey.hasPrefix("\(bucket)/") {
+                cleanKey = String(cleanKey.dropFirst(bucket.count + 1))
+            }
         }
         cleanKey = cleanKey.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if cleanKey.hasPrefix("\(bucket)/") {
             cleanKey = String(cleanKey.dropFirst(bucket.count + 1))
         }
-        let built = AWSSigV4Signer.buildS3ObjectURL(endpoint: endpoint, bucket: bucket, basePath: "", relativePath: cleanKey, virtualHostedStyle: profile.s3VirtualHostedStyle)
+        return cleanKey
+    }
+
+    private func listS3(prefix: String, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> [CloudStorageItem] {
+        let creds = try await resolveS3Credentials(profile: profile, secret: secret)
+        let cleanPrefix = prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let s3Prefix = cleanPrefix.isEmpty ? "" : "\(cleanPrefix)/"
+        let baseBuilt = AWSSigV4Signer.buildS3ObjectURL(
+            endpoint: creds.endpoint,
+            bucket: creds.bucket,
+            basePath: "",
+            relativePath: "",
+            virtualHostedStyle: creds.virtualHostedStyle
+        )
+        let emptyHash = AWSSigV4Signer.sha256Hex(of: Data())
+
+        var out: [CloudStorageItem] = []
+        var seenFolderPaths = Set<String>()
+        var seenFileKeys = Set<String>()
+        var continuationToken: String? = nil
+
+        for _ in 0..<50 {
+            try Task.checkCancellation()
+            var comps = try Self.requireURLComponents(url: baseBuilt.url)
+            var q = [
+                URLQueryItem(name: "delimiter", value: "/"),
+                URLQueryItem(name: "list-type", value: "2"),
+                URLQueryItem(name: "max-keys", value: "1000")
+            ]
+            if !s3Prefix.isEmpty {
+                q.append(URLQueryItem(name: "prefix", value: s3Prefix))
+            }
+            if let token = continuationToken, !token.isEmpty {
+                q.append(URLQueryItem(name: "continuation-token", value: token))
+            }
+            comps.queryItems = q
+            let listURL = try Self.finalizeURL(comps, label: creds.endpoint.absoluteString)
+
+            var req = URLRequest(url: listURL)
+            req.timeoutInterval = 25
+            for (k, v) in AWSSigV4Signer.signedHeaders(
+                method: "GET",
+                url: listURL,
+                region: creds.region,
+                accessKey: creds.accessKey,
+                secretKey: creds.secretKey,
+                payloadSHA256: emptyHash
+            ) {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code) else {
+                throw LinkedStorageExporter.ExportError.remoteRejected(code, String(data: data.prefix(160), encoding: .utf8) ?? "")
+            }
+            let xml = String(data: data, encoding: .utf8) ?? ""
+
+            // Parse folders (<CommonPrefixes><Prefix>...</Prefix></CommonPrefixes>)
+            for block in allXMLBlocks(in: xml, localName: "CommonPrefixes") {
+                if let p = firstXMLTagValue(in: block, localName: "Prefix") {
+                    let trimmed = p.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    if trimmed == cleanPrefix || trimmed.isEmpty { continue }
+                    guard seenFolderPaths.insert(trimmed).inserted else { continue }
+                    let name = (trimmed as NSString).lastPathComponent
+                    out.append(
+                        CloudStorageItem(
+                            id: trimmed,
+                            name: name,
+                            path: trimmed,
+                            isFolder: true,
+                            sizeBytes: 0,
+                            modifiedAt: nil,
+                            mimeType: nil,
+                            thumbnailURL: nil,
+                            mediaKind: nil,
+                            profileID: profile.id,
+                            extraID: trimmed
+                        )
+                    )
+                }
+            }
+            // Parse files (<Contents><Key>...</Key><Size>...</Size></Contents>)
+            for block in allXMLBlocks(in: xml, localName: "Contents") {
+                guard let key = firstXMLTagValue(in: block, localName: "Key"), !key.hasSuffix("/"), key != s3Prefix else { continue }
+                guard seenFileKeys.insert(key).inserted else { continue }
+                let name = (key as NSString).lastPathComponent
+                let size = Int64(firstXMLTagValue(in: block, localName: "Size") ?? "") ?? 0
+                out.append(
+                    CloudStorageItem(
+                        id: key,
+                        name: name,
+                        path: key,
+                        isFolder: false,
+                        sizeBytes: size,
+                        modifiedAt: nil,
+                        mimeType: nil,
+                        thumbnailURL: nil,
+                        mediaKind: CloudStorageItem.classifyMediaKind(name: name, mimeType: nil),
+                        profileID: profile.id,
+                        extraID: key
+                    )
+                )
+            }
+
+            let isTruncated = firstXMLTagValue(in: xml, localName: "IsTruncated")?.lowercased() == "true"
+            let nextToken = firstXMLTagValue(in: xml, localName: "NextContinuationToken")
+            if isTruncated, let nextToken, !nextToken.isEmpty {
+                continuationToken = nextToken
+            } else {
+                break
+            }
+        }
+        return out.sorted { ($0.isFolder ? 0 : 1, $0.name.lowercased()) < ($1.isFolder ? 0 : 1, $1.name.lowercased()) }
+    }
+
+    private func createS3Folder(name: String, inPath: String, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws {
+        let creds = try await resolveS3Credentials(profile: profile, secret: secret)
+        let built = AWSSigV4Signer.buildS3ObjectURL(
+            endpoint: creds.endpoint,
+            bucket: creds.bucket,
+            basePath: inPath,
+            relativePath: name,
+            virtualHostedStyle: creds.virtualHostedStyle,
+            isFolder: true
+        )
+        let emptyData = Data()
+        let emptyHash = AWSSigV4Signer.sha256Hex(of: emptyData)
+        var req = URLRequest(url: built.url)
+        req.httpMethod = "PUT"
+        req.timeoutInterval = 30
+        for (k, v) in AWSSigV4Signer.signedHeaders(
+            method: "PUT",
+            url: built.url,
+            region: creds.region,
+            accessKey: creds.accessKey,
+            secretKey: creds.secretKey,
+            payloadSHA256: emptyHash,
+            extraHeaders: ["content-type": "application/x-directory"]
+        ) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let (data, resp) = try await MeineNetwork.ephemeralSession.upload(for: req, from: emptyData)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            throw LinkedStorageExporter.ExportError.remoteRejected(code, String(data: data.prefix(160), encoding: .utf8) ?? "Không tạo được thư mục S3")
+        }
+    }
+
+    private func listAllS3Keys(under prefix: String, creds: S3ResolvedCredentials) async throws -> [String] {
+        let baseBuilt = AWSSigV4Signer.buildS3ObjectURL(
+            endpoint: creds.endpoint,
+            bucket: creds.bucket,
+            basePath: "",
+            relativePath: "",
+            virtualHostedStyle: creds.virtualHostedStyle
+        )
+        let emptyHash = AWSSigV4Signer.sha256Hex(of: Data())
+        var keys: [String] = []
+        var continuationToken: String? = nil
+
+        for _ in 0..<50 {
+            try Task.checkCancellation()
+            var comps = try Self.requireURLComponents(url: baseBuilt.url)
+            var q = [
+                URLQueryItem(name: "list-type", value: "2"),
+                URLQueryItem(name: "max-keys", value: "1000"),
+                URLQueryItem(name: "prefix", value: prefix)
+            ]
+            if let token = continuationToken, !token.isEmpty {
+                q.append(URLQueryItem(name: "continuation-token", value: token))
+            }
+            comps.queryItems = q
+            let listURL = try Self.finalizeURL(comps, label: creds.endpoint.absoluteString)
+            var req = URLRequest(url: listURL)
+            req.timeoutInterval = 25
+            for (k, v) in AWSSigV4Signer.signedHeaders(
+                method: "GET",
+                url: listURL,
+                region: creds.region,
+                accessKey: creds.accessKey,
+                secretKey: creds.secretKey,
+                payloadSHA256: emptyHash
+            ) {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code) else {
+                throw LinkedStorageExporter.ExportError.remoteRejected(code, String(data: data.prefix(160), encoding: .utf8) ?? "")
+            }
+            let xml = String(data: data, encoding: .utf8) ?? ""
+            for block in allXMLBlocks(in: xml, localName: "Contents") {
+                if let key = firstXMLTagValue(in: block, localName: "Key"), !key.isEmpty {
+                    keys.append(key)
+                }
+            }
+            let isTruncated = firstXMLTagValue(in: xml, localName: "IsTruncated")?.lowercased() == "true"
+            let nextToken = firstXMLTagValue(in: xml, localName: "NextContinuationToken")
+            if isTruncated, let nextToken, !nextToken.isEmpty {
+                continuationToken = nextToken
+            } else {
+                break
+            }
+        }
+        return keys
+    }
+
+    private func copyS3Object(sourceKey: String, destKey: String, isFolder: Bool, creds: S3ResolvedCredentials) async throws {
+        let destBuilt = AWSSigV4Signer.buildS3ObjectURL(
+            endpoint: creds.endpoint,
+            bucket: creds.bucket,
+            basePath: "",
+            relativePath: destKey,
+            virtualHostedStyle: creds.virtualHostedStyle,
+            isFolder: isFolder
+        )
+        let trimmedSource = sourceKey.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let fullSourceKey = isFolder ? "\(trimmedSource)/" : trimmedSource
+        let encodedBucket = AWSSigV4Signer.awsEncodeComponent(creds.bucket)
+        let copySourceHeader = "/\(encodedBucket)/\(AWSSigV4Signer.awsEncodePath(fullSourceKey))"
+        let emptyHash = AWSSigV4Signer.sha256Hex(of: Data())
+
+        var req = URLRequest(url: destBuilt.url)
+        req.httpMethod = "PUT"
+        req.timeoutInterval = 120
+        for (k, v) in AWSSigV4Signer.signedHeaders(
+            method: "PUT",
+            url: destBuilt.url,
+            region: creds.region,
+            accessKey: creds.accessKey,
+            secretKey: creds.secretKey,
+            payloadSHA256: emptyHash,
+            extraHeaders: ["x-amz-copy-source": copySourceHeader]
+        ) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let (data, resp) = try await MeineNetwork.ephemeralSession.upload(for: req, from: Data())
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let body = String(data: data.prefix(400), encoding: .utf8) ?? ""
+        guard (200..<300).contains(code), !body.contains("<Error>") else {
+            throw LinkedStorageExporter.ExportError.remoteRejected(code, body.isEmpty ? "S3 CopyObject thất bại" : body)
+        }
+    }
+
+    private func deleteS3SingleObject(key: String, isFolder: Bool, creds: S3ResolvedCredentials) async throws {
+        let built = AWSSigV4Signer.buildS3ObjectURL(
+            endpoint: creds.endpoint,
+            bucket: creds.bucket,
+            basePath: "",
+            relativePath: key,
+            virtualHostedStyle: creds.virtualHostedStyle,
+            isFolder: isFolder
+        )
+        var del = URLRequest(url: built.url)
+        del.httpMethod = "DELETE"
+        del.timeoutInterval = 30
+        let emptyHash = AWSSigV4Signer.sha256Hex(of: Data())
+        for (k, v) in AWSSigV4Signer.signedHeaders(
+            method: "DELETE",
+            url: built.url,
+            region: creds.region,
+            accessKey: creds.accessKey,
+            secretKey: creds.secretKey,
+            payloadSHA256: emptyHash
+        ) {
+            del.setValue(v, forHTTPHeaderField: k)
+        }
+        let (data, resp) = try await MeineNetwork.ephemeralSession.data(for: del)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) || code == 404 else {
+            throw LinkedStorageExporter.ExportError.remoteRejected(code, String(data: data.prefix(160), encoding: .utf8) ?? "Không xoá được đối tượng S3")
+        }
+    }
+
+    private func deleteS3Path(_ remotePath: String, isDirectory: Bool, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws {
+        let creds = try await resolveS3Credentials(profile: profile, secret: secret)
+        let cleanKey = normalizeS3Key(remotePath, bucket: creds.bucket)
+        guard !cleanKey.isEmpty else { return }
+
+        if !isDirectory {
+            try await deleteS3SingleObject(key: cleanKey, isFolder: false, creds: creds)
+            return
+        }
+
+        let folderPrefix = "\(cleanKey)/"
+        let childKeys = try await listAllS3Keys(under: folderPrefix, creds: creds)
+        for key in childKeys {
+            try await deleteS3SingleObject(key: key, isFolder: key.hasSuffix("/"), creds: creds)
+        }
+        try? await deleteS3SingleObject(key: cleanKey, isFolder: true, creds: creds)
+    }
+
+    private func renameS3Item(item: CloudStorageItem, to newName: String, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws {
+        let creds = try await resolveS3Credentials(profile: profile, secret: secret)
+        let oldKey = normalizeS3Key(item.path, bucket: creds.bucket)
+        guard !oldKey.isEmpty else { return }
+        let parent = (oldKey as NSString).deletingLastPathComponent
+        let newKey = (parent.isEmpty || parent == "/" || parent == ".") ? newName : "\(parent)/\(newName)"
+        guard oldKey != newKey else { return }
+
+        if !item.isFolder {
+            try await copyS3Object(sourceKey: oldKey, destKey: newKey, isFolder: false, creds: creds)
+            try await deleteS3SingleObject(key: oldKey, isFolder: false, creds: creds)
+            return
+        }
+
+        let oldPrefix = "\(oldKey)/"
+        let newPrefix = "\(newKey)/"
+        let childKeys = try await listAllS3Keys(under: oldPrefix, creds: creds)
+        if childKeys.isEmpty {
+            try await createS3Folder(name: newName, inPath: (parent == "/" || parent == ".") ? "" : parent, profile: profile, secret: secret)
+            try? await deleteS3SingleObject(key: oldKey, isFolder: true, creds: creds)
+            return
+        }
+        for key in childKeys {
+            let suffix = key.hasPrefix(oldPrefix) ? String(key.dropFirst(oldPrefix.count)) : key
+            let destObjKey = newPrefix + suffix
+            let isMarker = key.hasSuffix("/")
+            try await copyS3Object(sourceKey: key, destKey: destObjKey, isFolder: isMarker, creds: creds)
+            try await deleteS3SingleObject(key: key, isFolder: isMarker, creds: creds)
+        }
+    }
+
+    private func resolveS3Stream(canonicalKey: String, suggestedName: String?, profile: LinkedStorageProfile, secret: LinkedStorageSecret?) async throws -> CloudStorageStreamTicket {
+        let creds = try await resolveS3Credentials(profile: profile, secret: secret)
+        let cleanKey = normalizeS3Key(canonicalKey, bucket: creds.bucket)
+        let built = AWSSigV4Signer.buildS3ObjectURL(
+            endpoint: creds.endpoint,
+            bucket: creds.bucket,
+            basePath: "",
+            relativePath: cleanKey,
+            virtualHostedStyle: creds.virtualHostedStyle
+        )
         guard let signed = AWSSigV4Signer.presignedGetURL(
             url: built.url,
-            region: profile.region ?? "auto",
-            accessKey: ak,
-            secretKey: sk,
+            region: creds.region,
+            accessKey: creds.accessKey,
+            secretKey: creds.secretKey,
             expiresSeconds: 7200
         ) else {
             throw LinkedStorageExporter.ExportError.invalidEndpoint(built.url.absoluteString)
@@ -1848,7 +2561,9 @@ actor CloudStorageRouter {
 
     private func listLocalDirectory(_ dirURL: URL, relativePrefix: String, profileID: String) -> [CloudStorageItem] {
         let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
+        let showHidden = UserDefaults.standard.bool(forKey: "meine.files.showHidden")
+        let options: FileManager.DirectoryEnumerationOptions = showHidden ? [] : [.skipsHiddenFiles]
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: keys, options: options) else {
             return []
         }
         return urls.map { u in

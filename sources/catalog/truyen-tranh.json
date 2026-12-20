@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.manga",
   "name": "Meine · Truyện Tranh",
-  "version": "5.50.2",
+  "version": "5.50.3",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/truyen-tranh.json",
   "passwordProtected": false,
   "design": {
@@ -828,21 +828,71 @@
     },
     {
       "id": "vbook-850adfa95a",
-      "kind": "vbookJS",
+      "kind": "wpManga",
       "name": "Mino Truyện",
       "category": "Truyện tranh",
       "isNSFW": false,
       "enabled": true,
       "config": {
-        "pluginZipURL": "https://cdn.jsdelivr.net/gh/kur21/vbook-ext@main/minotruyen/plugin.zip",
-        "sourceURL": "https://minotruyenv1.com",
         "baseURL": "https://minotruyenv1.com",
-        "pluginType": "comic",
-        "pluginName": "Mino Truyện",
-        "locale": "vi_VN",
+        "apiURL": "https://api.cloudkk-v2.xyz",
+        "category": "comics",
+        "minoCategory": "comics",
+        "mirrors": [
+          "https://minotruyenv1.com",
+          "https://minotruyen.pages.dev"
+        ],
+        "lang": "vi",
         "defaultKind": "manga",
+        "sourceName": "Mino Truyện",
         "nsfw": false,
-        "description": "Đọc truyện tranh Mino Truyện (thay thế Hắc Ám Chi Các)"
+        "description": "Đọc truyện tranh Mino Truyện · Comics/Manhwa/Manhua (Native JSON API)"
+      }
+    },
+    {
+      "id": "mino-manga-native",
+      "kind": "wpManga",
+      "name": "Mino Manga",
+      "category": "Truyện tranh",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "baseURL": "https://minotruyenv1.com",
+        "apiURL": "https://api.cloudkk-v2.xyz",
+        "category": "manga",
+        "minoCategory": "manga",
+        "mirrors": [
+          "https://minotruyenv1.com",
+          "https://minotruyen.pages.dev"
+        ],
+        "lang": "vi",
+        "defaultKind": "manga",
+        "sourceName": "Mino Manga",
+        "nsfw": false,
+        "description": "Đọc Manga Nhật Bản trên Mino Truyện (Native JSON API)"
+      }
+    },
+    {
+      "id": "mino-hentai-native",
+      "kind": "wpManga",
+      "name": "Mino Truyện 18+",
+      "category": "Truyện tranh",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "baseURL": "https://minotruyenv1.com",
+        "apiURL": "https://api.cloudkk-v2.xyz",
+        "category": "hentai",
+        "minoCategory": "hentai",
+        "mirrors": [
+          "https://minotruyenv1.com",
+          "https://minotruyen.pages.dev"
+        ],
+        "lang": "vi",
+        "defaultKind": "manga",
+        "sourceName": "Mino Truyện 18+",
+        "nsfw": true,
+        "description": "Đọc truyện tranh 18+ Hentai trên Mino Truyện (Native JSON API)"
       }
     },
     {

@@ -627,6 +627,7 @@ struct PersonalSourceBuilderSheet: View {
             case .alist, .megaAlist: return .alist
             case .s3: return .s3Public
             case .webdav: return .webdav
+            case .sftp, .ftp, .nfs: return .webdav
             case .localDocuments, .localBookmark: return .local
             }
         }()

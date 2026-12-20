@@ -895,8 +895,8 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         let scriptHash: String
         let weight: Int
         let queue: DispatchQueue
-        let vm: JSVirtualMachine
-        let ctx: JSContext
+        var vm: JSVirtualMachine?
+        var ctx: JSContext?
         let domStore: CheerioDOMStore
         var lastUsed: Date
         var callCount: Int = 0
@@ -910,6 +910,16 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
             self.ctx = ctx
             self.domStore = domStore
             self.lastUsed = Date()
+        }
+
+        func teardownOnQueue() {
+            queue.async { [self] in
+                if let jsRef = self.ctx?.jsGlobalContextRef {
+                    JSGarbageCollect(jsRef)
+                }
+                self.ctx = nil
+                self.vm = nil
+            }
         }
     }
 
@@ -965,10 +975,18 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         #endif
     }
 
+    private func retireContexts(_ entries: [PooledContext]) {
+        for entry in entries {
+            entry.teardownOnQueue()
+        }
+    }
+
     func evictAllContexts() {
         lock.lock()
+        let evicted = Array(pool.values)
         pool.removeAll(keepingCapacity: false)
         lock.unlock()
+        retireContexts(evicted)
     }
 
     private static var musicScriptDiskDir: URL {
@@ -994,8 +1012,10 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
             return
         }
         scriptCache.removeAll(keepingCapacity: false)
+        let evicted = Array(pool.values)
         pool.removeAll(keepingCapacity: false)
         lock.unlock()
+        retireContexts(evicted)
         if let files = try? FileManager.default.contentsOfDirectory(at: Self.musicScriptDiskDir, includingPropertiesForKeys: nil) {
             for f in files where f.pathExtension.lowercased() == "js" {
                 try? FileManager.default.removeItem(at: f)
@@ -1118,7 +1138,7 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
                         budgetSeconds: budgetSeconds
                     )
                     entry.callCount &+= 1
-                    if entry.callCount % 16 == 0, let jsRef = entry.ctx.jsGlobalContextRef {
+                    if entry.callCount % 16 == 0, let jsRef = entry.ctx?.jsGlobalContextRef {
                         JSGarbageCollect(jsRef)
                     }
                     continuation.resume(returning: result)
@@ -1137,8 +1157,11 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
                 }
                 let q = DispatchQueue(label: "meine.musicfree.test", qos: .userInitiated)
                 q.async {
-                    let vm = JSVirtualMachine()!
-                    let ctx = JSContext(virtualMachine: vm)!
+                    guard let vm = JSVirtualMachine(),
+                          let ctx = JSContext(virtualMachine: vm) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
                     let dom = CheerioDOMStore()
                     self.installSandbox(into: ctx, domStore: dom)
                     let wrapped = """
@@ -1183,6 +1206,7 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
 
         let hash = resolvedHash ?? StableHash.sha256Hex(of: script)
 
+        var evicted: [PooledContext] = []
         lock.lock()
         if let existing = pool[pluginKey], existing.scriptHash == hash {
             existing.lastUsed = Date()
@@ -1193,10 +1217,13 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         var totalWeight = pool.values.reduce(0) { $0 + $1.weight }
         while totalWeight + weight > maxPoolWeight,
               let oldest = pool.values.min(by: { $0.lastUsed < $1.lastUsed }) {
-            pool.removeValue(forKey: oldest.key)
+            if let removed = pool.removeValue(forKey: oldest.key) {
+                evicted.append(removed)
+            }
             totalWeight -= oldest.weight
         }
         lock.unlock()
+        retireContexts(evicted)
 
         guard let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else { return nil }
         let dom = CheerioDOMStore()
@@ -1225,8 +1252,11 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         let q = DispatchQueue(label: "meine.musicfree.ctx.\(pluginKey)", qos: .userInitiated)
         let entry = PooledContext(key: pluginKey, scriptHash: hash, weight: weight, queue: q, vm: vm, ctx: ctx, domStore: dom)
         lock.lock()
-        pool[pluginKey] = entry
+        let replaced = pool.updateValue(entry, forKey: pluginKey)
         lock.unlock()
+        if let replaced {
+            replaced.teardownOnQueue()
+        }
         return entry
     }
 
@@ -1236,7 +1266,7 @@ final class MusicFreeJSRuntime: @unchecked Sendable {
         args: [JSONValue],
         budgetSeconds: TimeInterval
     ) -> JSONValue? {
-        let ctx = entry.ctx
+        guard let ctx = entry.ctx else { return nil }
         let deadline = Date().addingTimeInterval(budgetSeconds)
         let foundationArgs: [Any] = args.map { $0.toSwiftFoundationObject() ?? NSNull() }
         ctx.setObject(foundationArgs, forKeyedSubscript: "__mf_call_args" as NSString)
@@ -2277,8 +2307,8 @@ final class LXMusicJSRuntime: @unchecked Sendable {
         let key: String
         let scriptHash: String
         let queue: DispatchQueue
-        let vm: JSVirtualMachine
-        let ctx: JSContext
+        var vm: JSVirtualMachine?
+        var ctx: JSContext?
         let supportedSources: [String: [String]] // e.g. ["wy": ["128k","320k","flac"]]
         var lastUsed: Date
         var callCount: Int = 0
@@ -2291,6 +2321,16 @@ final class LXMusicJSRuntime: @unchecked Sendable {
             self.ctx = ctx
             self.supportedSources = supportedSources
             self.lastUsed = Date()
+        }
+
+        func teardownOnQueue() {
+            queue.async { [self] in
+                if let jsRef = self.ctx?.jsGlobalContextRef {
+                    JSGarbageCollect(jsRef)
+                }
+                self.ctx = nil
+                self.vm = nil
+            }
         }
     }
 
@@ -2313,10 +2353,18 @@ final class LXMusicJSRuntime: @unchecked Sendable {
         #endif
     }
 
+    private func retireEntries(_ entries: [LXContextEntry]) {
+        for entry in entries {
+            entry.teardownOnQueue()
+        }
+    }
+
     func evictAll() {
         lock.lock()
+        let evicted = Array(pool.values)
         pool.removeAll(keepingCapacity: false)
         lock.unlock()
+        retireEntries(evicted)
     }
 
     func supportedSources(key: String, script: String, scriptHash: String? = nil) async -> [String: [String]] {
@@ -2349,7 +2397,7 @@ final class LXMusicJSRuntime: @unchecked Sendable {
                 entry.queue.async {
                     let result = self.invokeMusicURLSync(entry: entry, source: source, musicInfoJSON: boxedInfo, quality: quality)
                     entry.callCount &+= 1
-                    if entry.callCount % 16 == 0, let jsRef = entry.ctx.jsGlobalContextRef {
+                    if entry.callCount % 16 == 0, let jsRef = entry.ctx?.jsGlobalContextRef {
                         JSGarbageCollect(jsRef)
                     }
                     continuation.resume(returning: result)
@@ -2360,6 +2408,7 @@ final class LXMusicJSRuntime: @unchecked Sendable {
 
     private func acquire(key: String, script: String, scriptHash: String? = nil) -> LXContextEntry? {
         let hash = scriptHash ?? StableHash.sha256Hex(of: script)
+        var evicted: [LXContextEntry] = []
         lock.lock()
         if let existing = pool[key], existing.scriptHash == hash {
             existing.lastUsed = Date()
@@ -2368,9 +2417,12 @@ final class LXMusicJSRuntime: @unchecked Sendable {
         }
         while pool.count >= maxPoolCount,
               let oldest = pool.values.min(by: { $0.lastUsed < $1.lastUsed }) {
-            pool.removeValue(forKey: oldest.key)
+            if let removed = pool.removeValue(forKey: oldest.key) {
+                evicted.append(removed)
+            }
         }
         lock.unlock()
+        retireEntries(evicted)
 
         guard let vm = JSVirtualMachine(), let ctx = JSContext(virtualMachine: vm) else { return nil }
         installLXSandbox(into: ctx)
@@ -2390,13 +2442,16 @@ final class LXMusicJSRuntime: @unchecked Sendable {
         let q = DispatchQueue(label: "meine.lx.ctx.\(key)", qos: .userInitiated)
         let entry = LXContextEntry(key: key, scriptHash: hash, queue: q, vm: vm, ctx: ctx, supportedSources: sourcesMap)
         lock.lock()
-        pool[key] = entry
+        let replaced = pool.updateValue(entry, forKey: key)
         lock.unlock()
+        if let replaced {
+            replaced.teardownOnQueue()
+        }
         return entry
     }
 
     private func invokeMusicURLSync(entry: LXContextEntry, source: String, musicInfoJSON: String, quality: String) -> String? {
-        let ctx = entry.ctx
+        guard let ctx = entry.ctx else { return nil }
         ctx.setObject(source, forKeyedSubscript: "__lx_req_source" as NSString)
         ctx.setObject(musicInfoJSON, forKeyedSubscript: "__lx_req_info_json" as NSString)
         ctx.setObject(quality, forKeyedSubscript: "__lx_req_quality" as NSString)

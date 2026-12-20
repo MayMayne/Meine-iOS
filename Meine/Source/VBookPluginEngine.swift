@@ -5160,6 +5160,16 @@ enum VBookUpstreamEngine {
                 error: "Plugin Nuvio (.js) là trình tìm luồng phát (stream resolver) — hãy dùng kèm Stremio Addon (manifest.json) để duyệt danh mục phim."
             )
         }
+        if MinoTruyenNativeEngine.isMinoTruyenConfig(config) {
+            return await MinoTruyenNativeEngine.fetchCatalogPage(
+                upstreamID: upstreamID,
+                config: config,
+                sort: sort,
+                page: page,
+                genre: genre,
+                includeNSFW: config["nsfw"]?.bool == true || config["isNSFW"]?.bool == true
+            )
+        }
         guard let zipURL = config["pluginZipURL"]?.string ?? config["url"]?.string,
               let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else {
             return CatalogPageResult(items: [], hasNextPage: false, nextPage: page, error: "Không tải được gói plugin vBook (.zip).")
@@ -5351,6 +5361,15 @@ enum VBookUpstreamEngine {
     }
 
     static func search(upstreamID: String, config: JSONValue, query: String, page: Int = 1) async -> (items: [CatalogItem], error: String?) {
+        if MinoTruyenNativeEngine.isMinoTruyenConfig(config) {
+            return await MinoTruyenNativeEngine.search(
+                upstreamID: upstreamID,
+                config: config,
+                query: query,
+                page: page,
+                includeNSFW: config["nsfw"]?.bool == true || config["isNSFW"]?.bool == true
+            )
+        }
         guard let zipURL = config["pluginZipURL"]?.string ?? config["url"]?.string,
               let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL),
               let searchFile = pkg.manifest.script["search"] else {
@@ -5372,6 +5391,9 @@ enum VBookUpstreamEngine {
     }
 
     static func fetchGenres(config: JSONValue) async -> [SourceGenre] {
+        if MinoTruyenNativeEngine.isMinoTruyenConfig(config) {
+            return await MinoTruyenNativeEngine.fetchGenres(config: config)
+        }
         guard let zipURL = config["pluginZipURL"]?.string ?? config["url"]?.string,
               let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else {
             return []
@@ -5396,6 +5418,11 @@ enum VBookUpstreamEngine {
         }
         let zipURL = parts[1]
         let rawBookURL = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawBookURL.isEmpty,
+           (MinoTruyenNativeEngine.isMinoTruyenHost(rawBookURL) || MinoTruyenNativeEngine.isMinoTruyenPluginZipURL(zipURL)),
+           let nativeWork = await MinoTruyenNativeEngine.fetchWorkDetail(work: work, rawTarget: rawBookURL, source: source) {
+            return nativeWork
+        }
         guard !rawBookURL.isEmpty,
               let pkg = await VBookPackageStore.shared.loadPackage(fromZipURL: zipURL) else {
             recordDetailDiagnostic("Không tải được gói plugin vBook.")
@@ -6094,6 +6121,25 @@ enum VBookUpstreamEngine {
     /// Resolves comic page URLs from `vbook://chap|<zipURL>|<chapURL>`
     static func resolveComicPages(detailSchemeURL: String) async -> [String] {
         clearComicPageDiagnostic()
+        if detailSchemeURL.hasPrefix("vbook://chap|") {
+            let parts = String(detailSchemeURL.dropFirst("vbook://".count))
+                .split(separator: "|", maxSplits: 2)
+                .map(String.init)
+            if parts.count == 3 {
+                let fastZip = parts[1]
+                let fastChap = Self.stripWPMangaPrefix(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fastChap.isEmpty,
+                   (MinoTruyenNativeEngine.isMinoTruyenHost(fastChap) || MinoTruyenNativeEngine.isMinoTruyenPluginZipURL(fastZip)) {
+                    let nativePages = await MinoTruyenNativeEngine.resolveChapterPages(rawTarget: fastChap)
+                    if !nativePages.isEmpty {
+                        return nativePages
+                    }
+                    if let diag = MangaChapterPageResolver.takeLastDiagnostic() {
+                        recordComicPageDiagnostic(diag)
+                    }
+                }
+            }
+        }
         guard let (pkg, zipURL, chapURL, effectiveHost) = await unpackChapScheme(detailSchemeURL) else {
             recordComicPageDiagnostic("Liên kết chương vBook không hợp lệ hoặc không tải được plugin.")
             return []

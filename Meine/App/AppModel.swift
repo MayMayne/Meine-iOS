@@ -169,7 +169,9 @@ final class AppModel {
     var novelReaderDefaults = NovelReaderDefaults()
     var shortsDefaults = ShortsPlayerDefaults()
     var localBookmarks: [LocalFolderBookmark] = []
-    var linkedStorageProfiles: [LinkedStorageProfile] = []
+    var linkedStorageProfiles: [LinkedStorageProfile] = [] {
+        didSet { syncShareExtensionTargets() }
+    }
     var activeLinkedStorageID: String? = nil
     var pendingMagnetURL: String? = nil
     var pendingVaultTabRequest: String? = nil
@@ -268,9 +270,253 @@ final class AppModel {
     @ObservationIgnored private var hydratedUpstreamKeys: Set<String> = []
     @ObservationIgnored private var failedBrowseUpstreamsBySource: [String: Set<String>] = [:]
     private(set) var autoFailoverGeneration: Int = 0
-    var activeRootTab: Int = 0 {
-        didSet { refreshActiveCanvasSourceDesign() }
+    private static let rootTabOrderKey = "meine.ui.rootTabOrder.v1"
+    private static let hiddenRootTabsKey = "meine.ui.hiddenRootTabs.v1"
+    private static let rememberLastTabKey = "meine.ui.rememberLastTab.v1"
+    private static let lastOpenedTabKey = "meine.ui.lastOpenedTab.v1"
+    private static let cinemaSeriesSpeedKey = "meine.cinema.seriesSpeed.v1"
+    private static let cinemaSeriesSubtitleKey = "meine.cinema.seriesSubtitle.v1"
+    private static let cinemaItemSubOffsetKey = "meine.cinema.itemSubOffset.v1"
+    private static let audioVizPresetKey = "meine.audio.visualizerPreset.v1"
+    private static let audioVizPaletteKey = "meine.audio.visualizerPalette.v1"
+
+    var rootTabOrder: [MeineRootTab] = MeineRootTab.defaultOrder {
+        didSet {
+            let raw = rootTabOrder.map(\.rawValue)
+            UserDefaults.standard.set(raw, forKey: Self.rootTabOrderKey)
+        }
     }
+    var hiddenRootTabs: Set<MeineRootTab> = [] {
+        didSet {
+            let safe = hiddenRootTabs.filter(\.canBeHidden)
+            if safe != hiddenRootTabs {
+                hiddenRootTabs = safe
+                return
+            }
+            UserDefaults.standard.set(safe.map(\.rawValue), forKey: Self.hiddenRootTabsKey)
+        }
+    }
+    var rememberLastOpenedTab: Bool = true {
+        didSet {
+            UserDefaults.standard.set(rememberLastOpenedTab, forKey: Self.rememberLastTabKey)
+        }
+    }
+    var orderedVisibleRootTabs: [MeineRootTab] {
+        var seen = Set<MeineRootTab>()
+        var result: [MeineRootTab] = []
+        for t in rootTabOrder where !hiddenRootTabs.contains(t) && !seen.contains(t) {
+            seen.insert(t)
+            result.append(t)
+        }
+        for t in MeineRootTab.defaultOrder where !hiddenRootTabs.contains(t) && !seen.contains(t) {
+            seen.insert(t)
+            result.append(t)
+        }
+        if !result.contains(.settings) { result.append(.settings) }
+        if !result.contains(.home) { result.insert(.home, at: 0) }
+        return result
+    }
+
+    var activeRootTab: Int = 0 {
+        didSet {
+            refreshActiveCanvasSourceDesign()
+            if rememberLastOpenedTab {
+                UserDefaults.standard.set(activeRootTab, forKey: Self.lastOpenedTabKey)
+            }
+        }
+    }
+    var audioVisualizerPresetRaw: String = UserDefaults.standard.string(forKey: "meine.audio.visualizerPreset.v1") ?? "audioTunnel" {
+        didSet { UserDefaults.standard.set(audioVisualizerPresetRaw, forKey: Self.audioVizPresetKey) }
+    }
+    var audioVisualizerPaletteRaw: String = UserDefaults.standard.string(forKey: "meine.audio.visualizerPalette.v1") ?? "neonCyber" {
+        didSet { UserDefaults.standard.set(audioVisualizerPaletteRaw, forKey: Self.audioVizPaletteKey) }
+    }
+
+    struct ShareUploadDeletePrompt: Identifiable, Hashable, Sendable {
+        let id = UUID()
+        var fileName: String
+        var serverName: String
+        var localPathsToDelete: [String]
+    }
+    var pendingShareUploadDeletePrompt: ShareUploadDeletePrompt? = nil
+    @ObservationIgnored private var isRunningBackgroundTranslations: Bool = false
+    @ObservationIgnored private var memoryWarningObserverToken: NSObjectProtocol? = nil
+
+    func savedPlaybackRate(forSeriesKey key: String) -> Float? {
+        guard cinemaDefaults.rememberPerSeriesPlaybackSpeed, !key.isEmpty else { return nil }
+        let dict = UserDefaults.standard.dictionary(forKey: Self.cinemaSeriesSpeedKey) as? [String: Double]
+        guard let v = dict?[key], v >= 0.25, v <= 4.0 else { return nil }
+        return Float(v)
+    }
+
+    func savePlaybackRate(_ rate: Float, forSeriesKey key: String) {
+        guard cinemaDefaults.rememberPerSeriesPlaybackSpeed, !key.isEmpty else { return }
+        var dict = (UserDefaults.standard.dictionary(forKey: Self.cinemaSeriesSpeedKey) as? [String: Double]) ?? [:]
+        dict[key] = Double(min(max(rate, 0.25), 4.0))
+        if dict.count > 200 {
+            let trimmed = Dictionary(uniqueKeysWithValues: Array(dict.suffix(150)))
+            dict = trimmed
+        }
+        UserDefaults.standard.set(dict, forKey: Self.cinemaSeriesSpeedKey)
+    }
+
+    func savedSubtitlePreference(forSeriesKey key: String) -> String? {
+        guard cinemaDefaults.rememberSubtitleSelection, !key.isEmpty else { return nil }
+        let dict = UserDefaults.standard.dictionary(forKey: Self.cinemaSeriesSubtitleKey) as? [String: String]
+        return dict?[key]
+    }
+
+    func saveSubtitlePreference(_ identifier: String, forSeriesKey key: String) {
+        guard cinemaDefaults.rememberSubtitleSelection, !key.isEmpty else { return }
+        var dict = (UserDefaults.standard.dictionary(forKey: Self.cinemaSeriesSubtitleKey) as? [String: String]) ?? [:]
+        dict[key] = identifier
+        if dict.count > 200 {
+            dict = Dictionary(uniqueKeysWithValues: Array(dict.suffix(150)))
+        }
+        UserDefaults.standard.set(dict, forKey: Self.cinemaSeriesSubtitleKey)
+    }
+
+    func savedSubtitleDelay(forItemKey key: String) -> Double? {
+        guard !key.isEmpty else { return nil }
+        let dict = UserDefaults.standard.dictionary(forKey: Self.cinemaItemSubOffsetKey) as? [String: Double]
+        return dict?[key]
+    }
+
+    func saveSubtitleDelay(_ offset: Double, forItemKey key: String) {
+        guard !key.isEmpty else { return }
+        var dict = (UserDefaults.standard.dictionary(forKey: Self.cinemaItemSubOffsetKey) as? [String: Double]) ?? [:]
+        if abs(offset) < 0.01 {
+            dict.removeValue(forKey: key)
+        } else {
+            dict[key] = min(max(offset, -30.0), 30.0)
+        }
+        if dict.count > 300 {
+            dict = Dictionary(uniqueKeysWithValues: Array(dict.suffix(200)))
+        }
+        UserDefaults.standard.set(dict, forKey: Self.cinemaItemSubOffsetKey)
+    }
+
+    private func restoreTabMenuPreferences() {
+        if let rawOrder = UserDefaults.standard.stringArray(forKey: Self.rootTabOrderKey) {
+            let mapped = rawOrder.compactMap(MeineRootTab.init(rawValue:))
+            if !mapped.isEmpty {
+                var dedup: [MeineRootTab] = []
+                for t in mapped where !dedup.contains(t) { dedup.append(t) }
+                for t in MeineRootTab.defaultOrder where !dedup.contains(t) { dedup.append(t) }
+                rootTabOrder = dedup
+            }
+        }
+        if let rawHidden = UserDefaults.standard.stringArray(forKey: Self.hiddenRootTabsKey) {
+            hiddenRootTabs = Set(rawHidden.compactMap(MeineRootTab.init(rawValue:)).filter(\.canBeHidden))
+        }
+        if UserDefaults.standard.object(forKey: Self.rememberLastTabKey) != nil {
+            rememberLastOpenedTab = UserDefaults.standard.bool(forKey: Self.rememberLastTabKey)
+        }
+        if rememberLastOpenedTab,
+           UserDefaults.standard.object(forKey: Self.lastOpenedTabKey) != nil {
+            let savedTag = UserDefaults.standard.integer(forKey: Self.lastOpenedTabKey)
+            let savedTab = MeineRootTab.fromLegacyTag(savedTag)
+            if orderedVisibleRootTabs.contains(savedTab) {
+                activeRootTab = savedTab.legacyTag
+            }
+        }
+    }
+
+    func syncShareExtensionTargets() {
+        let options = linkedStorageProfiles.map { profile in
+            MeineShareServerOption(
+                id: profile.id,
+                name: profile.name,
+                kindLabel: profile.kind.shortTitle,
+                remoteFolder: profile.remoteBasePath
+            )
+        }
+        MeineShareHandoffBridge.saveServerOptions(options)
+    }
+
+    func drainShareExtensionInbox() {
+        let pending = MeineShareHandoffBridge.drainPendingItems()
+        guard !pending.isEmpty else { return }
+        for item in pending {
+            if let sharedURLStr = item.sharedURLString, let sharedURL = URL(string: sharedURLStr) {
+                handleIncomingExternalURL(sharedURL)
+                continue
+            }
+            guard let stagedURL = MeineShareHandoffBridge.stagedFileURL(for: item),
+                  FileManager.default.fileExists(atPath: stagedURL.path) else {
+                continue
+            }
+            switch item.destinationKind {
+            case .linkedServer:
+                guard let profileID = item.targetProfileID,
+                      let profile = linkedStorageProfiles.first(where: { $0.id == profileID }) else {
+                    importStagedShareFileLocally(stagedURL, fileName: item.originalFileName, intoDownloads: false)
+                    MeineShareHandoffBridge.cleanupStagedItem(item)
+                    continue
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.showHUD("Đang đẩy \(item.originalFileName) lên \(profile.name)…")
+                    let secret = LinkedStorageVault.loadSecret(for: profile.id) ?? LinkedStorageSecret()
+                    let folder = (item.targetRemoteFolder?.isEmpty == false ? item.targetRemoteFolder! : profile.remoteBasePath)
+                    let trimmedFolder = folder.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    let relPath = trimmedFolder.isEmpty ? item.originalFileName : "\(trimmedFolder)/\(item.originalFileName)"
+                    do {
+                        _ = try await CloudStorageRouter.shared.upload(
+                            localFileURL: stagedURL,
+                            relativePath: relPath,
+                            profile: profile,
+                            secret: secret
+                        )
+                        self.showHUD("Đã tải lên \(profile.name): \(item.originalFileName)")
+                        if item.askDeleteLocalAfterUpload {
+                            var deletable: [String] = [stagedURL.path]
+                            if let origStr = item.originalSourceURLString,
+                               let origURL = URL(string: origStr),
+                               origURL.isFileURL,
+                               FileManager.default.isDeletableFile(atPath: origURL.path) {
+                                deletable.append(origURL.path)
+                            }
+                            self.pendingShareUploadDeletePrompt = ShareUploadDeletePrompt(
+                                fileName: item.originalFileName,
+                                serverName: profile.name,
+                                localPathsToDelete: deletable
+                            )
+                        } else {
+                            MeineShareHandoffBridge.cleanupStagedItem(item)
+                        }
+                    } catch {
+                        self.showError("Tải lên \(profile.name) thất bại: \(error.localizedDescription)")
+                        self.importStagedShareFileLocally(stagedURL, fileName: item.originalFileName, intoDownloads: true)
+                        MeineShareHandoffBridge.cleanupStagedItem(item)
+                    }
+                }
+            case .downloads:
+                importStagedShareFileLocally(stagedURL, fileName: item.originalFileName, intoDownloads: true)
+                MeineShareHandoffBridge.cleanupStagedItem(item)
+            case .localLibrary:
+                importStagedShareFileLocally(stagedURL, fileName: item.originalFileName, intoDownloads: false)
+                MeineShareHandoffBridge.cleanupStagedItem(item)
+            }
+        }
+    }
+
+    private func importStagedShareFileLocally(_ stagedURL: URL, fileName: String, intoDownloads: Bool) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let folderName = intoDownloads ? "MeineDownloads" : "Thư viện Meine"
+        let destDir = docs.appendingPathComponent(folderName, isDirectory: true)
+        try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let destURL = destDir.appendingPathComponent(fileName)
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            try? FileManager.default.removeItem(at: destURL)
+        }
+        if (try? FileManager.default.copyItem(at: stagedURL, to: destURL)) != nil {
+            handleIncomingExternalURL(destURL)
+            showHUD("Đã nhận từ Share: \(fileName)")
+        }
+    }
+
     var presentedDetailSourceID: SourceID? = nil {
         didSet { refreshActiveCanvasSourceDesign() }
     }
@@ -2279,16 +2525,30 @@ final class AppModel {
         let capturedArtwork = artworkChanged ? artwork : nil
         let shouldRemoveArtwork = artworkChanged && artwork == nil
         let previousWrite = widgetWriteTask
-        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "MeineWidgetSync") { }
-
-        widgetWriteTask = Task(priority: .userInitiated) { [weak self] in
-            defer {
-                if bgTaskID != .invalid {
+        final class BGTaskBox: @unchecked Sendable {
+            let lock = NSLock()
+            var id: UIBackgroundTaskIdentifier = .invalid
+            func finish() {
+                let toEnd: UIBackgroundTaskIdentifier = lock.withLock {
+                    let cur = id
+                    id = .invalid
+                    return cur
+                }
+                if toEnd != .invalid {
                     Task { @MainActor in
-                        UIApplication.shared.endBackgroundTask(bgTaskID)
+                        UIApplication.shared.endBackgroundTask(toEnd)
                     }
                 }
             }
+        }
+        let bgBox = BGTaskBox()
+        let startedID = UIApplication.shared.beginBackgroundTask(withName: "MeineWidgetSync") {
+            bgBox.finish()
+        }
+        bgBox.lock.withLock { bgBox.id = startedID }
+
+        widgetWriteTask = Task(priority: .userInitiated) { [weak self] in
+            defer { bgBox.finish() }
             // Serialize writes so an older artwork downsample can never overwrite a newer track snapshot
             await previousWrite?.value
             guard !Task.isCancelled else { return }
@@ -2810,11 +3070,35 @@ final class AppModel {
             self?.allInstalledMusicUpstreams() ?? []
         }
         // Load persisted library Phase 1 (<15ms) before Frame 1 renders so the user never sees a SampleCatalog flash.
+        restoreTabMenuPreferences()
+        memoryWarningObserverToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.recentSnapshotsCache = nil
+                // Evict inactive browse states and cap in-memory translated chapters under RAM pressure
+                let keepKey = self.activeHomeSourceID ?? ""
+                if self.browseStates.count > 2 {
+                    self.browseStates = self.browseStates.filter { $0.key == keepKey }
+                }
+                if self.translatedChapters.count > 40 && !self.translatedChaptersDirty {
+                    self.translatedChapters.removeAll(keepingCapacity: false)
+                    self.translatedChaptersLoaded = false
+                }
+            }
+        }
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             loadPersisted()
+            syncShareExtensionTargets()
             installGlobalMusicRemoteCommands()
             if activeAudioItem != nil || MeineWidgetAppGroup.loadSnapshot() == nil {
                 syncHomeScreenWidgets(forceImmediate: true)
+            }
+            Task { @MainActor [weak self] in
+                self?.drainShareExtensionInbox()
             }
             Task {
                 await AIGatewayClient.shared.setAuthRefreshHandler { [weak self] in
@@ -3552,13 +3836,15 @@ final class AppModel {
 
     func runBackgroundTranslationQueue() async -> Bool {
         guard allowBackgroundTranslate, !pendingBackgroundTranslations.isEmpty else { return true }
+        guard !isRunningBackgroundTranslations else { return true }
+        isRunningBackgroundTranslations = true
+        defer { isRunningBackgroundTranslations = false }
         await ensureTranslatedChaptersLoadedAsync()
-        while !pendingBackgroundTranslations.isEmpty && !Task.isCancelled {
-            let job = pendingBackgroundTranslations.first!
+        while !Task.isCancelled, let job = pendingBackgroundTranslations.first {
             let key = TranslationContinue.cacheKey(chapterID: job.chapterID, original: job.originalText)
             if translatedChapters[key] != nil {
                 translatedChapterIDs.insert(job.chapterID)
-                pendingBackgroundTranslations.removeFirst()
+                pendingBackgroundTranslations.removeAll { $0.storyID == job.storyID && $0.chapterID == job.chapterID }
                 continue
             }
             let segments = job.originalText
@@ -3588,7 +3874,7 @@ final class AppModel {
                 if !joined.isEmpty {
                     markChapterTranslated(chapterID: job.chapterID, cacheKey: key, text: joined)
                 }
-                pendingBackgroundTranslations.removeFirst()
+                pendingBackgroundTranslations.removeAll { $0.storyID == job.storyID && $0.chapterID == job.chapterID }
                 persistSoon()
             } catch let err as AIGatewayError {
                 showError(err.hudText)
@@ -6276,6 +6562,10 @@ final class AppModel {
                     } else {
                         activeRootTab = 0
                     }
+                    return
+                }
+                if host == "share-inbox" {
+                    drainShareExtensionInbox()
                     return
                 }
                 let handled = AIProviderOAuthSession.shared.handleDeepLinkCallback(url)
@@ -9732,23 +10022,24 @@ final class AppModel {
                         let sid = migratedSources[idx].id.rawValue
                         if sid == primaryID {
                             let catURL = sourcesDir.appendingPathComponent("\(StableHash.sha256Hex(of: sid)).json")
-                            if let catData = try? Data(contentsOf: catURL) {
-                                if catData.count <= 262_144,
-                                   let items = try? decoder.decode([CatalogItem].self, from: catData) {
-                                    migratedSources[idx].catalog = items
-                                } else {
-                                    pendingSplitCatalogIDs.insert(sid)
-                                    let targetSID = migratedSources[idx].id
-                                    Task.detached(priority: .userInitiated) { [weak self] in
-                                        guard let items = try? JSONDecoder().decode([CatalogItem].self, from: catData) else { return }
-                                        await MainActor.run { [weak self] in
-                                            guard let self else { return }
-                                            self.pendingSplitCatalogIDs.remove(sid)
-                                            if let liveIdx = self.sources.firstIndex(where: { $0.id == targetSID }),
-                                               self.sources[liveIdx].catalog.isEmpty {
-                                                self.sources[liveIdx].catalog = items
-                                                self.invalidateSourceCaches(for: targetSID)
-                                            }
+                            let catFileSize = (try? catURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                            if catFileSize > 0 && catFileSize <= 262_144,
+                               let catData = try? Data(contentsOf: catURL),
+                               let items = try? decoder.decode([CatalogItem].self, from: catData) {
+                                migratedSources[idx].catalog = items
+                            } else if catFileSize > 262_144 {
+                                pendingSplitCatalogIDs.insert(sid)
+                                let targetSID = migratedSources[idx].id
+                                Task.detached(priority: .userInitiated) { [weak self] in
+                                    guard let catData = try? Data(contentsOf: catURL),
+                                          let items = try? JSONDecoder().decode([CatalogItem].self, from: catData) else { return }
+                                    await MainActor.run { [weak self] in
+                                        guard let self else { return }
+                                        self.pendingSplitCatalogIDs.remove(sid)
+                                        if let liveIdx = self.sources.firstIndex(where: { $0.id == targetSID }),
+                                           self.sources[liveIdx].catalog.isEmpty {
+                                            self.sources[liveIdx].catalog = items
+                                            self.invalidateSourceCaches(for: targetSID)
                                         }
                                     }
                                 }

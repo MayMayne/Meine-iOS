@@ -196,7 +196,15 @@ actor PikPakEngine {
             "Referer": "https://mypikpak.com/"
         ]
         // PikPak signed CDN links live ~2–4h; cache for 25 min for instant replays & seeks
-        streamURLCache[fileID] = (url, headers, Date().addingTimeInterval(25 * 60))
+        let now = Date()
+        if streamURLCache.count > 128 {
+            streamURLCache = streamURLCache.filter { $0.value.expiresAt > now }
+            if streamURLCache.count > 128 {
+                let keep = streamURLCache.sorted { $0.value.expiresAt > $1.value.expiresAt }.prefix(96)
+                streamURLCache = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+            }
+        }
+        streamURLCache[fileID] = (url, headers, now.addingTimeInterval(25 * 60))
         return (url, headers, detail)
     }
 

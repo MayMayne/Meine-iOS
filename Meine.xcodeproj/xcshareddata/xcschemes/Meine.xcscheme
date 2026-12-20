@@ -28,6 +28,20 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "M0000000000000000000003A"
+               BuildableName = "MeineShareExtension.appex"
+               BlueprintName = "MeineShareExtension"
+               ReferencedContainer = "container:Meine.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "M00000000000000000000002"
                BuildableName = "Meine.app"
                BlueprintName = "Meine"

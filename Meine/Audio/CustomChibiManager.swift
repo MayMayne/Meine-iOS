@@ -38,11 +38,23 @@ struct CustomChibiProfile: Codable, Identifiable, Hashable, Sendable {
 final class CustomChibiManager {
     static let shared = CustomChibiManager()
 
+    private static let maxCachedPacks = 8
+
     private(set) var profiles: [CustomChibiProfile] = []
+    private(set) var cacheRevision: UInt64 = 0
     @ObservationIgnored private var frameImageCache: [String: [UIImage]] = [:]
+    @ObservationIgnored private var cacheOrder: [String] = []
+    @ObservationIgnored private var warmingProfileIDs: Set<String> = []
 
     private init() {
         loadManifest()
+        ThermalGovernor.registerReliefHandler { [weak self] tier, didEnterBackground in
+            if didEnterBackground || tier >= .critical {
+                Task { @MainActor [weak self] in
+                    self?.purgeFrameCache()
+                }
+            }
+        }
     }
 
     static func storageRoot() -> URL {
@@ -62,23 +74,58 @@ final class CustomChibiManager {
         return profiles.first(where: { $0.id == id })
     }
 
-    /// Loads cached transparent `UIImage` sprite frames for a custom Chibi ID with zero per-frame disk I/O during playback.
+    func purgeFrameCache() {
+        frameImageCache.removeAll(keepingCapacity: false)
+        cacheOrder.removeAll(keepingCapacity: false)
+        warmingProfileIDs.removeAll(keepingCapacity: false)
+    }
+
+    private func touchCacheOrder(_ id: String) {
+        cacheOrder.removeAll { $0 == id }
+        cacheOrder.append(id)
+    }
+
+    private func storeCachedFrames(_ images: [UIImage], for id: String) {
+        frameImageCache[id] = images
+        touchCacheOrder(id)
+        while cacheOrder.count > Self.maxCachedPacks {
+            let evictedID = cacheOrder.removeFirst()
+            frameImageCache.removeValue(forKey: evictedID)
+        }
+    }
+
+    /// Returns cached transparent `UIImage` sprite frames immediately without blocking `@MainActor`.
+    /// On a cache miss, schedules a single off-main `Task.detached` decode and bumps `cacheRevision` when ready.
     func frames(for id: String?) -> [UIImage] {
+        _ = cacheRevision
         guard let id, !id.isEmpty else { return [] }
         if let hit = frameImageCache[id], !hit.isEmpty {
+            touchCacheOrder(id)
             return hit
         }
-        guard let prof = profile(for: id) else { return [] }
-        let dir = Self.storageRoot().appendingPathComponent(prof.id, isDirectory: true)
-        let loaded: [UIImage] = prof.frameFileNames.compactMap { fname in
-            let url = dir.appendingPathComponent(fname)
-            guard let data = try? Data(contentsOf: url) else { return nil }
-            return UIImage(data: data)
+        guard let prof = profile(for: id), !prof.frameFileNames.isEmpty else { return [] }
+        if warmingProfileIDs.insert(id).inserted {
+            let fileNames = prof.frameFileNames
+            let dir = Self.storageRoot().appendingPathComponent(prof.id, isDirectory: true)
+            Task.detached(priority: .userInitiated) {
+                let loaded: [UIImage] = fileNames.compactMap { fname in
+                    let url = dir.appendingPathComponent(fname)
+                    guard let data = try? Data(contentsOf: url),
+                          let img = UIImage(data: data) else { return nil }
+                    return img.preparingForDisplay() ?? img
+                }
+                await MainActor.run {
+                    let mgr = CustomChibiManager.shared
+                    mgr.warmingProfileIDs.remove(id)
+                    guard mgr.profiles.contains(where: { $0.id == id }) else { return }
+                    if !loaded.isEmpty {
+                        mgr.storeCachedFrames(loaded, for: id)
+                        mgr.cacheRevision &+= 1
+                    }
+                }
+            }
         }
-        if !loaded.isEmpty {
-            frameImageCache[id] = loaded
-        }
-        return loaded
+        return []
     }
 
     /// Imports a user-supplied transparent PNG/WebP sprite, trims empty transparent border padding,
@@ -109,7 +156,8 @@ final class CustomChibiManager {
         )
         profiles.insert(profile, at: 0)
         if let img = UIImage(data: pngData) {
-            frameImageCache[id] = [img]
+            storeCachedFrames([img], for: id)
+            cacheRevision &+= 1
         }
         saveManifest()
         return profile
@@ -132,6 +180,9 @@ final class CustomChibiManager {
         try pngData.write(to: dir.appendingPathComponent(fileName), options: .atomic)
         profiles[idx].frameFileNames.append(fileName)
         frameImageCache.removeValue(forKey: profileID)
+        cacheOrder.removeAll { $0 == profileID }
+        warmingProfileIDs.remove(profileID)
+        cacheRevision &+= 1
         saveManifest()
     }
 
@@ -149,6 +200,9 @@ final class CustomChibiManager {
     func delete(id: String) {
         profiles.removeAll { $0.id == id }
         frameImageCache.removeValue(forKey: id)
+        cacheOrder.removeAll { $0 == id }
+        warmingProfileIDs.remove(id)
+        cacheRevision &+= 1
         let dir = Self.storageRoot().appendingPathComponent(id, isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
         saveManifest()
