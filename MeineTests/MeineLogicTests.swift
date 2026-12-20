@@ -15084,8 +15084,9 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "meine:nang"), "localai.meine-voices")
         XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "meine:mua"), "localai.meine-voices")
         XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "korva:ngoc_huyen"), "localai.korva")
-        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "Binh"), "localai.vieneu")
-        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "vi_VN-vais1000-medium"), "localai.ttsvn")
+        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "Đức Trí"), "localai.vieneu")
+        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "Ái Hân"), "localai.vieneu")
+        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "viet_thao"), "localai.ttsvn")
 
         // Verify Silero VAD probability-guided silence trimming preserves core speech with clean margin
         let sr = 16_000
