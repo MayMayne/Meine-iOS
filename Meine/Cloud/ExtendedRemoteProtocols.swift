@@ -1331,16 +1331,17 @@ private final class SSHAESCTRCipher {
         guard let cryptor else {
             throw RemoteProtocolError.protocolViolation("Bộ mã hoá AES-CTR đã bị giải phóng.")
         }
-        var output = Data(count: input.count)
+        let outCapacity = input.count
+        var output = Data(count: outCapacity)
         var moved: Int = 0
         let status = input.withUnsafeBytes { inPtr in
             output.withUnsafeMutableBytes { outPtr in
                 CCCryptorUpdate(
                     cryptor,
                     inPtr.baseAddress,
-                    input.count,
+                    inPtr.count,
                     outPtr.baseAddress,
-                    output.count,
+                    outPtr.count,
                     &moved
                 )
             }

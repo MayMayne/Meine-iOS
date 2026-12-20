@@ -2481,17 +2481,21 @@ struct OfflineVideoToolsView: View {
                     .foregroundStyle(app.theme.secondaryInkColor)
             }
 
+            let pickerInk = app.theme.inkColor
+            let pickerFill = app.theme.chipUnselectedFill
+            let pickerRadius = app.theme.controlCornerRadius
+            let pickerBorder = app.theme.chipBorderColor
             HStack(spacing: 10) {
                 PhotosPicker(selection: $singlePhotoPickerItem, matching: .videos) {
                     Label("Từ Ảnh", systemImage: "photo.on.rectangle")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .foregroundStyle(app.theme.inkColor)
-                        .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                        .foregroundStyle(pickerInk)
+                        .background(pickerFill, in: RoundedRectangle(cornerRadius: pickerRadius, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                .strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75)
+                            RoundedRectangle(cornerRadius: pickerRadius, style: .continuous)
+                                .strokeBorder(pickerBorder, lineWidth: 0.75)
                         )
                 }
                 .disabled(isProcessing)
@@ -2595,17 +2599,21 @@ struct OfflineVideoToolsView: View {
                 }
             }
 
+            let mergePickerInk = app.theme.inkColor
+            let mergePickerFill = app.theme.chipUnselectedFill
+            let mergePickerRadius = app.theme.controlCornerRadius
+            let mergePickerBorder = app.theme.chipBorderColor
             HStack(spacing: 10) {
                 PhotosPicker(selection: $mergePhotoPickerItems, maxSelectionCount: 12, matching: .videos) {
                     Label("Thêm từ Ảnh", systemImage: "plus.rectangle.on.rectangle")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .foregroundStyle(app.theme.inkColor)
-                        .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                        .foregroundStyle(mergePickerInk)
+                        .background(mergePickerFill, in: RoundedRectangle(cornerRadius: mergePickerRadius, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
-                                .strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75)
+                            RoundedRectangle(cornerRadius: mergePickerRadius, style: .continuous)
+                                .strokeBorder(mergePickerBorder, lineWidth: 0.75)
                         )
                 }
                 .disabled(isProcessing)
