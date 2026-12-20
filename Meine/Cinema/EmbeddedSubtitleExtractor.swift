@@ -247,9 +247,9 @@ enum EmbeddedSubtitleExtractor {
 
         for (index, avTrack) in tracks.enumerated() {
             let trackID = Int(avTrack.trackID)
-            let lang = (try? await avTrack.load(.extendedLanguageTag))
-                ?? (try? await avTrack.load(.languageCode))
-                ?? "und"
+            let extLang = try? await avTrack.load(.extendedLanguageTag)
+            let codeLang = try? await avTrack.load(.languageCode)
+            let lang = extLang ?? codeLang ?? "und"
             let title = await resolveTrackTitle(avTrack) ?? ""
             let formatDescs = (try? await avTrack.load(.formatDescriptions)) ?? []
             let codec: String = {
@@ -533,7 +533,7 @@ enum EmbeddedSubtitleExtractor {
         if let utf8 = String(data: data, encoding: .utf8) {
             return utf8
         }
-        return TextEncodingDecoder.decode(data)
+        return TextEncodingDecoder.decode(data) ?? String(decoding: data, as: UTF8.self)
     }
 
     private static let assVectorDrawingRegex: NSRegularExpression? = try? NSRegularExpression(
