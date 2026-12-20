@@ -3906,12 +3906,12 @@ final class MeineLogicTests: XCTestCase {
 
         try Data([0xFF, 0xFB, 0x90, 0x00]).write(to: tmpDir.appendingPathComponent("Blue Hour.mp3"))
         try Data("Verse 1\nWalking through the rain".utf8).write(to: tmpDir.appendingPathComponent("Blue Hour.txt"))
-        try Data("random bytes".utf8).write(to: tmpDir.appendingPathComponent("archive.7z"))
+        try Data("random bytes".utf8).write(to: tmpDir.appendingPathComponent("unknown.xyz"))
 
         let report = LocalFolderScanner.scanFolderDetailed(tmpDir)
         XCTAssertFalse(report.permissionDenied)
         XCTAssertEqual(report.totalFilesSeen, 3)
-        XCTAssertTrue(report.unsupportedExtensions.contains("7z"))
+        XCTAssertTrue(report.unsupportedExtensions.contains("xyz"))
         let song = report.manifest.catalog.first(where: { $0.kind == .music })
         XCTAssertNotNil(song)
         XCTAssertNotNil(song?.lyricsURL, "Matching .txt sidecar next to .mp3 must pair as lyricsURL instead of separate novel")
