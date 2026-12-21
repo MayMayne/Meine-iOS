@@ -90,8 +90,14 @@ struct LocalAIVoicePack: Identifiable, Hashable, Codable, Sendable {
     let previewAudioURL: String
     let metadataURL: String
     var vieneuVoiceURL: String? = nil
+    var onnxModelURL: String? = nil
+    var onnxConfigURL: String? = nil
     let totalKB: Int
     let isUserImported: Bool
+
+    var isStandaloneNeuralModel: Bool {
+        !(onnxModelURL ?? "").isEmpty && !(onnxConfigURL ?? "").isEmpty
+    }
 
     var formattedSize: String {
         if totalKB >= 1024 {
@@ -146,35 +152,40 @@ enum LocalAIModelCatalog {
 
     static let voicePacksCDNBaseURL = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/ai-voices"
     static let voicePacksRawFallbackBaseURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/ai-voices"
+    static let voicePacksReleaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v1"
 
-    /// Strictly on-demand downloadable cloned voice packs hosted outside the IPA (Giọng Meine).
+    /// Strictly on-demand downloadable standalone neural TTS voice models hosted outside the IPA (Giọng Meine).
     static let downloadableVoicePacks: [LocalAIVoicePack] = [
         LocalAIVoicePack(
             id: "voice-tiktok-vi",
             displayName: "Nắng",
-            subtitle: "Giọng nữ sáng rõ tiếng Việt · Neural Clone (VieNeu v3)",
+            subtitle: "Mô hình TTS độc lập · Giọng nữ sáng rõ · 22kHz Offline",
             language: "vi",
             gender: "female",
-            refText: "Xin chào mọi người, hôm nay chúng ta cùng khám phá một câu chuyện rất thú vị.",
+            refText: "Tất cả đều phải tự tranh, tự đoạt và giành lấy. Đừng vì một chút gió sương mà lung lay.",
             refAudioURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/ref.wav",
             previewAudioURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/preview.wav",
             metadataURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/voice.json",
             vieneuVoiceURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/vieneu_voice.json",
-            totalKB: 495,
+            onnxModelURL: "\(voicePacksReleaseBaseURL)/meine_nang.onnx",
+            onnxConfigURL: "\(voicePacksReleaseBaseURL)/meine_nang.onnx.json",
+            totalKB: 62_450,
             isUserImported: false
         ),
         LocalAIVoicePack(
             id: "voice-nomadland-vi",
             displayName: "Mưa",
-            subtitle: "Giọng nam trầm ấm tự sự tiếng Việt · Neural Clone (VieNeu v3)",
+            subtitle: "Mô hình TTS độc lập · Giọng nữ trầm ấm tự sự · 22kHz Offline",
             language: "vi",
-            gender: "male",
-            refText: "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình",
+            gender: "female",
+            refText: "Để lại những ấn tượng sâu sắc trong lòng người đọc. Trong đó có câu chuyện về một người phụ nữ sáu mươi tuổi.",
             refAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/ref.wav",
             previewAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/preview.wav",
             metadataURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/voice.json",
             vieneuVoiceURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/vieneu_voice.json",
-            totalKB: 536,
+            onnxModelURL: "\(voicePacksReleaseBaseURL)/meine_mua.onnx",
+            onnxConfigURL: "\(voicePacksReleaseBaseURL)/meine_mua.onnx.json",
+            totalKB: 62_450,
             isUserImported: false
         )
     ]
@@ -533,6 +544,40 @@ private final class LocalAIVoicePreviewDelegate: NSObject, AVAudioPlayerDelegate
     }
 }
 
+private final class FastProgressDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let onProgress: @Sendable (Double) -> Void
+    private let lock = NSLock()
+    private var lastReported: Double = 0
+
+    init(onProgress: @escaping @Sendable (Double) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let p = min(0.99, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+        lock.lock()
+        let shouldEmit = (p - lastReported >= 0.015) || p >= 0.985
+        if shouldEmit { lastReported = p }
+        lock.unlock()
+        if shouldEmit {
+            onProgress(p)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {}
+}
+
 @MainActor
 @Observable
 final class LocalAIModelManager {
@@ -608,9 +653,15 @@ final class LocalAIModelManager {
         !installedVoicePackIDs.isEmpty
     }
 
-    /// True when at least one authentic on-device neural TTS synthesis model (TTSVN, VieNeu-TTS v3, or KorvaTTS) is downloaded.
+    /// True when at least one standalone trained Giọng Meine ONNX model (e.g. Nắng / Mưa) is installed on disk.
+    var hasAnyInstalledStandaloneVoicePack: Bool {
+        installedVoicePackIDs.contains { Self.isVoicePackStandaloneONNXInstalledOnDisk($0) }
+    }
+
+    /// True when at least one authentic on-device neural TTS synthesis model (Giọng Meine ONNX, TTSVN, VieNeu-TTS v3, or KorvaTTS) is downloaded.
     var hasAnyNeuralTTSBackbone: Bool {
-        hasAnyInstalledTTSVNVoice
+        hasAnyInstalledStandaloneVoicePack
+            || hasAnyInstalledTTSVNVoice
             || installedPackIDs.contains("vieneu-tts-v3-nano")
             || installedPackIDs.contains("korva-tts-onnx")
     }
@@ -652,6 +703,56 @@ final class LocalAIModelManager {
         customVoicePacksRootURL.appendingPathComponent(voiceID, isDirectory: true)
     }
 
+    nonisolated static func voicePackStandaloneONNXPaths(for voiceID: String) -> (onnx: URL, json: URL) {
+        let dir = voicePackDirectory(for: voiceID)
+        return (
+            dir.appendingPathComponent("model.onnx"),
+            dir.appendingPathComponent("model.onnx.json")
+        )
+    }
+
+    nonisolated static func isVoicePackStandaloneONNXInstalledOnDisk(_ voiceID: String) -> Bool {
+        let fm = FileManager.default
+        let paths = voicePackStandaloneONNXPaths(for: voiceID)
+        guard let onnxSize = (try? fm.attributesOfItem(atPath: paths.onnx.path)[.size] as? NSNumber)?.int64Value,
+              let jsonSize = (try? fm.attributesOfItem(atPath: paths.json.path)[.size] as? NSNumber)?.int64Value else {
+            return false
+        }
+        return onnxSize > 10_000_000 && jsonSize > 256
+    }
+
+    /// Returns on-disk standalone Piper VITS ONNX model paths (`model.onnx` + `model.onnx.json`) for a Giọng Meine pack,
+    /// transparently fetching them if the pack declares standalone URLs and only legacy files exist on disk.
+    nonisolated static func ensureStandaloneONNXIfAvailable(for pack: LocalAIVoicePack) async -> (onnx: URL, json: URL)? {
+        if isVoicePackStandaloneONNXInstalledOnDisk(pack.id) {
+            return voicePackStandaloneONNXPaths(for: pack.id)
+        }
+        let catalogPack = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == pack.id })
+        let modelURL = pack.onnxModelURL ?? catalogPack?.onnxModelURL
+        let configURL = pack.onnxConfigURL ?? catalogPack?.onnxConfigURL
+        guard let modelURL, !modelURL.isEmpty, let configURL, !configURL.isEmpty else {
+            return nil
+        }
+        do {
+            let dir = voicePackDirectory(for: pack.id)
+            let fm = FileManager.default
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let destPaths = voicePackStandaloneONNXPaths(for: pack.id)
+
+            let cfgTmp = try await downloadFileWithFallback(primaryURLString: configURL, timeout: 90)
+            if fm.fileExists(atPath: destPaths.json.path) { try? fm.removeItem(at: destPaths.json) }
+            try fm.moveItem(at: cfgTmp, to: destPaths.json)
+
+            let onnxTmp = try await downloadFileWithFallback(primaryURLString: modelURL, timeout: 300)
+            if fm.fileExists(atPath: destPaths.onnx.path) { try? fm.removeItem(at: destPaths.onnx) }
+            try fm.moveItem(at: onnxTmp, to: destPaths.onnx)
+
+            return isVoicePackStandaloneONNXInstalledOnDisk(pack.id) ? destPaths : nil
+        } catch {
+            return nil
+        }
+    }
+
     nonisolated static func voicePackVieNeuEmbeddingURL(for voiceID: String) -> URL? {
         let candidate = voicePackDirectory(for: voiceID).appendingPathComponent("vieneu_voice.json")
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
@@ -663,7 +764,7 @@ final class LocalAIModelManager {
     }
 
     /// Ensures the real neural `vieneu_voice.json` (`speaker_emb` [192] + `style` [50, 256]) exists on disk for a Giọng Meine pack,
-    /// transparently upgrading already-downloaded Nắng / Mưa packs via a ~107 KB fetch when missing.
+    /// transparently upgrading already-downloaded packs via a ~107 KB fetch when missing.
     nonisolated static func ensureVieNeuEmbeddingIfAvailable(for pack: LocalAIVoicePack) async -> URL? {
         if let existing = voicePackVieNeuEmbeddingURL(for: pack.id) {
             return existing
@@ -740,6 +841,10 @@ final class LocalAIModelManager {
         guard let metaSize = (try? fm.attributesOfItem(atPath: metaURL.path)[.size] as? NSNumber)?.int64Value,
               metaSize >= 16 else {
             return false
+        }
+        if let builtIn = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == voiceID }),
+           builtIn.isStandaloneNeuralModel {
+            return isVoicePackStandaloneONNXInstalledOnDisk(voiceID)
         }
         return voicePackAudioURL(for: voiceID, preferPreview: false) != nil
     }
@@ -1128,26 +1233,60 @@ final class LocalAIModelManager {
         throw lastErr
     }
 
+    private nonisolated static func downloadFileWithProgress(
+        urlString: String,
+        destination: URL,
+        timeout: TimeInterval = 300,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        guard let remoteURL = URL(string: urlString) else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: remoteURL)
+        req.timeoutInterval = timeout
+        req.setValue("MeineiOS/6.6.9", forHTTPHeaderField: "User-Agent")
+
+        let delegate = FastProgressDownloadDelegate(onProgress: onProgress)
+        let (tmpURL, response) = try await URLSession.shared.download(for: req, delegate: delegate)
+        let fm = FileManager.default
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            try? fm.removeItem(at: tmpURL)
+            throw URLError(.badServerResponse)
+        }
+        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if fm.fileExists(atPath: destination.path) {
+            try? fm.removeItem(at: destination)
+        }
+        try fm.moveItem(at: tmpURL, to: destination)
+        onProgress(1.0)
+    }
+
     func downloadVoicePack(_ pack: LocalAIVoicePack) {
         guard !pack.isUserImported, voicePackDownloadTasks[pack.id] == nil else { return }
         lastErrorByVoicePack[pack.id] = nil
-        activeVoicePackDownloads[pack.id] = 0.04
+        activeVoicePackDownloads[pack.id] = 0.02
 
         let task = Task {
             defer { voicePackDownloadTasks[pack.id] = nil }
             let fm = FileManager.default
             let dir = Self.voicePackDirectory(for: pack.id)
-            var files: [(filename: String, url: String)] = [
+            var smallFiles: [(filename: String, url: String)] = [
                 ("voice.json", pack.metadataURL),
                 ("ref.wav", pack.refAudioURL),
                 ("preview.wav", pack.previewAudioURL)
             ]
-            if let embURL = pack.vieneuVoiceURL, !embURL.isEmpty {
-                files.append(("vieneu_voice.json", embURL))
+            if let cfgURL = pack.onnxConfigURL, !cfgURL.isEmpty {
+                smallFiles.append(("model.onnx.json", cfgURL))
             }
+            if let embURL = pack.vieneuVoiceURL, !embURL.isEmpty {
+                smallFiles.append(("vieneu_voice.json", embURL))
+            }
+            let hasStandaloneONNX = !(pack.onnxModelURL ?? "").isEmpty
+            let smallShare = hasStandaloneONNX ? 0.12 : 1.0
+
             do {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                for (idx, item) in files.enumerated() {
+                for (idx, item) in smallFiles.enumerated() {
                     if Task.isCancelled { return }
                     let dest = dir.appendingPathComponent(item.filename)
                     let tmpURL = try await Self.downloadFileWithFallback(primaryURLString: item.url)
@@ -1156,8 +1295,23 @@ final class LocalAIModelManager {
                         try? fm.removeItem(at: dest)
                     }
                     try fm.moveItem(at: tmpURL, to: dest)
-                    activeVoicePackDownloads[pack.id] = Double(idx + 1) / Double(files.count)
+                    activeVoicePackDownloads[pack.id] = smallShare * (Double(idx + 1) / Double(smallFiles.count))
                 }
+
+                if let onnxURL = pack.onnxModelURL, !onnxURL.isEmpty {
+                    let onnxDest = Self.voicePackStandaloneONNXPaths(for: pack.id).onnx
+                    let packID = pack.id
+                    try await Self.downloadFileWithProgress(
+                        urlString: onnxURL,
+                        destination: onnxDest,
+                        timeout: 300
+                    ) { frac in
+                        Task { @MainActor in
+                            self.activeVoicePackDownloads[packID] = smallShare + (1.0 - smallShare) * frac
+                        }
+                    }
+                }
+
                 activeVoicePackDownloads[pack.id] = nil
                 selectedCustomVoicePackID = pack.id
                 let token = LocalAIModelCatalog.meineVoiceToken(for: pack.id)
@@ -2008,42 +2162,18 @@ struct LocalAIModelsView: View {
     @ViewBuilder
     private func customVoicePacksSection(_ manager: LocalAIModelManager) -> some View {
         let allPacks = manager.allAvailableVoicePacks
-        Section("Giọng Meine (Clone · Tải rời)") {
+        Section("Giọng Meine (Mô hình TTS độc lập · Tải rời)") {
             DisclosureGroup(
                 "Quản lý Giọng Meine — Nắng, Mưa & giọng nhập (\(manager.installedVoicePackIDs.count)/\(allPacks.count) đã cài)",
                 isExpanded: $showCustomVoicePacks
             ) {
-                let hasVieNeu = manager.installedPackIDs.contains("vieneu-tts-v3-nano")
-                if !hasVieNeu {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label(
-                            "Cần tải lõi VieNeu-TTS v3 Nano để dùng giọng Nắng & Mưa.",
-                            systemImage: "waveform.and.mic"
-                        )
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                        if let prog = manager.activeDownloads["vieneu-tts-v3-nano"] {
-                            ProgressView(value: prog)
-                                .tint(app.theme.filledAccentColor)
-                        } else if let vieNeuPack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "vieneu-tts-v3-nano" }) {
-                            Button {
-                                HapticTap.light()
-                                manager.downloadPack(vieNeuPack)
-                            } label: {
-                                Label("Tải VieNeu-TTS v3 Nano (281.7 MB)", systemImage: "arrow.down.circle.fill")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                } else {
-                    Label("Lõi VieNeu-TTS v3 Nano sẵn sàng", systemImage: "checkmark.seal.fill")
-                        .font(.caption2)
-                        .foregroundStyle(app.theme.successColor)
-                        .padding(.vertical, 2)
-                }
+                Label(
+                    "Nắng & Mưa là mô hình TTS độc lập — tải xong dùng ngay, không cần cài thêm lõi khác.",
+                    systemImage: "checkmark.seal.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(app.theme.successColor)
+                .padding(.vertical, 2)
 
                 ForEach(allPacks) { vp in
                     let installed = manager.installedVoicePackIDs.contains(vp.id)

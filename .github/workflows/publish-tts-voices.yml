@@ -1,0 +1,59 @@
+name: Publish Standalone TTS Voice Models
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Staging branch containing exported ONNX voice models"
+        required: false
+        default: "tts-models-staging"
+        type: string
+      tag:
+        description: "Release tag for standalone voice assets"
+        required: false
+        default: "meine-tts-voices-v1"
+        type: string
+      title:
+        description: "Release title"
+        required: false
+        default: "Meine Neural TTS Voices v1 — Nắng & Mưa (Standalone ONNX)"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-voices:
+    name: Publish Standalone ONNX Voice Models
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout staging branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+
+      - name: Verify ONNX assets
+        run: |
+          set -euo pipefail
+          ls -lh meine_nang.onnx meine_nang.onnx.json meine_mua.onnx meine_mua.onnx.json
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          ASSETS=(meine_nang.onnx meine_nang.onnx.json meine_mua.onnx meine_mua.onnx.json)
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "${{ github.repository }}" \
+              --target main \
+              --title "${{ inputs.title }}" \
+              --notes "Standalone fine-tuned Piper 1.5 VITS Vietnamese neural TTS models (22.05 kHz Offline) for Meine iOS:
+          - **meine_nang.onnx** (63.51 MB): Giọng Nắng — Whisper held-out WER 0.1083, F0 209.6 Hz (target 215.1 Hz), MFCC timbre 0.9590
+          - **meine_mua.onnx** (63.51 MB): Giọng Mưa — Whisper held-out WER 0.0749, F0 228.6 Hz (target 218.5 Hz), MFCC timbre 0.9793"
+          fi

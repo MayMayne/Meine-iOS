@@ -15676,4 +15676,57 @@ final class MeineLogicTests: XCTestCase {
         fsHost.view.setNeedsLayout()
         fsHost.view.layoutIfNeeded()
     }
+
+    @MainActor
+    func testV669Build666StandaloneMeineTTSAndCompactVisualizerBounds() {
+        // 1. Both Nắng & Mưa are configured as complete standalone Piper VITS ONNX models (no external VieNeu pack required)
+        let nang = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-tiktok-vi" })
+        let mua = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-nomadland-vi" })
+        XCTAssertNotNil(nang)
+        XCTAssertNotNil(mua)
+        XCTAssertTrue(nang?.isStandaloneNeuralModel == true)
+        XCTAssertTrue(mua?.isStandaloneNeuralModel == true)
+        XCTAssertTrue(nang?.onnxModelURL?.hasSuffix("/meine_nang.onnx") == true)
+        XCTAssertTrue(nang?.onnxConfigURL?.hasSuffix("/meine_nang.onnx.json") == true)
+        XCTAssertTrue(mua?.onnxModelURL?.hasSuffix("/meine_mua.onnx") == true)
+        XCTAssertTrue(mua?.onnxConfigURL?.hasSuffix("/meine_mua.onnx.json") == true)
+
+        let nangPaths = LocalAIModelManager.voicePackStandaloneONNXPaths(for: "voice-tiktok-vi")
+        XCTAssertEqual(nangPaths.onnx.lastPathComponent, "model.onnx")
+        XCTAssertEqual(nangPaths.json.lastPathComponent, "model.onnx.json")
+
+        // 2. VietnameseIPAEngine produces valid Piper VITS phoneme ID sequences with BOS/PAD/EOS
+        let sampleMap: [String: [Int]] = [
+            "_": [0], "^": [1], "$": [2], " ": [3], ",": [4], ".": [5],
+            "s": [10], "ˈ": [11], "i": [12], "1": [13], "n": [14], "t": [15], "ʃ": [16], "a": [17], "ː": [18], "2": [19], "w": [20],
+            "ɜ": [21], "3": [21]
+        ]
+        let ipa = VietnameseIPAEngine.shared.phonemize("Xin chào.")
+        let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: sampleMap)
+        XCTAssertEqual(ids.first, 1)
+        XCTAssertEqual(ids.last, 2)
+        XCTAssertGreaterThan(ids.count, 6)
+
+        // 3. Full-screen audio visualizer MUST NOT blow up past portrait viewport width (390pt) when 1024x1024 artwork is supplied
+        let bigRenderer = UIGraphicsImageRenderer(size: CGSize(width: 1024, height: 1024))
+        let bigSquareArt = bigRenderer.image { ctx in
+            UIColor.systemIndigo.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1024, height: 1024))
+        }
+        let fsHost = UIHostingController(rootView: AudioVisualizerFullScreenView(
+            trackTitle: "Compact Viewport Check",
+            trackArtist: "Meine",
+            artworkImage: bigSquareArt,
+            accentColors: [.cyan, .pink],
+            isPlaying: false,
+            spectrumProvider: { [Float](repeating: 0.45, count: 48) },
+            preset: .constant(.lissajousCurve),
+            palette: .constant(.synthwavePink),
+            onPrevious: {},
+            onTogglePlay: {},
+            onNext: {}
+        ))
+        let fitted = fsHost.sizeThatFits(in: CGSize(width: 390, height: 844))
+        XCTAssertLessThanOrEqual(fitted.width, 391.0, "AudioVisualizerFullScreenView expanded beyond portrait screen width!")
+    }
 }

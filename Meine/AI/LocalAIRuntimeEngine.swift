@@ -91,9 +91,13 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         if let bundle = resolvedBundle,
            let data = try? Data(contentsOf: bundle.appendingPathComponent("vi_ipa_table.json")),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let stripLangTag: (String) -> String = { raw in
+                guard raw.contains("(") else { return raw }
+                return raw.replacingOccurrences(of: #"\([a-z]{2,3}\)"#, with: "", options: .regularExpression)
+            }
             loadedInitials = (root["initials"] as? [String: String]) ?? [:]
-            loadedRhymes = (root["rhymes"] as? [String: String]) ?? [:]
-            loadedSpecial = (root["special"] as? [String: String]) ?? [:]
+            loadedRhymes = ((root["rhymes"] as? [String: String]) ?? [:]).mapValues(stripLangTag)
+            loadedSpecial = ((root["special"] as? [String: String]) ?? [:]).mapValues(stripLangTag)
         }
         self.initials = loadedInitials
             .map { (grapheme: $0.key, ipa: $0.value) }
@@ -918,12 +922,14 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
       window.MeineLocalAI = {
         runTTSVN: async function(payload) {
           await switchHeavyKind('ttsvn');
-          const voiceID = payload.voiceID;
-          if (!state.ttsvnSession || state.ttsvnVoiceID !== voiceID) {
+          const voiceID = payload.voiceID || '';
+          const customURL = payload.modelURL || null;
+          const cacheKey = customURL ? ('url:' + customURL) : ('ttsvn:' + voiceID);
+          if (!state.ttsvnSession || state.ttsvnVoiceID !== cacheKey) {
             if (state.ttsvnSession) await releaseSession(state.ttsvnSession);
-            const url = 'meine-localai://models/ttsvn-vi-starter/' + encodeURIComponent(voiceID) + '.onnx';
+            const url = customURL || ('meine-localai://models/ttsvn-vi-starter/' + encodeURIComponent(voiceID) + '.onnx');
             state.ttsvnSession = await ort.InferenceSession.create(url, sessOpts);
-            state.ttsvnVoiceID = voiceID;
+            state.ttsvnVoiceID = cacheKey;
           }
           const sess = state.ttsvnSession;
           const ids = payload.ids;
@@ -1012,10 +1018,16 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
           }
 
           const steps = payload.steps || 6;
-          const cfg = payload.cfg !== undefined ? payload.cfg : 2.8;
+          const cfg = payload.cfg !== undefined ? payload.cfg : 3.0;
+          const sway = -1.0;
+          const ts = new Float32Array(steps + 1);
+          for (let k = 0; k <= steps; k++) {
+            const u = k / steps;
+            ts[k] = u + sway * (Math.cos(0.5 * Math.PI * u) - 1.0 + u);
+          }
           for (let step = 0; step < steps; step++) {
-            const t0 = step / steps;
-            const dt = 1.0 / steps;
+            const t0 = ts[step];
+            const dt = ts[step + 1] - t0;
             const xTensor = new ort.Tensor('float32', x, [1, 144, T]);
             const tTensor = new ort.Tensor('float32', new Float32Array([t0]), [1]);
             const vOut = await eng.sVe.run({
@@ -2332,6 +2344,44 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: sampleRate)
 
         case .meineClone(let pack):
+            if let standalonePaths = await LocalAIModelManager.ensureStandaloneONNXIfAvailable(for: pack),
+               let voiceCfg = try? loadPiperVoiceConfig(jsonURL: standalonePaths.json, cacheKey: "meine:\(pack.id)") {
+                var combinedPCM = Data()
+                let safePackID = pack.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pack.id
+                let modelURL = "\(LocalONNXSchemeHandler.scheme)://voices/\(safePackID)/model.onnx"
+                for (idx, item) in clauses.enumerated() {
+                    try Task.checkCancellation()
+                    let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                    let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
+                    guard ids.count > 3 else { continue }
+                    let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                    let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                        "runTTSVN",
+                        payload: [
+                            "voiceID": pack.id,
+                            "modelURL": modelURL,
+                            "ids": ids,
+                            "noiseScale": voiceCfg.noiseScale,
+                            "lengthScale": voiceCfg.lengthScale / clampedSpeed,
+                            "noiseW": voiceCfg.noiseW
+                        ],
+                        priority: jobPriority
+                    )
+                    if let b64 = resp["pcm16Base64"] as? String,
+                       let pcmChunk = Data(base64Encoded: b64) {
+                        combinedPCM.append(pcmChunk)
+                        if idx < clauses.count - 1 && item.pauseMs > 0 {
+                            let silenceSamples = (voiceCfg.sampleRate * item.pauseMs) / 1_000
+                            combinedPCM.append(Data(count: silenceSamples * 2))
+                        }
+                    }
+                }
+                guard !combinedPCM.isEmpty else {
+                    throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Meine (\(pack.displayName)) không tạo ra dữ liệu âm thanh.")
+                }
+                return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: voiceCfg.sampleRate)
+            }
+
             let vieNeuReady = await MainActor.run {
                 LocalAIModelManager.shared.installedPackIDs.contains("vieneu-tts-v3-nano")
             }
@@ -2602,6 +2652,65 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         continuation.finish()
 
                     case .meineClone(let pack):
+                        if let standalonePaths = await LocalAIModelManager.ensureStandaloneONNXIfAvailable(for: pack),
+                           let voiceCfg = try? self.loadPiperVoiceConfig(jsonURL: standalonePaths.json, cacheKey: "meine:\(pack.id)") {
+                            let sampleRate = voiceCfg.sampleRate
+                            let safePackID = pack.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pack.id
+                            let modelURL = "\(LocalONNXSchemeHandler.scheme)://voices/\(safePackID)/model.onnx"
+                            var prepared: [(ids: [Int], pauseMs: Int)] = []
+                            prepared.reserveCapacity(rawClauses.count)
+                            for item in rawClauses {
+                                let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                                let ids = VietnameseIPAEngine.shared.encodeForTTSVN(
+                                    ipa: ipa,
+                                    phonemeIDMap: voiceCfg.phonemeIDMap
+                                )
+                                if ids.count > 3 {
+                                    prepared.append((ids, item.pauseMs))
+                                }
+                            }
+                            if !prepared.isEmpty {
+                                let total = prepared.count
+                                for (idx, entry) in prepared.enumerated() {
+                                    try Task.checkCancellation()
+                                    let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                                    let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                                        "runTTSVN",
+                                        payload: [
+                                            "voiceID": pack.id,
+                                            "modelURL": modelURL,
+                                            "ids": entry.ids,
+                                            "noiseScale": voiceCfg.noiseScale,
+                                            "lengthScale": voiceCfg.lengthScale / clampedSpeed,
+                                            "noiseW": voiceCfg.noiseW
+                                        ],
+                                        priority: jobPriority
+                                    )
+                                    try Task.checkCancellation()
+                                    guard let b64 = resp["pcm16Base64"] as? String,
+                                          let pcmData = Data(base64Encoded: b64),
+                                          pcmData.count >= 2 else {
+                                        throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Meine (\(pack.displayName)) không tạo ra dữ liệu âm thanh.")
+                                    }
+                                    let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
+                                        ? (sampleRate * entry.pauseMs) / 1_000
+                                        : 0
+                                    let floatPCM = Self.pcm16DataToFloatSamples(
+                                        pcmData,
+                                        trailingSilenceSamples: trailingSilence
+                                    )
+                                    continuation.yield(LocalTTSPCMClauseChunk(
+                                        pcmSamples: floatPCM,
+                                        sampleRate: sampleRate,
+                                        clauseIndex: idx,
+                                        totalClauses: total
+                                    ))
+                                }
+                                continuation.finish()
+                                return
+                            }
+                        }
+
                         let vieNeuReady = await MainActor.run {
                             LocalAIModelManager.shared.installedPackIDs.contains("vieneu-tts-v3-nano")
                         }
@@ -3436,18 +3545,22 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
     }
 
     private func loadTTSVNConfig(voiceID: String) throws -> TTSVNVoiceConfig {
+        let paths = LocalAIModelManager.ttsvnVoicePaths(for: voiceID)
+        return try loadPiperVoiceConfig(jsonURL: paths.json, cacheKey: "ttsvn:\(voiceID)")
+    }
+
+    private func loadPiperVoiceConfig(jsonURL: URL, cacheKey: String) throws -> TTSVNVoiceConfig {
         cacheLock.lock()
-        if let cached = ttsvnConfigCache[voiceID] {
+        if let cached = ttsvnConfigCache[cacheKey] {
             cacheLock.unlock()
             return cached
         }
         cacheLock.unlock()
 
-        let paths = LocalAIModelManager.ttsvnVoicePaths(for: voiceID)
-        guard let data = try? Data(contentsOf: paths.json),
+        guard let data = try? Data(contentsOf: jsonURL),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawMap = root["phoneme_id_map"] as? [String: Any] else {
-            throw LocalAIRuntimeError.modelNotInstalled(voiceID)
+            throw LocalAIRuntimeError.modelNotInstalled(cacheKey)
         }
         let audioDict = root["audio"] as? [String: Any]
         let inferDict = root["inference"] as? [String: Any]
@@ -3473,7 +3586,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             phonemeIDMap: idMap
         )
         cacheLock.lock()
-        ttsvnConfigCache[voiceID] = cfg
+        ttsvnConfigCache[cacheKey] = cfg
         cacheLock.unlock()
         return cfg
     }

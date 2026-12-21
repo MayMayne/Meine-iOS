@@ -485,7 +485,12 @@ struct NovelReaderView: View {
             .onChange(of: chapterIndex) { _, newIdx in
                 guard didRestore else { return }
                 let targetID = chapters.indices.contains(newIdx) ? chapters[newIdx].id : nil
-                if inflatingChapterID != nil && inflatingChapterID != targetID {
+                let inflatingStillLoaded = inflatingChapterID.map { inflID in
+                    loadedChapterIndices.contains { idx in
+                        chapters.indices.contains(idx) && chapters[idx].id == inflID
+                    }
+                } ?? false
+                if inflatingChapterID != nil && inflatingChapterID != targetID && !inflatingStillLoaded {
                     cancelActiveInflation()
                 }
                 inflateLazyChapterIfNeeded(index: newIdx)
@@ -1145,8 +1150,9 @@ struct NovelReaderView: View {
                                 }
                             }
 
-                            if chapParagraphs.isEmpty && chapIdx == chapterIndex {
-                                if loadingRemoteNovel {
+                            if chapParagraphs.isEmpty {
+                                let isInflatingThis = (inflatingChapterID == chap.id) || (loadingRemoteNovel && chapIdx == chapterIndex)
+                                if isInflatingThis {
                                     HStack(spacing: 10) {
                                         ProgressView().controlSize(.small)
                                         Text("Đang tải nội dung chương…")
@@ -1155,9 +1161,31 @@ struct NovelReaderView: View {
                                     }
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 36)
-                                } else if let err = remoteChapterError {
+                                } else if chapIdx == chapterIndex, let err = remoteChapterError {
                                     remoteChapterErrorView(message: err)
                                         .padding(.vertical, 24)
+                                } else {
+                                    VStack(spacing: 10) {
+                                        Text("Chưa tải được nội dung Chương \(chapIdx + 1).")
+                                            .font(.subheadline)
+                                            .foregroundStyle(app.theme.hsbSecondaryInkColor)
+                                        Button {
+                                            HapticTap.light()
+                                            chapterIndex = chapIdx
+                                            remoteChapterError = nil
+                                            inflateLazyChapterIfNeeded(index: chapIdx)
+                                        } label: {
+                                            Label("Tải lại Chương \(chapIdx + 1)", systemImage: "arrow.clockwise")
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(app.theme.filledAccentInkColor)
+                                                .padding(.horizontal, 16)
+                                                .frame(minHeight: 40)
+                                                .background(app.theme.filledAccentColor, in: app.theme.pillShape())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 28)
                                 }
                             } else {
                                 ForEach(Array(chapParagraphs.enumerated()), id: \.offset) { pIdx, paragraph in
@@ -1168,10 +1196,10 @@ struct NovelReaderView: View {
                                         totalParagraphs: chapParagraphs.count
                                     )
                                 }
-                            }
 
-                            // Wattpad-Style Inter-Chapter Transition Divider
-                            wattpadChapterDivider(after: chapIdx)
+                                // Wattpad-Style Inter-Chapter Transition Divider (only shown once this chapter has actual content)
+                                wattpadChapterDivider(after: chapIdx)
+                            }
                         }
                     }
 
@@ -1397,7 +1425,8 @@ struct NovelReaderView: View {
         )
         .padding(.vertical, 14)
         .onAppear {
-            if hasNext && !nextLoaded && !appendingNextChapter && !requestedAppendChapterIndices.contains(nextIdx) {
+            let currentHasContent = !paragraphsForChapter(chapIdx).isEmpty
+            if currentHasContent && hasNext && !nextLoaded && !appendingNextChapter && !requestedAppendChapterIndices.contains(nextIdx) {
                 requestedAppendChapterIndices.insert(nextIdx)
                 Task { await appendNextChapterIfNeeded() }
             }
@@ -1408,10 +1437,16 @@ struct NovelReaderView: View {
         scrollBox.visibleAnchors.insert(anchor)
         if Date() >= suppressTrackingUntil {
             if let topmost = scrollBox.visibleAnchors.min() {
-                if chapterIndex != topmost.chapterIndex {
+                let earlierChapterStillInflating = inflatingChapterID != nil
+                    && loadedChapterIndices.contains(where: { idx in
+                        idx < topmost.chapterIndex
+                            && chapters.indices.contains(idx)
+                            && chapters[idx].id == inflatingChapterID
+                    })
+                if !earlierChapterStillInflating && chapterIndex != topmost.chapterIndex {
                     chapterIndex = topmost.chapterIndex
                 }
-                if positionTracker.paragraphIndex != topmost.paragraphIndex {
+                if !earlierChapterStillInflating && positionTracker.paragraphIndex != topmost.paragraphIndex {
                     positionTracker.paragraphIndex = topmost.paragraphIndex
                     let now = Date()
                     if didRestore && now.timeIntervalSince(scrollBox.lastPersistAt) >= 4.0 {
@@ -1423,6 +1458,7 @@ struct NovelReaderView: View {
         }
         // Automatically append Chapter N+1 seamlessly when approaching the last 3 paragraphs of the last loaded chapter!
         if let lastLoaded = loadedChapterIndices.last,
+           chapterTotalParagraphs > 0,
            anchor.chapterIndex == lastLoaded,
            anchor.paragraphIndex >= max(0, chapterTotalParagraphs - 3),
            lastLoaded + 1 < chapters.count,
@@ -2640,7 +2676,7 @@ struct NovelReaderView: View {
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(dlProg != nil ? "Đang tải Giọng Meine — Nắng (\(Int((dlProg ?? 0) * 100))%)…" : "Chưa tải Giọng Meine (Nắng / Mưa)")
                                                     .font(.caption.weight(.semibold))
-                                                Text("Nhẹ ~388 KB · Offline ngay lập tức")
+                                                Text("Mô hình TTS độc lập · Offline ngay lập tức")
                                                     .font(.caption2)
                                                     .foregroundStyle(.secondary)
                                             }
@@ -2685,7 +2721,7 @@ struct NovelReaderView: View {
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(dlProg != nil ? "Đang tải giọng Việt Thảo (\(Int((dlProg ?? 0) * 100))%)…" : "Chưa tải giọng đọc AI Cục bộ")
                                                     .font(.caption.weight(.semibold))
-                                                Text("~64 MB · Offline (hoặc chọn Giọng Meine nhẹ 388 KB)")
+                                                Text("~64 MB · Offline hoàn toàn")
                                                     .font(.caption2)
                                                     .foregroundStyle(.secondary)
                                             }
@@ -3518,7 +3554,15 @@ struct NovelReaderView: View {
                 remoteChapterError = nil
                 lastPluginChapterError = nil
                 inflationTask = Task {
-                    let result = await fetchDynamicChapterTextDetailed(ref: entryPath)
+                    var result = await fetchDynamicChapterTextDetailed(ref: entryPath)
+                    if (result.body?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                       myGen == inflationGeneration,
+                       !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        if myGen == inflationGeneration && !Task.isCancelled {
+                            result = await fetchDynamicChapterTextDetailed(ref: entryPath)
+                        }
+                    }
                     guard myGen == inflationGeneration, !Task.isCancelled else { return }
                     inflationTask = nil
                     inflatingChapterID = nil
@@ -3595,6 +3639,10 @@ struct NovelReaderView: View {
     /// Off-MainActor EPUB / vBook / Web chapter inflation for zero-stutter Wattpad continuous scrolling into Chapter N+1.
     private func appendNextChapterIfNeeded() async {
         guard !appendingNextChapter, let lastIdx = loadedChapterIndices.last else { return }
+        guard bodies.indices.contains(lastIdx),
+              !bodies[lastIdx].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
         let nextIdx = lastIdx + 1
         guard chapters.indices.contains(nextIdx), !loadedChapterIndices.contains(nextIdx) else { return }
         requestedAppendChapterIndices.insert(nextIdx)

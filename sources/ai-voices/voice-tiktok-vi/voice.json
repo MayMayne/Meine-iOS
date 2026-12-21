@@ -3,19 +3,24 @@
   "displayName": "Nắng",
   "language": "vi",
   "gender": "female",
-  "sampleRate": 24000,
-  "durationSeconds": 4.5,
-  "refText": "Xin chào mọi người, hôm nay chúng ta cùng khám phá một câu chuyện rất thú vị.",
+  "sampleRate": 22050,
+  "durationSeconds": 4.84,
+  "refText": "Tất cả đều phải tự tranh, tự đoạt và giành lấy. Đừng vì một chút gió sương mà lung lay.",
   "refAudioFile": "ref.wav",
   "previewAudioFile": "preview.wav",
+  "onnxModelURL": "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v1/meine_nang.onnx",
+  "onnxConfigURL": "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v1/meine_nang.onnx.json",
+  "standaloneModel": true,
+  "architecture": "piper-vits-medium-vi",
+  "modelSizeBytes": 63513443,
+  "evalWhisperWER": 0.1083,
+  "evalF0Hz": 209.6,
+  "targetF0Hz": 215.1,
+  "mfccSimilarity": 0.959,
   "recommendedEngines": [
-    "meine-clone-tts",
-    "omnivoice",
-    "korva-tts-onnx",
-    "vieneu-tts-v3-nano"
+    "meine-standalone-onnx",
+    "meine-clone-tts"
   ],
-  "notes": "Giọng Meine — Nắng: giọng nữ sáng, rõ nét tiếng Việt, đã tách nhạc nền sạch bằng HTDemucs.",
-  "vieneuVoiceFile": "vieneu_voice.json",
-  "neuralEmbeddingEngine": "vieneu-tts-v3-nano",
-  "speakerSimilarity": 0.707
+  "notes": "Mô hình TTS thần kinh độc lập Piper 1.5 VITS (22.05 kHz Offline) tinh chỉnh chuyên sâu cho giọng Nắng — giọng nữ sáng, rõ nét tiếng Việt.",
+  "vieneuVoiceFile": "vieneu_voice.json"
 }

@@ -2,20 +2,25 @@
   "id": "voice-nomadland-vi",
   "displayName": "Mưa",
   "language": "vi",
-  "gender": "male",
-  "sampleRate": 24000,
-  "durationSeconds": 4.6,
-  "refText": "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình",
+  "gender": "female",
+  "sampleRate": 22050,
+  "durationSeconds": 4.95,
+  "refText": "Để lại những ấn tượng sâu sắc trong lòng người đọc. Trong đó có câu chuyện về một người phụ nữ sáu mươi tuổi.",
   "refAudioFile": "ref.wav",
   "previewAudioFile": "preview.wav",
+  "onnxModelURL": "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v1/meine_mua.onnx",
+  "onnxConfigURL": "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v1/meine_mua.onnx.json",
+  "standaloneModel": true,
+  "architecture": "piper-vits-medium-vi",
+  "modelSizeBytes": 63513443,
+  "evalWhisperWER": 0.0749,
+  "evalF0Hz": 228.6,
+  "targetF0Hz": 218.5,
+  "mfccSimilarity": 0.9793,
   "recommendedEngines": [
-    "meine-clone-tts",
-    "omnivoice",
-    "korva-tts-onnx",
-    "vieneu-tts-v3-nano"
+    "meine-standalone-onnx",
+    "meine-clone-tts"
   ],
-  "notes": "Giọng Meine — Mưa: giọng nam tự sự trầm ấm tiếng Việt, đã tách nhạc nền sạch bằng HTDemucs.",
-  "vieneuVoiceFile": "vieneu_voice.json",
-  "neuralEmbeddingEngine": "vieneu-tts-v3-nano",
-  "speakerSimilarity": 0.725
+  "notes": "Mô hình TTS thần kinh độc lập Piper 1.5 VITS (22.05 kHz Offline) tinh chỉnh chuyên sâu cho giọng Mưa — giọng nữ trầm ấm, tự sự tiếng Việt.",
+  "vieneuVoiceFile": "vieneu_voice.json"
 }
