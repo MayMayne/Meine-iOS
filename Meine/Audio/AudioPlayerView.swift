@@ -555,6 +555,7 @@ struct AudioPlayerView: View {
                         accentColors: meshColors,
                         isPlaying: engine.playing,
                         currentTime: engine.effectiveAudioSeconds + effectiveLyricTimeOffset,
+                        trackDuration: engine.duration,
                         lyrics: app.isLyricsDisabled(forTrackID: current.id) ? [] : lines,
                         spectrumProvider: {
                             let snap = engine.stereoWaveformAndVU()

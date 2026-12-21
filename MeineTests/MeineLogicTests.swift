@@ -15729,4 +15729,80 @@ final class MeineLogicTests: XCTestCase {
         let fitted = fsHost.sizeThatFits(in: CGSize(width: 390, height: 844))
         XCTAssertLessThanOrEqual(fitted.width, 391.0, "AudioVisualizerFullScreenView expanded beyond portrait screen width!")
     }
+
+    @MainActor
+    func testV6610FilesoGradeVisualizerGPUWorldsAndAGC() {
+        // 1. All 24 presets have bespoke signature worlds, restored Chân trời gương title, and calibrated GPU shader metadata
+        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 24)
+        XCTAssertEqual(AudioVisualizerPreset.mirrorHorizon.title, "Chân trời gương")
+        for preset in AudioVisualizerPreset.allCases {
+            let world = preset.signatureWorld(accentColors: [.cyan, .pink])
+            XCTAssertEqual(world.spectrumStops.count, 5)
+            XCTAssertGreaterThanOrEqual(preset.atmosphereStyle, 0)
+            XCTAssertLessThanOrEqual(preset.atmosphereStyle, 5)
+            XCTAssertGreaterThan(preset.gpuBloomStrength, 0.3)
+        }
+
+        // 2. Perceptual AGC lifts quiet masters cleanly into vivid full visual dynamic range
+        let agcState = AudioVisualizerRuntimeState()
+        let quietSpectrum = (0..<32).map { i -> Float in
+            let f = Float(i) / 31.0
+            return i < 8 ? 0.16 : max(0.02, 0.14 * (1.0 - f * 0.6))
+        }
+        for stepIdx in 1...40 {
+            agcState.step(now: Double(stepIdx) * (1.0 / 60.0), isPlaying: true, rawSpectrum: quietSpectrum, rawWaveform: nil)
+        }
+        let maxAGC = agcState.bins.max() ?? 0
+        XCTAssertGreaterThan(maxAGC, 0.55, "AGC should lift quiet master peaks cleanly above 0.55")
+
+        // 3. Streaming standby without PCM tap generates expressive dynamic musical range (not flatlined)
+        let standbyState = AudioVisualizerRuntimeState()
+        var bestPeak: Float = 0
+        var lowestValley: Float = 1
+        for stepIdx in 1...90 {
+            standbyState.step(now: Double(stepIdx) * (1.0 / 60.0), isPlaying: true, rawSpectrum: [], rawWaveform: nil)
+            bestPeak = max(bestPeak, standbyState.bins.max() ?? 0)
+            lowestValley = min(lowestValley, standbyState.bins.min() ?? 1)
+        }
+        XCTAssertGreaterThan(bestPeak, 0.58, "Streaming standby should generate lively musical peaks")
+        XCTAssertGreaterThan(bestPeak - lowestValley, 0.35, "Streaming standby must maintain vivid dynamic contrast")
+
+        // 4. Interactive touch shockwave triggers at 1.0 and decays cleanly
+        standbyState.triggerTouch(at: CGPoint(x: 180, y: 420), strength: 1.0)
+        XCTAssertEqual(standbyState.touchStrength, 1.0, accuracy: 0.001)
+        for stepIdx in 91...160 {
+            standbyState.step(now: Double(stepIdx) * (1.0 / 60.0), isPlaying: false, rawSpectrum: [], rawWaveform: nil)
+        }
+        XCTAssertLessThan(standbyState.touchStrength, 0.05)
+
+        // 5. Full-screen visualizer with integrated progress bar + synced lyrics + 1024x1024 artwork stays within 390pt portrait width
+        let artRenderer = UIGraphicsImageRenderer(size: CGSize(width: 1024, height: 1024))
+        let art = artRenderer.image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1024, height: 1024))
+        }
+        let heroPresets: [AudioVisualizerPreset] = [
+            .audioTunnel, .prismBars, .mirrorHorizon, .neonSkyline, .liquidEQ, .floatingCapsules, .lissajousCurve
+        ]
+        for hero in heroPresets {
+            let fsHost = UIHostingController(rootView: AudioVisualizerFullScreenView(
+                trackTitle: "Vì sao NOMADLAND là phim xuất sắc",
+                trackArtist: "Meine Studio",
+                artworkImage: art,
+                accentColors: [.cyan, .purple],
+                isPlaying: true,
+                currentTime: 42.0,
+                trackDuration: 240.0,
+                lyrics: [LyricLine(id: 0, time: 40.0, endTime: 46.0, text: "Ánh sáng trôi qua chân trời gương", words: [])],
+                spectrumProvider: { [Float](repeating: 0.55, count: 32) },
+                preset: .constant(hero),
+                palette: .constant(hero.defaultPalette),
+                onPrevious: {},
+                onTogglePlay: {},
+                onNext: {}
+            ))
+            let fitted = fsHost.sizeThatFits(in: CGSize(width: 390, height: 844))
+            XCTAssertLessThanOrEqual(fitted.width, 391.0, "\(hero.rawValue) exceeded portrait screen width!")
+        }
+    }
 }

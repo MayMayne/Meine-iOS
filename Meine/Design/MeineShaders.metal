@@ -1000,4 +1000,209 @@ static inline float2 meineRoundedBoxNormal(float2 p, float2 halfSize, float radi
     return half4(half3(outRGB), 1.0h);
 }
 
+static constant float2 kVizRingInner[8] = {
+    float2( 1.0000,  0.0000), float2( 0.7071,  0.7071),
+    float2( 0.0000,  1.0000), float2(-0.7071,  0.7071),
+    float2(-1.0000,  0.0000), float2(-0.7071, -0.7071),
+    float2( 0.0000, -1.0000), float2( 0.7071, -0.7071)
+};
+
+static constant float2 kVizRingOuter[8] = {
+    float2( 0.9239,  0.3827), float2( 0.3827,  0.9239),
+    float2(-0.3827,  0.9239), float2(-0.9239,  0.3827),
+    float2(-0.9239, -0.3827), float2(-0.3827, -0.9239),
+    float2( 0.3827, -0.9239), float2( 0.9239, -0.3827)
+};
+
+static inline float meineTriDither(float2 p) {
+    float r1 = meineHash21(p);
+    float r2 = meineHash21(p + float2(17.13, 31.71));
+    return (r1 + r2 - 1.0) * (0.48 / 255.0);
+}
+
+/// 60/120fps Apple GPU Volumetric Atmosphere Backdrop Shader for Meine Music Visualizers.
+/// Renders deep preset-calibrated OLED light worlds (cosmic portal, reflective abyss, twilight plum,
+/// submerged liquid caustics, warm smoked studio, dark CRT) with zero 8-bit banding.
+[[ stitchable ]] half4 meineVisualizerAtmosphere(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    float bassEnergy,
+    float midEnergy,
+    float styleIndex,
+    half4 bgTop,
+    half4 bgMid,
+    half4 bgBot,
+    half4 glowA,
+    half4 glowB
+) {
+    float2 safeSize = max(size, float2(2.0, 2.0));
+    float2 uv = position / safeSize;
+    float aspect = safeSize.x / safeSize.y;
+    float2 centered = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+    float distCenter = length(centered);
+
+    float bass = clamp(bassEnergy, 0.0, 1.4);
+    float mid = clamp(midEnergy, 0.0, 1.4);
+    float t = time * 0.25;
+
+    // Deep 3-stop vertical OLED gradient foundation
+    float3 topC = float3(bgTop.rgb);
+    float3 midC = float3(bgMid.rgb);
+    float3 botC = float3(bgBot.rgb);
+    float3 col = (uv.y < 0.55)
+        ? mix(topC, midC, smoothstep(0.0, 0.55, uv.y))
+        : mix(midC, botC, smoothstep(0.55, 1.0, uv.y));
+
+    float3 gA = float3(glowA.rgb);
+    float3 gB = float3(glowB.rgb);
+
+    int mode = int(round(styleIndex));
+
+    if (mode == 0) {
+        // Cosmic Portal / Tunnel / Lissajous / BlackHole: breathing central depth halo + gentle orbital mist
+        float halo = exp(-distCenter * distCenter * (3.1 - bass * 0.7));
+        float swirl = 0.5 + 0.5 * sin(atan2(centered.y, centered.x) * 2.0 + t * 1.1 - distCenter * 3.0);
+        col += mix(gA, gB, swirl) * halo * (0.20 + bass * 0.16);
+        float outerMist = exp(-pow(max(abs(distCenter - 0.42), 0.001) / 0.26, 2.0));
+        col += gB * outerMist * (0.045 + mid * 0.04);
+    } else if (mode == 1) {
+        // Abyssal Reflective Floor & Prism Horizon: atmospheric light band hovering right behind the bars
+        float hBand = exp(-pow(max(abs(uv.y - 0.58), 0.001) / (0.19 + bass * 0.05), 2.0));
+        float xSpread = exp(-pow(max(abs(uv.x - 0.5), 0.001) / 0.48, 2.0));
+        col += mix(gA, gB, uv.x) * hBand * xSpread * (0.22 + bass * 0.16);
+        float floorBounce = smoothstep(0.56, 0.88, uv.y) * (1.0 - smoothstep(0.84, 1.0, uv.y));
+        col += mix(gA, gB, 1.0 - uv.x) * floorBounce * (0.07 + mid * 0.06);
+    } else if (mode == 2) {
+        // Twilight Night Sky & Water Horizon (Skyline / Aurora / Dunes / Rain)
+        float skyGlow = exp(-pow(max(abs(uv.y - 0.56), 0.001) / 0.24, 2.0));
+        col += mix(gB, gA, 0.5 + 0.5 * sin(uv.x * 3.14159)) * skyGlow * (0.18 + bass * 0.12);
+        if (uv.y > 0.60) {
+            float rip = 0.5 + 0.5 * sin(uv.y * 58.0 - t * 6.5 + sin(uv.x * 12.0) * 1.4);
+            float waterMask = smoothstep(0.60, 0.66, uv.y) * (1.0 - smoothstep(0.86, 1.0, uv.y));
+            col += gA * rip * waterMask * (0.055 + mid * 0.045);
+        }
+    } else if (mode == 3) {
+        // Submerged Sapphire Ocean + Animated GPU Caustics (Liquid EQ / Harmonic Silk / DNA)
+        float2 q = float2(uv.x * aspect, uv.y) * 3.4;
+        float c1 = sin(q.x * 1.45 + t * 1.35 + cos(q.y * 1.35 - t * 0.95));
+        float c2 = cos(q.x * 2.05 - q.y * 1.75 + t * 0.85);
+        float caustic = pow(clamp(0.5 + 0.5 * (c1 * c2), 0.0, 1.0), 3.2);
+        float depthMask = smoothstep(0.38, 0.72, uv.y);
+        col += mix(gA, gB, uv.x) * depthMask * (0.16 + bass * 0.10);
+        col += mix(gA, float3(0.85, 0.96, 1.0), 0.45) * caustic * depthMask * (0.11 + mid * 0.09);
+    } else if (mode == 4) {
+        // Warm Smoked Studio Backlight (Floating Capsules / Vinyl / Classic VU)
+        float studioPool = exp(-pow(max(length((uv - float2(0.5, 0.50)) * float2(1.1, 1.45)), 0.001) / (0.48 + bass * 0.08), 2.0));
+        col += mix(gA, gB, smoothstep(0.15, 0.85, uv.x)) * studioPool * (0.18 + bass * 0.12);
+    } else {
+        // Studio CRT / Tactical Phosphor Vignette (Oscilloscope / Radar / Matrix LED)
+        float crtGlow = exp(-distCenter * distCenter * 2.4);
+        col += gA * crtGlow * (0.11 + mid * 0.08);
+        float scan = 0.96 + 0.04 * sin(position.y * 1.85);
+        col *= scan;
+    }
+
+    // Subtle photographic edge vignette keeping OLED borders velvety deep
+    float vig = 1.0 - smoothstep(0.42, 1.18, length((uv - 0.5) * float2(1.0, 1.12)));
+    col *= (0.68 + 0.32 * vig);
+    col += meineTriDither(position);
+
+    return half4(half3(clamp(col, 0.004, 0.98)), 1.0h);
+}
+
+/// 60/120fps GPU Optical Finish Shader for Meine Music Visualizers (`layerEffect`).
+/// Combines dual-ring saturated HDR bloom, whisper-fine anamorphic prism edge dispersion,
+/// ACES Filmic incandescent highlight roll-off, interactive touch resonance wave, and OLED blue-noise dithering.
+[[ stitchable ]] half4 meineVisualizerOpticalFinish(
+    float2 position,
+    SwiftUI::Layer layer,
+    float2 size,
+    float bloomStrength,
+    float chromaSplit,
+    float beatEnergy,
+    float2 touchPos,
+    float touchStrength,
+    half4 touchTint
+) {
+    float2 safeSize = max(size, float2(2.0, 2.0));
+    half4 centerSample = layer.sample(position);
+    float3 baseRGB = float3(centerSample.rgb);
+
+    // 1. Dual-ring 16-tap GPU Optical Bloom (inner crisp neon halo + outer velvety photographic scatter)
+    float bloomAmt = clamp(bloomStrength, 0.0, 1.6);
+    float3 innerSum = float3(0.0);
+    float3 outerSum = float3(0.0);
+
+    if (bloomAmt > 0.01) {
+        float rIn = 5.4 + beatEnergy * 1.8;
+        float rOut = 15.5 + beatEnergy * 3.8;
+        for (int i = 0; i < 8; ++i) {
+            float3 sIn = float3(layer.sample(position + kVizRingInner[i] * rIn).rgb);
+            float lIn = dot(sIn, float3(0.2126, 0.7152, 0.0722));
+            float kIn = smoothstep(0.16, 0.88, lIn);
+            innerSum += sIn * kIn;
+
+            float3 sOut = float3(layer.sample(position + kVizRingOuter[i] * rOut).rgb);
+            float lOut = dot(sOut, float3(0.2126, 0.7152, 0.0722));
+            float kOut = smoothstep(0.22, 0.94, lOut);
+            outerSum += sOut * kOut;
+        }
+        innerSum *= 0.125;
+        outerSum *= 0.125;
+
+        // Boost chromatic richness of the bloom scatter so glowing halos stay jewel-deep (never muddy gray)
+        float inLum = dot(innerSum, float3(0.2126, 0.7152, 0.0722));
+        innerSum = mix(float3(inLum), innerSum, 1.24);
+        float outLum = dot(outerSum, float3(0.2126, 0.7152, 0.0722));
+        outerSum = mix(float3(outLum), outerSum, 1.28);
+    }
+
+    // 2. Micro anamorphic optical prism dispersion strictly on bright crests (Meine signature glass polish)
+    float3 sharpRGB = baseRGB;
+    float baseLum = dot(baseRGB, float3(0.2126, 0.7152, 0.0722));
+    if (chromaSplit > 0.01 && baseLum > 0.28) {
+        float2 fromCenter = (position - safeSize * 0.5) / max(min(safeSize.x, safeSize.y), 1.0);
+        float2 dir = normalize(fromCenter + float2(0.0001, 0.0001));
+        float shift = (0.85 + beatEnergy * 0.85) * clamp(chromaSplit, 0.0, 2.0);
+        float rShift = float(layer.sample(position + dir * shift).r);
+        float bShift = float(layer.sample(position - dir * shift).b);
+        float mask = smoothstep(0.28, 0.85, baseLum) * 0.34;
+        sharpRGB.r = mix(sharpRGB.r, max(sharpRGB.r, rShift), mask);
+        sharpRGB.b = mix(sharpRGB.b, max(sharpRGB.b, bShift), mask);
+    }
+
+    // 3. Combine sharp core + dual-ring HDR light accumulation
+    float3 hdr = sharpRGB
+        + innerSum * (0.48 * bloomAmt)
+        + outerSum * (0.42 * bloomAmt);
+
+    // 4. Interactive Touch Resonance Shockwave (Meine Signature)
+    float tStr = clamp(touchStrength, 0.0, 1.0);
+    if (tStr > 0.005) {
+        float dTouch = length(position - touchPos);
+        float waveR = (1.0 - tStr) * 165.0 + 18.0;
+        float ring = exp(-pow(max(abs(dTouch - waveR), 0.001) / 14.0, 2.0));
+        float coreAura = exp(-pow(dTouch / 58.0, 2.0));
+        float3 tCol = float3(touchTint.rgb);
+        hdr += tCol * (ring * 0.55 + coreAura * 0.24) * tStr;
+        hdr += float3(1.0, 0.98, 1.0) * exp(-pow(max(abs(dTouch - waveR), 0.001) / 3.2, 2.0)) * 0.45 * tStr;
+    }
+
+    // 5. Incandescent Filmic Highlight Roll-Off (bright overlapping neon naturally becomes pearl-white!)
+    float maxCh = max(hdr.r, max(hdr.g, hdr.b));
+    if (maxCh > 0.82) {
+        float excess = maxCh - 0.82;
+        float whiteLift = clamp(excess * 0.46, 0.0, 0.72);
+        hdr = mix(hdr, float3(maxCh), whiteLift);
+    }
+    // Smooth photographic shoulder preserving deep OLED blacks & rich mid-saturation
+    float3 mapped = hdr / (1.0 + max(hdr - 0.55, float3(0.0)) * 0.42);
+    mapped += meineTriDither(position);
+
+    return half4(half3(clamp(mapped, 0.0, 1.0)), centerSample.a);
+}
+
+
 
