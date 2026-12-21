@@ -852,10 +852,23 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
         const nullCtxTensor = nullTextOut[sText.outputNames[0]];
 
         state.vieneu = {
-          meta, voices, sText, sDur, sVe, sDec,
+          meta, voices, customVoices: {}, sText, sDur, sVe, sDec,
           nullSpkTensor, nullStyleTensor, nullMaskTensor, nullCtxTensor
         };
         return state.vieneu;
+      }
+
+      async function loadCustomVieNeuVoice(eng, voicePackID) {
+        const safeID = String(voicePackID || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!safeID) return null;
+        if (eng.customVoices && eng.customVoices[safeID]) return eng.customVoices[safeID];
+        const url = 'meine-localai://voices/' + encodeURIComponent(safeID) + '/vieneu_voice.json';
+        const resp = await fetch(url);
+        if (!resp.ok) return null;
+        const parsed = await resp.json();
+        if (!parsed || !Array.isArray(parsed.speaker_emb) || !Array.isArray(parsed.style)) return null;
+        eng.customVoices[safeID] = parsed;
+        return parsed;
       }
 
       async function ensureKorva() {
@@ -937,15 +950,21 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
 
         runVieNeu: async function(payload) {
           const eng = await ensureVieNeu();
-          const voiceKeys = Object.keys(eng.voices);
-          let preset = eng.voices[payload.voice];
-          if (!preset) {
-            const lower = (payload.voice || '').toLowerCase();
-            for (let k of voiceKeys) {
-              if (k.toLowerCase() === lower) { preset = eng.voices[k]; break; }
-            }
+          let preset = null;
+          if (payload.voicePackID) {
+            preset = await loadCustomVieNeuVoice(eng, payload.voicePackID);
           }
-          if (!preset) preset = eng.voices[voiceKeys[0]];
+          if (!preset) {
+            const voiceKeys = Object.keys(eng.voices);
+            preset = eng.voices[payload.voice];
+            if (!preset) {
+              const lower = (payload.voice || '').toLowerCase();
+              for (let k of voiceKeys) {
+                if (k.toLowerCase() === lower) { preset = eng.voices[k]; break; }
+              }
+            }
+            if (!preset) preset = eng.voices[voiceKeys[0]];
+          }
 
           const spkArr = Float32Array.from(preset.speaker_emb);
           const styleArr = new Float32Array(50 * 256);
@@ -1648,6 +1667,17 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
                 } else {
                     targetFileURL = nil
                 }
+            } else if host == "voices" {
+                let safeParts = relPath.split(separator: "/").map(String.init).filter { $0 != ".." && $0 != "." }
+                if safeParts.count >= 2 {
+                    var u = LocalAIModelManager.voicePackDirectory(for: safeParts[0])
+                    for p in safeParts.dropFirst() {
+                        u.appendPathComponent(p)
+                    }
+                    targetFileURL = u
+                } else {
+                    targetFileURL = nil
+                }
             } else {
                 targetFileURL = nil
             }
@@ -2302,6 +2332,44 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: sampleRate)
 
         case .meineClone(let pack):
+            let vieNeuReady = await MainActor.run {
+                LocalAIModelManager.shared.installedPackIDs.contains("vieneu-tts-v3-nano")
+            }
+            if vieNeuReady, await LocalAIModelManager.ensureVieNeuEmbeddingIfAvailable(for: pack) != nil {
+                var combinedPCM = Data()
+                let sampleRate = 24_000
+                for (idx, item) in clauses.enumerated() {
+                    try Task.checkCancellation()
+                    let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                    let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
+                    guard ids.count > 2 else { continue }
+                    let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                    let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                        "runVieNeu",
+                        payload: [
+                            "voicePackID": pack.id,
+                            "voice": pack.displayName,
+                            "ids": ids,
+                            "speed": clampedSpeed,
+                            "steps": 8,
+                            "cfg": 2.9
+                        ],
+                        priority: jobPriority
+                    )
+                    if let b64 = resp["pcm16Base64"] as? String,
+                       let pcmChunk = Data(base64Encoded: b64) {
+                        combinedPCM.append(pcmChunk)
+                        if idx < clauses.count - 1 && item.pauseMs > 0 {
+                            let silenceSamples = (sampleRate * item.pauseMs) / 1_000
+                            combinedPCM.append(Data(count: silenceSamples * 2))
+                        }
+                    }
+                }
+                if !combinedPCM.isEmpty {
+                    return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: sampleRate)
+                }
+            }
+
             let signature = referenceVoiceSignature(for: pack)
             var combinedPCM = Data()
             var outputSampleRate = 24_000
@@ -2534,6 +2602,58 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         continuation.finish()
 
                     case .meineClone(let pack):
+                        let vieNeuReady = await MainActor.run {
+                            LocalAIModelManager.shared.installedPackIDs.contains("vieneu-tts-v3-nano")
+                        }
+                        if vieNeuReady, await LocalAIModelManager.ensureVieNeuEmbeddingIfAvailable(for: pack) != nil {
+                            let sampleRate = 24_000
+                            let prepared: [(ids: [Int], pauseMs: Int)] = rawClauses.compactMap { item in
+                                let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                                let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
+                                return ids.count > 2 ? (ids: ids, pauseMs: item.pauseMs) : nil
+                            }
+                            if !prepared.isEmpty {
+                                let total = prepared.count
+                                for (idx, entry) in prepared.enumerated() {
+                                    try Task.checkCancellation()
+                                    let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                                    let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                                        "runVieNeu",
+                                        payload: [
+                                            "voicePackID": pack.id,
+                                            "voice": pack.displayName,
+                                            "ids": entry.ids,
+                                            "speed": clampedSpeed,
+                                            "steps": 8,
+                                            "cfg": 2.9
+                                        ],
+                                        priority: jobPriority
+                                    )
+                                    try Task.checkCancellation()
+                                    guard let b64 = resp["pcm16Base64"] as? String,
+                                          let pcmData = Data(base64Encoded: b64),
+                                          pcmData.count >= 2 else {
+                                        throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Meine (\(pack.displayName)) không tạo ra dữ liệu âm thanh.")
+                                    }
+                                    let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
+                                        ? (sampleRate * entry.pauseMs) / 1_000
+                                        : 0
+                                    let floatPCM = Self.pcm16DataToFloatSamples(
+                                        pcmData,
+                                        trailingSilenceSamples: trailingSilence
+                                    )
+                                    continuation.yield(LocalTTSPCMClauseChunk(
+                                        pcmSamples: floatPCM,
+                                        sampleRate: sampleRate,
+                                        clauseIndex: idx,
+                                        totalClauses: total
+                                    ))
+                                }
+                                continuation.finish()
+                                return
+                            }
+                        }
+
                         let signature = self.referenceVoiceSignature(for: pack)
                         let total = rawClauses.count
                         for (idx, item) in rawClauses.enumerated() {

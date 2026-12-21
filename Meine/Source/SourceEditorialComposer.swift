@@ -994,23 +994,31 @@ struct SourceEditorialComposerView: View {
         }()
 
         ZStack(alignment: .bottomLeading) {
-            CachedCoverImage(
-                urlString: work.backdropURL ?? work.coverURL ?? item.coverURL,
-                fallbackSymbol: "film.fill",
-                maxPixelSize: 840
-            )
-            .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
-            .clipped()
+            ZStack {
+                CachedCoverImage(
+                    urlString: work.backdropURL ?? work.coverURL ?? item.coverURL,
+                    fallbackSymbol: work.kind == .music ? "headphones" : "film.fill",
+                    maxPixelSize: 840
+                )
+                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
+                .clipped()
 
-            LinearGradient(
-                colors: [
-                    .black.opacity(0.05),
-                    .black.opacity(0.32),
-                    .black.opacity(0.88)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+                LinearGradient(
+                    colors: [
+                        .black.opacity(0.05),
+                        .black.opacity(0.32),
+                        .black.opacity(0.88)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                HapticTap.light()
+                app.registerTransientSearchItem(sourceID: source.id, item: item)
+                onOpenRoute(Route.entry(for: work))
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 if let rating = work.rating, rating > 0 {
@@ -1040,13 +1048,16 @@ struct SourceEditorialComposerView: View {
                 }
 
                 HStack(spacing: 10) {
+                    let heroCTA = work.kind == .music ? "Nghe ngay" : (work.kind == .manga || work.kind == .novel ? "Đọc ngay" : "Xem ngay")
+                    let heroIcon = work.kind == .music ? "headphones" : (work.kind == .manga || work.kind == .novel ? "book.fill" : "play.fill")
                     Button {
                         HapticTap.light()
+                        app.registerTransientSearchItem(sourceID: source.id, item: item)
                         onOpenRoute(Route.entry(for: work))
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "play.fill")
-                            Text("Xem ngay")
+                            Image(systemName: heroIcon)
+                            Text(heroCTA)
                                 .fontWeight(.bold)
                         }
                         .font(.subheadline)
@@ -1084,10 +1095,6 @@ struct SourceEditorialComposerView: View {
                 .strokeBorder(.white.opacity(0.16), lineWidth: 0.75)
         )
         .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .onTapGesture {
-            HapticTap.light()
-            onOpenRoute(Route.entry(for: work))
-        }
         .contextMenu {
             workContextMenu(work)
         }
@@ -1659,23 +1666,16 @@ struct SourceEditorialComposerView: View {
                                 .foregroundStyle(accent)
                         }
 
-                        Button {
-                            HapticTap.light()
-                            onOpenRoute(Route.entry(for: work))
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "headphones")
-                                Text("Nghe ngay")
-                                    .fontWeight(.semibold)
-                            }
-                            .font(.caption)
-                            .foregroundStyle(app.theme.filledAccentInkColor)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
-                            .background(accent, in: Capsule())
-                            .contentShape(Capsule())
+                        HStack(spacing: 6) {
+                            Image(systemName: "headphones")
+                            Text("Nghe ngay")
+                                .fontWeight(.semibold)
                         }
-                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                        .font(.caption)
+                        .foregroundStyle(app.theme.filledAccentInkColor)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+                        .background(accent, in: Capsule())
                     }
                     Spacer(minLength: 0)
                 }
@@ -1684,6 +1684,7 @@ struct SourceEditorialComposerView: View {
                 .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .onTapGesture {
                     HapticTap.light()
+                    app.registerTransientSearchItem(sourceID: source.id, item: work.primaryItem)
                     onOpenRoute(Route.entry(for: work))
                 }
                 .contextMenu { workContextMenu(work) }

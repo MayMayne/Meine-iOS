@@ -4268,7 +4268,7 @@ struct CinemaPlayerView: View {
                                     HapticTap.selection()
                                     app.cinemaAudioMode = mode
                                     app.persistSoon()
-                                    host.configureAudioDSP(mode: mode, volumeBoost: app.cinemaVolumeBoost)
+                                    host.configureAudioDSP(mode: mode, volumeBoost: app.cinemaVolumeBoost, preampDB: app.cinemaPreampDB)
                                     app.showHUD("Âm thanh: \(mode.title)")
                                 } label: {
                                     HStack(spacing: 6) {
@@ -4346,6 +4346,9 @@ struct CinemaPlayerView: View {
                         },
                         onCommit: {
                             app.persistSoon()
+                            if host.hotSwapToVLCForAmplifierIfNeeded() {
+                                app.showHUD("Đã bật khuếch đại âm thanh (VLC DSP)")
+                            }
                         }
                     )
                 }
@@ -13224,7 +13227,11 @@ final class CinemaPlaybackHost {
         loadedURLIsDriveStream = isDriveStream
         loadedURLIsLive = isLive
         #if canImport(VLCKitSPM)
-        if preferVLC {
+        let ampNeedsVLCBypass = (loadedURLIsHLS || audioTapLockedOut)
+            && !AbyssHydraxStreamEngine.isAbyssScheme(url)
+            && (currentVolumeBoost > 1.02 || currentPreampDB > 0.25)
+        let effectivePreferVLC = preferVLC || ampNeedsVLCBypass
+        if effectivePreferVLC {
             if !usingVLC { usingVLC = true }
             pendingVLCPlay = false
             vlcPlayRequested = false
@@ -13432,13 +13439,12 @@ final class CinemaPlaybackHost {
         avLegibleOutput = legibleOut
 
         if isLive {
-            item.preferredForwardBufferDuration = liveReconnectAttempt == 0 ? 2.5 : 5.0
+            item.preferredForwardBufferDuration = liveReconnectAttempt == 0 ? 2.0 : 4.5
             item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         } else if !url.isFileURL {
-            // Sync-Safe Fast-Start: start at 1.0s forward buffer & 4.8 Mbps initial peak bitrate for instant first frame,
-            // then ramp smoothly to 20.0s (22.0s on Drive) & uncapped bitrate after 2.5s of stable playback!
-            item.preferredForwardBufferDuration = 1.0
-            item.preferredPeakBitRate = 4_800_000
+            // Instant-Start: 1.5s initial buffer with high initial bitrate ceiling so AVPlayer renders HD immediately without rebuffering mid-ramp!
+            item.preferredForwardBufferDuration = 1.5
+            item.preferredPeakBitRate = 12_000_000
         }
         player.automaticallyWaitsToMinimizeStalling = !url.isFileURL
         player.replaceCurrentItem(with: item)
@@ -13655,6 +13661,40 @@ final class CinemaPlaybackHost {
                 await self?.attachAudioMixIfPossible()
             }
         }
+    }
+
+    /// Seamlessly transitions an active HLS/tap-locked AVPlayer stream to VLCKit at the exact current timestamp
+    /// when the user enables positive Audio Amplifier boost (`> 100%` or `> 0 dB`) so amplification actually works on HLS!
+    @discardableResult
+    func hotSwapToVLCForAmplifierIfNeeded() -> Bool {
+        #if canImport(VLCKitSPM)
+        guard !usingVLC, !usingWebPlayer,
+              (loadedURLIsHLS || audioTapLockedOut),
+              (currentVolumeBoost > 1.02 || currentPreampDB > 0.25),
+              let targetURL = loadedPlayableURL ?? loadedUpstreamURL,
+              !AbyssHydraxStreamEngine.isAbyssScheme(targetURL) else {
+            return false
+        }
+        let resumeSec = loadedURLIsLive ? nil : (currentSeconds() > 1.0 ? currentSeconds() : nil)
+        let wasPlaying = isPlaying
+        let savedRate = desiredRate
+        load(
+            url: targetURL,
+            preferVLC: true,
+            isLive: loadedURLIsLive,
+            isDriveStream: loadedURLIsDriveStream,
+            startTime: resumeSec
+        )
+        desiredRate = savedRate
+        applyEffectiveVolume()
+        applyVLCModeEQ()
+        if wasPlaying {
+            play()
+        }
+        return true
+        #else
+        return false
+        #endif
     }
 
     private func applyVLCModeEQ() {
@@ -14035,15 +14075,18 @@ final class CinemaPlaybackHost {
         let effective = min(1, max(0, baseVolume * sleepGain * transitionGain * dubbingGain))
         #if canImport(VLCKitSPM)
         if usingVLC {
-            // VLC supports software pre-amp gain up to 200% smoothly
-            let vlcVol = Int32(min(200, max(0, (effective * 100.0 * Float(currentVolumeBoost)).rounded())))
+            // VLC supports software pre-amp gain up to 200% smoothly; overflow > 200% + preampDB is applied in applyVLCModeEQ().
+            let vlcVol = Int32(min(200, max(0, (effective * 100.0 * Float(min(2.0, currentVolumeBoost))).rounded())))
             if vlcPlayer.audio?.volume != vlcVol {
                 vlcPlayer.audio?.volume = vlcVol
             }
             return
         }
         #endif
-        player.volume = effective
+        let avAttenuation: Float = (!hasLiveAudioTap && currentPreampDB < -0.1)
+            ? Float(pow(10.0, currentPreampDB / 20.0))
+            : 1.0
+        player.volume = min(1.0, max(0.0, effective * avAttenuation))
     }
 
     func setRate(_ rate: Float) {

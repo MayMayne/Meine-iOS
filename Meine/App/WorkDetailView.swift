@@ -437,10 +437,29 @@ struct WorkDetailView: View {
             return work.kind == .cinema || work.kind == .shortFilm ? "Xem ngay" : "Đọc ngay"
         }()
 
+        let isPlayableEpisodeScheme: (String?) -> Bool = { raw in
+            guard let u = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty else { return false }
+            return u.hasPrefix("vbook://chap|")
+                || VBookUpstreamEngine.isTrackScheme(u)
+                || u.hasPrefix("hentaipark://audio|")
+                || u.hasPrefix("hentaipark://video|")
+                || u.hasPrefix("hentaipark://manga|")
+                || u.hasPrefix("hentaipark://novel|")
+                || VaxUpstreamEngine.isVideoScheme(u)
+                || VaxUpstreamEngine.isNovelScheme(u)
+                || MeineMusicUpstreamEngine.isTrackScheme(u)
+        }
         let isUnhydratedDetailPlaceholder: Bool = {
-            guard work.episodes.count <= 1,
-                  (resumeTarget.item.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
-                  let d = UpstreamRunner.resolvedWorkDetailURL(for: work) ?? resumeTarget.item.detailURL else { return false }
+            if !(resumeTarget.item.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                return false
+            }
+            if isPlayableEpisodeScheme(resumeTarget.item.detailURL) {
+                return false
+            }
+            guard work.episodes.count <= 1 else { return false }
+            let itemDetail = resumeTarget.item.detailURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let d = (itemDetail?.isEmpty == false ? itemDetail : nil) ?? UpstreamRunner.resolvedWorkDetailURL(for: work)
+            guard let d else { return false }
             if VaxUpstreamEngine.isDetailScheme(d) || d.hasPrefix("vbook://detail|") || d.hasPrefix("hentaipark://detail|") {
                 return true
             }
@@ -462,8 +481,19 @@ struct WorkDetailView: View {
             Button {
                 HapticTap.medium()
                 if isUnhydratedDetailPlaceholder {
-                    if !loadingDetail {
-                        Task { await hydrateIfNeeded(force: true) }
+                    Task {
+                        if !loadingDetail {
+                            await hydrateIfNeeded(force: true)
+                        }
+                        if let readyWork = self.work {
+                            let target = resolveResumeTarget(for: readyWork)
+                            let readyHasStream = !(target.item.streamURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                            let readyHasPlayable = isPlayableEpisodeScheme(target.item.detailURL)
+                            if readyHasStream || readyHasPlayable || readyWork.episodes.count > 1 || readyWork.kind == .music {
+                                cancelPrewarms()
+                                onOpenItem(sourceID, target.item, target.chapterIndex)
+                            }
+                        }
                     }
                     return
                 }

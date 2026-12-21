@@ -7307,7 +7307,12 @@ final class AppModel {
 
     func sourceLanguage(for source: SourceManifest, activeUpstreamIDs: Set<String> = []) -> SourceLanguage {
         let override = sourceRuntimeByID[source.id.rawValue]?.preferredLanguage
-        return SourceLanguage.infer(for: source, runtimeOverride: override, activeUpstreamIDs: activeUpstreamIDs)
+        let scopedIDs: Set<String> = {
+            if !activeUpstreamIDs.isEmpty { return activeUpstreamIDs }
+            let visibleUps = source.browsableUpstreams(includeNSFW: effectiveShowNSFW(for: source.id))
+            return Set(visibleUps.map(\.id))
+        }()
+        return SourceLanguage.infer(for: source, runtimeOverride: override, activeUpstreamIDs: scopedIDs)
     }
 
     func setSourceLanguage(_ language: SourceLanguage?, for sourceID: SourceID) {

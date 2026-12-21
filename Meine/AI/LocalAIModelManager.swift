@@ -89,6 +89,7 @@ struct LocalAIVoicePack: Identifiable, Hashable, Codable, Sendable {
     let refAudioURL: String
     let previewAudioURL: String
     let metadataURL: String
+    var vieneuVoiceURL: String? = nil
     let totalKB: Int
     let isUserImported: Bool
 
@@ -151,27 +152,29 @@ enum LocalAIModelCatalog {
         LocalAIVoicePack(
             id: "voice-tiktok-vi",
             displayName: "Nắng",
-            subtitle: "Giọng nữ sáng rõ tiếng Việt · Giọng Meine (Clone)",
+            subtitle: "Giọng nữ sáng rõ tiếng Việt · Neural Clone (VieNeu v3)",
             language: "vi",
             gender: "female",
             refText: "Xin chào mọi người, hôm nay chúng ta cùng khám phá một câu chuyện rất thú vị.",
             refAudioURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/ref.wav",
             previewAudioURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/preview.wav",
             metadataURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/voice.json",
-            totalKB: 388,
+            vieneuVoiceURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/vieneu_voice.json",
+            totalKB: 495,
             isUserImported: false
         ),
         LocalAIVoicePack(
             id: "voice-nomadland-vi",
             displayName: "Mưa",
-            subtitle: "Giọng nam trầm ấm tự sự tiếng Việt · Giọng Meine (Clone)",
+            subtitle: "Giọng nam trầm ấm tự sự tiếng Việt · Neural Clone (VieNeu v3)",
             language: "vi",
             gender: "male",
             refText: "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình",
             refAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/ref.wav",
             previewAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/preview.wav",
             metadataURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/voice.json",
-            totalKB: 429,
+            vieneuVoiceURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/vieneu_voice.json",
+            totalKB: 536,
             isUserImported: false
         )
     ]
@@ -649,6 +652,40 @@ final class LocalAIModelManager {
         customVoicePacksRootURL.appendingPathComponent(voiceID, isDirectory: true)
     }
 
+    nonisolated static func voicePackVieNeuEmbeddingURL(for voiceID: String) -> URL? {
+        let candidate = voicePackDirectory(for: voiceID).appendingPathComponent("vieneu_voice.json")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
+              let sz = attrs[.size] as? NSNumber,
+              sz.int64Value > 1024 else {
+            return nil
+        }
+        return candidate
+    }
+
+    /// Ensures the real neural `vieneu_voice.json` (`speaker_emb` [192] + `style` [50, 256]) exists on disk for a Giọng Meine pack,
+    /// transparently upgrading already-downloaded Nắng / Mưa packs via a ~107 KB fetch when missing.
+    nonisolated static func ensureVieNeuEmbeddingIfAvailable(for pack: LocalAIVoicePack) async -> URL? {
+        if let existing = voicePackVieNeuEmbeddingURL(for: pack.id) {
+            return existing
+        }
+        let remoteURL = pack.vieneuVoiceURL
+            ?? LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == pack.id })?.vieneuVoiceURL
+        guard let remoteURL, !remoteURL.isEmpty else { return nil }
+        do {
+            let dir = voicePackDirectory(for: pack.id)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent("vieneu_voice.json")
+            let tmpURL = try await downloadFileWithFallback(primaryURLString: remoteURL)
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try? FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.moveItem(at: tmpURL, to: dest)
+            return voicePackVieNeuEmbeddingURL(for: pack.id)
+        } catch {
+            return nil
+        }
+    }
+
     nonisolated static func ttsvnVoicePaths(for voiceID: String) -> (onnx: URL, json: URL) {
         let dir = packDirectory(for: "ttsvn-vi-starter")
         return (
@@ -1100,11 +1137,14 @@ final class LocalAIModelManager {
             defer { voicePackDownloadTasks[pack.id] = nil }
             let fm = FileManager.default
             let dir = Self.voicePackDirectory(for: pack.id)
-            let files: [(filename: String, url: String)] = [
+            var files: [(filename: String, url: String)] = [
                 ("voice.json", pack.metadataURL),
                 ("ref.wav", pack.refAudioURL),
                 ("preview.wav", pack.previewAudioURL)
             ]
+            if let embURL = pack.vieneuVoiceURL, !embURL.isEmpty {
+                files.append(("vieneu_voice.json", embURL))
+            }
             do {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 for (idx, item) in files.enumerated() {
@@ -1973,20 +2013,24 @@ struct LocalAIModelsView: View {
                 "Quản lý Giọng Meine — Nắng, Mưa & giọng nhập (\(manager.installedVoicePackIDs.count)/\(allPacks.count) đã cài)",
                 isExpanded: $showCustomVoicePacks
             ) {
-                if !manager.hasAnyNeuralTTSBackbone {
+                let hasVieNeu = manager.installedPackIDs.contains("vieneu-tts-v3-nano")
+                if !hasVieNeu {
                     VStack(alignment: .leading, spacing: 6) {
-                        Label("Cần thêm 1 lõi AI đọc (TTSVN / VieNeu / KorvaTTS) để phát bằng AI thay vì giọng iPhone.", systemImage: "info.circle.fill")
+                        Label(
+                            "Cần tải lõi VieNeu-TTS v3 Nano (ONNX) để Nắng & Mưa đọc đúng chất giọng đã train (neural speaker embedding 24kHz).",
+                            systemImage: "waveform.and.mic"
+                        )
                             .font(.caption2)
                             .foregroundStyle(.orange)
-                        if let prog = manager.activeVoiceDownloads["viet_thao"] {
+                        if let prog = manager.activeDownloads["vieneu-tts-v3-nano"] {
                             ProgressView(value: prog)
                                 .tint(app.theme.filledAccentColor)
-                        } else {
+                        } else if let vieNeuPack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "vieneu-tts-v3-nano" }) {
                             Button {
                                 HapticTap.light()
-                                manager.downloadTTSVNVoice(id: "viet_thao")
+                                manager.download(vieNeuPack)
                             } label: {
-                                Label("Tải nhanh lõi AI TTSVN (~63.5 MB)", systemImage: "arrow.down.circle.fill")
+                                Label("Tải lõi VieNeu-TTS v3 Nano (281.7 MB)", systemImage: "arrow.down.circle.fill")
                                     .font(.caption.weight(.semibold))
                             }
                             .buttonStyle(.borderedProminent)
@@ -1994,6 +2038,11 @@ struct LocalAIModelsView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                } else {
+                    Label("Đang dùng lõi VieNeu-TTS v3 Nano 24kHz · Đọc đúng giọng đã train.", systemImage: "checkmark.seal.fill")
+                        .font(.caption2)
+                        .foregroundStyle(app.theme.successColor)
+                        .padding(.vertical, 2)
                 }
 
                 ForEach(allPacks) { vp in

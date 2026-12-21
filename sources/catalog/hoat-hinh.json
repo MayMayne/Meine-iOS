@@ -38,7 +38,8 @@
         "baseURL": "https://animehay17.site",
         "sourceURL": "https://animehay17.site",
         "description": "Xem Anime Vietsub & Thuyết minh tốc độ cao từ AnimeHay.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/animehay.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/animehay.png",
+        "locale": "vi"
       }
     },
     {
@@ -64,7 +65,8 @@
         "baseURL": "https://animevietsub.sale",
         "sourceURL": "https://animevietsub.sale",
         "description": "Anime Vietsub tốc độ cao, cập nhật sát lịch phát sóng Nhật Bản.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/animevietsubvip.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/animevietsubvip.png",
+        "locale": "vi"
       }
     },
     {
@@ -90,7 +92,8 @@
         "baseURL": "https://hoathinh3d.si",
         "sourceURL": "https://hoathinh3d.si",
         "description": "Hoạt hình 3D Trung Quốc (Donghua) tiên hiệp, huyền huyễn HD.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hh3d.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hh3d.png",
+        "locale": "vi"
       }
     },
     {
@@ -116,7 +119,8 @@
         "baseURL": "https://anidoki.site",
         "sourceURL": "https://anidoki.site",
         "description": "Anime Vietsub mới nhất theo mùa, chất lượng HD/Full HD.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/anidoki.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/anidoki.png",
+        "locale": "vi"
       }
     },
     {
@@ -142,7 +146,8 @@
         "baseURL": "https://animevui.com",
         "sourceURL": "https://animevui.com",
         "description": "Kho Anime Vietsub đầy đủ các mùa, cập nhật tập mới nhanh.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/anime47.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/anime47.png",
+        "locale": "vi"
       }
     },
     {
@@ -168,7 +173,8 @@
         "baseURL": "https://animesub.site",
         "sourceURL": "https://animesub.site",
         "description": "Kho Anime Vietsub chất lượng cao, đa dạng thể loại.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/animet.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/animet.png",
+        "locale": "vi"
       }
     },
     {
@@ -194,7 +200,8 @@
         "baseURL": "https://tutien.com.vn",
         "sourceURL": "https://tutien.com.vn",
         "description": "Chuyên phim hoạt hình tu tiên, huyền huyễn, tiên hiệp HD.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/tutientv.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/tutientv.png",
+        "locale": "vi"
       }
     },
     {
@@ -220,7 +227,8 @@
         "baseURL": "https://hhpanda.st",
         "sourceURL": "https://hhpanda.st",
         "description": "Hoạt hình 3D & Anime Vietsub cập nhật tập mới mỗi ngày.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hhpanda.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hhpanda.png",
+        "locale": "vi"
       }
     },
     {
@@ -246,7 +254,8 @@
         "baseURL": "https://yanhh3d.you",
         "sourceURL": "https://yanhh3d.you",
         "description": "Hoạt hình 3D Trung Quốc Vietsub & Thuyết minh chất lượng cao.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/yanhh3d.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/yanhh3d.png",
+        "locale": "vi"
       }
     },
     {
@@ -272,7 +281,8 @@
         "baseURL": "https://anizone.to",
         "sourceURL": "https://anizone.to",
         "description": "Anime chất lượng cao ưu tiên phụ đề Vietsub & English.",
-        "iconURL": "https://anizone.to/favicon.ico"
+        "iconURL": "https://anizone.to/favicon.ico",
+        "locale": "vi"
       }
     },
     {
@@ -298,7 +308,8 @@
         "baseURL": "https://megaplay.buzz",
         "sourceURL": "https://megaplay.buzz",
         "description": "Anime luồng HLS trực tiếp tốc độ cao kèm phụ đề chuẩn.",
-        "iconURL": "https://megaplay.buzz/favicon.ico"
+        "iconURL": "https://megaplay.buzz/favicon.ico",
+        "locale": "vi"
       }
     },
     {
@@ -324,7 +335,8 @@
         "baseURL": "https://anistream.one",
         "sourceURL": "https://anistream.one",
         "description": "Anime quốc tế chuẩn Full HD kèm phụ đề đa ngôn ngữ.",
-        "iconURL": "https://vaxplugins.alokillgtv05.workers.dev/img/icon2/anistream.png"
+        "iconURL": "https://vaxplugins.alokillgtv05.workers.dev/img/icon2/anistream.png",
+        "locale": "vi"
       }
     },
     {
@@ -350,7 +362,8 @@
         "baseURL": "https://www.asup.autos",
         "sourceURL": "https://www.asup.autos",
         "description": "Anime Thuyết minh & Lồng tiếng Việt độc quyền chọn lọc.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/asupnimer.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/asupnimer.png",
+        "locale": "vi"
       }
     },
     {
@@ -376,7 +389,8 @@
         "baseURL": "https://www.bilibili.tv",
         "sourceURL": "https://www.bilibili.tv",
         "description": "Kho Anime bản quyền, Donghua & hoạt hình từ Bilibili.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/bilibili.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/bilibili.png",
+        "locale": "zh"
       }
     },
     {
@@ -402,7 +416,8 @@
         "baseURL": "https://hoathinh3dsub.com",
         "sourceURL": "https://hoathinh3dsub.com",
         "description": "Kho Donghua 3D & hoạt hình Trung Quốc Full HD ổn định.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hoathinh2.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hoathinh2.png",
+        "locale": "vi"
       }
     },
     {
@@ -428,7 +443,8 @@
         "baseURL": "https://fptplay.vn",
         "sourceURL": "https://fptplay.vn",
         "description": "Tuyển tập hoạt hình 3D, tu tiên & Anime cập nhật nhanh.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hoathinh3.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hoathinh3.png",
+        "locale": "vi"
       }
     },
     {
@@ -454,7 +470,8 @@
         "baseURL": "https://fptplay.vn",
         "sourceURL": "https://fptplay.vn",
         "description": "Phim hoạt hình thiếu nhi, Doraemon, Conan lồng tiếng & Vietsub.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/thieunhi.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/thieunhi.png",
+        "locale": "vi"
       }
     },
     {
@@ -480,7 +497,8 @@
         "baseURL": "https://tutien.com.vn",
         "sourceURL": "https://tutien.com.vn",
         "description": "Hoạt hình tiên hiệp, kiếm hiệp Trung Quốc Vietsub & Thuyết minh.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hoathinh1.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hoathinh1.png",
+        "locale": "vi"
       }
     },
     {
@@ -506,7 +524,8 @@
         "baseURL": "https://www.topcartoons.tv",
         "sourceURL": "https://www.topcartoons.tv",
         "description": "Phim hoạt hình Âu Mỹ kinh điển & hiện đại chuẩn HD.",
-        "iconURL": "https://vaxplugins.alokillgtv05.workers.dev/img/icon2/cartoon.png"
+        "iconURL": "https://vaxplugins.alokillgtv05.workers.dev/img/icon2/cartoon.png",
+        "locale": "vi"
       }
     },
     {
@@ -543,7 +562,7 @@
         "baseURL": "https://hhpanda.st",
         "pluginType": "video",
         "pluginName": "HHPanda (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "category": "anime",
@@ -564,7 +583,7 @@
         "baseURL": "https://hhhtq.team",
         "pluginType": "video",
         "pluginName": "HHHTQ",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "category": "anime",
@@ -585,7 +604,7 @@
         "baseURL": "https://www.bilibili.tv",
         "pluginType": "video",
         "pluginName": "Bilibili TV",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "category": "anime",
@@ -606,7 +625,7 @@
         "baseURL": "https://yanhh3d.you",
         "pluginType": "video",
         "pluginName": "YanHH3D (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "category": "anime",
@@ -628,7 +647,7 @@
         "baseURL": "https://hhkungfu.ee",
         "pluginType": "video",
         "pluginName": "HHKUNGFU",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "category": "anime",
@@ -649,7 +668,7 @@
         "baseURL": "https://www.huazidm.com",
         "pluginType": "video",
         "pluginName": "HuaziDM (花子动漫)",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "cinema",
         "nsfw": false,
         "category": "anime",
@@ -677,7 +696,8 @@
         "nsfw": true,
         "defaultKind": "cinema",
         "isAnime": true,
-        "homepage": "https://hanime1.me"
+        "homepage": "https://hanime1.me",
+        "locale": "ja"
       }
     },
     {
@@ -700,7 +720,8 @@
         "nsfw": true,
         "defaultKind": "cinema",
         "isAnime": true,
-        "homepage": "https://hanime.tv"
+        "homepage": "https://hanime.tv",
+        "locale": "ja"
       }
     },
     {
@@ -723,7 +744,8 @@
         "nsfw": true,
         "defaultKind": "cinema",
         "isAnime": true,
-        "homepage": "https://rule34video.com"
+        "homepage": "https://rule34video.com",
+        "locale": "en"
       }
     },
     {
@@ -746,7 +768,8 @@
         "nsfw": true,
         "defaultKind": "cinema",
         "isAnime": true,
-        "homepage": "https://www.iwara.tv"
+        "homepage": "https://www.iwara.tv",
+        "locale": "ja"
       }
     },
     {
@@ -769,7 +792,8 @@
         "nsfw": true,
         "defaultKind": "cinema",
         "isAnime": true,
-        "homepage": "https://hentaihaven.xxx"
+        "homepage": "https://hentaihaven.xxx",
+        "locale": "vi"
       }
     }
   ],

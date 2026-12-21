@@ -2083,10 +2083,69 @@ enum SourceLanguage: String, CaseIterable, Identifiable, Codable, Hashable, Send
         if normalized == "ko" || normalized == "kr" || normalized.hasPrefix("ko-") || normalized.contains("korea") {
             return .ko
         }
-        if normalized == "multi" || normalized == "all" || normalized == "auto" || normalized.contains("multi") {
+        if normalized == "multi" || normalized == "all" || normalized == "auto" || normalized == "global" || normalized.contains("multi") {
             return .multi
         }
         return nil
+    }
+
+    /// Accurately infers the language of a single upstream website/API without cross-contaminating sibling sites in a catalog.
+    static func infer(forUpstream up: UpstreamDescriptor) -> SourceLanguage {
+        let configKeys = ["locale", "lang", "language", "translatedLanguage", "originalLanguage", "region"]
+        for key in configKeys {
+            if let val = up.config[key]?.string, let parsed = fromCode(val) {
+                return parsed
+            }
+        }
+
+        let name = up.displayTitle
+        let urlBlob = [
+            up.id,
+            up.config["baseURL"]?.string ?? "",
+            up.config["url"]?.string ?? "",
+            up.config["siteURL"]?.string ?? "",
+            up.config["homepage"]?.string ?? "",
+            up.config["sourceURL"]?.string ?? "",
+            up.config["pluginURL"]?.string ?? "",
+            up.config["source"]?.string ?? ""
+        ].joined(separator: " ")
+        let rawBlob = "\(name) \(urlBlob)"
+        let lower = rawBlob.lowercased()
+
+        let nameScalars = name.unicodeScalars
+        let hasKana = nameScalars.contains { (0x3040...0x30FF).contains($0.value) }
+        let hasHangul = nameScalars.contains { (0xAC00...0xD7AF).contains($0.value) }
+        let hasHan = nameScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        let viDiacritics = CharacterSet(charactersIn: "ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ")
+        let hasVietnameseName = name.rangeOfCharacter(from: viDiacritics) != nil
+
+        if hasKana || lower.contains("syosetsu") || lower.contains("kakuyomu") || lower.contains("rawkuma") || lower.contains(".jp/") || lower.contains("nicovideo") || lower.contains("pixiv") || lower.contains("jable") || lower.contains("javdb") || lower.contains("javbus") || lower.contains("missav") || lower.contains("supjav") || lower.contains("123av") || lower.contains("iwara") || lower.contains("japaneseasmr") || lower.contains("jasmr") || lower.contains("myfans") || lower.contains("fanbox") {
+            return .ja
+        }
+        if hasHangul || lower.contains("naver") || lower.contains("kakao") || lower.contains("newtoki") || lower.contains("manhwa18") || lower.contains(".kr/") {
+            return .ko
+        }
+        let zhHints = ["biquge", "qidian", "youku", "iqiyi", "bilibili", "69shu", "uukanshu", "piaotia", "shuqi", "jjwxc", "fanqie", "manhuagui", "dongman", "v.qq.com", "y.qq.com", "tencent", "baozimh", "colamanga", "ac.qq", "kuaikan", "163.com", "netease", "kuwo.cn", "kugou.com", "migu.cn", "shubl", "sinodan", "po18", "book18", "cool18", "18comic", "manhuabika", "wnacg", "xiuren", "asmrgay", "91porn", "51cg", "155.fun", "rou.video", "rouvideo", "haitanglin"]
+        if hasHan || zhHints.contains(where: { lower.contains($0) }) {
+            return .zh
+        }
+
+        let multiHints = ["mangadex", "soundcloud", "youtube", "deezer", "tidal", "apple music", "music.apple.com", "spotify", "itunes", "vimeo", "stremio", "xvideos", "xnxx", "xhamster", "pornhub", "eporner", "spankbang", "audius", "hearthis", "jiosaavn", "lrclib", "musixmatch", "lyricsplus", "nhentai", "e-hentai", "yande.re"]
+        if multiHints.contains(where: { lower.contains($0) }) {
+            return .multi
+        }
+
+        let enHints = ["royalroad", "archiveofourown", "ao3", "scribblehub", "novelbin", "readcomiconline", "asuracomic", "mangakakalot", "manganelo", "lightnovelpub", "webnovel.com", "wtr-lab", "weebcentral", "omegascans", "roliascan", "manhwabuddy", "webtoonscan", "mangadistrict", "doujins", "everia", "literotica", "lushstories", "storiesonline", "danbooru", "gelbooru", "reddit.com", "pornpics"]
+        if enHints.contains(where: { lower.contains($0) }) {
+            return .en
+        }
+
+        let viHints = [".vn", "truyen", "phim", "cuutruyen", "otruyen", "nettruyen", "nhattruyen", "dualeo", "cotruyenday", "zingmp3", "zingaudio", "nhaccuatui", "vov.vn", "fpt", "hhpanda", "hh3d", "yanhh", "ophim", "kkphim", "nguonc", "rophim", "motchill", "metruyen", "tangthuvien", "truyenfull", "vietsub", "thuyet minh", "long tieng", "chill", "bilu", "viet", "mino", "hentaivn", "vinahentai", "sayhentai", "damconuong", "kenhtruyenma", "machuteam"]
+        if hasVietnameseName || viHints.contains(where: { lower.contains($0) }) {
+            return .vi
+        }
+
+        return .multi
     }
 
     static func infer(
@@ -2106,85 +2165,150 @@ enum SourceLanguage: String, CaseIterable, Identifiable, Codable, Hashable, Send
             return source.upstreams
         }()
 
-        // 1. Check explicit upstream locale/lang metadata
-        var detected: Set<SourceLanguage> = []
-        let configKeys = ["locale", "lang", "language", "translatedLanguage", "originalLanguage", "region"]
-        for up in targetUpstreams {
-            for key in configKeys {
-                if let val = up.config[key]?.string, let parsed = fromCode(val) {
-                    detected.insert(parsed)
-                }
+        // 1. Per-upstream voting (never let 1 foreign site inside a 70-site Vietnamese catalog hijack the entire source!)
+        if !targetUpstreams.isEmpty {
+            var counts: [SourceLanguage: Int] = [:]
+            for up in targetUpstreams {
+                let lang = infer(forUpstream: up)
+                counts[lang, default: 0] += 1
             }
-        }
-        if detected.count == 1, let single = detected.first {
-            return single
-        }
-        if detected.count > 1 {
+            if counts.count == 1, let only = counts.keys.first {
+                return only
+            }
+            let total = targetUpstreams.count
+            // If a single specific language makes up >= 65% of active upstreams, treat it as the source's primary language.
+            if let top = counts.filter({ $0.key != .multi }).max(by: { $0.value < $1.value }),
+               Double(top.value) / Double(total) >= 0.65 {
+                return top.key
+            }
             return .multi
         }
 
-        // 2. Inspect URLs, names, subtitles, and IDs
-        let upstreamBlob = targetUpstreams.map { up in
-            [
-                up.id,
-                up.displayTitle,
-                up.config["baseURL"]?.string ?? "",
-                up.config["url"]?.string ?? "",
-                up.config["siteURL"]?.string ?? "",
-                up.config["pluginURL"]?.string ?? "",
-                up.config["source"]?.string ?? ""
-            ].joined(separator: " ")
-        }.joined(separator: " ")
-        let rawBlob = "\(source.id.rawValue) \(source.name) \(upstreamBlob)"
+        // 2. Fallback for local / static sources without upstreams
+        let rawBlob = "\(source.id.rawValue) \(source.name)"
         let lower = rawBlob.lowercased()
-
-        // Script detection (CJK / Kana / Hangul / Vietnamese diacritics)
         let scalars = rawBlob.unicodeScalars
-        let hasKana = scalars.contains { (0x3040...0x30FF).contains($0.value) }
-        let hasHangul = scalars.contains { (0xAC00...0xD7AF).contains($0.value) }
-        let hasHan = scalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        if scalars.contains(where: { (0x3040...0x30FF).contains($0.value) }) { return .ja }
+        if scalars.contains(where: { (0xAC00...0xD7AF).contains($0.value) }) { return .ko }
+        if scalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) { return .zh }
         let viDiacritics = CharacterSet(charactersIn: "ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ")
-        let hasVietnameseChars = rawBlob.rangeOfCharacter(from: viDiacritics) != nil
-
-        if hasKana || lower.contains("syosetsu") || lower.contains("kakuyomu") || lower.contains("rawkuma") || lower.contains(".jp/") || lower.contains("nicovideo") || lower.contains("pixiv") {
-            return .ja
-        }
-        if hasHangul || lower.contains("naver") || lower.contains("kakao") || lower.contains("newtoki") || lower.contains("manhwa18") || lower.contains(".kr/") {
-            return .ko
-        }
-        let zhHints = ["biquge", "qidian", "youku", "iqiyi", "bilibili", "69shu", "uukanshu", "piaotia", "shuqi", "jjwxc", "fanqie", "manhuagui", "dongman", "v.qq.com", "tencent", "baozimh", "colamanga", "ac.qq", "kuaikan"]
-        if hasHan || zhHints.contains(where: { lower.contains($0) }) {
-            return .zh
-        }
-
-        let multiHints = ["mangadex", "keiyoushi", "soundcloud", "youtube", "deezer", "tidal", "apple music", "spotify", "itunes", "vimeo", "stremio", "xvideos", "xhamster", "pornhub", "eporner", "spankbang", "hentai"]
-        if multiHints.contains(where: { lower.contains($0) }) {
-            return .multi
-        }
-
-        let enHints = ["royalroad", "archiveofourown", "ao3", "scribblehub", "novelbin", "readcomiconline", "asuracomic", "mangakakalot", "manganelo", "lightnovelpub", "webnovel.com"]
-        if enHints.contains(where: { lower.contains($0) }) {
-            return .en
-        }
-
-        let viHints = [".vn", "truyen", "phim", "cuutruyen", "otruyen", "nettruyen", "zingmp3", "nhaccuatui", "fpt", "hhpanda", "ophim", "kkphim", "nguonc", "vbook", "metruyen", "tangthuvien", "truyenfull", "vietsub", "thuyet minh", "long tieng", "chill", "bilu", "viet"]
-        if hasVietnameseChars || viHints.contains(where: { lower.contains($0) }) {
+        if rawBlob.rangeOfCharacter(from: viDiacritics) != nil
+            || lower.contains("phim") || lower.contains("truyen") || lower.contains("viet") || lower.contains("nhac") {
             return .vi
         }
-
         return .multi
+    }
+}
+
+/// Cleanly separates true content Genres from Countries/Regions and Format/Status facets
+/// so source browse filters never jumble countries, formats, and navigation noise into Genres.
+enum SourceFacetBucket: Equatable, Hashable, Sendable {
+    case country(flag: String, canonical: String)
+    case format(symbol: String, tintHex: String)
+    case genre
+    case noise
+}
+
+enum SourceFacetClassifier {
+    private static let countryTable: [(keys: [String], flag: String, canonical: String)] = [
+        (["viet nam", "vietnam", "vn", "nhac viet", "v-pop", "vpop", "phim viet"], "🇻🇳", "Việt Nam"),
+        (["han quoc", "south korea", "korea", "kr", "k-drama", "kdrama", "k-pop", "kpop", "phim han"], "🇰🇷", "Hàn Quốc"),
+        (["trung quoc", "china", "cn", "hoa ngu", "c-drama", "cdrama", "c-pop", "cpop", "phim trung", "dai luc"], "🇨🇳", "Trung Quốc"),
+        (["nhat ban", "japan", "jp", "j-drama", "j-pop", "jpop", "phim nhat"], "🇯🇵", "Nhật Bản"),
+        (["au my", "us-uk", "us uk", "usa", "united states", "america", "my", "hollywood", "phuong tay"], "🇺🇸", "Âu Mỹ"),
+        (["thai lan", "thailand", "th", "phim thai"], "🇹🇭", "Thái Lan"),
+        (["dai loan", "taiwan", "tw", "phim dai loan"], "🇹🇼", "Đài Loan"),
+        (["hong kong", "hongkong", "hk", "tvb", "hong kong tvb"], "🇭🇰", "Hồng Kông"),
+        (["an do", "india", "bollywood"], "🇮🇳", "Ấn Độ"),
+        (["anh", "uk", "united kingdom", "england", "britain", "anh quoc"], "🇬🇧", "Anh"),
+        (["phap", "france", "french"], "🇫🇷", "Pháp"),
+        (["duc", "germany", "german"], "🇩🇪", "Đức"),
+        (["nga", "russia", "russian"], "🇷🇺", "Nga"),
+        (["tay ban nha", "spain", "spanish"], "🇪🇸", "Tây Ban Nha"),
+        (["y", "italy", "italian"], "🇮🇹", "Ý"),
+        (["philippines", "philippin"], "🇵🇭", "Philippines"),
+        (["indonesia", "indo"], "🇮🇩", "Indonesia"),
+        (["canada"], "🇨🇦", "Canada"),
+        (["uc", "australia"], "🇦🇺", "Úc"),
+        (["malaysia"], "🇲🇾", "Malaysia"),
+        (["singapore"], "🇸🇬", "Singapore"),
+        (["thuy dien", "sweden"], "🇸🇪", "Thụy Điển"),
+        (["dan mach", "denmark"], "🇩🇰", "Đan Mạch"),
+        (["brazil"], "🇧🇷", "Brazil"),
+        (["mexico"], "🇲🇽", "Mexico"),
+        (["tho nhi ky", "turkey"], "🇹🇷", "Thổ Nhĩ Kỳ"),
+        (["quoc gia khac", "chau a", "chau au", "quoc te", "global", "toan cau"], "🌍", "Quốc tế")
+    ]
+
+    private static let noiseExact: Set<String> = [
+        "tat ca", "all", "trang chu", "home", "moi cap nhat", "cap nhat", "moi nhat", "latest",
+        "de xuat", "goi y", "noi bat", "featured", "pho bien", "popular", "trending", "thinh hanh",
+        "xem nhieu", "doc nhieu", "nghe nhieu", "top", "top 10", "top 50", "top 100", "bxh",
+        "bang xep hang", "hot", "phim moi", "truyen moi", "sap chieu", "upcoming", "lich chieu",
+        "tim kiem", "search", "danh muc", "the loai", "quoc gia", "khac", "other"
+    ]
+
+    static func fold(_ raw: String) -> String {
+        raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+            .replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func classify(_ raw: String) -> SourceFacetBucket {
+        let key = fold(raw)
+        guard !key.isEmpty, key.count >= 2 else { return .noise }
+        if noiseExact.contains(key) { return .noise }
+        if key.hasPrefix("top ") || key.hasPrefix("bxh ") || key.hasPrefix("nam 19") || key.hasPrefix("nam 20") {
+            return .noise
+        }
+        if key.allSatisfy({ $0.isNumber || $0 == " " }) { return .noise }
+
+        for entry in countryTable {
+            if entry.keys.contains(key) {
+                return .country(flag: entry.flag, canonical: entry.canonical)
+            }
+        }
+
+        if key == "phim bo" || key == "series" || key == "tv series" || key == "tv show" || key == "tv shows" || key == "truyen hinh" {
+            return .format(symbol: "tv.fill", tintHex: "#6366F1")
+        }
+        if key == "phim le" || key == "movie" || key == "chieu rap" || key == "phim chieu rap" || key == "theatrical" {
+            return .format(symbol: "film.fill", tintHex: "#F43F5E")
+        }
+        if key == "phim ngan" || key == "short" || key == "shorts" || key == "reel" || key == "reels" {
+            return .format(symbol: "play.rectangle.on.rectangle.fill", tintHex: "#F97316")
+        }
+        if key == "vietsub" || key == "thuyet minh" || key == "long tieng" || key == "phim thuyet minh" || key == "phim long tieng" || key == "raw" || key == "sub" || key == "dub" {
+            return .format(symbol: "captions.bubble.fill", tintHex: "#0EA5E9")
+        }
+        if key == "hoan thanh" || key == "full" || key == "tron bo" || key == "completed" || key == "dang ra" || key == "dang tien hanh" || key == "ongoing" || key == "dang chieu" {
+            return .format(symbol: "checkmark.seal.fill", tintHex: "#10B981")
+        }
+        return .genre
     }
 }
 
 struct GenreVisualStyle: Equatable, Sendable {
     let symbol: String
     let tintHex: String
+    var emojiPrefix: String? = nil
 
     static func resolve(for rawGenreName: String) -> GenreVisualStyle {
-        let key = rawGenreName
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch SourceFacetClassifier.classify(rawGenreName) {
+        case .country(let flag, _):
+            return GenreVisualStyle(symbol: "globe.asia.australia.fill", tintHex: "#0EA5E9", emojiPrefix: flag)
+        case .format(let sym, let hex):
+            return GenreVisualStyle(symbol: sym, tintHex: hex)
+        case .genre, .noise:
+            break
+        }
+
+        let key = SourceFacetClassifier.fold(rawGenreName)
 
         if key.contains("hanh dong") || key.contains("action") || key.contains("vo thuat") || key.contains("martial") || key.contains("shonen") || key.contains("shounen") {
             return GenreVisualStyle(symbol: "bolt.fill", tintHex: "#F97316")
@@ -2195,16 +2319,16 @@ struct GenreVisualStyle: Equatable, Sendable {
         if key.contains("hai") || key.contains("comedy") || key.contains("chibi") {
             return GenreVisualStyle(symbol: "face.smiling.fill", tintHex: "#F59E0B")
         }
-        if key.contains("kinh di") || key.contains("horror") || key.contains("linh di") || key.contains("zombie") || key.contains("ma ") || key == "ma" || key.contains("quy") {
+        if key.contains("kinh di") || key.contains("horror") || key.contains("linh di") || key.contains("zombie") || key.contains("ma ") || key == "ma" || key.contains("quy") || key.contains("truyen ma") {
             return GenreVisualStyle(symbol: "eye.trianglebadge.exclamationmark", tintHex: "#EF4444")
         }
         if key.contains("hoat hinh") || key.contains("anime") || key.contains("animation") || key.contains("cartoon") || key.contains("donghua") {
             return GenreVisualStyle(symbol: "sparkles.tv.fill", tintHex: "#8B5CF6")
         }
-        if key.contains("co trang") || key.contains("tien hiep") || key.contains("huyen huyen") || key.contains("kiem hiep") || key.contains("tu tien") || key.contains("xuyen khong") || key.contains("trong sinh") || key.contains("fantasy") || key.contains("isekai") || key.contains("phep thuat") || key.contains("magic") {
+        if key.contains("co trang") || key.contains("tien hiep") || key.contains("huyen huyen") || key.contains("kiem hiep") || key.contains("tu tien") || key.contains("xuyen khong") || key.contains("trong sinh") || key.contains("fantasy") || key.contains("isekai") || key.contains("phep thuat") || key.contains("magic") || key.contains("gia tuong") || key.contains("ky ao") {
             return GenreVisualStyle(symbol: "wand.and.stars", tintHex: "#A855F7")
         }
-        if key.contains("vien tuong") || key.contains("sci-fi") || key.contains("scifi") || key.contains("khoa hoc") || key.contains("mecha") || key.contains("cyber") {
+        if key.contains("vien tuong") || key.contains("sci fi") || key.contains("scifi") || key.contains("khoa hoc") || key.contains("mecha") || key.contains("cyber") {
             return GenreVisualStyle(symbol: "atom", tintHex: "#06B6D4")
         }
         if key.contains("hoc duong") || key.contains("school") || key.contains("thanh xuan") || key.contains("doi thuong") || key.contains("slice of life") {
@@ -2225,23 +2349,17 @@ struct GenreVisualStyle: Equatable, Sendable {
         if key.contains("the thao") || key.contains("sport") || key.contains("bong da") {
             return GenreVisualStyle(symbol: "sportscourt.fill", tintHex: "#22C55E")
         }
-        if key.contains("am nhac") || key.contains("music") || key.contains("pop") || key.contains("ballad") || key.contains("rap") || key.contains("rock") || key.contains("chill") || key.contains("lofi") || key.contains("edm") || key.contains("acoustic") || key.contains("v-pop") || key.contains("k-pop") || key.contains("us-uk") {
+        if key.contains("am nhac") || key.contains("music") || key.contains("pop") || key.contains("ballad") || key.contains("rap") || key.contains("rock") || key.contains("chill") || key.contains("lofi") || key.contains("edm") || key.contains("acoustic") || key.contains("bolero") {
             return GenreVisualStyle(symbol: "music.note", tintHex: "#EC4899")
+        }
+        if key.contains("asmr") || key.contains("sach noi") || key.contains("podcast") || key.contains("radio") || key.contains("audio") {
+            return GenreVisualStyle(symbol: "headphones", tintHex: "#8B5CF6")
         }
         if key.contains("gia dinh") || key.contains("thieu nhi") || key.contains("kids") || key.contains("family") {
             return GenreVisualStyle(symbol: "house.fill", tintHex: "#3B82F6")
         }
         if key.contains("tai lieu") || key.contains("documentary") || key.contains("giao duc") {
             return GenreVisualStyle(symbol: "book.closed.fill", tintHex: "#0EA5E9")
-        }
-        if key.contains("phim le") || key.contains("movie") || key.contains("chieu rap") {
-            return GenreVisualStyle(symbol: "film.fill", tintHex: "#F43F5E")
-        }
-        if key.contains("phim bo") || key.contains("series") || key.contains("tv show") || key.contains("truyen hinh") {
-            return GenreVisualStyle(symbol: "tv.fill", tintHex: "#6366F1")
-        }
-        if key.contains("phim ngan") || key.contains("short") || key.contains("reel") {
-            return GenreVisualStyle(symbol: "play.rectangle.on.rectangle.fill", tintHex: "#F97316")
         }
         if key.contains("18+") || key.contains("adult") || key.contains("ecchi") || key.contains("hentai") || key.contains("smut") || key.contains("nsfw") || key.contains("jav") {
             return GenreVisualStyle(symbol: "flame.fill", tintHex: "#DC2626")

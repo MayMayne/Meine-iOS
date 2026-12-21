@@ -2357,7 +2357,7 @@ private enum AudioVisualizerRenderer {
         }
     }
 
-    // 9. Đồ thị Lissajous — 6-layer phosphor-trail 3D stereo plasma ribbons + blazing star flares
+    // 9. Đồ thị Lissajous — Polar stereo phase graticule + live L/R audio-modulated 3D plasma knot & orbital harmonic flares
     private static func drawLissajousCurve(
         context: inout GraphicsContext,
         size: CGSize,
@@ -2367,11 +2367,33 @@ private enum AudioVisualizerRenderer {
     ) {
         let cx = Double(size.width) * 0.5
         let cy = Double(size.height) * 0.5
-        let radius = min(Double(size.width), Double(size.height)) * (0.35 + state.bassEnergy * 0.075)
+        let baseR = min(Double(size.width), Double(size.height)) * (0.35 + state.bassEnergy * 0.075)
         let steps = 160
         let aFreq = 3.0
         let bFreq = 2.0
-        let delta = state.phase * 0.82 + state.midEnergy * 1.25
+        let delta = state.phase * 0.78 + state.midEnergy * 1.35
+
+        // Subtle engraved polar phase-scope reticle
+        let scopeR = baseR * 1.14
+        for ring in 1...3 {
+            let rr = scopeR * Double(ring) / 3.0
+            context.stroke(
+                Path(ellipseIn: CGRect(x: cx - rr, y: cy - rr, width: rr * 2, height: rr * 2)),
+                with: .color(colors.primary.opacity(ring == 3 ? 0.16 : 0.09)),
+                lineWidth: ring == 3 ? 1.0 : 0.7
+            )
+        }
+        var axes = Path()
+        axes.move(to: CGPoint(x: cx - scopeR, y: cy)); axes.addLine(to: CGPoint(x: cx + scopeR, y: cy))
+        axes.move(to: CGPoint(x: cx, y: cy - scopeR)); axes.addLine(to: CGPoint(x: cx, y: cy + scopeR))
+        let diag = scopeR * 0.7071
+        axes.move(to: CGPoint(x: cx - diag, y: cy - diag)); axes.addLine(to: CGPoint(x: cx + diag, y: cy + diag))
+        axes.move(to: CGPoint(x: cx - diag, y: cy + diag)); axes.addLine(to: CGPoint(x: cx + diag, y: cy - diag))
+        context.stroke(axes, with: .color(colors.highlight.opacity(0.08)), lineWidth: 0.65)
+
+        let wfL = state.waveform
+        let wfR = state.waveformRight
+        let hasLiveStereo = !wfL.isEmpty && wfL.count == wfR.count
 
         struct RibbonSpec {
             let path: Path
@@ -2380,32 +2402,62 @@ private enum AudioVisualizerRenderer {
             let lw: CGFloat
         }
         var ribbons: [RibbonSpec] = []
-        let ribbonCount = 6
+        let ribbonCount = 7
         for ribbon in 0..<ribbonCount {
             let frac = Double(ribbon) / Double(ribbonCount - 1)
-            let rScale = 1.0 - frac * 0.22
-            let phaseOff = Double(ribbon) * 0.16
+            let rScale = 1.04 - frac * 0.28
+            let phaseOff = Double(ribbon) * 0.14
             var pts: [CGPoint] = []
             pts.reserveCapacity(steps)
             for i in 0..<steps {
                 let u = Double(i) / Double(steps)
                 let t = u * .pi * 2.0
-                let mod = 1.0 + (periodicSample(state.bins, u: u) - 0.25) * 0.22
-                let x = cx + sin(aFreq * t + delta + phaseOff) * radius * rScale * mod
-                let y = cy + sin(bFreq * t + phaseOff * 0.65) * radius * rScale * mod
+                let binMod = (periodicSample(state.bins, u: u) - 0.22) * 0.24
+                let stereoX: Double
+                let stereoY: Double
+                if hasLiveStereo {
+                    let wi = (i * wfL.count) / steps
+                    stereoX = Double(wfL[min(wfL.count - 1, wi)]) * 0.28
+                    stereoY = Double(wfR[min(wfR.count - 1, wi)]) * 0.28
+                } else {
+                    stereoX = 0
+                    stereoY = 0
+                }
+                let x = cx + (sin(aFreq * t + delta + phaseOff) * (1.0 + binMod) + stereoX) * baseR * rScale
+                let y = cy + (sin(bFreq * t + phaseOff * 0.68) * (1.0 + binMod) + stereoY) * baseR * rScale
                 pts.append(CGPoint(x: x, y: y))
             }
             let path = smoothClosedPath(points: pts)
             let col = colors.interpolatedColor(at: frac)
-            let alpha = 1.0 - frac * 0.68
-            let lw = CGFloat(2.4 - frac * 1.1)
+            let alpha = 1.0 - frac * 0.65
+            let lw = CGFloat(2.5 - frac * 1.15)
             ribbons.append(RibbonSpec(path: path, color: col, alpha: alpha, lw: lw))
         }
 
+        // Translucent silk-plasma veil inside the hero harmonic knot
+        if let hero = ribbons.first {
+            context.drawLayer { layer in
+                layer.blendMode = .plusLighter
+                layer.fill(
+                    hero.path,
+                    with: .radialGradient(
+                        Gradient(colors: [
+                            colors.highlight.opacity(0.14 + state.bassEnergy * 0.14),
+                            colors.primary.opacity(0.08 + state.midEnergy * 0.08),
+                            Color.clear
+                        ]),
+                        center: CGPoint(x: cx, y: cy),
+                        startRadius: 4,
+                        endRadius: CGFloat(baseR * 1.05)
+                    )
+                )
+            }
+        }
+
         // Rich additive Metal bloom pass for entire stereo Lissajous web
-        drawBloomPass(context: &context, size: size, allowGlow: allowGlow, radius: 16.0, opacity: 0.95) { layer in
+        drawBloomPass(context: &context, size: size, allowGlow: allowGlow, radius: 17.0, opacity: 0.96) { layer in
             for r in ribbons {
-                layer.stroke(r.path, with: .color(r.color.opacity(r.alpha)), style: StrokeStyle(lineWidth: r.lw * 2.8, lineCap: .round, lineJoin: .round))
+                layer.stroke(r.path, with: .color(r.color.opacity(r.alpha)), style: StrokeStyle(lineWidth: r.lw * 2.9, lineCap: .round, lineJoin: .round))
             }
         }
 
@@ -2419,28 +2471,35 @@ private enum AudioVisualizerRenderer {
                     color: r.color.opacity(r.alpha),
                     lineWidth: r.lw,
                     allowGlow: false,
-                    whiteCore: isHero ? 0.92 : 0.48
+                    whiteCore: isHero ? 0.94 : 0.45
                 )
             }
         }
 
-        // Blazing optical star flares gliding along harmonic crests
+        // Blazing optical star flares gliding along harmonic crests + central phase core
+        drawOpticalFlare(
+            context: &context,
+            center: CGPoint(x: cx, y: cy),
+            radius: 7.0 + state.bassEnergy * 7.5,
+            color: colors.highlight,
+            intensity: 0.55 + state.bassEnergy * 0.45
+        )
         for k in 0..<6 {
-            let t = state.phase * 1.15 + Double(k) * (.pi / 3.0)
-            let nx = cx + sin(aFreq * t + delta) * radius
-            let ny = cy + sin(bFreq * t) * radius
+            let t = state.phase * 1.12 + Double(k) * (.pi / 3.0)
+            let nx = cx + sin(aFreq * t + delta) * baseR * 1.02
+            let ny = cy + sin(bFreq * t) * baseR * 1.02
             let flareCol = colors.interpolatedColor(at: Double(k) / 5.0)
             drawOpticalFlare(
                 context: &context,
                 center: CGPoint(x: nx, y: ny),
-                radius: 5.5 + state.bassEnergy * 5.0,
+                radius: 5.5 + state.bassEnergy * 5.2,
                 color: flareCol,
-                intensity: 0.85 + state.trebleEnergy * 0.45
+                intensity: 0.88 + state.trebleEnergy * 0.45
             )
         }
     }
 
-    // 10. Xoắn DNA — Rotating 3D double-helix with luminous base-pair rungs, glass spheres, and bloom
+    // 10. Xoắn DNA — True Z-depth-sorted bioluminescent 3D double helix with hydrogen-bond sparks & molecular bokeh
     private static func drawDNAHelix(
         context: inout GraphicsContext,
         size: CGSize,
@@ -2451,69 +2510,130 @@ private enum AudioVisualizerRenderer {
         let w = Double(size.width)
         let h = Double(size.height)
         let cx = w * 0.5
-        let rungs = 26
-        let topY = h * 0.13
-        let botY = h * 0.87
-        let maxAmp = min(w * 0.34, 150.0) * (0.85 + state.bassEnergy * 0.28)
+        let rungs = 28
+        let topY = h * 0.11
+        let botY = h * 0.89
+        let maxAmp = min(w * 0.34, 152.0) * (0.86 + state.bassEnergy * 0.26)
 
-        var ptsA: [CGPoint] = []
-        var ptsB: [CGPoint] = []
+        // Bioluminescent cellular bokeh background dust
+        drawDeepSpaceStars(context: &context, size: size, state: state, colors: colors, count: 44)
+        context.drawLayer { layer in
+            layer.blendMode = .plusLighter
+            for m in 0..<10 {
+                let mf = Double(m) / 9.0
+                let bx = cx + sin(state.phase * 0.42 + Double(m) * 1.9) * w * 0.34
+                let by = topY + ((mf + state.phase * 0.04).truncatingRemainder(dividingBy: 1.0)) * (botY - topY)
+                let br = 12.0 + Double(m % 4) * 7.0 + state.midEnergy * 8.0
+                let bCol = colors.interpolatedColor(at: mf)
+                layer.fill(
+                    Path(ellipseIn: CGRect(x: bx - br, y: by - br, width: br * 2, height: br * 2)),
+                    with: .radialGradient(
+                        Gradient(colors: [bCol.opacity(0.16), Color.clear]),
+                        center: CGPoint(x: bx, y: by),
+                        startRadius: 1,
+                        endRadius: CGFloat(br)
+                    )
+                )
+            }
+        }
+
+        struct HelixNode {
+            let pos: CGPoint
+            let z: Double // -1 (far back) ... +1 (front)
+            let isStrandA: Bool
+            let val: Double
+            let col: Color
+        }
         struct RungSpec {
             let pA: CGPoint
             let pB: CGPoint
-            let depth: Double
+            let zA: Double
             let val: Double
+            let colA: Color
+            let colB: Color
         }
+
+        var ptsA: [CGPoint] = []
+        var ptsB: [CGPoint] = []
         var rungSpecs: [RungSpec] = []
+        var nodes: [HelixNode] = []
         for i in 0..<rungs {
             let frac = Double(i) / Double(rungs - 1)
             let y = topY + frac * (botY - topY)
-            let theta = frac * .pi * 3.4 + state.phase * 2.0
+            let theta = frac * .pi * 3.6 + state.phase * 1.9
             let binVal = periodicSample(state.bins, u: frac)
-            let amp = maxAmp * (0.70 + binVal * 0.48)
-            let pA = CGPoint(x: cx + sin(theta) * amp, y: y)
-            let pB = CGPoint(x: cx - sin(theta) * amp, y: y)
+            let amp = maxAmp * (0.68 + binVal * 0.46)
+            let zA = cos(theta)
+            let zB = -zA
+            let pA = CGPoint(x: cx + sin(theta) * amp * (1.0 + zA * 0.08), y: y)
+            let pB = CGPoint(x: cx - sin(theta) * amp * (1.0 + zB * 0.08), y: y)
+            let colA = colors.interpolatedColor(at: frac * 0.45)
+            let colB = colors.interpolatedColor(at: 0.55 + frac * 0.45)
             ptsA.append(pA)
             ptsB.append(pB)
-            rungSpecs.append(RungSpec(pA: pA, pB: pB, depth: cos(theta), val: binVal))
+            rungSpecs.append(RungSpec(pA: pA, pB: pB, zA: zA, val: binVal, colA: colA, colB: colB))
+            nodes.append(HelixNode(pos: pA, z: zA, isStrandA: true, val: binVal, col: colA))
+            nodes.append(HelixNode(pos: pB, z: zB, isStrandA: false, val: binVal, col: colB))
         }
         let strandA = smoothOpenPath(points: ptsA)
         let strandB = smoothOpenPath(points: ptsB)
 
-        drawBloomPass(context: &context, size: size, allowGlow: allowGlow, radius: 13.0, opacity: 0.90) { layer in
+        drawBloomPass(context: &context, size: size, allowGlow: allowGlow, radius: 15.0, opacity: 0.92) { layer in
             for r in rungSpecs {
                 var line = Path(); line.move(to: r.pA); line.addLine(to: r.pB)
-                layer.stroke(line, with: .color(colors.highlight.opacity(0.65)), lineWidth: CGFloat(2.0 + r.val * 2.5))
+                layer.stroke(line, with: .color(colors.highlight.opacity(0.55 + r.val * 0.35)), lineWidth: CGFloat(2.2 + r.val * 2.6))
             }
-            layer.stroke(strandA, with: .color(colors.primary), lineWidth: 5.5)
-            layer.stroke(strandB, with: .color(colors.secondary), lineWidth: 5.5)
+            layer.stroke(strandA, with: .color(colors.primary), lineWidth: 6.0)
+            layer.stroke(strandB, with: .color(colors.secondary), lineWidth: 6.0)
+        }
+
+        // Painter's depth order: far-side nodes (z < 0) first -> base-pair bridges -> backbone strands -> foreground nodes (z >= 0)
+        for node in nodes where node.z < 0 {
+            let depthScale = 0.55 + (node.z + 1.0) * 0.45
+            let rad = (3.4 + node.val * 2.6) * depthScale
+            context.fill(
+                Path(ellipseIn: CGRect(x: Double(node.pos.x) - rad, y: Double(node.pos.y) - rad, width: rad * 2, height: rad * 2)),
+                with: .radialGradient(Gradient(colors: [Color.white.opacity(0.65), node.col.opacity(0.60)]), center: node.pos, startRadius: 0.4, endRadius: CGFloat(rad))
+            )
         }
 
         for r in rungSpecs {
+            let midPt = CGPoint(x: (r.pA.x + r.pB.x) * 0.5, y: (r.pA.y + r.pB.y) * 0.5)
             var rung = Path(); rung.move(to: r.pA); rung.addLine(to: r.pB)
+            let visibility = 0.42 + (1.0 - abs(r.zA)) * 0.58
             context.stroke(
                 rung,
                 with: .linearGradient(
-                    Gradient(colors: [colors.primary, Color.white.opacity(0.9), colors.secondary]),
+                    Gradient(colors: [r.colA.opacity(visibility), Color.white.opacity(visibility * 0.95), r.colB.opacity(visibility)]),
                     startPoint: r.pA,
                     endPoint: r.pB
                 ),
-                style: StrokeStyle(lineWidth: CGFloat(1.3 + r.val * 2.2), lineCap: .round)
+                style: StrokeStyle(lineWidth: CGFloat(1.3 + r.val * 2.4), lineCap: .round)
             )
-            let rA = 3.2 + (r.depth + 1.0) * 2.6 + r.val * 2.0
-            let rB = 3.2 + (1.0 - r.depth) * 2.6 + r.val * 2.0
-            context.fill(
-                Path(ellipseIn: CGRect(x: Double(r.pA.x) - rA, y: Double(r.pA.y) - rA, width: rA * 2, height: rA * 2)),
-                with: .radialGradient(Gradient(colors: [.white, colors.primary]), center: r.pA, startRadius: 0.5, endRadius: CGFloat(rA))
-            )
-            context.fill(
-                Path(ellipseIn: CGRect(x: Double(r.pB.x) - rB, y: Double(r.pB.y) - rB, width: rB * 2, height: rB * 2)),
-                with: .radialGradient(Gradient(colors: [.white, colors.secondary]), center: r.pB, startRadius: 0.5, endRadius: CGFloat(rB))
-            )
+            // Hydrogen-bond spark bead at bridge center on energetic beats
+            if r.val > 0.24 {
+                let sparkR = 1.8 + r.val * 3.0
+                context.fill(
+                    Path(ellipseIn: CGRect(x: Double(midPt.x) - sparkR, y: Double(midPt.y) - sparkR, width: sparkR * 2, height: sparkR * 2)),
+                    with: .color(Color.white.opacity(0.75 * visibility))
+                )
+            }
         }
 
-        strokeNeon(context: &context, path: strandA, color: colors.primary, lineWidth: 2.2, allowGlow: false, whiteCore: 0.85)
-        strokeNeon(context: &context, path: strandB, color: colors.secondary, lineWidth: 2.2, allowGlow: false, whiteCore: 0.85)
+        strokeNeon(context: &context, path: strandA, color: colors.primary, lineWidth: 2.5, allowGlow: false, whiteCore: 0.88)
+        strokeNeon(context: &context, path: strandB, color: colors.secondary, lineWidth: 2.5, allowGlow: false, whiteCore: 0.88)
+
+        for node in nodes where node.z >= 0 {
+            let depthScale = 0.85 + node.z * 0.52
+            let rad = (4.2 + node.val * 3.2) * depthScale
+            context.fill(
+                Path(ellipseIn: CGRect(x: Double(node.pos.x) - rad, y: Double(node.pos.y) - rad, width: rad * 2, height: rad * 2)),
+                with: .radialGradient(Gradient(colors: [.white, colors.highlight, node.col]), center: CGPoint(x: node.pos.x - CGFloat(rad * 0.22), y: node.pos.y - CGFloat(rad * 0.22)), startRadius: 0.5, endRadius: CGFloat(rad))
+            )
+            if node.z > 0.65 && node.val > 0.35 {
+                drawOpticalFlare(context: &context, center: node.pos, radius: rad * 1.15, color: node.col, intensity: 0.68)
+            }
+        }
     }
 
     // 11. Cực quang Bắc Cực — Flowing Arctic aurora curtains over snow-dusted jagged mountain peaks + frozen glacial fjord reflection
@@ -3738,7 +3858,7 @@ private enum AudioVisualizerRenderer {
         drawOpticalFlare(context: &context, center: CGPoint(x: cx, y: cy), radius: 5.0, color: colors.primary, intensity: 0.9)
     }
 
-    // 20. Cột đối xứng Cyber — Precision mirrored holographic stereo wings + luminous center power spine
+    // 20. Cột đối xứng Cyber — Holographic Wing Reactor: central pulsing diamond bass core, segmented neon plasma blades & floating peak diamonds
     private static func drawCyberColumns(
         context: inout GraphicsContext,
         size: CGSize,
@@ -3749,52 +3869,122 @@ private enum AudioVisualizerRenderer {
         let w = Double(size.width)
         let h = Double(size.height)
         let cx = w * 0.5
-        let rows = 22
-        let padY = h * 0.14
+        let cy = h * 0.5
+        let rows = 24
+        let padY = h * 0.12
         let usableH = h - padY * 2
         let rowStep = usableH / Double(rows)
-        let barH = max(3.5, rowStep * 0.54)
-        let maxHalfW = w * 0.43
+        let barH = max(3.6, rowStep * 0.54)
+        let maxHalfW = w * 0.42
+
+        // Subtle holographic cyber scan grid
+        var grid = Path()
+        for c in 1...7 {
+            let gx = w * Double(c) / 8.0
+            grid.move(to: CGPoint(x: gx, y: padY * 0.6))
+            grid.addLine(to: CGPoint(x: gx, y: h - padY * 0.6))
+        }
+        context.stroke(grid, with: .color(colors.primary.opacity(0.07)), lineWidth: 0.7)
 
         var spine = Path()
-        spine.move(to: CGPoint(x: cx, y: padY - 14))
-        spine.addLine(to: CGPoint(x: cx, y: h - padY + 14))
+        spine.move(to: CGPoint(x: cx, y: padY - 16))
+        spine.addLine(to: CGPoint(x: cx, y: h - padY + 16))
 
-        var wingRects: [(CGRect, CGRect, Color, Color)] = []
+        struct CyberWingRow {
+            let leftRect: CGRect
+            let rightRect: CGRect
+            let tipL: CGPoint
+            let tipR: CGPoint
+            let cL: Color
+            let cR: Color
+            let energy: Double
+        }
+        var wingRows: [CyberWingRow] = []
+        wingRows.reserveCapacity(rows)
         for r in 0..<rows {
             let u = Double(r) / Double(rows - 1)
+            let centerWeight = 0.55 + 0.45 * sin(u * .pi)
             let valL = periodicSample(state.bins, u: u)
-            let valR = periodicSample(state.bins, u: (u + 0.04).truncatingRemainder(dividingBy: 1.0))
-            let lenL = max(10.0, valL * maxHalfW)
-            let lenR = max(10.0, valR * maxHalfW)
+            let valR = periodicSample(state.bins, u: (u + 0.05).truncatingRemainder(dividingBy: 1.0))
+            let lenL = max(12.0, valL * maxHalfW * centerWeight)
+            let lenR = max(12.0, valR * maxHalfW * centerWeight)
             let y = padY + Double(r) * rowStep + (rowStep - barH) * 0.5
-            let leftRect = CGRect(x: cx - 7.0 - lenL, y: y, width: lenL, height: barH)
-            let rightRect = CGRect(x: cx + 7.0, y: y, width: lenR, height: barH)
-            wingRects.append((leftRect, rightRect, colors.interpolatedColor(at: u * 0.5), colors.interpolatedColor(at: 0.5 + u * 0.5)))
+            let gap = 10.0 + (1.0 - abs(u - 0.5) * 2.0) * (10.0 + state.bassEnergy * 10.0)
+            let leftRect = CGRect(x: cx - gap - lenL, y: y, width: lenL, height: barH)
+            let rightRect = CGRect(x: cx + gap, y: y, width: lenR, height: barH)
+            let tipGap = 6.0 + max(valL, valR) * 8.0
+            let tipL = CGPoint(x: leftRect.minX - tipGap, y: leftRect.midY)
+            let tipR = CGPoint(x: rightRect.maxX + tipGap, y: rightRect.midY)
+            wingRows.append(CyberWingRow(
+                leftRect: leftRect,
+                rightRect: rightRect,
+                tipL: tipL,
+                tipR: tipR,
+                cL: colors.interpolatedColor(at: u * 0.5),
+                cR: colors.interpolatedColor(at: 0.5 + u * 0.5),
+                energy: max(valL, valR)
+            ))
         }
 
-        drawBloomPass(context: &context, size: size, allowGlow: allowGlow, radius: 12.0, opacity: 0.88) { layer in
-            layer.stroke(spine, with: .color(colors.highlight), lineWidth: 5.0)
-            for (lr, rr, cL, cR) in wingRects {
-                layer.fill(Path(roundedRect: lr, cornerRadius: CGFloat(barH * 0.5)), with: .color(cL.opacity(0.75)))
-                layer.fill(Path(roundedRect: rr, cornerRadius: CGFloat(barH * 0.5)), with: .color(cR.opacity(0.75)))
+        // Central diamond reactor core
+        let coreR = 14.0 + state.bassEnergy * 16.0
+        var coreDiamond = Path()
+        coreDiamond.move(to: CGPoint(x: cx, y: cy - coreR))
+        coreDiamond.addLine(to: CGPoint(x: cx + coreR * 0.72, y: cy))
+        coreDiamond.addLine(to: CGPoint(x: cx, y: cy + coreR))
+        coreDiamond.addLine(to: CGPoint(x: cx - coreR * 0.72, y: cy))
+        coreDiamond.closeSubpath()
+
+        drawBloomPass(context: &context, size: size, allowGlow: allowGlow, radius: 14.0, opacity: 0.92) { layer in
+            layer.stroke(spine, with: .color(colors.highlight), lineWidth: 5.5)
+            layer.fill(coreDiamond, with: .color(colors.highlight))
+            for row in wingRows {
+                layer.fill(Path(roundedRect: row.leftRect, cornerRadius: CGFloat(barH * 0.5)), with: .color(row.cL.opacity(0.82)))
+                layer.fill(Path(roundedRect: row.rightRect, cornerRadius: CGFloat(barH * 0.5)), with: .color(row.cR.opacity(0.82)))
             }
         }
 
-        strokeNeon(context: &context, path: spine, color: colors.highlight, lineWidth: 1.8, allowGlow: false, whiteCore: 0.95)
-        for (lr, rr, cL, cR) in wingRects {
+        strokeNeon(context: &context, path: spine, color: colors.highlight, lineWidth: 1.8, allowGlow: false, whiteCore: 0.96)
+        for row in wingRows {
+            let lPath = Path(roundedRect: row.leftRect, cornerRadius: CGFloat(barH * 0.5))
+            let rPath = Path(roundedRect: row.rightRect, cornerRadius: CGFloat(barH * 0.5))
             context.fill(
-                Path(roundedRect: lr, cornerRadius: CGFloat(barH * 0.5)),
-                with: .linearGradient(Gradient(colors: [Color.white, colors.highlight, cL, colors.tertiary.opacity(0.8)]), startPoint: CGPoint(x: lr.minX, y: lr.midY), endPoint: CGPoint(x: lr.maxX, y: lr.midY))
+                lPath,
+                with: .linearGradient(Gradient(colors: [Color.white, colors.highlight, row.cL, colors.tertiary.opacity(0.8)]), startPoint: CGPoint(x: row.leftRect.minX, y: row.leftRect.midY), endPoint: CGPoint(x: row.leftRect.maxX, y: row.leftRect.midY))
             )
             context.fill(
-                Path(roundedRect: rr, cornerRadius: CGFloat(barH * 0.5)),
-                with: .linearGradient(Gradient(colors: [colors.tertiary.opacity(0.8), cR, colors.highlight, Color.white]), startPoint: CGPoint(x: rr.minX, y: rr.midY), endPoint: CGPoint(x: rr.maxX, y: rr.midY))
+                rPath,
+                with: .linearGradient(Gradient(colors: [colors.tertiary.opacity(0.8), row.cR, colors.highlight, Color.white]), startPoint: CGPoint(x: row.rightRect.minX, y: row.rightRect.midY), endPoint: CGPoint(x: row.rightRect.maxX, y: row.rightRect.midY))
             )
+            // Detached floating holographic peak diamonds at wing tips
+            if row.energy > 0.14 {
+                let d = 2.6 + row.energy * 2.8
+                for (pt, col) in [(row.tipL, row.cL), (row.tipR, row.cR)] {
+                    var dp = Path()
+                    dp.move(to: CGPoint(x: Double(pt.x), y: Double(pt.y) - d))
+                    dp.addLine(to: CGPoint(x: Double(pt.x) + d, y: Double(pt.y)))
+                    dp.addLine(to: CGPoint(x: Double(pt.x), y: Double(pt.y) + d))
+                    dp.addLine(to: CGPoint(x: Double(pt.x) - d, y: Double(pt.y)))
+                    dp.closeSubpath()
+                    context.fill(dp, with: .color(Color.white.opacity(0.92)))
+                    context.stroke(dp, with: .color(col), lineWidth: 1.0)
+                }
+            }
         }
+
+        context.fill(
+            coreDiamond,
+            with: .radialGradient(
+                Gradient(colors: [.white, colors.highlight, colors.primary]),
+                center: CGPoint(x: cx, y: cy),
+                startRadius: 1,
+                endRadius: CGFloat(coreR)
+            )
+        )
+        drawOpticalFlare(context: &context, center: CGPoint(x: cx, y: cy), radius: coreR * 0.85, color: colors.primary, intensity: 0.95)
     }
 
-    // 21. Dải lụa Harmonic — 11 silky overlapping interference spline ribbons with additive sheen & bloom
+    // 21. Dải lụa Harmonic — Iridescent 3D layered translucent silk veil ribbons with caustic light folds & drifting shimmer motes
     private static func drawHarmonicSilk(
         context: inout GraphicsContext,
         size: CGSize,
@@ -3805,38 +3995,79 @@ private enum AudioVisualizerRenderer {
         let w = Double(size.width)
         let h = Double(size.height)
         let midY = h * 0.5
-        let ribbonCount = 11
-        let steps = 54
+        let ribbonCount = 10
+        let steps = 56
 
+        var wavePoints: [[CGPoint]] = []
+        wavePoints.reserveCapacity(ribbonCount)
         var ribbons: [(Path, Color, CGFloat, Double)] = []
         for r in 0..<ribbonCount {
             let frac = Double(r) / Double(ribbonCount - 1)
             let energy = periodicSample(state.bins, u: frac)
-            let freq = 1.5 + frac * 3.1
-            let speed = 1.2 + Double(r % 3) * 0.48
+            let freq = 1.45 + frac * 2.85
+            let speed = 1.15 + Double(r % 3) * 0.42
+            let yBias = (frac - 0.5) * h * 0.14
             var pts: [CGPoint] = []
             pts.reserveCapacity(steps + 1)
             for i in 0...steps {
                 let u = Double(i) / Double(steps)
-                let env = pow(sin(u * .pi), 0.85)
-                let y = midY + sin(u * .pi * freq + state.phase * speed + frac * 3.0)
-                    * cos(u * .pi * 1.4 - state.phase * 0.72 + frac * 1.8)
-                    * h * (0.14 + energy * 0.30) * env
+                let env = pow(sin(u * .pi), 0.78)
+                let harmonic = sin(u * .pi * freq + state.phase * speed + frac * 2.8)
+                    * cos(u * .pi * 1.35 - state.phase * 0.68 + frac * 1.7)
+                    + 0.28 * sin(u * .pi * 4.2 - state.phase * 1.6 + frac * 4.0) * state.trebleEnergy
+                let y = midY + yBias + harmonic * h * (0.15 + energy * 0.29) * env
                 pts.append(CGPoint(x: u * w, y: y))
             }
+            wavePoints.append(pts)
             let col = colors.interpolatedColor(at: frac)
-            ribbons.append((smoothOpenPath(points: pts), col, CGFloat(1.1 + energy * 1.5), 0.48 + energy * 0.52))
+            ribbons.append((smoothOpenPath(points: pts), col, CGFloat(1.15 + energy * 1.6), 0.52 + energy * 0.48))
         }
 
-        drawBloomPass(context: &context, size: size, allowGlow: allowGlow, radius: 13.0, opacity: 0.90) { layer in
+        // Translucent iridescent filled silk sheets stretched between adjacent harmonic wave curves!
+        context.drawLayer { layer in
+            layer.blendMode = .plusLighter
+            for r in 0..<(ribbonCount - 1) {
+                let upper = wavePoints[r]
+                let lower = wavePoints[r + 1]
+                guard let first = upper.first else { continue }
+                var veil = Path()
+                veil.move(to: first)
+                for p in upper.dropFirst() { veil.addLine(to: p) }
+                for p in lower.reversed() { veil.addLine(to: p) }
+                veil.closeSubpath()
+                let frac = Double(r) / Double(ribbonCount - 2)
+                let cA = colors.interpolatedColor(at: frac)
+                let cB = colors.interpolatedColor(at: min(1.0, frac + 0.18))
+                let veilOpacity = 0.085 + state.overallEnergy * 0.085
+                layer.fill(
+                    veil,
+                    with: .linearGradient(
+                        Gradient(colors: [cA.opacity(veilOpacity * 0.4), cA.opacity(veilOpacity), cB.opacity(veilOpacity), cB.opacity(veilOpacity * 0.4)]),
+                        startPoint: CGPoint(x: 0, y: midY),
+                        endPoint: CGPoint(x: w, y: midY)
+                    )
+                )
+            }
+        }
+
+        drawBloomPass(context: &context, size: size, allowGlow: allowGlow, radius: 15.0, opacity: 0.92) { layer in
             for (path, col, lw, alpha) in ribbons {
-                layer.stroke(path, with: .color(col.opacity(alpha)), lineWidth: lw * 2.6)
+                layer.stroke(path, with: .color(col.opacity(alpha)), lineWidth: lw * 2.8)
             }
         }
         context.drawLayer { layer in
             layer.blendMode = .plusLighter
             for (idx, item) in ribbons.enumerated() {
-                strokeNeon(context: &layer, path: item.0, color: item.1.opacity(item.3), lineWidth: item.2, allowGlow: false, whiteCore: idx % 3 == 0 ? 0.82 : 0.42)
+                strokeNeon(context: &layer, path: item.0, color: item.1.opacity(item.3), lineWidth: item.2, allowGlow: false, whiteCore: idx % 2 == 0 ? 0.85 : 0.42)
+            }
+            // Shimmering silk light motes gliding along hero folds
+            for m in 0..<12 {
+                let mf = Double(m) / 11.0
+                let ri = m % ribbonCount
+                let idx = min(steps, max(0, Int(((mf + state.phase * 0.08).truncatingRemainder(dividingBy: 1.0)) * Double(steps))))
+                let pt = wavePoints[ri][idx]
+                let rad = 2.0 + state.trebleEnergy * 3.0
+                layer.fill(Path(ellipseIn: CGRect(x: Double(pt.x) - rad, y: Double(pt.y) - rad, width: rad * 2, height: rad * 2)), with: .color(Color.white.opacity(0.75)))
             }
         }
     }
@@ -4055,7 +4286,7 @@ private enum AudioVisualizerRenderer {
         }
     }
 
-    // 23. Quỹ đạo hành tinh — Starry cosmos + blazing central sun + 6 tilted 3D glowing orbits & luminous moons
+    // 23. Quỹ đạo hành tinh — 3D depth-occluded Celestial Astrolabe & Planetary Orrery (back arcs behind sun, front arcs in front!)
     private static func drawOrbitRings(
         context: inout GraphicsContext,
         size: CGSize,
@@ -4065,69 +4296,146 @@ private enum AudioVisualizerRenderer {
     ) {
         let cx = Double(size.width) * 0.5
         let cy = Double(size.height) * 0.5
-        let maxR = min(Double(size.width), Double(size.height)) * 0.41
+        let maxR = min(Double(size.width), Double(size.height)) * 0.42
         let ringCount = 6
 
-        drawDeepSpaceStars(context: &context, size: size, state: state, colors: colors, count: 72)
+        drawDeepSpaceStars(context: &context, size: size, state: state, colors: colors, count: 84)
+
+        // Subtle engraved celestial astrolabe ring & compass ticks
+        let astroR = maxR * 1.05
+        context.stroke(
+            Path(ellipseIn: CGRect(x: cx - astroR, y: cy - astroR, width: astroR * 2, height: astroR * 2)),
+            with: .color(colors.highlight.opacity(0.14)),
+            lineWidth: 0.9
+        )
+        var astroTicks = Path()
+        for t in 0..<48 {
+            let a = Double(t) / 48.0 * .pi * 2.0 + state.phase * 0.04
+            let major = t % 6 == 0
+            let r0 = astroR * (major ? 0.955 : 0.98)
+            astroTicks.move(to: CGPoint(x: cx + cos(a) * r0, y: cy + sin(a) * r0))
+            astroTicks.addLine(to: CGPoint(x: cx + cos(a) * astroR, y: cy + sin(a) * astroR))
+        }
+        context.stroke(astroTicks, with: .color(colors.highlight.opacity(0.18)), lineWidth: 0.85)
 
         struct OrbitSpec {
-            let path: Path
+            let backPath: Path
+            let frontPath: Path
             let satPos: CGPoint
+            let satIsFront: Bool
             let tailPath: Path
             let col: Color
             let lw: CGFloat
             let satR: Double
+            let hasRing: Bool
         }
         var orbits: [OrbitSpec] = []
         for r in 0..<ringCount {
             let frac = Double(r + 1) / Double(ringCount)
             let rx = maxR * (0.28 + frac * 0.72)
-            let ry = rx * (0.32 + Double(r % 2) * 0.15)
-            let tilt = -0.52 + Double(r) * 0.26 + sin(state.phase * 0.38 + Double(r)) * 0.08
+            let ry = rx * (0.30 + Double(r % 2) * 0.14)
+            let tilt = -0.50 + Double(r) * 0.25 + sin(state.phase * 0.34 + Double(r)) * 0.07
             let cosT = cos(tilt)
             let sinT = sin(tilt)
             let energy = periodicSample(state.bins, u: frac)
+            let scale = 1.0 + energy * 0.07
 
-            var pts: [CGPoint] = []
-            for s in 0..<64 {
-                let a = (Double(s) / 64.0) * .pi * 2.0
-                let ex = cos(a) * rx * (1.0 + energy * 0.07)
-                let ey = sin(a) * ry * (1.0 + energy * 0.07)
-                pts.append(CGPoint(x: cx + ex * cosT - ey * sinT, y: cy + ex * sinT + ey * cosT))
+            func orbitPoint(_ angle: Double) -> CGPoint {
+                let ex = cos(angle) * rx * scale
+                let ey = sin(angle) * ry * scale
+                return CGPoint(x: cx + ex * cosT - ey * sinT, y: cy + ex * sinT + ey * cosT)
             }
-            let satA = state.phase * (1.05 + Double(ringCount - r) * 0.22) + Double(r) * 1.35
+
+            // Back half (angle pi...2pi -> sin(a) <= 0, behind star) vs Front half (0...pi -> sin(a) >= 0, in front of star)
+            var backPts: [CGPoint] = []
+            var frontPts: [CGPoint] = []
+            for s in 0...32 {
+                let u = Double(s) / 32.0
+                backPts.append(orbitPoint(.pi + u * .pi))
+                frontPts.append(orbitPoint(u * .pi))
+            }
+
+            let satA = (state.phase * (1.02 + Double(ringCount - r) * 0.20) + Double(r) * 1.38).truncatingRemainder(dividingBy: .pi * 2.0)
+            let normSatA = satA < 0 ? satA + .pi * 2.0 : satA
+            let satIsFront = normSatA <= .pi
             var tailPts: [CGPoint] = []
-            for k in 0...10 {
-                let a = satA - Double(k) * 0.055
-                let ex = cos(a) * rx * (1.0 + energy * 0.07)
-                let ey = sin(a) * ry * (1.0 + energy * 0.07)
-                tailPts.append(CGPoint(x: cx + ex * cosT - ey * sinT, y: cy + ex * sinT + ey * cosT))
+            for k in 0...12 {
+                tailPts.append(orbitPoint(normSatA - Double(k) * 0.055))
             }
             let col = colors.interpolatedColor(at: frac)
             orbits.append(OrbitSpec(
-                path: smoothClosedPath(points: pts),
+                backPath: smoothOpenPath(points: backPts),
+                frontPath: smoothOpenPath(points: frontPts),
                 satPos: tailPts[0],
+                satIsFront: satIsFront,
                 tailPath: smoothOpenPath(points: tailPts),
                 col: col,
-                lw: CGFloat(1.2 + energy * 1.4),
-                satR: 3.8 + energy * 4.2
+                lw: CGFloat(1.25 + energy * 1.45),
+                satR: 4.2 + energy * 4.4,
+                hasRing: r == 2 || r == 4
             ))
         }
 
+        // 1) Back orbit halves + back planets (occluded behind central sun!)
+        for o in orbits {
+            context.stroke(o.backPath, with: .color(o.col.opacity(0.36)), lineWidth: o.lw * 0.85)
+            if !o.satIsFront {
+                context.stroke(o.tailPath, with: .color(colors.highlight.opacity(0.45)), lineWidth: 1.5)
+                drawOpticalFlare(context: &context, center: o.satPos, radius: o.satR * 0.78, color: o.col, intensity: 0.60)
+            }
+        }
+
+        // 2) Central radiant star sphere & corona
+        let starR = maxR * (0.145 + state.bassEnergy * 0.048)
+        context.drawLayer { layer in
+            layer.blendMode = .plusLighter
+            let coronaR = starR * 2.6
+            layer.fill(
+                Path(ellipseIn: CGRect(x: cx - coronaR, y: cy - coronaR, width: coronaR * 2, height: coronaR * 2)),
+                with: .radialGradient(
+                    Gradient(colors: [colors.highlight.opacity(0.55), colors.primary.opacity(0.28), Color.clear]),
+                    center: CGPoint(x: cx, y: cy),
+                    startRadius: CGFloat(starR * 0.3),
+                    endRadius: CGFloat(coronaR)
+                )
+            )
+        }
+        context.fill(
+            Path(ellipseIn: CGRect(x: cx - starR, y: cy - starR, width: starR * 2, height: starR * 2)),
+            with: .radialGradient(
+                Gradient(colors: [.white, colors.highlight, colors.primary, colors.secondary.opacity(0.85)]),
+                center: CGPoint(x: cx - starR * 0.2, y: cy - starR * 0.2),
+                startRadius: 1,
+                endRadius: CGFloat(starR)
+            )
+        )
+        drawOpticalFlare(context: &context, center: CGPoint(x: cx, y: cy), radius: starR * 1.25, color: colors.primary, intensity: 1.05 + state.bassEnergy * 0.35)
+
+        // 3) Foreground orbit halves + front planets + Saturn-ring planets + additive bloom
         drawBloomPass(context: &context, size: size, allowGlow: allowGlow, radius: 13.0, opacity: 0.90) { layer in
             for o in orbits {
-                layer.stroke(o.path, with: .color(o.col.opacity(0.70)), lineWidth: o.lw * 2.4)
-                layer.stroke(o.tailPath, with: .color(colors.highlight), lineWidth: 4.5)
+                layer.stroke(o.frontPath, with: .color(o.col.opacity(0.82)), lineWidth: o.lw * 2.5)
+                if o.satIsFront {
+                    layer.stroke(o.tailPath, with: .color(colors.highlight), lineWidth: 4.5)
+                }
             }
         }
         for o in orbits {
-            strokeNeon(context: &context, path: o.path, color: o.col.opacity(0.75), lineWidth: o.lw, allowGlow: false, whiteCore: 0.45)
-            strokeNeon(context: &context, path: o.tailPath, color: colors.highlight, lineWidth: 2.0, allowGlow: false, whiteCore: 0.92)
-            drawOpticalFlare(context: &context, center: o.satPos, radius: o.satR, color: o.col, intensity: 0.9)
+            strokeNeon(context: &context, path: o.frontPath, color: o.col.opacity(0.88), lineWidth: o.lw, allowGlow: false, whiteCore: 0.55)
+            if o.satIsFront {
+                strokeNeon(context: &context, path: o.tailPath, color: colors.highlight, lineWidth: 2.1, allowGlow: false, whiteCore: 0.94)
+                if o.hasRing {
+                    let ringRx = o.satR * 2.15
+                    let ringRy = o.satR * 0.65
+                    context.stroke(
+                        Path(ellipseIn: CGRect(x: Double(o.satPos.x) - ringRx, y: Double(o.satPos.y) - ringRy, width: ringRx * 2, height: ringRy * 2)),
+                        with: .color(colors.highlight.opacity(0.88)),
+                        lineWidth: 1.3
+                    )
+                }
+                drawOpticalFlare(context: &context, center: o.satPos, radius: o.satR, color: o.col, intensity: 0.98)
+            }
         }
-
-        let starR = maxR * (0.14 + state.bassEnergy * 0.045)
-        drawOpticalFlare(context: &context, center: CGPoint(x: cx, y: cy), radius: starR * 1.15, color: colors.primary, intensity: 1.1 + state.bassEnergy * 0.35)
     }
 
     // 24. Đồng hồ VU cổ điển — Studio backlit dual-channel analog VU meters with warm glass glow & peak LEDs

@@ -754,9 +754,13 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
     @inline(__always)
     private func softLimit(_ x: Double) -> Double {
         if !x.isFinite { return 0 }
-        let limit = 0.96
-        if abs(x) <= 0.85 { return x }
-        return limit * tanh(x / limit)
+        let mag = abs(x)
+        let knee = 0.56
+        let ceiling = 0.96
+        if mag <= knee { return x }
+        let headroom = ceiling - knee
+        let shaped = knee + headroom * tanh((mag - knee) / headroom)
+        return x >= 0 ? shaped : -shaped
     }
 
     /// Creates an AVMutableAudioMix backed by MTAudioProcessingTap for live AVPlayer Cinema DSP.

@@ -28,7 +28,8 @@
         "defaultKind": "novel",
         "lang": "vi",
         "sourceName": "KhoTruyện · Truyện Chữ (API VI)",
-        "version": "2"
+        "version": "2",
+        "locale": "vi"
       },
       "isNSFW": false
     },
@@ -54,7 +55,8 @@
         "baseURL": "https://truyenfull.live",
         "sourceURL": "https://truyenfull.live",
         "description": "Kho truyện chữ lớn nhất Việt Nam — đầy đủ truyện full & đang ra.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyenfull.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyenfull.png",
+        "locale": "vi"
       }
     },
     {
@@ -79,7 +81,8 @@
         "baseURL": "https://metruyenhot.me",
         "sourceURL": "https://metruyenhot.me",
         "description": "Truyện chữ hot, tiên hiệp, đô thị & ngôn tình bản dịch mượt.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/metruyenhot.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/metruyenhot.png",
+        "locale": "vi"
       }
     },
     {
@@ -104,7 +107,8 @@
         "baseURL": "https://truyendich.space",
         "sourceURL": "https://truyendich.space",
         "description": "Truyện chữ dịch AI, cập nhật sát bản gốc Trung/Hàn.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyendich.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyendich.png",
+        "locale": "vi"
       }
     },
     {
@@ -129,7 +133,8 @@
         "baseURL": "https://webnovel.vn",
         "sourceURL": "https://webnovel.vn",
         "description": "Kho WebNovel, Light Novel & truyện dịch chất lượng cao.",
-        "iconURL": "https://cdn.webnovel.vn/assets/images/webnovel.svg"
+        "iconURL": "https://cdn.webnovel.vn/assets/images/webnovel.svg",
+        "locale": "vi"
       }
     },
     {
@@ -154,7 +159,8 @@
         "baseURL": "https://truyen4u.com",
         "sourceURL": "https://truyen4u.com",
         "description": "Đọc truyện chữ online tổng hợp đa thể loại, trình bày sạch đẹp.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyen4u.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyen4u.png",
+        "locale": "vi"
       }
     },
     {
@@ -179,7 +185,8 @@
         "baseURL": "https://akaytruyen.com",
         "sourceURL": "https://akaytruyen.com",
         "description": "Truyện chữ tiên hiệp, huyền huyễn, ngôn tình cập nhật chương mới nhanh.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/akaytruyen.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/akaytruyen.png",
+        "locale": "vi"
       }
     },
     {
@@ -204,7 +211,8 @@
         "baseURL": "https://vivutruyen.com",
         "sourceURL": "https://vivutruyen.com",
         "description": "Đọc truyện chữ online nhẹ nhàng, đa thể loại từ Vivu Truyện.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/vivutruyen.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/vivutruyen.png",
+        "locale": "vi"
       }
     },
     {
@@ -229,7 +237,8 @@
         "baseURL": "https://truyenhaytq.com",
         "sourceURL": "https://truyenhaytq.com",
         "description": "Truyện chữ trọn bộ, tiên hiệp & ngôn tình cập nhật mới nhất.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyenfullmoi.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyenfullmoi.png",
+        "locale": "vi"
       }
     },
     {
@@ -254,7 +263,8 @@
         "baseURL": "https://apptruyenchu.app",
         "sourceURL": "https://apptruyenchu.app",
         "description": "Kho truyện chữ tổng hợp đa thể loại, tải nhanh.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/apptruyenchu.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/apptruyenchu.png",
+        "locale": "vi"
       }
     },
     {
@@ -279,7 +289,8 @@
         "baseURL": "https://doctruyen14.net",
         "sourceURL": "https://doctruyen14.net",
         "description": "Truyện tình cảm, truyện ma, truyện teen & truyện ngắn (18+).",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/doctruyen14.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/doctruyen14.png",
+        "locale": "vi"
       }
     },
     {
@@ -304,7 +315,8 @@
         "baseURL": "https://lmvn.com/truyen",
         "sourceURL": "https://lmvn.com/truyen",
         "description": "Kho tiểu thuyết & truyện chữ tổng hợp từ Liên Mạng Việt Nam.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/lmvn.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/lmvn.png",
+        "locale": "vi"
       }
     },
     {
@@ -329,7 +341,8 @@
         "baseURL": "https://sottruyen.com",
         "sourceURL": "https://sottruyen.com",
         "description": "Kho truyện chữ chọn lọc, cập nhật liên tục nhiều thể loại.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/sottruyen.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/sottruyen.png",
+        "locale": "vi"
       }
     },
     {
@@ -354,7 +367,8 @@
         "baseURL": "https://storya.click",
         "sourceURL": "https://storya.click",
         "description": "Tiểu thuyết, truyện dịch & truyện sáng tác hiện đại trên Storya.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/storya.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/storya.png",
+        "locale": "multi"
       }
     },
     {
@@ -379,7 +393,8 @@
         "baseURL": "https://truyenc.com",
         "sourceURL": "https://truyenc.com",
         "description": "Kho truyện chữ tiên hiệp, kiếm hiệp, ngôn tình miễn phí từ TruyenC.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyenc.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/truyenc.png",
+        "locale": "vi"
       }
     },
     {
@@ -404,7 +419,8 @@
         "baseURL": "https://metruyenhot.fit",
         "sourceURL": "https://metruyenhot.fit",
         "description": "Truyện chữ MeTruyenHot bản Việt hóa đầy đủ chương.",
-        "iconURL": "https://metruyenhotvn.com/frontend/images/logo.png"
+        "iconURL": "https://metruyenhotvn.com/frontend/images/logo.png",
+        "locale": "vi"
       }
     },
     {
@@ -429,7 +445,8 @@
         "baseURL": "https://xtruyen.vn",
         "sourceURL": "https://xtruyen.vn",
         "description": "Truyện chữ tiên hiệp, dị giới, đô thị & truyện convert chọn lọc.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/xtruyen.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/xtruyen.png",
+        "locale": "vi"
       }
     },
     {
@@ -445,7 +462,7 @@
         "baseURL": "https://wikicv.org",
         "pluginType": "novel",
         "pluginName": "WikiCV",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn WikiCV (https://wikicv.org)"
@@ -464,7 +481,7 @@
         "baseURL": "https://truyenhoan.com/",
         "pluginType": "novel",
         "pluginName": "Truyện Hoàn",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Truyện Hoàn (https://truyenhoan.com/)"
@@ -483,7 +500,7 @@
         "baseURL": "https://metruyenchu.com.vn",
         "pluginType": "novel",
         "pluginName": "Mê Truyện Chữ",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ trên Mê Truyện Chữ"
@@ -502,7 +519,7 @@
         "baseURL": "https://android.lonoapp.net",
         "pluginType": "novel",
         "pluginName": "[APP] MTC",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên App MTC (Novel Fever)"
@@ -521,7 +538,7 @@
         "baseURL": "http://trxs.cc",
         "pluginType": "novel",
         "pluginName": "trxs",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang http://trxs.cc"
@@ -540,7 +557,7 @@
         "baseURL": "https://syosetu.com",
         "pluginType": "japanese_novel",
         "pluginName": "Syosetu",
-        "locale": "ja_JP",
+        "locale": "ja",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Syosetu (https://syosetu.com)"
@@ -559,7 +576,7 @@
         "baseURL": "https://www.dingdian666.com",
         "pluginType": "novel",
         "pluginName": "Dingdian 【顶点】",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang www.dingdian666.com"
@@ -578,7 +595,7 @@
         "baseURL": "https://www.tvtruyen2.com",
         "pluginType": "novel",
         "pluginName": "TruyenTV",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Doc truyen chu tren TruyenTV (tvtruyen1.com)"
@@ -597,7 +614,7 @@
         "baseURL": "https://www.apptruyenchu.app",
         "pluginType": "novel",
         "pluginName": "App Truyen Chu (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Doc truyen chu tu apptruyenchu.app"
@@ -616,7 +633,7 @@
         "baseURL": "https://m.xinyushuwu2.com",
         "pluginType": "novel",
         "pluginName": "xinyushuwu",
-        "locale": "vi-VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang xinyushuwu. tác giả hajljnopera mà xóa rồi, dat-bi sửa"
@@ -654,7 +671,7 @@
         "baseURL": "https://www.17k.com",
         "pluginType": "novel",
         "pluginName": "17k",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang https://www.17k.com"
@@ -673,7 +690,7 @@
         "baseURL": "https://truyendich.vn",
         "pluginType": "novel",
         "pluginName": "truyendich.vn",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang truyendich"
@@ -692,7 +709,7 @@
         "baseURL": "https://sitruyencv.com",
         "pluginType": "novel",
         "pluginName": "Si Truyện CV",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện từ trang Si Truyện CV (sitruyencv.com)"
@@ -711,7 +728,7 @@
         "baseURL": "https://muahecove.com",
         "pluginType": "novel",
         "pluginName": "Mùa Hè Có Ve",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Truyện ngôn tình, hiện đại, cổ đại - muahecove.com"
@@ -730,7 +747,7 @@
         "baseURL": "https://lohi2.com",
         "pluginType": "novel",
         "pluginName": "LoHi",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "LoHi - đọc truyện dịch tiếng Việt (catalogue LoHi Trends + chương từ lohi2.com)."
@@ -749,7 +766,7 @@
         "baseURL": "https://mintteanovel.com/",
         "pluginType": "novel",
         "pluginName": "Minttea Novel",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ trên Minttea Novel"
@@ -768,7 +785,7 @@
         "baseURL": "https://www.52shuku.net",
         "pluginType": "chinese_novel",
         "pluginName": "52shuku",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang https://www.52shuku.net"
@@ -806,7 +823,7 @@
         "baseURL": "https://sstruyen.top",
         "pluginType": "novel",
         "pluginName": "nTruyen",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện từ sstruyen (ntruyen cũ)"
@@ -825,7 +842,7 @@
         "baseURL": "https://sstruyen.top",
         "pluginType": "novel",
         "pluginName": "SS Truyện",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "SS Truyện — đọc truyện chữ tiếng Việt online miễn phí: Ngôn Tình, Xuyên Không, Trọng Sinh, Cổ Đại, Huyền Huyễn, Đô Thị... Tìm kiếm, chi tiết, mục lục phân trang và nội dung chương lấy từ HTML tĩnh của sstruyen.net."
@@ -844,7 +861,7 @@
         "baseURL": "https://khodocsach.com/",
         "pluginType": "novel",
         "pluginName": "Kho Đọc Sách",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang Kho Đọc Sách"
@@ -863,7 +880,7 @@
         "baseURL": "https://dammyy.cc",
         "pluginType": "novel",
         "pluginName": "Dammy.cc",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện đam mỹ, ngôn tình hot nhất tại dammy.cc."
@@ -882,7 +899,7 @@
         "baseURL": "https://xalosach.com",
         "pluginType": "novel",
         "pluginName": "Xa Lộ Sách",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Xalosach.com là nền tảng đọc truyện chữ online, truyện dịch hay nhiều thể loại."
@@ -901,7 +918,7 @@
         "baseURL": "https://truyendichai.top",
         "pluginType": "novel",
         "pluginName": "Truyện Dịch AI (.top)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Truyện Dịch AI (.top) (https://truyendichai.top)"
@@ -920,7 +937,7 @@
         "baseURL": "https://vip.audiotruyenfull.org",
         "pluginType": "novel",
         "pluginName": "Audio Truyện Full",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ, truyện audio online chất lượng cao từ Audio Truyện Full"
@@ -939,7 +956,7 @@
         "baseURL": "https://truyenhoan.com/",
         "pluginType": "novel",
         "pluginName": "Truyen Hoan",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Doc truyen tren trang Truyen Hoan"
@@ -958,7 +975,7 @@
         "baseURL": "https://truyenyy.co",
         "pluginType": "novel",
         "pluginName": "TruyenYY",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Doc truyen chu tren TruyenYY"
@@ -977,7 +994,7 @@
         "baseURL": "https://truyenkimdung.net",
         "pluginType": "novel",
         "pluginName": "Truyện Kim Dung",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc các bản dịch tiểu thuyết Kim Dung trên truyenkimdung.net"
@@ -996,7 +1013,7 @@
         "baseURL": "https://sitruyencv.com/",
         "pluginType": "novel",
         "pluginName": "Si Truyện CV",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Si Truyện CV (https://sitruyencv.com/)"
@@ -1015,7 +1032,7 @@
         "baseURL": "https://hangtruyenchu.com",
         "pluginType": "novel",
         "pluginName": "Hang Truyện Chữ",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện tại Hang Truyện Chữ"
@@ -1034,7 +1051,7 @@
         "baseURL": "https://b.faloo.com",
         "pluginType": "chinese_novel",
         "pluginName": "bFaloo (飞卢)",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn bFaloo (飞卢) (https://b.faloo.com)"
@@ -1053,7 +1070,7 @@
         "baseURL": "https://truyenmo.one",
         "pluginType": "novel",
         "pluginName": "Truyện Mơ",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện từ Truyện Mơ \n\nNgày xưa ngựa xe đi rất chậm\nThư gửi cũng rất chậm\n Cả đời chỉ đủ yêu một người"
@@ -1072,7 +1089,7 @@
         "baseURL": "https://wetruyen.com",
         "pluginType": "novel",
         "pluginName": "Wetruyen",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Wetruyen — đọc truyện chữ tiếng Việt online miễn phí: Tiên Hiệp, Kiếm Hiệp, Ngôn Tình, Xuyên Không, Huyền Huyễn, Đô Thị... Tìm kiếm, chi tiết, mục lục phân trang và nội dung chương lấy từ HTML tĩnh của wetruyen.com."
@@ -1091,7 +1108,7 @@
         "baseURL": "https://www.ilwxs.com",
         "pluginType": "chinese_novel",
         "pluginName": "ILWXS",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn ILWXS (https://www.ilwxs.com)"
@@ -1110,7 +1127,7 @@
         "baseURL": "https://truyenc.com",
         "pluginType": "novel",
         "pluginName": "TruyenC (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ"
@@ -1129,7 +1146,7 @@
         "baseURL": "https://truyendich.me",
         "pluginType": "novel",
         "pluginName": "TruyenDich.AI (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Doc truyen tai TruyenDich.AI"
@@ -1148,7 +1165,7 @@
         "baseURL": "https://metruyenchu.co",
         "pluginType": "novel",
         "pluginName": "Mê Truyện Chữ .co",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Mê Truyện Chữ .co (https://metruyenchu.co)"
@@ -1167,7 +1184,7 @@
         "baseURL": "https://www.truyendexuat.com",
         "pluginType": "novel",
         "pluginName": "Truyện Zhihu Tổng Hợp",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Tổng hợp nguồn truyện Zhihu"
@@ -1186,7 +1203,7 @@
         "baseURL": "https://blbattu.com/",
         "pluginType": "novel",
         "pluginName": "BL Bất Tử",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang BL Bất Tử"
@@ -1205,7 +1222,7 @@
         "baseURL": "https://webtruyenchu.com/",
         "pluginType": "novel",
         "pluginName": "Web Truyện Chữ",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ online: tiên hiệp, kiếm hiệp, ngôn tình, đô thị, huyền huyễn, xuyên không…"
@@ -1224,7 +1241,7 @@
         "baseURL": "https://doctruyen14.biz/",
         "pluginType": "novel",
         "pluginName": "Đọc Truyện 14 (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc Truyện 14 là trang đọc truyện chữ online."
@@ -1243,7 +1260,7 @@
         "baseURL": "https://tienvuc.live",
         "pluginType": "novel",
         "pluginName": "Tiên Vực",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Tiên Vực - repo kychi"
@@ -1262,7 +1279,7 @@
         "baseURL": "https://www.lilyhub.top/",
         "pluginType": "novel",
         "pluginName": "LilyHub",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện Bách Hợp trên LilyHub - Những câu chuyện đáng thức đêm để đọc."
@@ -1281,7 +1298,7 @@
         "baseURL": "https://truyendich.fit",
         "pluginType": "novel",
         "pluginName": "Truyện Dịch AI (.fit)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Truyện Dịch AI (.fit) (https://truyendich.fit)"
@@ -1300,7 +1317,7 @@
         "baseURL": "https://tangthuvien.org",
         "pluginType": "novel",
         "pluginName": "Tàng Thư Viện (ORG)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện dịch, tiên hiệp, huyền huyễn."
@@ -1319,7 +1336,7 @@
         "baseURL": "https://www.sachhayonline.com",
         "pluginType": "novel",
         "pluginName": "SachHayOnline",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang sachhayonline.com"
@@ -1338,7 +1355,7 @@
         "baseURL": "https://metruyencv.com",
         "pluginType": "novel",
         "pluginName": "TruyệnCV",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang TruyệnCV"
@@ -1357,7 +1374,7 @@
         "baseURL": "https://mangadm.me/",
         "pluginType": "novel",
         "pluginName": "MangaDM",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang MangaDM"
@@ -1376,7 +1393,7 @@
         "baseURL": "https://www.tvtruyen2.com",
         "pluginType": "novel",
         "pluginName": "TruyenTv",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn TruyenTv (https://www.tvtruyen2.com)"
@@ -1395,7 +1412,7 @@
         "baseURL": "https://akaytruyen.com",
         "pluginType": "novel",
         "pluginName": "akaytruyen (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Akaytruyen.com là web đọc truyện chính chủ duy nhất của tác giả AkayHau."
@@ -1414,7 +1431,7 @@
         "baseURL": "https://lohi2.com",
         "pluginType": "novel",
         "pluginName": "LoHi2 Truyện",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn LoHi2 Truyện (https://lohi2.com)"
@@ -1433,7 +1450,7 @@
         "baseURL": "https://metruyensangtac.vn",
         "pluginType": "novel",
         "pluginName": "MeTruyenSangTac",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "MeTruyenSangTac - Nền tảng đọc truyện sáng tác miễn phí"
@@ -1452,7 +1469,7 @@
         "baseURL": "https://trichtinhlau.com",
         "pluginType": "novel",
         "pluginName": "TrichTinhLau",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Trích Tinh Lâu - Đọc truyện chữ online miễn phí"
@@ -1471,7 +1488,7 @@
         "baseURL": "https://navyteams.com/",
         "pluginType": "novel",
         "pluginName": "Navy Team Novel",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc tiểu thuyết và truyện chữ trên Navy Team"
@@ -1490,7 +1507,7 @@
         "baseURL": "https://tienvuc.live",
         "pluginType": "novel",
         "pluginName": "Tiên Vực",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Tiên Vực - repo kychi"
@@ -1509,7 +1526,7 @@
         "baseURL": "https://storya.click",
         "pluginType": "novel",
         "pluginName": "Storya (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Storya - Đọc truyện chữ online miễn phí"
@@ -1528,7 +1545,7 @@
         "baseURL": "https://gioitruyen.com/",
         "pluginType": "novel",
         "pluginName": "Giới Truyện",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên Giới Truyện (gioitruyen.com)"
@@ -1547,7 +1564,7 @@
         "baseURL": "https://vivutruyen.net/",
         "pluginType": "novel",
         "pluginName": "Vivu Truyện (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Trang đọc truyện online - vivutruyen"
@@ -1566,7 +1583,7 @@
         "baseURL": "https://khotruyenchu.fun/",
         "pluginType": "novel",
         "pluginName": "Kho Truyện Chữ",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên khotruyenchu.fun"
@@ -1585,7 +1602,7 @@
         "baseURL": "https://metruyensangtac.vn",
         "pluginType": "novel",
         "pluginName": "Mê Truyện Sáng Tác",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Mê Truyện Sáng Tác (https://metruyensangtac.vn)"
@@ -1604,7 +1621,7 @@
         "baseURL": "https://truyencv.io",
         "pluginType": "novel",
         "pluginName": "Truyện CV (.io)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Truyện CV (.io) (https://truyencv.io)"
@@ -1623,7 +1640,7 @@
         "baseURL": "https://www.tvtruyen2.com",
         "pluginType": "novel",
         "pluginName": "TVTruyen",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên TVTruyen"
@@ -1642,7 +1659,7 @@
         "baseURL": "https://valvrareteam.net/",
         "pluginType": "novel",
         "pluginName": "Valvrareteam",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Doc light novel tren Valvrareteam"
@@ -1661,7 +1678,7 @@
         "baseURL": "https://metruyenchu.com.vn/",
         "pluginType": "novel",
         "pluginName": "Mê Truyện Chữ .com",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên Mê Truyện Chữ"
@@ -1680,7 +1697,7 @@
         "baseURL": "http://www.h528.com/",
         "pluginType": "novel",
         "pluginName": "h528",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang h528"
@@ -1699,7 +1716,7 @@
         "baseURL": "https://www.kanunu8.com",
         "pluginType": "novel",
         "pluginName": "kanunu8",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang https://www.kanunu8.com"
@@ -1718,7 +1735,7 @@
         "baseURL": "https://www.52shuku.net",
         "pluginType": "novel",
         "pluginName": "52shuku",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang https://www.52shuku.net"
@@ -1737,7 +1754,7 @@
         "baseURL": "https://www.qbtr.cc",
         "pluginType": "novel",
         "pluginName": "qbtr",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang https://www.qbtr.cc"
@@ -1756,7 +1773,7 @@
         "baseURL": "http://jpxs123.com",
         "pluginType": "novel",
         "pluginName": "jpxs123",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang http://jpxs123.com"
@@ -1775,7 +1792,7 @@
         "baseURL": "https://www.fanmtl.com",
         "pluginType": "novel",
         "pluginName": "FanMTL",
-        "locale": "en_US",
+        "locale": "en",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn FanMTL (https://www.fanmtl.com)"
@@ -1794,7 +1811,7 @@
         "baseURL": "https://ixunshu.net",
         "pluginType": "novel",
         "pluginName": "ixunshu",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang ixunshu.net"
@@ -1813,7 +1830,7 @@
         "baseURL": "https://sto9.com",
         "pluginType": "novel",
         "pluginName": "Sto9 (思兔閱讀)",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ tiếng Trung phồn thể trên trang Sto9 (思兔閱讀)"
@@ -1832,7 +1849,7 @@
         "baseURL": "https://tw.hjwzw.com",
         "pluginType": "novel",
         "pluginName": "黃金屋中文",
-        "locale": "zh_TW",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên 黃金屋中文."
@@ -1851,7 +1868,7 @@
         "baseURL": "https://www.qbtr.cc",
         "pluginType": "chinese_novel",
         "pluginName": "Đồng Nhân Tiểu Thuyết (QBTR)",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Đồng Nhân Tiểu Thuyết (QBTR) (https://www.qbtr.cc)"
@@ -1870,7 +1887,7 @@
         "baseURL": "https://quanben.io",
         "pluginType": "novel",
         "pluginName": "quanben - repo Đường đen",
-        "locale": "zh-CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang quanben"
@@ -1889,7 +1906,7 @@
         "baseURL": "http://www.powanjuan.cc",
         "pluginType": "novel",
         "pluginName": "powanjuan",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang http://www.powanjuan.cc"
@@ -1908,7 +1925,7 @@
         "baseURL": "https://feiku6.com",
         "pluginType": "novel",
         "pluginName": "Feiku",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang feiku"
@@ -1927,7 +1944,7 @@
         "baseURL": "https://m.tongrenxiaoshuo.com",
         "pluginType": "novel",
         "pluginName": "TongrenXiaoshuo",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "TongrenXiaoshuo - Fanfiction novel reader"
@@ -1946,7 +1963,7 @@
         "baseURL": "https://apptruyenchu.app",
         "pluginType": "novel",
         "pluginName": "App Truyện Chữ",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn App Truyện Chữ (https://apptruyenchu.app)"
@@ -1965,7 +1982,7 @@
         "baseURL": "https://www.ilwxs.com",
         "pluginType": "novel",
         "pluginName": "lwxs",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang lwxs"
@@ -1984,7 +2001,7 @@
         "baseURL": "https://www.novelnext.me",
         "pluginType": "novel",
         "pluginName": "Novel Next",
-        "locale": "en_US",
+        "locale": "en",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Novel Next (https://www.novelnext.me)"
@@ -2003,7 +2020,7 @@
         "baseURL": "https://www.piaotia.com",
         "pluginType": "novel",
         "pluginName": "飘天文学",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ Trung trên 飘天文学 (piaotia.com), hỗ trợ khám phá, phân loại, xếp hạng, tìm kiếm, thông tin truyện, mục lục và nội dung chương."
@@ -2022,7 +2039,7 @@
         "baseURL": "https://www.pixiv.net/en/tags/%E4%B8%AD%E6%96%87/novels",
         "pluginType": "novel",
         "pluginName": "pixiv",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang https://www.pixiv.net"
@@ -2041,7 +2058,7 @@
         "baseURL": "http://bixiange.top",
         "pluginType": "novel",
         "pluginName": "bixiange",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang http://www.bixiange.top"
@@ -2060,7 +2077,7 @@
         "baseURL": "https://www.suduguu.com",
         "pluginType": "novel",
         "pluginName": "sudugu",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang sudugu"
@@ -2079,7 +2096,7 @@
         "baseURL": "https://www.80qishu.cc",
         "pluginType": "novel",
         "pluginName": "80QiShu",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "????????????????????? TXT ??????"
@@ -2098,7 +2115,7 @@
         "baseURL": "https://book.qq.com",
         "pluginType": "novel",
         "pluginName": "Book QQ",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang book.qq.com"
@@ -2117,7 +2134,7 @@
         "baseURL": "http://www.ffxs8.com",
         "pluginType": "novel",
         "pluginName": "ffxs8",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang http://www.ffxs8.com"
@@ -2136,7 +2153,7 @@
         "baseURL": "https://www.deqixs.org",
         "pluginType": "novel",
         "pluginName": "deqixsorg",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang deqixs.org"
@@ -2155,7 +2172,7 @@
         "baseURL": "https://quanben.io",
         "pluginType": "chinese_novel",
         "pluginName": "QuanBen",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn QuanBen (https://quanben.io)"
@@ -2174,7 +2191,7 @@
         "baseURL": "https://www.uushuk.com",
         "pluginType": "novel",
         "pluginName": "uushuk",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ Trung trên uu书库"
@@ -2193,7 +2210,7 @@
         "baseURL": "https://www.hetushu.com",
         "pluginType": "novel",
         "pluginName": "Hetushu 和图书",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang hetushu.com"
@@ -2212,7 +2229,7 @@
         "baseURL": "http://www.fuxsb.com",
         "pluginType": "novel",
         "pluginName": "fuxsb 👨‍❤️‍👨👩‍❤️‍👩",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang http://www.fuxsb.com"
@@ -2231,7 +2248,7 @@
         "baseURL": "https://ixdzs.tw/",
         "pluginType": "novel",
         "pluginName": "ixdzs",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên ixdzs.tw"
@@ -2250,7 +2267,7 @@
         "baseURL": "https://www.ihuaben.com",
         "pluginType": "novel",
         "pluginName": "ihuaben",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "ihuaben"
@@ -2269,7 +2286,7 @@
         "baseURL": "https://truyenkimdung.net",
         "pluginType": "novel",
         "pluginName": "Truyện Kim Dung",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Truyện Kim Dung (https://truyenkimdung.net)"
@@ -2288,7 +2305,7 @@
         "baseURL": "https://wetruyen.com",
         "pluginType": "novel",
         "pluginName": "D Truyện (WeTruyen)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn D Truyện (WeTruyen) (https://wetruyen.com)"
@@ -2307,7 +2324,7 @@
         "baseURL": "https://www.haiboluo.com",
         "pluginType": "novel",
         "pluginName": "书本书 Shubenshu",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ Trung Quốc trên 书本书 (shubenshu.com)"
@@ -2326,7 +2343,7 @@
         "baseURL": "https://fanqienovel.com/",
         "pluginType": "chinese_novel",
         "pluginName": "FanqieNovel (番茄小说)",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn FanqieNovel (番茄小说) (https://fanqienovel.com/)"
@@ -2345,7 +2362,7 @@
         "baseURL": "https://truyendich.store",
         "pluginType": "novel",
         "pluginName": "TruyenDich.AI (.store)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn TruyenDich.AI (.store) (https://truyendich.store)"
@@ -2364,7 +2381,7 @@
         "baseURL": "https://kakuyomu.jp/",
         "pluginType": "japanese_novel",
         "pluginName": "kakuyomu",
-        "locale": "ja-jp",
+        "locale": "ja",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "kakuyomu"
@@ -2383,7 +2400,7 @@
         "baseURL": "https://mattreadingtranslations.com/",
         "pluginType": "novel",
         "pluginName": "Matt Reading Translations",
-        "locale": "en_US",
+        "locale": "en",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Doc truyen tu MattReadingTranslations"
@@ -2402,7 +2419,7 @@
         "baseURL": "https://www.8book.com",
         "pluginType": "novel",
         "pluginName": "8book",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc novel trên trang 8book"
@@ -2421,7 +2438,7 @@
         "baseURL": "http://www.sjks88.com",
         "pluginType": "novel",
         "pluginName": "sjks88",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang http://www.sjks88.com"
@@ -2440,7 +2457,7 @@
         "baseURL": "http://www.jjwxc.net/",
         "pluginType": "novel",
         "pluginName": "JJWXC · Tấn Giang",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên app JJWXC."
@@ -2459,7 +2476,7 @@
         "baseURL": "https://www.101Minc.com",
         "pluginType": "novel",
         "pluginName": "101Minc",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang 101Minc"
@@ -2478,7 +2495,7 @@
         "baseURL": "https://lunarx.cz/novel",
         "pluginType": "novel",
         "pluginName": "LunarX",
-        "locale": "en_US",
+        "locale": "en",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "LunarX - đọc truyện novel online (NovelFire + LunarX)"
@@ -2497,7 +2514,7 @@
         "baseURL": "https://www.zhihu.com",
         "pluginType": "novel",
         "pluginName": "[APP] Zhihu Hỏi đáp",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc Zhihu bằng API Android/web đã ký, có thêm cấu hình zhihuCookie để dùng cookie đăng nhập khi cần. Hỗ trợ câu hỏi, câu trả lời, pin/想法, bài viết, trang chủ Đề xuất/热榜, bình luận và gợi ý."
@@ -2516,7 +2533,7 @@
         "baseURL": "https://m.ypshuo.com",
         "pluginType": "novel",
         "pluginName": "YPShuo - Bình luận sách",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc bình luận truyện trên trang ypshuo"
@@ -2535,7 +2552,7 @@
         "baseURL": "https://ixdzs8.tw/",
         "pluginType": "novel",
         "pluginName": "ixdzs8",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang ixdzs8"
@@ -2554,7 +2571,7 @@
         "baseURL": "https://sstruyen.top/",
         "pluginType": "novel",
         "pluginName": "nTruyen",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn nTruyen (https://sstruyen.top/)"
@@ -2573,7 +2590,7 @@
         "baseURL": "https://www.dmxs.org/",
         "pluginType": "novel",
         "pluginName": "[dmxs]耽美小说",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên dmxs.org."
@@ -2592,7 +2609,7 @@
         "baseURL": "https://www.shuwukan.com",
         "pluginType": "novel",
         "pluginName": "kanshuwu",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang http://www.kanshuwu.org"
@@ -2611,7 +2628,7 @@
         "baseURL": "https://m.chuangshi.qq.com",
         "pluginType": "novel",
         "pluginName": "Chuangshi QQ",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Doc truyen chu tren Chuangshi QQ"
@@ -2630,7 +2647,7 @@
         "baseURL": "https://valvrareteam.net",
         "pluginType": "novel",
         "pluginName": "Valvrareteam",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Valvrareteam (https://valvrareteam.net)"
@@ -2649,7 +2666,7 @@
         "baseURL": "https://m.bqg6.xyz",
         "pluginType": "novel",
         "pluginName": "笔趣阁-abcbiquge",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang abcbiquge"
@@ -2668,7 +2685,7 @@
         "baseURL": "https://www.fanmtl.com",
         "pluginType": "novel",
         "pluginName": "Fan MTL",
-        "locale": "en_US",
+        "locale": "en",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang Fan MTL"
@@ -2687,7 +2704,7 @@
         "baseURL": "https://www.wattpad.com",
         "pluginType": "novel",
         "pluginName": "Wattpad Tiếng Việt",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Wattpad Tiếng Việt (https://www.wattpad.com)"
@@ -2706,7 +2723,7 @@
         "baseURL": "https://www.bqg941.xyz",
         "pluginType": "novel",
         "pluginName": "07br",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang 07br"
@@ -2725,7 +2742,7 @@
         "baseURL": "https://www.banshanren.com",
         "pluginType": "novel",
         "pluginName": "Banshanren",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ tiếng Trung từ 搬山人小说网 (banshanren.com)"
@@ -2744,7 +2761,7 @@
         "baseURL": "https://m.bqg693.cc",
         "pluginType": "novel",
         "pluginName": "qmbook",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang qmbook"
@@ -2763,7 +2780,7 @@
         "baseURL": "http://www.xianqihaotianmi.org/",
         "pluginType": "novel",
         "pluginName": "Xianqihaotiami APP",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc tiểu thuyết và truyện tranh trên app. Đổi nguồn riêng từng truyện tại Cài đặt phần mở rộng → Thao tác. Cache thông tin và mục lục 2 phút, có nút làm mới ngay."
@@ -2782,7 +2799,7 @@
         "baseURL": "https://kakuyomu.jp/",
         "pluginType": "novel",
         "pluginName": "kakuyomu",
-        "locale": "ja-jp",
+        "locale": "ja",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "kakuyomu"
@@ -2801,7 +2818,7 @@
         "baseURL": "https://www.xbookcn.com",
         "pluginType": "novel",
         "pluginName": "XBookCN",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ tiếng Trung trên XBookCN."
@@ -2820,7 +2837,7 @@
         "baseURL": "https://m.ijjjxsxzw.com/",
         "pluginType": "novel",
         "pluginName": "ijjjxsxzw",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang ijjjxsxzw"
@@ -2839,7 +2856,7 @@
         "baseURL": "http://103.82.20.93",
         "pluginType": "novel",
         "pluginName": "Sáng Tác Việt Pro",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Sáng Tác Việt — tải chương qua proxy server bảo mật"
@@ -2858,7 +2875,7 @@
         "baseURL": "https://b.faloo.com",
         "pluginType": "novel",
         "pluginName": "bFaloo (飞卢小说)",
-        "locale": "zh-CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "BFaloo (飞卢小说)"
@@ -2877,7 +2894,7 @@
         "baseURL": "https://www.shibashuwu.net",
         "pluginType": "chinese_novel",
         "pluginName": "ShiBaShuWu (18+)",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": true,
         "description": "Nguồn ShiBaShuWu (18+) (https://www.shibashuwu.net)"
@@ -2896,7 +2913,7 @@
         "baseURL": "https://staticm.idejian.com",
         "pluginType": "novel",
         "pluginName": "idejian",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang idejian"
@@ -2915,7 +2932,7 @@
         "baseURL": "https://sstruyen.net",
         "pluginType": "novel",
         "pluginName": "SS Truyện (.net)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn SS Truyện (.net) (https://sstruyen.net)"
@@ -2934,7 +2951,7 @@
         "baseURL": "https://shubl.com",
         "pluginType": "novel",
         "pluginName": "[APP] Shubl",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên app Shubl. Chap free xem bằng acc tự tạo, chap vip cần state acc đã mua vip - chưa test."
@@ -2953,7 +2970,7 @@
         "baseURL": "https://www.sinodan.link",
         "pluginType": "novel",
         "pluginName": "sinodan",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang sinodan"
@@ -2972,7 +2989,7 @@
         "baseURL": "https://www.biqugezz.com/",
         "pluginType": "novel",
         "pluginName": "biqugezz",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang biqugezz"
@@ -2991,7 +3008,7 @@
         "baseURL": "https://www.piaotianapp.com",
         "pluginType": "novel",
         "pluginName": "piaotian-app",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc sách trên trang piaotianapp.com"
@@ -3010,7 +3027,7 @@
         "baseURL": "https://www.haitanglin.com",
         "pluginType": "novel",
         "pluginName": "haitanglin",
-        "locale": "vi_VN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện trên trang https://www.haitanglin.com"
@@ -3029,7 +3046,7 @@
         "baseURL": "https://truyenhdc.com/mobile/",
         "pluginType": "novel",
         "pluginName": "TruyệnHD",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Đọc truyện chữ tiếng Việt miễn phí trên truyenhdc.com (TruyệnHD) — đọc đủ chương, không cần đăng nhập. Port từ Darkrai9x truyenhd v15 (fork trên đĩa, src đọc được) nhưng viết lại theo hợp đồng hiện tại + quy tắc nhà: thêm search.js (base thiếu) và gen.js dùng chung cho danh sách SSR + thể loại qua API JSON của site (trang thể loại không có SSR); mục lục phân trang 50 chương/trang qua POST admin-ajax; chương VIP đánh dấu pay/lock, không mở khóa. Nội dung chương thật + đủ (mẫu ch.1: 2.917 ký tự, mở đầu \"Lạo xạo. Nhật Dạ thận trọng rẽ đám cỏ dại...\"). Site có nội dung 18+ nên gắn cờ nsfw."
@@ -3048,7 +3065,7 @@
         "baseURL": "https://metruyenchu.com.vn",
         "pluginType": "novel",
         "pluginName": "Mê Truyện Chữ VN",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Mê Truyện Chữ VN (https://metruyenchu.com.vn)"
@@ -3067,7 +3084,7 @@
         "baseURL": "https://wtr-lab.com",
         "pluginType": "novel",
         "pluginName": "WTR-LAB",
-        "locale": "en_US",
+        "locale": "en",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "WTR-LAB — kho truyện dịch tiếng Anh (Next.js, API chính thức của site, không cần đăng nhập). Đọc qua POST /api/reader/get + content_url có chữ ký; mục lục 1 lần gọi API; tìm kiếm qua POST /api/search. Chương khóa trả lỗi rõ ràng, không đọc trước nội dung. Nội dung 18+/adult có trên site (nsfw: true). LƯU Ý: POST của site treo từ IP datacenter (VM) nhưng chạy tốt trên máy thật. Rescan #12."
@@ -3086,7 +3103,7 @@
         "baseURL": "https://www.iqushuwang.com",
         "pluginType": "novel",
         "pluginName": "爱趣书网",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "iqushuwang.com — 爱趣书网： truyện chữ tiếng Trung đọc miễn phí, không cần đăng nhập (nguồn 18+ — mục 耽美同人 có nội dung người lớn, chỉ dành cho người lớn). Chương đọc đủ qua fetch tĩnh (div#novelcontent, ch.1 568+578 ký tự thật); mục lục 20 chương/trang qua /book/<id>/<n>/; thể loại /list/<cat>/<page>.html; tìm kiếm POST /search.html qua WebView (POST treo từ VM). Viết mới hoàn toàn theo template mobile (base SoulGod v1 đã chết trên template hiện tại)."
@@ -3105,7 +3122,7 @@
         "baseURL": "https://truyencogiaothaox.net",
         "pluginType": "novel",
         "pluginName": "Truyen Co Giao Thao",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": true,
         "description": "Doc truyen tu truyencogiaothaox.net"
@@ -3124,7 +3141,7 @@
         "baseURL": "https://www.book18.org",
         "pluginType": "novel",
         "pluginName": "book18",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": true,
         "description": "Đọc truyện trên trang book18.org"
@@ -3143,7 +3160,7 @@
         "baseURL": "https://www.po18sm.com",
         "pluginType": "novel",
         "pluginName": "po18sm",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": true,
         "description": "Đọc truyện trên trang po18sm.com"
@@ -3162,7 +3179,7 @@
         "baseURL": "https://www.po18gv.vip",
         "pluginType": "novel",
         "pluginName": "po18gv",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "novel",
         "nsfw": true,
         "description": "Đọc truyện trên trang https://www.po18gv.vip"
@@ -3181,7 +3198,7 @@
         "baseURL": "https://novel18.syosetu.com",
         "pluginType": "novel",
         "pluginName": "Syosetu R18",
-        "locale": "ja_JP",
+        "locale": "ja",
         "defaultKind": "novel",
         "nsfw": true,
         "description": "ノクターン / ムーンライト / ミッドナイトノベルズ - Web tiểu thuyết R18 của Narou (ruby hiển thị dạng 漢字《かんじ》)"
@@ -3200,7 +3217,7 @@
         "baseURL": "https://storya.click",
         "pluginType": "novel",
         "pluginName": "Storya",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "novel",
         "nsfw": false,
         "description": "Nguồn Storya (https://storya.click)"
@@ -3225,7 +3242,8 @@
         "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "novel",
-        "homepage": "https://155.fun"
+        "homepage": "https://155.fun",
+        "locale": "zh"
       }
     },
     {
@@ -3247,7 +3265,8 @@
         "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "novel",
-        "homepage": "https://mrdsk.com"
+        "homepage": "https://mrdsk.com",
+        "locale": "zh"
       }
     },
     {
@@ -3269,7 +3288,8 @@
         "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "novel",
-        "homepage": "https://51cg1.com"
+        "homepage": "https://51cg1.com",
+        "locale": "zh"
       }
     },
     {
@@ -3291,7 +3311,8 @@
         "version": "0.0.12",
         "nsfw": true,
         "defaultKind": "novel",
-        "homepage": "https://www.cool18.com"
+        "homepage": "https://www.cool18.com",
+        "locale": "zh"
       }
     },
     {
@@ -3313,7 +3334,8 @@
         "version": "0.0.12",
         "nsfw": true,
         "defaultKind": "novel",
-        "homepage": "https://www.book18.org"
+        "homepage": "https://www.book18.org",
+        "locale": "zh"
       }
     },
     {
@@ -3335,7 +3357,8 @@
         "version": "0.0.11",
         "nsfw": true,
         "defaultKind": "novel",
-        "homepage": "https://canovel.com"
+        "homepage": "https://canovel.com",
+        "locale": "zh"
       }
     },
     {
@@ -3357,7 +3380,8 @@
         "version": "0.0.9",
         "nsfw": true,
         "defaultKind": "novel",
-        "homepage": "https://69story.com"
+        "homepage": "https://69story.com",
+        "locale": "zh"
       }
     },
     {
@@ -3379,7 +3403,8 @@
         "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "novel",
-        "homepage": "https://www.literotica.com"
+        "homepage": "https://www.literotica.com",
+        "locale": "en"
       }
     },
     {
@@ -3401,7 +3426,8 @@
         "version": "0.0.9",
         "nsfw": true,
         "defaultKind": "novel",
-        "homepage": "https://www.lushstories.com"
+        "homepage": "https://www.lushstories.com",
+        "locale": "en"
       }
     },
     {
@@ -3423,7 +3449,8 @@
         "version": "0.0.9",
         "nsfw": true,
         "defaultKind": "novel",
-        "homepage": "https://storiesonline.net"
+        "homepage": "https://storiesonline.net",
+        "locale": "en"
       }
     }
   ],

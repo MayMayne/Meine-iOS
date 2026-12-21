@@ -29,7 +29,8 @@
         "lang": "vi",
         "sourceName": "KhoTruyện · Truyện Tranh (API VI)",
         "version": "2",
-        "homepage": "https://khotruyen.site"
+        "homepage": "https://khotruyen.site",
+        "locale": "vi"
       },
       "isNSFW": false
     },
@@ -46,7 +47,8 @@
           "https://dualeotruyentj.com"
         ],
         "lang": "vi",
-        "sourceName": "Dưa Leo Truyện (Web VI) (1)"
+        "sourceName": "Dưa Leo Truyện (Web VI) (1)",
+        "locale": "vi"
       },
       "isNSFW": false
     },
@@ -59,7 +61,8 @@
       "config": {
         "baseURL": "https://nhattruyenqq.com",
         "lang": "vi",
-        "sourceName": "Nhật Truyện (Web VI)"
+        "sourceName": "Nhật Truyện (Web VI)",
+        "locale": "vi"
       },
       "isNSFW": false
     },
@@ -75,7 +78,8 @@
           "https://nettruyenviet10.com"
         ],
         "lang": "vi",
-        "sourceName": "NetTruyen (Web VI) (1)"
+        "sourceName": "NetTruyen (Web VI) (1)",
+        "locale": "vi"
       },
       "isNSFW": false
     },
@@ -91,7 +95,8 @@
           "https://truyenqqgo.com"
         ],
         "lang": "vi",
-        "sourceName": "TruyệnQQ (Web VI) (1)"
+        "sourceName": "TruyệnQQ (Web VI) (1)",
+        "locale": "vi"
       },
       "isNSFW": false
     },
@@ -104,7 +109,8 @@
       "config": {
         "baseURL": "https://cotruyenday1.com",
         "lang": "vi",
-        "sourceName": "CoTruyenDay (Web VI)"
+        "sourceName": "CoTruyenDay (Web VI)",
+        "locale": "vi"
       },
       "isNSFW": false
     },
@@ -120,7 +126,8 @@
           "https://hetcuutruyen.net/api/v2"
         ],
         "lang": "vi",
-        "sourceName": "Cứu Truyện (API VI) (1)"
+        "sourceName": "Cứu Truyện (API VI) (1)",
+        "locale": "vi"
       },
       "isNSFW": false
     },
@@ -133,7 +140,8 @@
       "config": {
         "baseURL": "https://api.mangadex.org",
         "lang": "vi",
-        "sourceName": "MangaDex (API VI · Tạm tắt) (1)"
+        "sourceName": "MangaDex (API VI · Tạm tắt) (1)",
+        "locale": "vi"
       },
       "isNSFW": false
     },
@@ -146,7 +154,8 @@
       "config": {
         "baseURL": "https://api.mangadex.org",
         "lang": "en",
-        "sourceName": "MangaDex (API EN · Tạm tắt) (2)"
+        "sourceName": "MangaDex (API EN · Tạm tắt) (2)",
+        "locale": "en"
       },
       "isNSFW": false
     },
@@ -163,7 +172,7 @@
         "baseURL": "https://cuutruyen.net",
         "pluginType": "comic",
         "pluginName": "Cứu Truyện (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang Cứu Truyện"
@@ -182,7 +191,7 @@
         "baseURL": "https://www.zettruyen6.com",
         "pluginType": "comic",
         "pluginName": "ZetTruyen",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang ZetTruyen"
@@ -201,7 +210,7 @@
         "baseURL": "https://nettruyenar.com",
         "pluginType": "comic",
         "pluginName": "NetTruyenViet",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang nettruyenviet.com"
@@ -220,7 +229,7 @@
         "baseURL": "https://yurinekoz.com/",
         "pluginType": "comic",
         "pluginName": "Yurineko",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Doc truyen tren trang Yurineko"
@@ -239,7 +248,7 @@
         "baseURL": "https://cucbongunu.com/",
         "pluginType": "comic",
         "pluginName": "CBunu Comic",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện tranh trên CBunu"
@@ -258,7 +267,7 @@
         "baseURL": "https://comicland.org",
         "pluginType": "comic",
         "pluginName": "Comicland",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Doc truyen tranh tren Comicland"
@@ -277,7 +286,7 @@
         "baseURL": "https://dualeotruyenzp.com",
         "pluginType": "comic",
         "pluginName": "Dưa Leo truyện (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên dualeotruyen"
@@ -296,7 +305,7 @@
         "baseURL": "https://www.municipiodaboavista.com",
         "pluginType": "comic",
         "pluginName": "municipiodaboavista.com",
-        "locale": "vi_VN",
+        "locale": "en",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện tranh từ NetTruyen"
@@ -315,7 +324,7 @@
         "baseURL": "https://truyentuoitho.com/",
         "pluginType": "comic",
         "pluginName": "truyentuoitho",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện tranh trên truyentuoitho.com"
@@ -334,7 +343,7 @@
         "baseURL": "https://ungtycomics.net/",
         "pluginType": "comic",
         "pluginName": "Ưng Tỷ Comics",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang Ưng Tỷ Comics"
@@ -353,7 +362,7 @@
         "baseURL": "https://teamsany.com/",
         "pluginType": "comic",
         "pluginName": "Sany Team",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang Sany Team"
@@ -372,7 +381,7 @@
         "baseURL": "https://www.zettruyen6.com",
         "pluginType": "comic",
         "pluginName": "ZetTruyen",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang ZetTruyen"
@@ -391,7 +400,7 @@
         "baseURL": "https://navyteams.com/",
         "pluginType": "comic",
         "pluginName": "Navy Team Comic",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện tranh trên Navy Team"
@@ -410,7 +419,7 @@
         "baseURL": "https://tusachxinhxinh12.online/",
         "pluginType": "comic",
         "pluginName": "tusachxinhxinh",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Doc truyen tranh tren Tu Sach Xinh Xinh"
@@ -429,7 +438,7 @@
         "baseURL": "https://jellycomics.online/",
         "pluginType": "comic",
         "pluginName": "Jelly Comics",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang Jelly Comics"
@@ -448,7 +457,7 @@
         "baseURL": "https://mangadistrict.com",
         "pluginType": "comic",
         "pluginName": "mangadistrict",
-        "locale": "vi_VN",
+        "locale": "en",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang men18"
@@ -467,7 +476,7 @@
         "baseURL": "https://truyenqqko.com",
         "pluginType": "comic",
         "pluginName": "Truyện QQ (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang Truyện QQ"
@@ -486,7 +495,7 @@
         "baseURL": "https://truyenvn.my",
         "pluginType": "comic",
         "pluginName": "TruyenVN",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện tranh trên trang TruyenVN"
@@ -505,7 +514,7 @@
         "baseURL": "https://truyenggvn.com",
         "pluginType": "comic",
         "pluginName": "TruyenGG",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "TruyenGGVN - Đọc truyện tranh Manhwa, Manhua, Manga Online"
@@ -524,7 +533,7 @@
         "baseURL": "https://hinettruyen.com",
         "pluginType": "comic",
         "pluginName": "nettruyen (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang Nettruyen"
@@ -543,7 +552,7 @@
         "baseURL": "https://bananacoo.com/",
         "pluginType": "comic",
         "pluginName": "TVKH",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện tranh trên TVKH/Bananacoo."
@@ -562,7 +571,7 @@
         "baseURL": "https://thienthaitruyen17.com",
         "pluginType": "comic",
         "pluginName": "ThienThaiTruyen",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện tranh trên ThienThaiTruyen"
@@ -600,7 +609,7 @@
         "baseURL": "https://omegascans.org",
         "pluginType": "comic",
         "pluginName": "Omega Scans",
-        "locale": "en_EN",
+        "locale": "en",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên trang omegascans.org"
@@ -638,7 +647,7 @@
         "baseURL": "https://manhwabuddy.com",
         "pluginType": "comic",
         "pluginName": "ManhwaBuddy",
-        "locale": "en_US",
+        "locale": "en",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Read comics on manhwabuddy.com"
@@ -657,7 +666,7 @@
         "baseURL": "https://webtoonscan.org",
         "pluginType": "comic",
         "pluginName": "WebtoonScan",
-        "locale": "en_US",
+        "locale": "en",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "WebtoonScan — YomiHub Extension Repo"
@@ -676,7 +685,7 @@
         "baseURL": "https://julycomics.site",
         "pluginType": "comic",
         "pluginName": "JulyComic",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện trên JulyComic. Ext tự lấy token đăng nhập nếu có, gửi flag 18+ và tự gọi xác nhận 18+ khi có tài khoản. Search `token:<Bearer token>` để nhập nhanh token, `token:clear` xóa token đang lưu."
@@ -701,7 +710,8 @@
         "version": "0.0.9",
         "nsfw": false,
         "defaultKind": "manga",
-        "homepage": "https://danbooru.donmai.us"
+        "homepage": "https://danbooru.donmai.us",
+        "locale": "en"
       }
     },
     {
@@ -723,7 +733,8 @@
         "version": "0.0.11",
         "nsfw": false,
         "defaultKind": "manga",
-        "homepage": "https://yande.re"
+        "homepage": "https://yande.re",
+        "locale": "multi"
       }
     },
     {
@@ -745,7 +756,8 @@
         "version": "0.0.12",
         "nsfw": false,
         "defaultKind": "manga",
-        "homepage": "https://gelbooru.com"
+        "homepage": "https://gelbooru.com",
+        "locale": "en"
       }
     },
     {
@@ -767,7 +779,8 @@
         "version": "0.0.15",
         "nsfw": false,
         "defaultKind": "manga",
-        "homepage": "https://www.pixiv.net"
+        "homepage": "https://www.pixiv.net",
+        "locale": "ja"
       }
     },
     {
@@ -783,7 +796,7 @@
         "baseURL": "https://doujins.com",
         "pluginType": "comic",
         "pluginName": "DouJins",
-        "locale": "en_EN",
+        "locale": "en",
         "defaultKind": "manga",
         "nsfw": true,
         "description": "Đọc truyện trên trang doujins.com"
@@ -802,7 +815,7 @@
         "baseURL": "https://nettruyen18.com",
         "pluginType": "comic",
         "pluginName": "NetTruyen18",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": true,
         "description": "NetTruyen18 - truyện tranh online"
@@ -822,7 +835,8 @@
         "lang": "vi",
         "sourceName": "KhoTruyện · Hentai 18+ (API)",
         "nsfw": true,
-        "version": "2"
+        "version": "2",
+        "locale": "vi"
       },
       "isNSFW": true
     },
@@ -846,7 +860,8 @@
         "defaultKind": "manga",
         "sourceName": "Mino Truyện",
         "nsfw": false,
-        "description": "Đọc truyện tranh Mino Truyện · Comics/Manhwa/Manhua (Native JSON API)"
+        "description": "Đọc truyện tranh Mino Truyện · Comics/Manhwa/Manhua (Native JSON API)",
+        "locale": "vi"
       }
     },
     {
@@ -869,7 +884,8 @@
         "defaultKind": "manga",
         "sourceName": "Mino Manga",
         "nsfw": false,
-        "description": "Đọc Manga Nhật Bản trên Mino Truyện (Native JSON API)"
+        "description": "Đọc Manga Nhật Bản trên Mino Truyện (Native JSON API)",
+        "locale": "vi"
       }
     },
     {
@@ -892,7 +908,8 @@
         "defaultKind": "manga",
         "sourceName": "Mino Truyện 18+",
         "nsfw": true,
-        "description": "Đọc truyện tranh 18+ Hentai trên Mino Truyện (Native JSON API)"
+        "description": "Đọc truyện tranh 18+ Hentai trên Mino Truyện (Native JSON API)",
+        "locale": "vi"
       }
     },
     {
@@ -908,7 +925,7 @@
         "baseURL": "https://truyentranhbl.com/",
         "pluginType": "comic",
         "pluginName": "Đọc Truyện Tranh BL",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": true,
         "description": "Đọc truyện tranh BL tại doctruyentranhbl"
@@ -927,7 +944,7 @@
         "baseURL": "https://everia.club",
         "pluginType": "comic",
         "pluginName": "Everia",
-        "locale": "en_US",
+        "locale": "en",
         "defaultKind": "manga",
         "nsfw": true,
         "description": "Truyện tranh & Photobook (thay thế cartoon18)"
@@ -946,7 +963,7 @@
         "baseURL": "https://loppytoonn.com",
         "pluginType": "comic",
         "pluginName": "LoppyToon -18+",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": true,
         "description": "LoppyToon - Truyện tranh & tiểu thuyết 18+"
@@ -965,7 +982,7 @@
         "baseURL": "https://hentaivnreal.com",
         "pluginType": "comic",
         "pluginName": "HentaiVN",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": true,
         "description": "Đọc truyện trên trang hentaivnreal.com"
@@ -984,7 +1001,7 @@
         "baseURL": "https://www.hentaivnx.live",
         "pluginType": "comic",
         "pluginName": "HentaiVN-live",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": true,
         "description": "Đọc truyện trên trang Truyện Hentaivnx.live"
@@ -1003,7 +1020,7 @@
         "baseURL": "https://sayhentai.site",
         "pluginType": "comic",
         "pluginName": "SayHentaiBaby -18+",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": true,
         "description": "SayHentai Baby - Doc truyen hentai -18+ online"
@@ -1022,7 +1039,7 @@
         "baseURL": "https://vinahentai.love",
         "pluginType": "comic",
         "pluginName": "VinaHentai",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": true,
         "description": "Đọc truyện trên trang vinahentai.bond"
@@ -1041,7 +1058,7 @@
         "baseURL": "https://damconuong.cafe",
         "pluginType": "comic",
         "pluginName": "DamCoNuong",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "manga",
         "nsfw": false,
         "description": "Đọc truyện tranh DamCoNuong (.cafe)"
@@ -1066,7 +1083,8 @@
         "version": "0.0.10",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://hub.pixibb.com"
+        "homepage": "https://hub.pixibb.com",
+        "locale": "multi"
       }
     },
     {
@@ -1088,7 +1106,8 @@
         "version": "0.0.9",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://xiuren.biz"
+        "homepage": "https://xiuren.biz",
+        "locale": "zh"
       }
     },
     {
@@ -1110,7 +1129,8 @@
         "version": "0.0.12",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://www.pornpics.com"
+        "homepage": "https://www.pornpics.com",
+        "locale": "en"
       }
     },
     {
@@ -1132,7 +1152,8 @@
         "version": "0.0.7",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://cosplaytele.com"
+        "homepage": "https://cosplaytele.com",
+        "locale": "multi"
       }
     },
     {
@@ -1154,7 +1175,8 @@
         "version": "0.0.7",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://nudecosplay.biz"
+        "homepage": "https://nudecosplay.biz",
+        "locale": "multi"
       }
     },
     {
@@ -1176,7 +1198,8 @@
         "version": "0.0.26",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://e-hentai.org"
+        "homepage": "https://e-hentai.org",
+        "locale": "multi"
       }
     },
     {
@@ -1198,7 +1221,8 @@
         "version": "0.0.18",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://18comic.vip"
+        "homepage": "https://18comic.vip",
+        "locale": "zh"
       }
     },
     {
@@ -1220,7 +1244,8 @@
         "version": "0.0.14",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://nhentai.net"
+        "homepage": "https://nhentai.net",
+        "locale": "multi"
       }
     },
     {
@@ -1242,7 +1267,8 @@
         "version": "0.0.9",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://www.wnacg.com"
+        "homepage": "https://www.wnacg.com",
+        "locale": "zh"
       }
     },
     {
@@ -1264,7 +1290,8 @@
         "version": "0.0.16",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://manhuabika.com"
+        "homepage": "https://manhuabika.com",
+        "locale": "zh"
       }
     },
     {
@@ -1286,7 +1313,8 @@
         "version": "0.0.17",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://www.reddit.com"
+        "homepage": "https://www.reddit.com",
+        "locale": "en"
       }
     },
     {
@@ -1308,7 +1336,8 @@
         "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://myfans.jp"
+        "homepage": "https://myfans.jp",
+        "locale": "ja"
       }
     },
     {
@@ -1330,7 +1359,8 @@
         "version": "0.0.8",
         "nsfw": true,
         "defaultKind": "manga",
-        "homepage": "https://www.fanbox.cc"
+        "homepage": "https://www.fanbox.cc",
+        "locale": "ja"
       }
     }
   ],

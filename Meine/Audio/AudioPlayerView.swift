@@ -4654,12 +4654,15 @@ struct AudioPlayerView: View {
                 accent: app.theme.filledAccentColor,
                 onChanged: {
                     engine.applyAmplifier(preampDB: Float(app.audioPreampDB), volumeBoost: Float(app.audioVolumeBoost))
-                    if engine.needsAutoFallbackUpgrade {
+                    if !engine.isCurrentStreamHLS && engine.needsAutoFallbackUpgrade {
                         triggerLocalDSPFallbackUpgrade()
                     }
                 },
                 onCommit: {
                     app.persistSoon()
+                    if engine.hotSwapToVLCForHLSAmplifierIfNeeded() {
+                        app.showHUD("Đã bật khuếch đại âm thanh (VLC DSP)")
+                    }
                 }
             )
 
@@ -6084,12 +6087,15 @@ struct AudioPlayerView: View {
                 accent: app.theme.filledAccentColor,
                 onChanged: {
                     engine.applyAmplifier(preampDB: Float(app.audioPreampDB), volumeBoost: Float(app.audioVolumeBoost))
-                    if engine.needsAutoFallbackUpgrade {
+                    if !engine.isCurrentStreamHLS && engine.needsAutoFallbackUpgrade {
                         triggerLocalDSPFallbackUpgrade()
                     }
                 },
                 onCommit: {
                     app.persistSoon()
+                    if engine.hotSwapToVLCForHLSAmplifierIfNeeded() {
+                        app.showHUD("Đã bật khuếch đại âm thanh (VLC DSP)")
+                    }
                 }
             )
 
@@ -9714,6 +9720,35 @@ struct AudioPlayerView: View {
                 }
             } else if (playableItem.streamURL?.isEmpty ?? true),
                       let detail = playableItem.detailURL,
+                      detail.hasPrefix("hentaipark://detail|") {
+                let tempWork = CatalogWorkGrouper.buildWork(from: [playableItem], sourceID: sid)
+                if let src = app.source(byID: sid),
+                   let hydrated = await HentaiParkUpstreamEngine.fetchWorkDetail(work: tempWork, detailSchemeURL: detail, source: src),
+                   let firstEp = hydrated.episodes.first {
+                    app.registerHydratedEpisodes(hydrated.episodes, sourceID: sid, workID: hydrated.id)
+                    if let direct = firstEp.streamURL, !direct.isEmpty {
+                        playableItem.streamURL = direct
+                    } else if let epDetail = firstEp.detailURL,
+                              epDetail.hasPrefix("hentaipark://audio|"),
+                              let resolved = await HentaiParkUpstreamEngine.resolveAudioStream(audioSchemeURL: epDetail) {
+                        if !resolved.headers.isEmpty {
+                            CloudHTTPAuthRegistry.shared.register(
+                                urlPrefix: resolved.streamURL,
+                                headers: resolved.headers,
+                                sourceID: sid.rawValue
+                            )
+                        }
+                        playableItem.streamURL = resolved.streamURL
+                    }
+                }
+                if playableItem.streamURL?.isEmpty ?? true {
+                    let msg = "Không lấy được luồng âm thanh từ nguồn."
+                    engine.lastPlaybackErrorMessage = msg
+                    app.showHUD(msg)
+                    return
+                }
+            } else if (playableItem.streamURL?.isEmpty ?? true),
+                      let detail = playableItem.detailURL,
                       detail.hasPrefix("hentaipark://audio|") {
                 if let resolved = await HentaiParkUpstreamEngine.resolveAudioStream(audioSchemeURL: detail) {
                     if !resolved.headers.isEmpty {
@@ -10773,8 +10808,18 @@ struct AudioPlayerView: View {
 
     @ViewBuilder
     private func spokenWordBottomDock(activePreset: SpokenWordDSPPreset, isLiveRadio: Bool) -> some View {
-        let hasVoiceFX = activePreset != .off || app.spokenWordSmartVoiceBoost || app.spokenWordTrimSilence
+        let ampActive = app.audioVolumeBoost > 1.02 || abs(app.audioPreampDB) > 0.1
+        let hasVoiceFX = activePreset != .off || app.spokenWordSmartVoiceBoost || app.spokenWordTrimSilence || ampActive
         let rateLabel = String(format: "%.2g×", app.spokenWordPlaybackRate)
+        let audioDockTitle: String = {
+            if app.audioVolumeBoost > 1.02 {
+                return "\(Int((app.audioVolumeBoost * 100).rounded()))%"
+            }
+            if abs(app.audioPreampDB) > 0.1 {
+                return String(format: "%+.0f dB", app.audioPreampDB)
+            }
+            return activePreset == .off ? (app.spokenWordSmartVoiceBoost ? "Tăng giọng" : "Giọng gốc") : activePreset.shortLabel
+        }()
 
         HStack(spacing: 8) {
             spokenDockButton(
@@ -10788,9 +10833,9 @@ struct AudioPlayerView: View {
             }
 
             spokenDockButton(
-                title: activePreset == .off ? (app.spokenWordSmartVoiceBoost ? "Tăng giọng" : "Giọng gốc") : activePreset.shortLabel,
-                subtitle: "Âm thanh",
-                symbol: "waveform.badge.magnifyingglass",
+                title: audioDockTitle,
+                subtitle: ampActive ? "Khuếch đại" : "Âm thanh",
+                symbol: ampActive ? "speaker.wave.3.fill" : "waveform.badge.magnifyingglass",
                 isActive: hasVoiceFX,
                 disabled: false
             ) {
@@ -10935,6 +10980,34 @@ struct AudioPlayerView: View {
     private var spokenVoiceFXSheet: some View {
         NavigationStack {
             List {
+                Section("Khuếch đại âm thanh") {
+                    MeineAudioAmplifierCard(
+                        preampDB: Binding(
+                            get: { app.audioPreampDB },
+                            set: { app.audioPreampDB = min(max($0, -12.0), 12.0) }
+                        ),
+                        volumeBoost: Binding(
+                            get: { app.audioVolumeBoost },
+                            set: { app.audioVolumeBoost = min(max($0, 1.0), 3.0) }
+                        ),
+                        accent: app.theme.filledAccentColor,
+                        onChanged: {
+                            engine.applyAmplifier(preampDB: Float(app.audioPreampDB), volumeBoost: Float(app.audioVolumeBoost))
+                            if !engine.isCurrentStreamHLS && engine.needsAutoFallbackUpgrade {
+                                triggerLocalDSPFallbackUpgrade()
+                            }
+                        },
+                        onCommit: {
+                            app.persistSoon()
+                            if engine.hotSwapToVLCForHLSAmplifierIfNeeded() {
+                                app.showHUD("Đã bật khuếch đại âm thanh (VLC DSP)")
+                            }
+                        }
+                    )
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    .listRowBackground(Color.clear)
+                }
+
                 Section("Hiệu ứng giọng đọc") {
                     ForEach(SpokenWordDSPPreset.allCases) { preset in
                         let selected = app.spokenWordPresetRaw == preset.rawValue
@@ -12271,6 +12344,27 @@ final class AudioPlaybackEngine {
         #endif
     }
 
+    /// Seamlessly transitions an active HLS audio/radio AVPlayer stream to VLCKit when positive Audio Amplifier boost is enabled,
+    /// bypassing CoreMedia's MTAudioProcessingTap HLS lockout so audio amplification actually works on HLS streams too.
+    @discardableResult
+    func hotSwapToVLCForHLSAmplifierIfNeeded() -> Bool {
+        #if canImport(VLCKitSPM)
+        guard !usingEngine, !usingVLC,
+              isCurrentStreamHLS,
+              (userVolumeBoost > 1.02 || userPreampDB > 0.25),
+              let targetURL = originalStreamURL ?? activeStreamURL,
+              !targetURL.isFileURL else {
+            return false
+        }
+        let resumeSec = (duration > 0 && seconds > 1.0) ? seconds : 0
+        clearStreamPlayerAndObservers()
+        startVLC(url: targetURL, seek: resumeSec, bands: lastBands, bass: lastBass)
+        return true
+        #else
+        return false
+        #endif
+    }
+
     func applyVocalRemoval(enabled: Bool, strength: Float? = nil, preserveBass: Bool? = nil) {
         vocalRemovalEnabled = enabled
         if let strength { vocalRemovalStrength = min(max(strength, 0), 1) }
@@ -12309,8 +12403,8 @@ final class AudioPlaybackEngine {
               let playerItem = player?.currentItem else { return }
         // CoreMedia rejects/ignores MTAudioProcessingTap on HLS `.m3u8` AVURLAssets.
         if HLSAdCleaner.isHLSURL(asset.url) || isCurrentStreamHLS {
-            tapAttachStartedAt = Date()
-            log("TAP", "Skipping MTAudioProcessingTap on HLS stream")
+            tapAttachStartedAt = Date().addingTimeInterval(-1.0)
+            log("TAP", "Skipping MTAudioProcessingTap on HLS stream — local DSP fallback armed immediately")
             return
         }
         let gen = streamGeneration
@@ -13167,7 +13261,9 @@ final class AudioPlaybackEngine {
                 }
                 self.originalStreamURL = resolvedURL
                 #if canImport(VLCKitSPM)
-                if AudioFormatSupport.requiresExtendedDecoder(badge: targetBadge, url: resolvedURL) {
+                let hlsNeedsVLCAmp = HLSAdCleaner.isHLSURL(resolvedURL)
+                    && (self.userVolumeBoost > 1.02 || self.userPreampDB > 0.25)
+                if AudioFormatSupport.requiresExtendedDecoder(badge: targetBadge, url: resolvedURL) || hlsNeedsVLCAmp {
                     var vlcURL = resolvedURL
                     let hdrs = CloudHTTPAuthRegistry.shared.headers(for: vlcURL)
                     if LocalMediaHeaderProxy.needsRelay(for: vlcURL, headers: hdrs)
@@ -13191,7 +13287,9 @@ final class AudioPlaybackEngine {
         }
 
         #if canImport(VLCKitSPM)
-        if let url, AudioFormatSupport.requiresExtendedDecoder(badge: item.badge, url: url) {
+        let directHLSNeedsVLCAmp = (url.map { HLSAdCleaner.isHLSURL($0) } ?? false)
+            && (userVolumeBoost > 1.02 || userPreampDB > 0.25)
+        if let url, AudioFormatSupport.requiresExtendedDecoder(badge: item.badge, url: url) || directHLSNeedsVLCAmp {
             let hdrs = CloudHTTPAuthRegistry.shared.headers(for: url)
             if !url.isFileURL && (LocalMediaHeaderProxy.needsRelay(for: url, headers: hdrs) || CloudMediaTypeSniffer.isCloudHost(url)) {
                 let gen = streamGeneration
@@ -14774,7 +14872,8 @@ final class AudioPlaybackEngine {
         lastAppliedVolume = value
         #if canImport(VLCKitSPM)
         if usingVLC {
-            vlcPlayer?.audio?.volume = Int32(min(200, max(0, Int((value * 100.0 * userVolumeBoost).rounded()))))
+            let vlcGain = min(2.0, userVolumeBoost)
+            vlcPlayer?.audio?.volume = Int32(min(200, max(0, Int((value * 100.0 * vlcGain).rounded()))))
             return
         }
         #endif
@@ -14782,7 +14881,10 @@ final class AudioPlaybackEngine {
             engine?.mainMixerNode.outputVolume = 1.0
             syncDSPParameters()
         } else if !crossfadeActive {
-            player?.volume = min(1.0, value)
+            let avGain: Float = (!streamingTapActive && userPreampDB < -0.1)
+                ? Float(pow(10.0, Double(userPreampDB) / 20.0))
+                : 1.0
+            player?.volume = min(1.0, max(0.0, value * avGain))
         }
     }
 }

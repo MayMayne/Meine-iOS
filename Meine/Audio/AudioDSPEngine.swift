@@ -1651,7 +1651,8 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         let targetPreamp = autoPreampTarget
         let userPreampLinear = Float(pow(10.0, Double(min(max(p.userPreampDB, -12), 12)) / 20.0))
         let userBoostLinear = min(max(p.volumeBoost, 1.0), 3.0)
-        let targetGain = p.outputGain * userPreampLinear * userBoostLinear
+        let targetAmpDrive = userPreampLinear * userBoostLinear
+        let targetGain = p.outputGain
         let targetWidth: Float = {
             var w = p.stereoWidth
             if p.spokenPreset == .asmrWhisper { w = max(w, 1.18) }
@@ -1680,11 +1681,28 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
         let gainAttack = Float(1.0 - exp(-1.0 / max(1.0, sr * 0.035)))
         let gainRelease = Float(1.0 - exp(-1.0 / max(1.0, sr * 0.240)))
         let maxBoostGain: Float = p.spokenPreset == .radioBroadcast && p.smartVoiceBoost ? 2.60 : 2.35
+        let ampActive = abs(targetAmpDrive - 1.0) > 0.01
+        let ampBoosting = targetAmpDrive > 1.01
 
         var energyAcc: Float = 0
         var lowAcc: Float = 0
         var highAcc: Float = 0
         var prevSample: Float = 0
+
+        @inline(__always)
+        func applyLoudnessAmplifier(_ sample: Float, drive: Float) -> Float {
+            let driven = sample * drive
+            guard drive > 1.01 else { return driven }
+            let mag = abs(driven)
+            let knee: Float = 0.54
+            let ceiling: Float = 0.94
+            if mag <= knee {
+                return driven
+            }
+            let headroom = ceiling - knee
+            let shaped = knee + headroom * tanh((mag - knee) / headroom)
+            return driven >= 0 ? shaped : -shaped
+        }
 
         for i in 0..<frameCount {
             smoothedPreamp += smoothAlpha * (targetPreamp - smoothedPreamp)
@@ -1791,10 +1809,21 @@ final class MeineAudioDSPProcessor: @unchecked Sendable {
                 r += aR * smoothedAmbient * 0.55
             }
 
+            if ampActive {
+                l = applyLoudnessAmplifier(l, drive: targetAmpDrive)
+                r = applyLoudnessAmplifier(r, drive: targetAmpDrive)
+            }
+
             l *= smoothedGain
             r *= smoothedGain
 
-            limiter.process(left: &l, right: &r)
+            if ampBoosting {
+                // Keep output safely below digital 0 dBFS without the 140ms peak limiter pulling loudness back down!
+                l = max(-0.985, min(0.985, l))
+                r = max(-0.985, min(0.985, r))
+            } else {
+                limiter.process(left: &l, right: &r)
+            }
 
             left[i] = l
             right[i] = r

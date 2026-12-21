@@ -8,6 +8,14 @@
   "refText": "Xin chào mọi người, hôm nay chúng ta cùng khám phá một câu chuyện rất thú vị.",
   "refAudioFile": "ref.wav",
   "previewAudioFile": "preview.wav",
-  "recommendedEngines": ["meine-clone-tts", "omnivoice", "korva-tts-onnx", "vieneu-tts-v3-nano"],
-  "notes": "Giọng Meine — Nắng: giọng nữ sáng, rõ nét tiếng Việt, đã tách nhạc nền sạch bằng HTDemucs."
+  "recommendedEngines": [
+    "meine-clone-tts",
+    "omnivoice",
+    "korva-tts-onnx",
+    "vieneu-tts-v3-nano"
+  ],
+  "notes": "Giọng Meine — Nắng: giọng nữ sáng, rõ nét tiếng Việt, đã tách nhạc nền sạch bằng HTDemucs.",
+  "vieneuVoiceFile": "vieneu_voice.json",
+  "neuralEmbeddingEngine": "vieneu-tts-v3-nano",
+  "speakerSimilarity": 0.707
 }

@@ -2849,19 +2849,32 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
     /// O(1) lookup of segment `N + 1` in the active post-ad-strip `ResolvedHLSSegmentTable` so `LocalMediaHeaderProxy`
     /// can prefetch the next segment in parallel while streaming segment `N`.
     func nextSegmentURL(after segmentURL: URL) -> URL? {
-        let targetStr = segmentURL.absoluteString
+        nextSegmentURLs(after: segmentURL, count: 1).first
+    }
+
+    /// Walks up to `count` upcoming segments (`N+1 ... N+count`) in O(count) so `LocalMediaHeaderProxy`
+    /// keeps a smooth parallel lookahead runway ahead of playback on slow or jittery networks.
+    func nextSegmentURLs(after segmentURL: URL, count: Int) -> [URL] {
+        guard count > 0 else { return [] }
         return stateLock.withLock {
-            if let latestKey = latestSegmentTableKey,
-               let latestTable = segmentTablesByURL[latestKey],
-               let next = latestTable.nextSegmentByURL[targetStr] {
-                return next
-            }
-            for table in segmentTablesByURL.values {
-                if let next = table.nextSegmentByURL[targetStr] {
-                    return next
+            let table: ResolvedHLSSegmentTable? = {
+                if let latestKey = latestSegmentTableKey,
+                   let latestTable = segmentTablesByURL[latestKey],
+                   latestTable.nextSegmentByURL[segmentURL.absoluteString] != nil {
+                    return latestTable
                 }
+                return segmentTablesByURL.values.first { $0.nextSegmentByURL[segmentURL.absoluteString] != nil }
+            }()
+            guard let table else { return [] }
+            var out: [URL] = []
+            out.reserveCapacity(count)
+            var cursor = segmentURL.absoluteString
+            for _ in 0..<count {
+                guard let next = table.nextSegmentByURL[cursor] else { break }
+                out.append(next)
+                cursor = next.absoluteString
             }
-            return nil
+            return out
         }
     }
 
@@ -2882,7 +2895,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
     private func prewarmLeadingResources(
         from table: ResolvedHLSSegmentTable,
         proxySegments: Bool,
-        leadingSegmentCount: Int = 2,
+        leadingSegmentCount: Int = 4,
         allowInLowPowerMode: Bool = false,
         persistToDisk: Bool = false
     ) {
@@ -2907,7 +2920,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
         variantURL: URL,
         inheritedHeaders: [String: String],
         shouldCleanAds: Bool,
-        leadingSegmentCount: Int = 2,
+        leadingSegmentCount: Int = 4,
         allowInLowPowerMode: Bool = false,
         cacheSegmentsToDisk: Bool = false
     ) async {
@@ -3520,9 +3533,10 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         private static func makeSegmentSession() -> URLSession {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-            cfg.timeoutIntervalForRequest = 18
+            cfg.timeoutIntervalForRequest = 14
             cfg.timeoutIntervalForResource = 45
-            cfg.httpMaximumConnectionsPerHost = 8
+            cfg.httpMaximumConnectionsPerHost = 16
+            cfg.httpShouldUsePipelining = true
             cfg.waitsForConnectivity = false
             MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
             return URLSession(configuration: cfg)
@@ -6733,9 +6747,13 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             }
 
             if method == "GET" && isSegRelay {
-                // Scrub preview requests MUST NOT fire N+1 prewarm or evict main playback hot segments!
-                if !scrubFlag, let nextSegURL = MeineHLSResourceLoader.shared.nextSegmentURL(after: upstream) {
-                    HLSHotSegmentCache.shared.prewarmSegment(url: nextSegURL, allowInLowPowerMode: true, persistToDisk: scFlag)
+                // Scrub preview requests MUST NOT fire lookahead prewarm or evict main playback hot segments!
+                if !scrubFlag {
+                    let lookaheadCount = ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 3
+                    let upcoming = MeineHLSResourceLoader.shared.nextSegmentURLs(after: upstream, count: lookaheadCount)
+                    for nextSegURL in upcoming {
+                        HLSHotSegmentCache.shared.prewarmSegment(url: nextSegURL, allowInLowPowerMode: true, persistToDisk: scFlag)
+                    }
                 }
                 if let lookup = HLSHotSegmentCache.shared.lookupCachedOrInFlight(for: upstream, checkDisk: scFlag) {
                     switch lookup {

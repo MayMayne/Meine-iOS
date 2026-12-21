@@ -15360,4 +15360,169 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(report.duplicateGroups.count, 1)
         XCTAssertEqual(report.duplicateTrackCount, 2)
     }
+
+    func testV667SourceLanguageConsensusAndFacetClassification() {
+        // 1) Majority consensus prevents a single foreign upstream from hijacking a Vietnamese catalog
+        let mixedMovieUps: [UpstreamDescriptor] = [
+            UpstreamDescriptor(id: "ophim", kind: .rest, config: .object(["locale": .string("vi"), "baseURL": .string("https://ophim1.com")])),
+            UpstreamDescriptor(id: "kkphim", kind: .rest, config: .object(["locale": .string("vi"), "baseURL": .string("https://phimapi.com")])),
+            UpstreamDescriptor(id: "nguonc", kind: .rest, config: .object(["locale": .string("vi"), "baseURL": .string("https://phim.nguonc.com")])),
+            UpstreamDescriptor(id: "rophim", kind: .rest, config: .object(["locale": .string("vi"), "baseURL": .string("https://rophim.me")])),
+            UpstreamDescriptor(id: "motchill", kind: .rest, config: .object(["locale": .string("vi"), "baseURL": .string("https://motchill.tv")])),
+            UpstreamDescriptor(id: "hhpanda", kind: .rest, config: .object(["locale": .string("vi"), "baseURL": .string("https://hhpanda.tv")])),
+            UpstreamDescriptor(id: "youku", kind: .vaxJS, config: .object(["locale": .string("zh"), "title": .string("Youku 优酷")]))
+        ]
+        let movieSource = SourceManifest(
+            id: SourceID(rawValue: "test.vi.movies.consensus"),
+            name: "Meine · Phim",
+            upstreams: mixedMovieUps,
+            catalog: []
+        )
+        XCTAssertEqual(SourceLanguage.infer(for: movieSource), .vi, "6/7 Vietnamese sites must resolve to .vi, never .zh")
+        // Scoping to the single Chinese upstream accurately reports .zh
+        XCTAssertEqual(SourceLanguage.infer(for: movieSource, activeUpstreamIDs: ["youku"]), .zh)
+
+        // Balanced international catalog resolves to .multi
+        let intlUps: [UpstreamDescriptor] = [
+            UpstreamDescriptor(id: "vi1", kind: .rest, config: .object(["locale": .string("vi")])),
+            UpstreamDescriptor(id: "en1", kind: .rest, config: .object(["locale": .string("en")])),
+            UpstreamDescriptor(id: "ja1", kind: .rest, config: .object(["locale": .string("ja")])),
+            UpstreamDescriptor(id: "zh1", kind: .rest, config: .object(["locale": .string("zh")]))
+        ]
+        let intlSource = SourceManifest(id: SourceID(rawValue: "test.intl"), name: "Global", upstreams: intlUps, catalog: [])
+        XCTAssertEqual(SourceLanguage.infer(for: intlSource), .multi)
+
+        // 2) SourceFacetClassifier cleanly separates Countries, Formats, Noise, and Genres
+        XCTAssertEqual(SourceFacetClassifier.classify("Hàn Quốc"), .country(flag: "🇰🇷", canonical: "Hàn Quốc"))
+        XCTAssertEqual(SourceFacetClassifier.classify("Việt Nam"), .country(flag: "🇻🇳", canonical: "Việt Nam"))
+        XCTAssertEqual(SourceFacetClassifier.classify("Trung Quốc"), .country(flag: "🇨🇳", canonical: "Trung Quốc"))
+        XCTAssertEqual(SourceFacetClassifier.classify("Âu Mỹ"), .country(flag: "🇺🇸", canonical: "Âu Mỹ"))
+        XCTAssertEqual(SourceFacetClassifier.classify("Thái Lan"), .country(flag: "🇹🇭", canonical: "Thái Lan"))
+
+        if case .format = SourceFacetClassifier.classify("Phim bộ") { } else { XCTFail("Phim bộ must classify as .format") }
+        if case .format = SourceFacetClassifier.classify("Vietsub") { } else { XCTFail("Vietsub must classify as .format") }
+        if case .format = SourceFacetClassifier.classify("Hoàn thành") { } else { XCTFail("Hoàn thành must classify as .format") }
+
+        XCTAssertEqual(SourceFacetClassifier.classify("Mới cập nhật"), .noise)
+        XCTAssertEqual(SourceFacetClassifier.classify("Top 10"), .noise)
+        XCTAssertEqual(SourceFacetClassifier.classify("Trang chủ"), .noise)
+        XCTAssertEqual(SourceFacetClassifier.classify("2026"), .noise)
+
+        XCTAssertEqual(SourceFacetClassifier.classify("Hành động"), .genre)
+        XCTAssertEqual(SourceFacetClassifier.classify("Tiên hiệp"), .genre)
+        XCTAssertEqual(SourceFacetClassifier.classify("Kinh dị"), .genre)
+
+        // Country visual style exposes accurate emoji flag
+        let krStyle = GenreVisualStyle.resolve(for: "Hàn Quốc")
+        XCTAssertEqual(krStyle.emojiPrefix, "🇰🇷")
+    }
+
+    func testV667AudioAmplifierUpwardLoudnessActuallyBoostsCommercialSignal() {
+        let frameCount = 4096
+        let sr = 48_000.0
+        func makeSignal() -> ([Float], [Float]) {
+            // Commercial-loudness -2.5 dBFS signal (~0.75 peak) where an old brickwall limiter used to cancel out boost!
+            let l = (0..<frameCount).map { i in Float(0.75 * sin(2.0 * Double.pi * 440.0 * Double(i) / sr)) }
+            let r = (0..<frameCount).map { i in Float(0.75 * sin(2.0 * Double.pi * 554.37 * Double(i) / sr)) }
+            return (l, r)
+        }
+        func rmsAndPeak(_ buf: [Float]) -> (rms: Double, peak: Float) {
+            var sumSq = 0.0
+            var peak: Float = 0
+            // Measure steady-state tail after smoother settles
+            for i in (frameCount / 2)..<frameCount {
+                let s = buf[i]
+                XCTAssertTrue(s.isFinite)
+                sumSq += Double(s * s)
+                peak = max(peak, abs(s))
+            }
+            return (sqrt(sumSq / Double(frameCount / 2)), peak)
+        }
+
+        // Neutral 100% / 0 dB
+        let dspNeutral = MeineAudioDSPProcessor()
+        dspNeutral.updateParameters(AudioDSPParameters(userPreampDB: 0.0, volumeBoost: 1.0))
+        var (nL, nR) = makeSignal()
+        nL.withUnsafeMutableBufferPointer { lb in
+            nR.withUnsafeMutableBufferPointer { rb in
+                dspNeutral.processStereo(left: lb.baseAddress!, right: rb.baseAddress!, frameCount: frameCount, sampleRate: sr)
+            }
+        }
+        let neutralStats = rmsAndPeak(nL)
+
+        // Boosted 250% / +6 dB — MUST raise RMS substantially while staying below 0 dBFS ceiling!
+        let dspBoost = MeineAudioDSPProcessor()
+        dspBoost.updateParameters(AudioDSPParameters(userPreampDB: 6.0, volumeBoost: 2.5))
+        var (bL, bR) = makeSignal()
+        bL.withUnsafeMutableBufferPointer { lb in
+            bR.withUnsafeMutableBufferPointer { rb in
+                dspBoost.processStereo(left: lb.baseAddress!, right: rb.baseAddress!, frameCount: frameCount, sampleRate: sr)
+            }
+        }
+        let boostStats = rmsAndPeak(bL)
+        XCTAssertGreaterThan(boostStats.rms, neutralStats.rms * 1.25, "Audio Amplifier must deliver real upward loudness boost on mastered tracks!")
+        XCTAssertLessThanOrEqual(boostStats.peak, 0.99)
+
+        // Attenuated 100% / -6 dB — MUST attenuate RMS cleanly
+        let dspCut = MeineAudioDSPProcessor()
+        dspCut.updateParameters(AudioDSPParameters(userPreampDB: -6.0, volumeBoost: 1.0))
+        var (cL, cR) = makeSignal()
+        cL.withUnsafeMutableBufferPointer { lb in
+            cR.withUnsafeMutableBufferPointer { rb in
+                dspCut.processStereo(left: lb.baseAddress!, right: rb.baseAddress!, frameCount: frameCount, sampleRate: sr)
+            }
+        }
+        let cutStats = rmsAndPeak(cL)
+        XCTAssertLessThan(cutStats.rms, neutralStats.rms * 0.60, "Negative preamp must attenuate output cleanly")
+
+        // CinemaAudioDSPProcessor soft-knee maximizer also raises RMS at 250% / +6 dB safely
+        let cinNeutral = CinemaAudioDSPProcessor()
+        cinNeutral.prepare(sampleRate: sr)
+        cinNeutral.update(mode: .standard, volumeBoost: 1.0, preampDB: 0.0)
+        var (cnL, cnR) = makeSignal()
+        cnL.withUnsafeMutableBufferPointer { lb in
+            cnR.withUnsafeMutableBufferPointer { rb in
+                cinNeutral.processStereo(left: lb.baseAddress!, right: rb.baseAddress!, frameCount: frameCount, sampleRate: sr)
+            }
+        }
+        let cinBoost = CinemaAudioDSPProcessor()
+        cinBoost.prepare(sampleRate: sr)
+        cinBoost.update(mode: .standard, volumeBoost: 2.5, preampDB: 6.0)
+        var (cbL, cbR) = makeSignal()
+        cbL.withUnsafeMutableBufferPointer { lb in
+            cbR.withUnsafeMutableBufferPointer { rb in
+                cinBoost.processStereo(left: lb.baseAddress!, right: rb.baseAddress!, frameCount: frameCount, sampleRate: sr)
+            }
+        }
+        let cinNeutralStats = rmsAndPeak(cnL)
+        let cinBoostStats = rmsAndPeak(cbL)
+        XCTAssertGreaterThan(cinBoostStats.rms, cinNeutralStats.rms * 1.20)
+        XCTAssertLessThanOrEqual(cinBoostStats.peak, 0.99)
+    }
+
+    func testV667NeuralMeineVoicePacksAndVisualizers() {
+        let packs = LocalAIModelCatalog.downloadableVoicePacks
+        let nang = packs.first(where: { $0.id == "voice-tiktok-vi" })
+        let mua = packs.first(where: { $0.id == "voice-nomadland-vi" })
+        XCTAssertEqual(nang?.displayName, "Nắng")
+        XCTAssertEqual(mua?.displayName, "Mưa")
+        XCTAssertTrue(nang?.vieneuVoiceURL?.hasSuffix("/voice-tiktok-vi/vieneu_voice.json") == true)
+        XCTAssertTrue(mua?.vieneuVoiceURL?.hasSuffix("/voice-nomadland-vi/vieneu_voice.json") == true)
+    }
+
+    @MainActor
+    func testV667ElevatedVisualizersRenderCleanly() {
+        let vizWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        let upgradedPresets: [AudioVisualizerPreset] = [
+            .lissajousCurve, .dnaHelix, .cyberColumns, .harmonicSilk, .orbitRings
+        ]
+        for preset in upgradedPresets {
+            let host = UIHostingController(rootView: AudioVisualizerPresetThumbnail(preset: preset, palette: preset.defaultPalette))
+            vizWindow.rootViewController = host
+            vizWindow.makeKeyAndVisible()
+            host.view.frame = vizWindow.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+    }
 }

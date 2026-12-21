@@ -37,7 +37,8 @@
         "baseURL": "https://phimapi.com",
         "sourceURL": "https://phimapi.com",
         "description": "Kho phim bộ, phim lẻ, hoạt hình Vietsub & Thuyết minh chuẩn HD/Full HD từ KKPhim API.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/kkphim.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/kkphim.png",
+        "locale": "vi"
       }
     },
     {
@@ -62,7 +63,8 @@
         "baseURL": "https://phim.nguonc.com",
         "sourceURL": "https://phim.nguonc.com",
         "description": "Phim bộ, phim chiếu rạp, TV Show cập nhật nhanh — hỗ trợ Vietsub & Lồng tiếng.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/nguoncnew.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/nguoncnew.png",
+        "locale": "vi"
       }
     },
     {
@@ -87,7 +89,8 @@
         "baseURL": "https://www.rophim.red",
         "sourceURL": "https://www.rophim.red",
         "description": "Kho phim chất lượng cao Full HD/4K, đa server Vietsub, Thuyết minh & Lồng tiếng.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/rophim.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/rophim.png",
+        "locale": "vi"
       }
     },
     {
@@ -112,7 +115,8 @@
         "baseURL": "https://motchills.tw",
         "sourceURL": "https://motchills.tw",
         "description": "Phim bộ, phim lẻ Trung - Hàn - Âu Mỹ cập nhật nhanh Vietsub & Thuyết minh.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/motchill.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/motchill.png",
+        "locale": "vi"
       }
     },
     {
@@ -137,7 +141,8 @@
         "baseURL": "https://phimchillp.im",
         "sourceURL": "https://phimchillp.im",
         "description": "Xem phim bộ, phim chiếu rạp Vietsub HD từ Phim Chill.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimchill.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimchill.png",
+        "locale": "vi"
       }
     },
     {
@@ -162,7 +167,8 @@
         "baseURL": "https://bilutv.online",
         "sourceURL": "https://bilutv.online",
         "description": "Kho phim lẻ, phim bộ châu Á & Âu Mỹ Vietsub tốc độ cao.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/bilutv.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/bilutv.png",
+        "locale": "vi"
       }
     },
     {
@@ -187,7 +193,8 @@
         "baseURL": "https://tophim.xyz",
         "sourceURL": "https://tophim.xyz",
         "description": "Phim bộ, phim lẻ, hoạt hình Vietsub & Thuyết minh tốc độ cao.",
-        "iconURL": "https://tophim.vip/img/icon2/tophim.png"
+        "iconURL": "https://tophim.vip/img/icon2/tophim.png",
+        "locale": "vi"
       }
     },
     {
@@ -212,7 +219,8 @@
         "baseURL": "https://www.sieutamphim.cloud",
         "sourceURL": "https://www.sieutamphim.cloud",
         "description": "Tuyển tập phim bộ, phim lẻ chọn lọc Vietsub & Lồng tiếng HD.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/sieutamphim.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/sieutamphim.png",
+        "locale": "vi"
       }
     },
     {
@@ -237,7 +245,8 @@
         "baseURL": "https://www.baprang1.com",
         "sourceURL": "https://www.baprang1.com",
         "description": "Chuyên phim bộ TVB, Hoa ngữ & phim lẻ bản Lồng Tiếng / Thuyết Minh.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimlongtieng.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimlongtieng.png",
+        "locale": "vi"
       }
     },
     {
@@ -262,7 +271,8 @@
         "baseURL": "https://vn2e.my",
         "sourceURL": "https://vn2e.my",
         "description": "Phim bộ, phim lẻ Vietsub & Lồng tiếng ổn định từ VN2C.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/vn2c.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/vn2c.png",
+        "locale": "vi"
       }
     },
     {
@@ -287,7 +297,8 @@
         "baseURL": "https://freetube.com.mx",
         "sourceURL": "https://freetube.com.mx",
         "description": "Phim chiếu rạp Blu-ray chất lượng cao Vietsub & Thuyết minh.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/bluphim.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/bluphim.png",
+        "locale": "vi"
       }
     },
     {
@@ -312,7 +323,8 @@
         "baseURL": "https://chill.phim.city",
         "sourceURL": "https://chill.phim.city",
         "description": "Phim bộ, phim lẻ đa thể loại Vietsub & Thuyết minh ổn định.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/cityphim.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/cityphim.png",
+        "locale": "vi"
       }
     },
     {
@@ -337,7 +349,8 @@
         "baseURL": "https://clbphimxua.com",
         "sourceURL": "https://clbphimxua.com",
         "description": "Tuyển tập phim kinh điển, phim bộ TVB & phim xưa lồng tiếng.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/clbpxVIP.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/clbpxVIP.png",
+        "locale": "vi"
       }
     },
     {
@@ -362,7 +375,8 @@
         "baseURL": "https://coigiday.xyz",
         "sourceURL": "https://coigiday.xyz",
         "description": "Phim bộ, phim lẻ chọn lọc Vietsub cập nhật liên tục.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/coigiday.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/coigiday.png",
+        "locale": "vi"
       }
     },
     {
@@ -387,7 +401,8 @@
         "baseURL": "https://danet.vn",
         "sourceURL": "https://danet.vn",
         "description": "Phim bản quyền chiếu rạp & phim bộ Việt Nam / châu Á từ DANET.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/danet.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/danet.png",
+        "locale": "vi"
       }
     },
     {
@@ -412,7 +427,8 @@
         "baseURL": "https://dexter.pw",
         "sourceURL": "https://dexter.pw",
         "description": "Kho phim Âu Mỹ & quốc tế chuẩn HD/4K phụ đề đa ngôn ngữ.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/dexter.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/dexter.png",
+        "locale": "vi"
       }
     },
     {
@@ -437,7 +453,8 @@
         "baseURL": "https://dhmedia.top",
         "sourceURL": "https://dhmedia.top",
         "description": "Phim bộ & phim lẻ HD đa server từ DH Media.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/dhmedia.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/dhmedia.png",
+        "locale": "vi"
       }
     },
     {
@@ -462,7 +479,8 @@
         "baseURL": "https://xiaophim.site",
         "sourceURL": "https://xiaophim.site",
         "description": "Kho phim bộ & phim chiếu rạp Vietsub tổng hợp HD.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film1.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film1.png",
+        "locale": "vi"
       }
     },
     {
@@ -487,7 +505,8 @@
         "baseURL": "https://api.xink.pro",
         "sourceURL": "https://api.xink.pro",
         "description": "Phim chiếu rạp & Series chất lượng cao đa luồng phát.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film4.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film4.png",
+        "locale": "vi"
       }
     },
     {
@@ -512,7 +531,8 @@
         "baseURL": "https://film4k.net",
         "sourceURL": "https://film4k.net",
         "description": "Tuyển chọn phim điện ảnh 4K sắc nét kèm phụ đề tiếng Việt.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film4k.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film4k.png",
+        "locale": "vi"
       }
     },
     {
@@ -537,7 +557,8 @@
         "baseURL": "https://fptplay.vn",
         "sourceURL": "https://fptplay.vn",
         "description": "Phim bộ, TV Show & giải trí trực tuyến từ nguồn FPT Play.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film5.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film5.png",
+        "locale": "vi"
       }
     },
     {
@@ -562,7 +583,8 @@
         "baseURL": "https://fptplay.vn",
         "sourceURL": "https://fptplay.vn",
         "description": "Nội dung phim & truyền hình chất lượng cao từ FPT Play.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon/film5.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon/film5.png",
+        "locale": "vi"
       }
     },
     {
@@ -587,7 +609,8 @@
         "baseURL": "https://fsharetv.com",
         "sourceURL": "https://fsharetv.com",
         "description": "Phim chiếu rạp & phim bộ chất lượng cao phát từ FshareTV.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/fsharetv.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/fsharetv.png",
+        "locale": "vi"
       }
     },
     {
@@ -612,7 +635,8 @@
         "baseURL": "https://hdvnn.xyz",
         "sourceURL": "https://hdvnn.xyz",
         "description": "Phim điện ảnh HD/Full HD, phụ đề Việt chuẩn từ HDVNN.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hdvnn.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/hdvnn.png",
+        "locale": "vi"
       }
     },
     {
@@ -637,7 +661,8 @@
         "baseURL": "https://www.iq.com",
         "sourceURL": "https://www.iq.com",
         "description": "Phim bộ Hoa ngữ, ngôn tình, cổ trang & Anime bản quyền từ iQIYI.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/iqiyi.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/iqiyi.png",
+        "locale": "zh"
       }
     },
     {
@@ -662,7 +687,8 @@
         "baseURL": "https://langlangson.xyz",
         "sourceURL": "https://langlangson.xyz",
         "description": "Phim bộ, cổ trang & tiên hiệp chọn lọc chất lượng cao.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/langlangson.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/langlangson.png",
+        "locale": "vi"
       }
     },
     {
@@ -687,7 +713,8 @@
         "baseURL": "https://moviedb.alokillgtv.workers.dev",
         "sourceURL": "https://moviedb.alokillgtv.workers.dev",
         "description": "Kho phim điện ảnh & phim bộ Full HD tốc độ cao từ NovaHD.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/novahd.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/novahd.png",
+        "locale": "vi"
       }
     },
     {
@@ -712,7 +739,8 @@
         "baseURL": "https://onflix.lat",
         "sourceURL": "https://onflix.lat",
         "description": "Phim chiếu rạp & Series Âu Mỹ cập nhật nhanh từ Onflix.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/onflix.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/onflix.png",
+        "locale": "vi"
       }
     },
     {
@@ -737,7 +765,8 @@
         "baseURL": "https://phimbom.us",
         "sourceURL": "https://phimbom.us",
         "description": "Phim bom tấn chiếu rạp, hành động & khoa học viễn tưởng Vietsub.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimbom.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimbom.png",
+        "locale": "vi"
       }
     },
     {
@@ -762,7 +791,8 @@
         "baseURL": "https://phimfun.net",
         "sourceURL": "https://phimfun.net",
         "description": "Phim bộ & phim lẻ giải trí Vietsub từ PhimFun.",
-        "iconURL": "https://phimfun.net/img/icon2/phimfun.png"
+        "iconURL": "https://phimfun.net/img/icon2/phimfun.png",
+        "locale": "vi"
       }
     },
     {
@@ -787,7 +817,8 @@
         "baseURL": "https://phimhdcss.com",
         "sourceURL": "https://phimhdcss.com",
         "description": "Kho phim bộ, phim lẻ HD Vietsub & Thuyết minh từ PhimHDCS.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimhdcs.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimhdcs.png",
+        "locale": "vi"
       }
     },
     {
@@ -812,7 +843,8 @@
         "baseURL": "https://phimnet.online",
         "sourceURL": "https://phimnet.online",
         "description": "Phim chiếu rạp & phim bộ Full HD cập nhật nhanh từ PhimNet.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimnet.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimnet.png",
+        "locale": "vi"
       }
     },
     {
@@ -837,7 +869,8 @@
         "baseURL": "https://toomva.com",
         "sourceURL": "https://toomva.com",
         "description": "Phim song ngữ Anh - Việt hỗ trợ học tiếng Anh qua phim.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/toomva.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/toomva.png",
+        "locale": "vi"
       }
     },
     {
@@ -862,7 +895,8 @@
         "baseURL": "https://vicdn.cc",
         "sourceURL": "https://vicdn.cc",
         "description": "Kho phim HD phát trực tiếp tốc độ cao qua hạ tầng ViCDN.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/vicdn.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/vicdn.png",
+        "locale": "vi"
       }
     },
     {
@@ -887,7 +921,8 @@
         "baseURL": "https://vipphim.net",
         "sourceURL": "https://vipphim.net",
         "description": "Phim bộ, phim lẻ & hoạt hình Vietsub chuẩn HD từ VIPPhim.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film3.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/film3.png",
+        "locale": "vi"
       }
     },
     {
@@ -912,7 +947,8 @@
         "baseURL": "https://vsmov.com",
         "sourceURL": "https://vsmov.com",
         "description": "Phim điện ảnh & Series Vietsub cập nhật đều từ VSMov.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/vsmov.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/vsmov.png",
+        "locale": "vi"
       }
     },
     {
@@ -937,7 +973,8 @@
         "baseURL": "https://wetv.vip",
         "sourceURL": "https://wetv.vip",
         "description": "Phim bộ Hoa ngữ, cổ trang, đam mỹ & TV Show chính chủ WeTV.",
-        "iconURL": "https://wetv.vip/favicon.ico"
+        "iconURL": "https://wetv.vip/favicon.ico",
+        "locale": "vi"
       }
     },
     {
@@ -962,7 +999,8 @@
         "baseURL": "https://xemplay.cc",
         "sourceURL": "https://xemplay.cc",
         "description": "Phim điện ảnh 4K HDR & phim bộ chất lượng cao.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/xem4k.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/xem4k.png",
+        "locale": "vi"
       }
     },
     {
@@ -987,7 +1025,8 @@
         "baseURL": "https://xem20.net",
         "sourceURL": "https://xem20.net",
         "description": "Kho phim điện ảnh & phim bộ HD Vietsub từ Xem20.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/xem20.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/xem20.png",
+        "locale": "vi"
       }
     },
     {
@@ -1012,7 +1051,8 @@
         "baseURL": "https://api-zophim.blogspot.com",
         "sourceURL": "https://api-zophim.blogspot.com",
         "description": "Kho phim lẻ & phim bộ Vietsub cập nhật nhanh từ ZoPhim.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/zophim.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/zophim.png",
+        "locale": "vi"
       }
     },
     {
@@ -1035,7 +1075,8 @@
         "nsfw": false,
         "defaultKind": "cinema",
         "description": "Phim tổng hợp đa thể loại Vietsub & Thuyết minh ổn định.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/vaxtv.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/vaxtv.png",
+        "locale": "vi"
       }
     },
     {
@@ -1070,7 +1111,7 @@
         "baseURL": "https://www.rophim.red",
         "pluginType": "video",
         "pluginName": "RoPhim (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "description": "Xem phim online HD Vietsub, thuyết minh trên rophim.soy"
@@ -1089,7 +1130,7 @@
         "baseURL": "https://www.youku.tv/",
         "pluginType": "video",
         "pluginName": "YOUKU",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "description": "Xem video YOUKU quốc tế. Ưu tiên audio/phụ đề tiếng Việt và tự lấy cna/MTOP token khi cần."
@@ -1108,7 +1149,7 @@
         "baseURL": "https://glb.m.mgtv.com",
         "pluginType": "video",
         "pluginName": "MGTV",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "description": "Xem video trên MGTV/HITV quốc tế."
@@ -1127,7 +1168,7 @@
         "baseURL": "https://luphim.com",
         "pluginType": "video",
         "pluginName": "LuPhim",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "description": "Xem phim online HD Vietsub, thuyết minh trên luphim.com"
@@ -1146,7 +1187,7 @@
         "baseURL": "https://phimflex.com",
         "pluginType": "video",
         "pluginName": "PhimFlex",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "description": "Plugin xem phim PhimFlex (phimflex.com) - phim bộ/lẻ/hoạt hình Vietsub, đa nguồn phát (PA m3u8 HD, OP, VD, NC)"
@@ -1165,7 +1206,7 @@
         "baseURL": "https://guphim.top",
         "pluginType": "video",
         "pluginName": "GuPhim",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "description": "Xem phim tren guphimz.com"
@@ -1203,7 +1244,7 @@
         "baseURL": "https://kkphim.com",
         "pluginType": "video",
         "pluginName": "kkphim (2)",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "cinema",
         "nsfw": false,
         "description": "Xem phim trên trang kkphim.com"
@@ -1222,7 +1263,7 @@
         "baseURL": "https://www.iq.com/",
         "pluginType": "video",
         "pluginName": "iQIYI (2)",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "cinema",
         "nsfw": false,
         "description": "iQIYI bản quốc tế. Đã hỗ trợ tự cắt ghép phụ đề cho khớp video. Tự điều chỉnh độ phân giải bằng true/false bên dưới cài đặt ext. Đăng nhập trong trình duyệt tích hợp của VBook beta nếu video cần VIP."
@@ -1241,7 +1282,7 @@
         "baseURL": "https://wetv.vip/",
         "pluginType": "video",
         "pluginName": "WeTV (2)",
-        "locale": "global",
+        "locale": "multi",
         "defaultKind": "cinema",
         "nsfw": false,
         "description": "WeTV bản quốc tế. Có phụ đề (ưu tiên vi)."
@@ -1266,7 +1307,8 @@
         "version": "0.0.4",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://eroasmr.com"
+        "homepage": "https://eroasmr.com",
+        "locale": "vi"
       }
     },
     {
@@ -1288,7 +1330,8 @@
         "version": "0.0.16",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://missav.ai"
+        "homepage": "https://missav.ai",
+        "locale": "ja"
       }
     },
     {
@@ -1310,7 +1353,8 @@
         "version": "0.0.11",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://jable.tv"
+        "homepage": "https://jable.tv",
+        "locale": "ja"
       }
     },
     {
@@ -1332,7 +1376,8 @@
         "version": "0.0.15",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://123av.com"
+        "homepage": "https://123av.com",
+        "locale": "ja"
       }
     },
     {
@@ -1354,7 +1399,8 @@
         "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://supjav.com"
+        "homepage": "https://supjav.com",
+        "locale": "ja"
       }
     },
     {
@@ -1376,7 +1422,8 @@
         "version": "0.0.16",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://www.pornhub.com"
+        "homepage": "https://www.pornhub.com",
+        "locale": "multi"
       }
     },
     {
@@ -1398,7 +1445,8 @@
         "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://www.xvideos.com"
+        "homepage": "https://www.xvideos.com",
+        "locale": "multi"
       }
     },
     {
@@ -1420,7 +1468,8 @@
         "version": "0.0.4",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://xhamster.com"
+        "homepage": "https://xhamster.com",
+        "locale": "multi"
       }
     },
     {
@@ -1442,7 +1491,8 @@
         "version": "0.0.16",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://91porn.com"
+        "homepage": "https://91porn.com",
+        "locale": "zh"
       }
     },
     {
@@ -1464,7 +1514,8 @@
         "version": "0.0.15",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://spankbang.com"
+        "homepage": "https://spankbang.com",
+        "locale": "multi"
       }
     },
     {
@@ -1486,7 +1537,8 @@
         "version": "0.0.12",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://www.eporner.com"
+        "homepage": "https://www.eporner.com",
+        "locale": "multi"
       }
     },
     {
@@ -1508,7 +1560,8 @@
         "version": "0.0.12",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://www.thumbzilla.com"
+        "homepage": "https://www.thumbzilla.com",
+        "locale": "en"
       }
     },
     {
@@ -1530,7 +1583,8 @@
         "version": "0.0.21",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://www.ixxx.com"
+        "homepage": "https://www.ixxx.com",
+        "locale": "en"
       }
     },
     {
@@ -1552,7 +1606,8 @@
         "version": "0.0.11",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://tubesafari.com"
+        "homepage": "https://tubesafari.com",
+        "locale": "en"
       }
     },
     {
@@ -1574,7 +1629,8 @@
         "version": "0.0.3",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://rou.video"
+        "homepage": "https://rou.video",
+        "locale": "zh"
       }
     },
     {
@@ -1596,7 +1652,8 @@
         "version": "0.0.10",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://ww1.koreanbj.club"
+        "homepage": "https://ww1.koreanbj.club",
+        "locale": "zh"
       }
     },
     {
@@ -1618,7 +1675,8 @@
         "version": "0.0.9",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://vod.sooplive.co.kr"
+        "homepage": "https://vod.sooplive.co.kr",
+        "locale": "zh"
       }
     },
     {
@@ -1640,7 +1698,8 @@
         "version": "0.0.6",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://www.popkontv.com/vod"
+        "homepage": "https://www.popkontv.com/vod",
+        "locale": "zh"
       }
     },
     {
@@ -1662,7 +1721,8 @@
         "version": "0.0.6",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://www.camwhoresbay.com"
+        "homepage": "https://www.camwhoresbay.com",
+        "locale": "zh"
       }
     },
     {
@@ -1684,7 +1744,8 @@
         "version": "0.0.28",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://x.com"
+        "homepage": "https://x.com",
+        "locale": "zh"
       }
     },
     {
@@ -1706,7 +1767,8 @@
         "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "cinema",
-        "homepage": "https://t.me"
+        "homepage": "https://t.me",
+        "locale": "zh"
       }
     }
   ],

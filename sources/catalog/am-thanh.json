@@ -28,7 +28,7 @@
         "baseURL": "https://kenhtruyenma.com",
         "pluginType": "audio",
         "pluginName": "Kenh Truyen Ma",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "music",
         "nsfw": false,
         "defaultAudioMode": "spokenWord",
@@ -48,7 +48,7 @@
         "baseURL": "https://zingaudio.org",
         "pluginType": "audio",
         "pluginName": "Zing Audio",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "music",
         "nsfw": false,
         "defaultAudioMode": "spokenWord",
@@ -68,7 +68,7 @@
         "baseURL": "https://machuteam.vn",
         "pluginType": "audio",
         "pluginName": "Machu Team",
-        "locale": "vi_VN",
+        "locale": "vi",
         "defaultKind": "music",
         "nsfw": false,
         "defaultAudioMode": "spokenWord",
@@ -108,7 +108,7 @@
         "baseURL": "https://asmrmoon.com",
         "pluginType": "audio",
         "pluginName": "ASMR Moon (1)",
-        "locale": "zh_CN",
+        "locale": "zh",
         "defaultKind": "music",
         "nsfw": true,
         "defaultAudioMode": "spokenWord",
@@ -255,7 +255,8 @@
         "nsfw": true,
         "defaultKind": "music",
         "defaultAudioMode": "spokenWord",
-        "homepage": "https://hentaiasmr.moe"
+        "homepage": "https://hentaiasmr.moe",
+        "locale": "zh"
       }
     },
     {
@@ -278,7 +279,8 @@
         "nsfw": true,
         "defaultKind": "music",
         "defaultAudioMode": "spokenWord",
-        "homepage": "https://asmrhoney.com"
+        "homepage": "https://asmrhoney.com",
+        "locale": "zh"
       }
     },
     {
@@ -301,7 +303,8 @@
         "nsfw": true,
         "defaultKind": "music",
         "defaultAudioMode": "spokenWord",
-        "homepage": "https://www.literotica.com"
+        "homepage": "https://www.literotica.com",
+        "locale": "en"
       }
     },
     {
@@ -324,7 +327,8 @@
         "nsfw": true,
         "defaultKind": "music",
         "defaultAudioMode": "spokenWord",
-        "homepage": "https://www.jasmr.net"
+        "homepage": "https://www.jasmr.net",
+        "locale": "ja"
       }
     },
     {
@@ -347,7 +351,8 @@
         "nsfw": true,
         "defaultKind": "music",
         "defaultAudioMode": "spokenWord",
-        "homepage": "https://www.asmrgay.com"
+        "homepage": "https://www.asmrgay.com",
+        "locale": "zh"
       }
     },
     {
@@ -370,7 +375,8 @@
         "nsfw": true,
         "defaultKind": "music",
         "defaultAudioMode": "spokenWord",
-        "homepage": "https://asmrmoon.com"
+        "homepage": "https://asmrmoon.com",
+        "locale": "multi"
       }
     }
   ],

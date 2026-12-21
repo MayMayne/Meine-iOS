@@ -1829,67 +1829,6 @@ private struct HomeSourceSwitcherStripView: View {
 
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                if availableLanguages.count >= 2 {
-                    Menu {
-                        Button {
-                            HapticTap.selection()
-                            languageFilter = nil
-                        } label: {
-                            Label(
-                                "Tất cả ngôn ngữ (\(app.visibleSources.count))",
-                                systemImage: languageFilter == nil ? "checkmark" : "globe"
-                            )
-                        }
-                        Divider()
-                        ForEach(availableLanguages) { lang in
-                            let count = app.visibleSources.filter { app.sourceLanguage(for: $0) == lang }.count
-                            Button {
-                                HapticTap.selection()
-                                languageFilter = lang
-                                if let firstMatch = app.visibleSources.first(where: { app.sourceLanguage(for: $0) == lang }),
-                                   app.selectedHomeSource?.id != firstMatch.id {
-                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
-                                        app.isMergedHome = false
-                                        app.setActiveHomeSource(firstMatch.id.rawValue)
-                                        selectedCategory = "Tất cả"
-                                        selectedUpstreamIDs = app.effectiveUpstreamIDs(for: firstMatch)
-                                        activeFilterTags.removeAll()
-                                        genreMatchAll = true
-                                        visibleSiteLimit = 8
-                                    }
-                                }
-                            } label: {
-                                Label(
-                                    "\(lang.flag) \(lang.title) (\(count))",
-                                    systemImage: languageFilter == lang ? "checkmark" : "circle"
-                                )
-                            }
-                        }
-                    } label: {
-                        let isFiltering = languageFilter != nil
-                        let tint = languageFilter.map { Color(hex: $0.tintHex) } ?? app.theme.filledAccentColor
-                        HStack(spacing: 5) {
-                            Text(languageFilter?.flag ?? "🌐")
-                                .font(.caption)
-                            Text(languageFilter?.shortCode ?? "Ngôn ngữ")
-                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                        }
-                        .foregroundStyle(isFiltering ? tint : unselectedInk)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .frame(minHeight: 44)
-                        .background {
-                            pillShape
-                                .fill(isFiltering ? tint.opacity(0.16) : unselectedFill)
-                                .overlay(pillShape.strokeBorder(isFiltering ? tint.opacity(0.55) : unselectedBorder, lineWidth: 0.75))
-                        }
-                    }
-                    .accessibilityLabel("Lọc nguồn theo ngôn ngữ")
-                }
-
                 ForEach(filteredSources, id: \.id) { src in
                     HomeSourceSwitcherPillButton(
                         src: src,
@@ -1973,6 +1912,67 @@ private struct HomeSourceSwitcherStripView: View {
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                     .accessibilityLabel("Mở Truyền hình Trực tuyến")
                 }
+
+                if availableLanguages.count >= 2 {
+                    Menu {
+                        Button {
+                            HapticTap.selection()
+                            languageFilter = nil
+                        } label: {
+                            Label(
+                                "Tất cả ngôn ngữ (\(app.visibleSources.count))",
+                                systemImage: languageFilter == nil ? "checkmark" : "globe"
+                            )
+                        }
+                        Divider()
+                        ForEach(availableLanguages) { lang in
+                            let count = app.visibleSources.filter { app.sourceLanguage(for: $0) == lang }.count
+                            Button {
+                                HapticTap.selection()
+                                languageFilter = lang
+                                if let firstMatch = app.visibleSources.first(where: { app.sourceLanguage(for: $0) == lang }),
+                                   app.selectedHomeSource?.id != firstMatch.id {
+                                    withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
+                                        app.isMergedHome = false
+                                        app.setActiveHomeSource(firstMatch.id.rawValue)
+                                        selectedCategory = "Tất cả"
+                                        selectedUpstreamIDs = app.effectiveUpstreamIDs(for: firstMatch)
+                                        activeFilterTags.removeAll()
+                                        genreMatchAll = true
+                                        visibleSiteLimit = 8
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    "\(lang.flag) \(lang.title) (\(count))",
+                                    systemImage: languageFilter == lang ? "checkmark" : "circle"
+                                )
+                            }
+                        }
+                    } label: {
+                        let isFiltering = languageFilter != nil
+                        let tint = languageFilter.map { Color(hex: $0.tintHex) } ?? app.theme.filledAccentColor
+                        HStack(spacing: 5) {
+                            Text(languageFilter?.flag ?? "🌐")
+                                .font(.caption)
+                            Text(languageFilter?.shortCode ?? "Lọc ngữ")
+                                .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(.semibold))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(isFiltering ? tint : unselectedInk)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 44)
+                        .background {
+                            pillShape
+                                .fill(isFiltering ? tint.opacity(0.16) : unselectedFill)
+                                .overlay(pillShape.strokeBorder(isFiltering ? tint.opacity(0.55) : unselectedBorder, lineWidth: 0.75))
+                        }
+                    }
+                    .accessibilityLabel("Lọc nguồn theo ngôn ngữ")
+                }
             }
             .padding(.vertical, 2)
         }
@@ -1996,7 +1996,8 @@ private struct HomeSourceSwitcherPillButton: View {
         let accent = src.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
         let selectedInk = src.design?.accentHex.map { Color.contrastingInk(forHex: $0) } ?? app.theme.filledAccentInkColor
         let sym = src.design?.iconSymbol ?? (src.catalog.first?.symbol ?? "antenna.radiowaves.left.and.right")
-        let lang = app.sourceLanguage(for: src)
+        let activeSiteIDs = isSelected ? app.effectiveUpstreamIDs(for: src) : []
+        let lang = app.sourceLanguage(for: src, activeUpstreamIDs: activeSiteIDs)
         let langTint = Color(hex: lang.tintHex)
         Button(action: onSelect) {
             HStack(spacing: 6) {
@@ -2006,7 +2007,7 @@ private struct HomeSourceSwitcherPillButton: View {
                 Text(src.name)
                     .font(.system(.caption, design: app.theme.uiTemplate.labelFontDesign).weight(isSelected ? .bold : .medium))
                     .lineLimit(1)
-                Text(lang == .multi ? "🌐" : lang.shortCode)
+                Text(lang == .multi ? "🌐" : "\(lang.flag) \(lang.shortCode)")
                     .font(.system(size: 9, weight: .bold, design: .rounded))
                     .foregroundStyle(isSelected ? selectedInk.opacity(0.92) : langTint)
                     .padding(.horizontal, 5)
@@ -3657,17 +3658,25 @@ private struct HomeGenreOption: Identifiable, Hashable {
     var id: String
     var genre: SourceGenre
     var count: Int?
+    var bucket: SourceFacetBucket = .genre
+}
+
+private struct HomeSegmentedFacets {
+    var genres: [HomeGenreOption]
+    var countries: [HomeGenreOption]
+    var formats: [HomeGenreOption]
+    var all: [HomeGenreOption] { genres + formats + countries }
 }
 
 @MainActor
 private enum HomeGenreMerger {
-    static func mergedOptions(
+    static func segmentedOptions(
         app: AppModel,
         source: SourceManifest,
         activeUpstreamIDs: Set<String>,
         includeNSFW: Bool,
         extraSelectedGenres: [SourceGenre] = []
-    ) -> [HomeGenreOption] {
+    ) -> HomeSegmentedFacets {
         let supportsBrowse = UpstreamRunner.supportsBrowseTabs(for: source, includeNSFW: includeNSFW, upstreamIDs: activeUpstreamIDs)
         let liveGenres = supportsBrowse ? app.browseState(for: source.id, upstreamIDs: activeUpstreamIDs).genres : []
         let localGenres = app.availableGenres(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
@@ -3683,16 +3692,23 @@ private enum HomeGenreMerger {
         func insertGenre(_ g: SourceGenre, count: Int?) {
             let trimmed = g.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, !MovieGenreNormalizer.isNoiseTag(trimmed) else { return }
-            let display = isCinemaSource ? (MovieGenreNormalizer.normalize(trimmed, kind: .cinema) ?? trimmed) : trimmed
+            let bucket = SourceFacetClassifier.classify(trimmed)
+            if bucket == .noise { return }
+            let display: String = {
+                if case .country(_, let canonical) = bucket {
+                    return canonical
+                }
+                return isCinemaSource ? (MovieGenreNormalizer.normalize(trimmed, kind: .cinema) ?? trimmed) : trimmed
+            }()
             let key = GenreSlugHelper.canonicalKey(display)
             guard !key.isEmpty else { return }
             if let existing = byKey[key] {
                 if existing.count == nil, let count {
-                    byKey[key] = HomeGenreOption(id: key, genre: existing.genre, count: count)
+                    byKey[key] = HomeGenreOption(id: key, genre: existing.genre, count: count, bucket: existing.bucket)
                 }
             } else {
                 let normalizedGenre = SourceGenre(id: g.id, name: display, slug: g.slug.isEmpty ? GenreSlugHelper.slugify(display) : g.slug)
-                byKey[key] = HomeGenreOption(id: key, genre: normalizedGenre, count: count ?? countByKey[key])
+                byKey[key] = HomeGenreOption(id: key, genre: normalizedGenre, count: count ?? countByKey[key], bucket: bucket)
                 orderedKeys.append(key)
             }
         }
@@ -3710,7 +3726,33 @@ private enum HomeGenreMerger {
             insertGenre(SourceGenre(id: slug, name: entry.name, slug: slug), count: entry.count)
         }
 
-        return orderedKeys.compactMap { byKey[$0] }
+        let ordered = orderedKeys.compactMap { byKey[$0] }
+        let countries = ordered.filter {
+            if case .country = $0.bucket { return true }
+            return false
+        }
+        let formats = ordered.filter {
+            if case .format = $0.bucket { return true }
+            return false
+        }
+        let pureGenres = ordered.filter { $0.bucket == .genre }
+        return HomeSegmentedFacets(genres: pureGenres, countries: countries, formats: formats)
+    }
+
+    static func mergedOptions(
+        app: AppModel,
+        source: SourceManifest,
+        activeUpstreamIDs: Set<String>,
+        includeNSFW: Bool,
+        extraSelectedGenres: [SourceGenre] = []
+    ) -> [HomeGenreOption] {
+        segmentedOptions(
+            app: app,
+            source: source,
+            activeUpstreamIDs: activeUpstreamIDs,
+            includeNSFW: includeNSFW,
+            extraSelectedGenres: extraSelectedGenres
+        ).all
     }
 }
 
@@ -3728,25 +3770,35 @@ private struct HomeDirectGenreRailView: View {
 
     var body: some View {
         let includeNSFW = app.effectiveShowNSFW(for: source.id)
-        let options = HomeGenreMerger.mergedOptions(
+        let segmented = HomeGenreMerger.segmentedOptions(
             app: app,
             source: source,
             activeUpstreamIDs: activeUpstreamIDs,
             includeNSFW: includeNSFW
         )
         let selectedKeys = Set(selectedGenreNames.map { GenreSlugHelper.canonicalKey($0) })
-        let orderedOptions: [HomeGenreOption] = {
-            let picked = options.filter { selectedKeys.contains($0.id) }
-            let rest = options.filter { !selectedKeys.contains($0.id) }
-            return Array((picked + rest).prefix(18))
+        let primaryGenrePool = segmented.genres + segmented.formats
+        let orderedGenres: [HomeGenreOption] = {
+            let picked = primaryGenrePool.filter { selectedKeys.contains($0.id) }
+            let rest = primaryGenrePool
+                .filter { !selectedKeys.contains($0.id) }
+                .sorted { ($0.count ?? 0) > ($1.count ?? 0) }
+            return Array((picked + rest).prefix(16))
         }()
-        let reloadKey = "\(source.id.rawValue)::\(activeUpstreamIDs.sorted().joined(separator: ","))"
+        let orderedCountries: [HomeGenreOption] = {
+            let picked = segmented.countries.filter { selectedKeys.contains($0.id) }
+            let rest = segmented.countries
+                .filter { !selectedKeys.contains($0.id) }
+                .sorted { ($0.count ?? 0) > ($1.count ?? 0) }
+            return Array((picked + rest).prefix(12))
+        }()
+        let totalFacetCount = segmented.all.count
+        let reloadKey = "\(source.id.rawValue)::\(activeUpstreamIDs.sorted().joined(separator: ","))::\(browseState.isLoading ? 1 : 0)"
 
-        Group {
-            if !orderedOptions.isEmpty || browseState.isLoadingGenres {
+        VStack(alignment: .leading, spacing: 4) {
+            if !orderedGenres.isEmpty || browseState.isLoadingGenres {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
-                        // Reset / All pill
                         let isAllActive = selectedKeys.isEmpty
                         Button {
                             HapticTap.selection()
@@ -3771,7 +3823,7 @@ private struct HomeDirectGenreRailView: View {
                         }
                         .buttonStyle(.plain)
 
-                        if browseState.isLoadingGenres && orderedOptions.isEmpty {
+                        if browseState.isLoadingGenres && orderedGenres.isEmpty {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.mini).tint(accent)
                                 Text("Đang tải thể loại…")
@@ -3781,57 +3833,11 @@ private struct HomeDirectGenreRailView: View {
                             .padding(.horizontal, 10)
                             .frame(minHeight: 36)
                         } else {
-                            ForEach(orderedOptions) { opt in
-                                let isPicked = selectedKeys.contains(opt.id)
-                                let style = GenreVisualStyle.resolve(for: opt.genre.name)
-                                let genreTint = Color(hex: style.tintHex)
-                                Button {
-                                    HapticTap.selection()
-                                    actions.toggleDirectGenre(opt.genre, source, activeUpstreamIDs, supportsBrowse)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        ZStack {
-                                            Circle()
-                                                .fill(isPicked ? Color.white.opacity(0.24) : genreTint.opacity(0.18))
-                                                .frame(width: 20, height: 20)
-                                            Image(systemName: style.symbol)
-                                                .font(.system(size: 10, weight: .bold))
-                                                .foregroundStyle(isPicked ? Color.white : genreTint)
-                                        }
-                                        Text(opt.genre.name)
-                                            .font(.caption.weight(isPicked ? .bold : .semibold))
-                                            .foregroundStyle(isPicked ? Color.white : .primary)
-                                            .lineLimit(1)
-                                        if let c = opt.count, c > 0 {
-                                            Text("\(c)")
-                                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                                .foregroundStyle(isPicked ? Color.white.opacity(0.85) : .secondary)
-                                        }
-                                    }
-                                    .padding(.leading, 7)
-                                    .padding(.trailing, 11)
-                                    .frame(minHeight: 36)
-                                    .background(
-                                        isPicked
-                                            ? AnyShapeStyle(genreTint.gradient)
-                                            : AnyShapeStyle(app.theme.chipUnselectedFill),
-                                        in: pillShape
-                                    )
-                                    .overlay(
-                                        pillShape.strokeBorder(
-                                            isPicked ? genreTint.opacity(0.85) : genreTint.opacity(0.28),
-                                            lineWidth: isPicked ? 1.0 : 0.75
-                                        )
-                                    )
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Thể loại \(opt.genre.name)")
-                                .accessibilityAddTraits(isPicked ? .isSelected : [])
+                            ForEach(orderedGenres) { opt in
+                                directFacetChip(opt: opt, isPicked: selectedKeys.contains(opt.id))
                             }
 
-                            if options.count > orderedOptions.count {
+                            if totalFacetCount > orderedGenres.count {
                                 Button {
                                     HapticTap.selection()
                                     actions.openSheet(.genrePicker(source.id))
@@ -3840,7 +3846,7 @@ private struct HomeDirectGenreRailView: View {
                                         Image(systemName: "plus.circle.fill")
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(accent)
-                                        Text("Xem hết (\(options.count))")
+                                        Text("Xem hết (\(totalFacetCount))")
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(.primary)
                                     }
@@ -3857,10 +3863,88 @@ private struct HomeDirectGenreRailView: View {
                     }
                 }
             }
+
+            if !orderedCountries.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "globe.asia.australia.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Quốc gia")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.trailing, 2)
+
+                        ForEach(orderedCountries) { opt in
+                            directFacetChip(opt: opt, isPicked: selectedKeys.contains(opt.id))
+                        }
+                    }
+                }
+            }
         }
         .task(id: reloadKey) {
+            // Wait until primary browse load finishes so genre fetch NEVER competes with source/stream speed!
+            guard !browseState.isLoading, !PlaybackBandwidthGate.isActive else { return }
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
             app.loadGenresIfNeeded(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
         }
+    }
+
+    @ViewBuilder
+    private func directFacetChip(opt: HomeGenreOption, isPicked: Bool) -> some View {
+        let style = GenreVisualStyle.resolve(for: opt.genre.name)
+        let genreTint = Color(hex: style.tintHex)
+        Button {
+            HapticTap.selection()
+            actions.toggleDirectGenre(opt.genre, source, activeUpstreamIDs, supportsBrowse)
+        } label: {
+            HStack(spacing: 6) {
+                if let flag = style.emojiPrefix {
+                    Text(flag)
+                        .font(.caption)
+                } else {
+                    ZStack {
+                        Circle()
+                            .fill(isPicked ? Color.white.opacity(0.24) : genreTint.opacity(0.18))
+                            .frame(width: 20, height: 20)
+                        Image(systemName: style.symbol)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(isPicked ? Color.white : genreTint)
+                    }
+                }
+                Text(opt.genre.name)
+                    .font(.caption.weight(isPicked ? .bold : .semibold))
+                    .foregroundStyle(isPicked ? Color.white : .primary)
+                    .lineLimit(1)
+                if let c = opt.count, c > 0 {
+                    Text("\(c)")
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(isPicked ? Color.white.opacity(0.85) : .secondary)
+                }
+            }
+            .padding(.leading, style.emojiPrefix != nil ? 10 : 7)
+            .padding(.trailing, 11)
+            .frame(minHeight: 36)
+            .background(
+                isPicked
+                    ? AnyShapeStyle(genreTint.gradient)
+                    : AnyShapeStyle(app.theme.chipUnselectedFill),
+                in: pillShape
+            )
+            .overlay(
+                pillShape.strokeBorder(
+                    isPicked ? genreTint.opacity(0.85) : genreTint.opacity(0.28),
+                    lineWidth: isPicked ? 1.0 : 0.75
+                )
+            )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(style.emojiPrefix != nil ? "Quốc gia" : "Thể loại") \(opt.genre.name)")
+        .accessibilityAddTraits(isPicked ? .isSelected : [])
     }
 }
 
@@ -9712,6 +9796,7 @@ private struct SourceSitePickerSheet: View {
     let onApply: (_ upstreamIDs: Set<String>) -> Void
 
     @State private var searchQuery = ""
+    @State private var languageFilter: SourceLanguage? = nil
     @State private var draftUpstreamIDs: Set<String>
     @State private var swapUpstream: UpstreamDescriptor?
     @State private var swapURLDraft = ""
@@ -9736,6 +9821,17 @@ private struct SourceSitePickerSheet: View {
         app.source(byID: sourceID)
     }
 
+    private static func languageSortRank(_ lang: SourceLanguage) -> Int {
+        switch lang {
+        case .vi: return 0
+        case .multi: return 1
+        case .en: return 2
+        case .ja: return 3
+        case .ko: return 4
+        case .zh: return 5
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -9752,18 +9848,89 @@ private struct SourceSitePickerSheet: View {
                     let countsByUp = app.worksByUpstream(for: source).byUpstream
                     let accent = source.design?.usableAccentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
                     let foldedQ = GenreSlugHelper.fold(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let langByUpID: [String: SourceLanguage] = Dictionary(
+                        uniqueKeysWithValues: activeUps.map { ($0.id, SourceLanguage.infer(forUpstream: $0)) }
+                    )
+                    let availableLangs: [SourceLanguage] = {
+                        let present = Set(langByUpID.values)
+                        return SourceLanguage.allCases.filter { present.contains($0) }
+                    }()
 
-                    let filteredUpstreams: [UpstreamDescriptor] = activeUps.filter { up in
-                        guard !foldedQ.isEmpty else { return true }
-                        return GenreSlugHelper.fold(up.displayTitle).contains(foldedQ)
-                            || GenreSlugHelper.fold(up.kind.displayName).contains(foldedQ)
-                            || GenreSlugHelper.fold(up.resolvedCategory).contains(foldedQ)
-                            || GenreSlugHelper.fold(up.primaryEndpointURL ?? "").contains(foldedQ)
-                    }
+                    let filteredUpstreams: [UpstreamDescriptor] = activeUps
+                        .enumerated()
+                        .filter { _, up in
+                            if let lf = languageFilter, langByUpID[up.id] != lf {
+                                return false
+                            }
+                            guard !foldedQ.isEmpty else { return true }
+                            let lang = langByUpID[up.id] ?? .multi
+                            return GenreSlugHelper.fold(up.displayTitle).contains(foldedQ)
+                                || GenreSlugHelper.fold(up.kind.displayName).contains(foldedQ)
+                                || GenreSlugHelper.fold(up.resolvedCategory).contains(foldedQ)
+                                || GenreSlugHelper.fold(up.primaryEndpointURL ?? "").contains(foldedQ)
+                                || GenreSlugHelper.fold(lang.title).contains(foldedQ)
+                                || lang.shortCode.lowercased().contains(foldedQ)
+                        }
+                        .sorted { a, b in
+                            let aPicked = effectiveDraft.contains(a.element.id)
+                            let bPicked = effectiveDraft.contains(b.element.id)
+                            if aPicked != bPicked { return aPicked }
+                            let aLang = Self.languageSortRank(langByUpID[a.element.id] ?? .multi)
+                            let bLang = Self.languageSortRank(langByUpID[b.element.id] ?? .multi)
+                            if aLang != bLang { return aLang < bLang }
+                            return a.offset < b.offset
+                        }
+                        .map(\.element)
                     let allWithNSFWCount = source.browsableUpstreams(includeNSFW: true).count
                     let hiddenNSFWCount = includeNSFW ? 0 : max(0, allWithNSFWCount - activeUps.count)
 
                     List {
+                        if availableLangs.count >= 2 {
+                            Section {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 7) {
+                                        let allPicked = languageFilter == nil
+                                        Button {
+                                            HapticTap.selection()
+                                            languageFilter = nil
+                                        } label: {
+                                            Text("Tất cả (\(activeUps.count))")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(allPicked ? Color.white : .primary)
+                                                .padding(.horizontal, 11)
+                                                .padding(.vertical, 7)
+                                                .background(allPicked ? accent : Color.primary.opacity(0.08), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        ForEach(availableLangs) { lang in
+                                            let count = activeUps.filter { langByUpID[$0.id] == lang }.count
+                                            let picked = languageFilter == lang
+                                            let tint = Color(hex: lang.tintHex)
+                                            Button {
+                                                HapticTap.selection()
+                                                languageFilter = picked ? nil : lang
+                                            } label: {
+                                                HStack(spacing: 4) {
+                                                    Text(lang.flag).font(.caption)
+                                                    Text("\(lang.shortCode) (\(count))")
+                                                        .font(.caption.weight(.semibold))
+                                                }
+                                                .foregroundStyle(picked ? Color.white : .primary)
+                                                .padding(.horizontal, 11)
+                                                .padding(.vertical, 7)
+                                                .background(picked ? tint : tint.opacity(0.13), in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                            .listRowBackground(Color.clear)
+                        }
+
                         if hiddenNSFWCount > 0 {
                             Section {
                                 Button {
@@ -9798,6 +9965,8 @@ private struct SourceSitePickerSheet: View {
                                 let isPicked = effectiveDraft.contains(up.id)
                                 let isLastPicked = isPicked && effectiveDraft.count == 1
                                 let siteCount = countsByUp[up.id]?.count ?? 0
+                                let siteLang = langByUpID[up.id] ?? .multi
+                                let siteLangTint = Color(hex: siteLang.tintHex)
                                 let siteWebURL = UpstreamRunner.webURL(forSource: source, upstreamID: up.id)
                                 let hostHint: String? = {
                                     if let raw = up.primaryEndpointURL, let h = URL(string: raw)?.host, !h.isEmpty {
@@ -9831,6 +10000,12 @@ private struct SourceSitePickerSheet: View {
                                                         .font(.subheadline.weight(isPicked ? .semibold : .regular))
                                                         .foregroundStyle(.primary)
                                                         .lineLimit(1)
+                                                    Text("\(siteLang.flag) \(siteLang.shortCode)")
+                                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                                        .foregroundStyle(siteLangTint)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(siteLangTint.opacity(0.14), in: Capsule())
                                                     if up.isNSFW {
                                                         Text("18+")
                                                             .font(.caption2.weight(.bold))
@@ -10053,21 +10228,32 @@ private struct SourceGenrePickerSheet: View {
                     let langTint = Color(hex: activeLang.tintHex)
                     let foldedQ = GenreSlugHelper.fold(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))
 
-                    let allGenres = HomeGenreMerger.mergedOptions(
+                    let segmented = HomeGenreMerger.segmentedOptions(
                         app: app,
                         source: source,
                         activeUpstreamIDs: activeUpstreamIDs,
                         includeNSFW: includeNSFW,
                         extraSelectedGenres: initialSelectedGenres
                     )
-                    let filteredGenres: [HomeGenreOption] = allGenres.filter { opt in
+                    let allGenres = segmented.all
+                    func matchesQuery(_ opt: HomeGenreOption) -> Bool {
                         guard !foldedQ.isEmpty else { return true }
                         return GenreSlugHelper.fold(opt.genre.name).contains(foldedQ)
                             || GenreSlugHelper.fold(opt.genre.slug).contains(foldedQ)
                     }
+                    let filteredCountries = segmented.countries
+                        .filter(matchesQuery)
+                        .sorted { ($0.count ?? 0) > ($1.count ?? 0) }
+                    let filteredFormats = segmented.formats
+                        .filter(matchesQuery)
+                        .sorted { ($0.count ?? 0) > ($1.count ?? 0) }
+                    let filteredPureGenres = segmented.genres
+                        .filter(matchesQuery)
+                        .sorted { ($0.count ?? 0) > ($1.count ?? 0) }
+                    let totalVisible = filteredCountries.count + filteredFormats.count + filteredPureGenres.count
 
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 16) {
                             // Source & language context strip
                             HStack(spacing: 10) {
                                 Text(activeLang.flag)
@@ -10076,7 +10262,7 @@ private struct SourceGenrePickerSheet: View {
                                     Text(source.name)
                                         .font(.subheadline.weight(.semibold))
                                         .lineLimit(1)
-                                    Text("Ngôn ngữ: \(activeLang.title) · \(filteredGenres.count) thể loại")
+                                    Text("Ngôn ngữ: \(activeLang.title) · \(filteredPureGenres.count) thể loại\(filteredCountries.isEmpty ? "" : " · \(filteredCountries.count) quốc gia")")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -10115,7 +10301,7 @@ private struct SourceGenrePickerSheet: View {
                             .meineSurface(.card, cornerRadius: 16, border: app.theme.hairlineBorderColor)
 
                             if draftGenreKeys.count >= 2 {
-                                Picker("Chế độ khớp thể loại", selection: $draftMatchAll) {
+                                Picker("Chế độ khớp bộ lọc", selection: $draftMatchAll) {
                                     Text("Đủ tất cả (VÀ)").tag(true)
                                     Text("Ít nhất 1 (HOẶC)").tag(false)
                                 }
@@ -10125,78 +10311,53 @@ private struct SourceGenrePickerSheet: View {
                             if browseState.isLoadingGenres && allGenres.isEmpty {
                                 HStack(spacing: 10) {
                                     ProgressView().tint(accent)
-                                    Text("Đang tải danh sách thể loại…")
+                                    Text("Đang tải danh sách thể loại & quốc gia…")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 80)
-                            } else if filteredGenres.isEmpty {
-                                Text(foldedQ.isEmpty ? "Chưa có thể loại cho lựa chọn hiện tại" : "Không tìm thấy thể loại khớp \"\(searchQuery)\"")
+                            } else if totalVisible == 0 {
+                                Text(foldedQ.isEmpty ? "Chưa có thể loại cho lựa chọn hiện tại" : "Không tìm thấy kết quả khớp \"\(searchQuery)\"")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .frame(maxWidth: .infinity, minHeight: 80)
                             } else {
-                                LazyVGrid(columns: gridColumns, spacing: 10) {
-                                    ForEach(filteredGenres) { opt in
-                                        let picked = draftGenreKeys.contains(opt.id)
-                                        let style = GenreVisualStyle.resolve(for: opt.genre.name)
-                                        let cardTint = Color(hex: style.tintHex)
-                                        Button {
-                                            HapticTap.selection()
-                                            if picked {
-                                                draftGenreKeys.remove(opt.id)
-                                            } else {
-                                                draftGenreKeys.insert(opt.id)
+                                if !filteredCountries.isEmpty {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Label("Quốc gia / Khu vực", systemImage: "globe.asia.australia.fill")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.secondary)
+                                        LazyVGrid(columns: gridColumns, spacing: 10) {
+                                            ForEach(filteredCountries) { opt in
+                                                genreCardButton(opt: opt)
                                             }
-                                        } label: {
-                                            HStack(spacing: 10) {
-                                                ZStack {
-                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                        .fill(picked ? Color.white.opacity(0.24) : cardTint.opacity(0.16))
-                                                        .frame(width: 34, height: 34)
-                                                    Image(systemName: style.symbol)
-                                                        .font(.system(size: 14, weight: .bold))
-                                                        .foregroundStyle(picked ? Color.white : cardTint)
-                                                }
-                                                VStack(alignment: .leading, spacing: 2) {
-                                                    Text(opt.genre.name)
-                                                        .font(.caption.weight(.bold))
-                                                        .foregroundStyle(picked ? Color.white : .primary)
-                                                        .lineLimit(2)
-                                                        .multilineTextAlignment(.leading)
-                                                    if let c = opt.count, c > 0 {
-                                                        Text("\(c) mục")
-                                                            .font(.system(size: 10, weight: .medium).monospacedDigit())
-                                                            .foregroundStyle(picked ? Color.white.opacity(0.82) : .secondary)
-                                                    }
-                                                }
-                                                Spacer(minLength: 0)
-                                                if picked {
-                                                    Image(systemName: "checkmark.circle.fill")
-                                                        .font(.subheadline)
-                                                        .foregroundStyle(Color.white)
-                                                }
-                                            }
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 10)
-                                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                                            .background(
-                                                picked
-                                                    ? AnyShapeStyle(cardTint.gradient)
-                                                    : AnyShapeStyle(cardTint.opacity(0.08)),
-                                                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                                    .strokeBorder(
-                                                        picked ? cardTint.opacity(0.92) : cardTint.opacity(0.24),
-                                                        lineWidth: picked ? 1.2 : 0.8
-                                                    )
-                                            )
                                         }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("Thể loại \(opt.genre.name)")
-                                        .accessibilityAddTraits(picked ? .isSelected : [])
+                                    }
+                                }
+
+                                if !filteredFormats.isEmpty {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Label("Định dạng & Trạng thái", systemImage: "sparkles.rectangle.stack")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.secondary)
+                                        LazyVGrid(columns: gridColumns, spacing: 10) {
+                                            ForEach(filteredFormats) { opt in
+                                                genreCardButton(opt: opt)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if !filteredPureGenres.isEmpty {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Label("Thể loại", systemImage: "square.grid.2x2.fill")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.secondary)
+                                        LazyVGrid(columns: gridColumns, spacing: 10) {
+                                            ForEach(filteredPureGenres) { opt in
+                                                genreCardButton(opt: opt)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -10246,7 +10407,7 @@ private struct SourceGenrePickerSheet: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Thể loại trực quan")
+            .navigationTitle("Thể loại & Quốc gia")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -10254,7 +10415,7 @@ private struct SourceGenrePickerSheet: View {
                 }
                 if !draftGenreKeys.isEmpty {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("Xoá thể loại") {
+                        Button("Xoá bộ lọc") {
                             HapticTap.selection()
                             draftGenreKeys.removeAll()
                             draftMatchAll = true
@@ -10264,5 +10425,73 @@ private struct SourceGenrePickerSheet: View {
             }
         }
         .meineSheetPresentation()
+    }
+
+    @ViewBuilder
+    private func genreCardButton(opt: HomeGenreOption) -> some View {
+        let picked = draftGenreKeys.contains(opt.id)
+        let style = GenreVisualStyle.resolve(for: opt.genre.name)
+        let cardTint = Color(hex: style.tintHex)
+        Button {
+            HapticTap.selection()
+            if picked {
+                draftGenreKeys.remove(opt.id)
+            } else {
+                draftGenreKeys.insert(opt.id)
+            }
+        } label: {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(picked ? Color.white.opacity(0.24) : cardTint.opacity(0.16))
+                        .frame(width: 34, height: 34)
+                    if let flag = style.emojiPrefix {
+                        Text(flag)
+                            .font(.system(size: 18))
+                    } else {
+                        Image(systemName: style.symbol)
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(picked ? Color.white : cardTint)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(opt.genre.name)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(picked ? Color.white : .primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    if let c = opt.count, c > 0 {
+                        Text("\(c) mục")
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                            .foregroundStyle(picked ? Color.white.opacity(0.82) : .secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+                if picked {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.white)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .background(
+                picked
+                    ? AnyShapeStyle(cardTint.gradient)
+                    : AnyShapeStyle(cardTint.opacity(0.08)),
+                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .strokeBorder(
+                        picked ? cardTint.opacity(0.92) : cardTint.opacity(0.24),
+                        lineWidth: picked ? 1.2 : 0.8
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(style.emojiPrefix != nil ? "Quốc gia" : "Thể loại") \(opt.genre.name)")
+        .accessibilityAddTraits(picked ? .isSelected : [])
     }
 }

@@ -256,6 +256,8 @@ final class ShortsPlayerPool {
     @ObservationIgnored private var audioSessionNeedsReapply: Bool = true
     @ObservationIgnored private var lockedOutAudioTapItemIDs: Set<ObjectIdentifier> = []
     @ObservationIgnored private var currentVolume: Float = 1.0
+    @ObservationIgnored private var activeVolumeBoost: Double = 1.0
+    @ObservationIgnored private var activePreampDB: Double = 0.0
     @ObservationIgnored private let loaderQueue = DispatchQueue(label: "app.meine.shorts.loader")
     @ObservationIgnored private var activeItemStatusObs: NSKeyValueObservation?
     @ObservationIgnored private var readyForDisplayObs: NSKeyValueObservation?
@@ -1520,8 +1522,9 @@ final class ShortsPlayerPool {
         let forwardBuffer = ShortsPrefetchPolicy.current().forwardBufferSeconds
         prewarmedItem.preferredForwardBufferDuration = forwardBuffer
         activePlayer.isMuted = false
-        activePlayer.volume = currentVolume
+        activePlayer.volume = effectivePlayerVolume()
         activePlayer.automaticallyWaitsToMinimizeStalling = true
+        reattachAudioBoostIfNeeded()
 
         let alreadyReady = slot.isPrerolled || (slot.previewLayer?.isReadyForDisplay == true)
 
@@ -1885,6 +1888,8 @@ final class ShortsPlayerPool {
             }
 
             self.installActiveItemStatusObserver(on: built.item, entryID: entryID)
+            self.activePlayer.volume = self.effectivePlayerVolume()
+            self.reattachAudioBoostIfNeeded()
             self.resetPreviewGenerator(for: built.asset)
             self.inspectNaturalAspect(for: built.asset, generation: gen)
             onReadyToPlay?()
@@ -2176,22 +2181,40 @@ final class ShortsPlayerPool {
         return false
     }
 
+    private func effectivePlayerVolume() -> Float {
+        let tapActive = activePlayer.currentItem?.audioMix != nil
+        let attenuation: Float = (!tapActive && activePreampDB < -0.1)
+            ? Float(pow(10.0, activePreampDB / 20.0))
+            : 1.0
+        return min(1.0, max(0.0, currentVolume * attenuation))
+    }
+
+    private func reattachAudioBoostIfNeeded() {
+        let ampActive = activeVolumeBoost > 1.005 || abs(activePreampDB) > 0.1
+        guard ampActive, !activeLoadedIsHLS, !activeAudioTapLockedOut else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let attached = await self.attachAudioDSPForLiveSTT()
+            if attached {
+                self.activePlayer.volume = self.effectivePlayerVolume()
+            }
+        }
+    }
+
     func configureAudioBoost(volumeBoost: Double, preampDB: Double) {
         let clampedBoost = min(max(volumeBoost, 1.0), 3.0)
         let clampedPreamp = min(max(preampDB, -12.0), 12.0)
+        activeVolumeBoost = clampedBoost
+        activePreampDB = clampedPreamp
         audioDSP.update(mode: .standard, volumeBoost: clampedBoost, preampDB: clampedPreamp)
-        let ampActive = clampedBoost > 1.005 || abs(clampedPreamp) > 0.1
-        if ampActive && !activeLoadedIsHLS && !activeAudioTapLockedOut {
-            Task { @MainActor [weak self] in
-                _ = await self?.attachAudioDSPForLiveSTT()
-            }
-        }
+        activePlayer.volume = effectivePlayerVolume()
+        reattachAudioBoostIfNeeded()
     }
 
     func setVolume(_ volume: Float) {
         let clamped = min(max(volume, 0.0), 1.0)
         currentVolume = clamped
-        activePlayer.volume = clamped
+        activePlayer.volume = effectivePlayerVolume()
         for slot in warmSlots {
             slot.player.volume = clamped
         }

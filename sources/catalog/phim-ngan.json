@@ -37,7 +37,8 @@
         "baseURL": "https://gamomephim.org",
         "sourceURL": "https://gamomephim.org",
         "description": "Phim ngắn dọc Vietsub & Lồng tiếng chọn lọc từ Gà Mờ.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/gamomephim.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/gamomephim.png",
+        "locale": "vi"
       }
     },
     {
@@ -62,7 +63,8 @@
         "baseURL": "https://netshort.com",
         "sourceURL": "https://netshort.com",
         "description": "Series phim ngắn dọc xu hướng mới nhất từ NetShort.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/netshort.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/netshort.png",
+        "locale": "vi"
       }
     },
     {
@@ -87,7 +89,8 @@
         "baseURL": "https://www.flextv.cc",
         "sourceURL": "https://www.flextv.cc",
         "description": "Phim ngắn dọc ngôn tình & kịch tính chất lượng HD từ FlexTV.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/flextv.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/flextv.png",
+        "locale": "vi"
       }
     },
     {
@@ -112,7 +115,8 @@
         "baseURL": "https://www.shorttv.live",
         "sourceURL": "https://www.shorttv.live",
         "description": "Kho phim ngắn độc quyền từ ShortMax, cập nhật tập nhanh.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortmax.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortmax.png",
+        "locale": "vi"
       }
     },
     {
@@ -137,7 +141,8 @@
         "baseURL": "https://nartodrame.alokillgtv.workers.dev",
         "sourceURL": "https://nartodrame.alokillgtv.workers.dev",
         "description": "Phim ngắn dọc Vietsub & Lồng tiếng Việt phong phú, phụ đề chuẩn.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/nartodrama.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/nartodrama.png",
+        "locale": "vi"
       }
     },
     {
@@ -162,7 +167,8 @@
         "baseURL": "https://yini.tv",
         "sourceURL": "https://yini.tv",
         "description": "Phim ngắn dọc giải trí & ngôn tình HD từ YiniTV.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/yini.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/yini.png",
+        "locale": "vi"
       }
     },
     {
@@ -187,7 +193,8 @@
         "baseURL": "https://www.shortflix.net",
         "sourceURL": "https://www.shortflix.net",
         "description": "Phim ngắn dọc Vietsub & Lồng tiếng chất lượng cao từ Shortflix.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortflix.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortflix.png",
+        "locale": "vi"
       }
     },
     {
@@ -212,7 +219,8 @@
         "baseURL": "https://phimora.com",
         "sourceURL": "https://phimora.com",
         "description": "Tổng hợp phim ngắn dọc đặc sắc đa thể loại từ Short Aura.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortaura.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortaura.png",
+        "locale": "vi"
       }
     },
     {
@@ -237,7 +245,8 @@
         "baseURL": "https://phimnganhdc.com",
         "sourceURL": "https://phimnganhdc.com",
         "description": "Kho phim ngắn Trung Quốc Vietsub & Thuyết minh HD.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimnganhdc.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/phimnganhdc.png",
+        "locale": "vi"
       }
     },
     {
@@ -262,7 +271,8 @@
         "baseURL": "https://phimngan.net",
         "sourceURL": "https://phimngan.net",
         "description": "Phim ngắn dọc Vietsub tổng tài, cổ trang, trọng sinh cập nhật liên tục.",
-        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/phimngan.png"
+        "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/phimngan.png",
+        "locale": "vi"
       }
     },
     {
@@ -287,7 +297,8 @@
         "baseURL": "https://free-reels.com",
         "sourceURL": "https://free-reels.com",
         "description": "Phim ngắn dọc miễn phí cập nhật hàng ngày từ FreeReels.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/freereels.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/freereels.png",
+        "locale": "vi"
       }
     },
     {
@@ -312,7 +323,8 @@
         "baseURL": "https://phimmini.com",
         "sourceURL": "https://phimmini.com",
         "description": "Phim ngắn dọc chất lượng cao, nhịp nhanh, trọn bộ từ MiniDrama.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/minidrama.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/minidrama.png",
+        "locale": "vi"
       }
     },
     {
@@ -337,7 +349,8 @@
         "baseURL": "https://any-drama.com",
         "sourceURL": "https://any-drama.com",
         "description": "Phim ngắn dọc đa nguồn (tiếng Anh — hỗ trợ dịch phụ đề tự động trong trình phát).",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/allshort.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/allshort.png",
+        "locale": "vi"
       }
     },
     {
@@ -362,7 +375,8 @@
         "baseURL": "https://anyshort.net",
         "sourceURL": "https://anyshort.net",
         "description": "Phim ngắn dọc đa ngôn ngữ cập nhật liên tục từ AnyShort.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortanywhere.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shortanywhere.png",
+        "locale": "vi"
       }
     },
     {
@@ -387,7 +401,8 @@
         "baseURL": "https://xemplay.cc",
         "sourceURL": "https://xemplay.cc",
         "description": "Phim ngắn dọc Vietsub, trọn bộ nhiều thể loại.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/xem4k.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/xem4k.png",
+        "locale": "vi"
       }
     },
     {
@@ -412,7 +427,8 @@
         "baseURL": "https://www.tiktok.com",
         "sourceURL": "https://www.tiktok.com",
         "description": "Phim ngắn dọc kiểu TikTok tiếng Việt, tự động lấy trọn bộ tập.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/pinedrama.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/pinedrama.png",
+        "locale": "vi"
       }
     },
     {
@@ -434,7 +450,8 @@
         "sourceURL": "https://free-reels.com",
         "baseURL": "https://free-reels.com",
         "description": "Xem video ngắn từ FreeReels.",
-        "iconURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/freereels/icon.png"
+        "iconURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/freereels/icon.png",
+        "locale": "vi"
       }
     },
     {
@@ -456,7 +473,8 @@
         "sourceURL": "https://hongguoduanju.com",
         "baseURL": "https://hongguoduanju.com",
         "description": "Phim ngắn Trung Quốc Hồng Quả (thay thế FQ Video)",
-        "iconURL": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/icon.png"
+        "iconURL": "https://vbook.trasua.workers.dev/s/SMVfAou7fZmyjrMHiGNy_A/FQ-video/icon.png",
+        "locale": "vi"
       }
     },
     {
@@ -478,7 +496,8 @@
         "sourceURL": "https://hongguoduanju.com",
         "baseURL": "https://hongguoduanju.com",
         "description": "Phim ngắn và hoạt hình Hongguo",
-        "iconURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/video/hongguo/icon.png"
+        "iconURL": "https://cdn.jsdelivr.net/gh/duongden/vbook@main/video/hongguo/icon.png",
+        "locale": "vi"
       }
     },
     {
@@ -500,7 +519,8 @@
         "sourceURL": "https://www.tiktok.com/",
         "baseURL": "https://www.tiktok.com/",
         "description": "Xem TikTok bằng state app/web. Hỗ trợ xem link từ app.",
-        "iconURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/tiktok/icon.png"
+        "iconURL": "https://cdn.jsdelivr.net/gh/BaoBao666888/ext-vbook-w@main/tiktok/icon.png",
+        "locale": "vi"
       }
     },
     {
@@ -525,7 +545,8 @@
         "baseURL": "https://www.dramabox.com/",
         "sourceURL": "https://www.dramabox.com/",
         "description": "Kho phim ngắn dọc tổng tài, ngôn tình, trả thù hot nhất từ DramaBox.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/dramabox.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/dramabox.png",
+        "locale": "vi"
       }
     },
     {
@@ -550,7 +571,8 @@
         "baseURL": "https://hotplot.ai",
         "sourceURL": "https://hotplot.ai",
         "description": "Tuyển tập phim ngắn dọc đang thịnh hành nhất hiện nay.",
-        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shorthot.png"
+        "iconURL": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/shorthot.png",
+        "locale": "vi"
       }
     },
     {
@@ -572,7 +594,8 @@
         "sourceURL": "https://huangguoai.com",
         "baseURL": "https://huangguoai.com",
         "description": "Xem AI short drama HuangGuo.",
-        "iconURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/huangguoai/icon.png"
+        "iconURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/huangguoai/icon.png",
+        "locale": "vi"
       }
     },
     {
@@ -594,7 +617,8 @@
         "sourceURL": "https://2048ai.vip",
         "baseURL": "https://2048ai.vip",
         "description": "Xem short drama và video AI từ 2048AI.",
-        "iconURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/2048ai/icon.png"
+        "iconURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/2048ai/icon.png",
+        "locale": "vi"
       }
     },
     {
@@ -616,7 +640,8 @@
         "sourceURL": "https://91porna.com",
         "baseURL": "https://91porna.com",
         "description": "Xem video ngắn (91短视频) từ 91porna.",
-        "iconURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/91porna-shorts/icon.png"
+        "iconURL": "https://cdn.jsdelivr.net/gh/ustaezav/vbook-ext@master/91porna-shorts/icon.png",
+        "locale": "zh"
       }
     },
     {
@@ -638,7 +663,8 @@
         "version": "0.0.12",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://tik.porn"
+        "homepage": "https://tik.porn",
+        "locale": "en"
       }
     },
     {
@@ -660,7 +686,8 @@
         "version": "0.0.8",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://fyptt.to"
+        "homepage": "https://fyptt.to",
+        "locale": "en"
       }
     },
     {
@@ -682,7 +709,8 @@
         "version": "0.0.9",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://vod.sooplive.co.kr"
+        "homepage": "https://vod.sooplive.co.kr",
+        "locale": "zh"
       }
     },
     {
@@ -704,7 +732,8 @@
         "version": "0.0.10",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://www.pornhub.com/shorties"
+        "homepage": "https://www.pornhub.com/shorties",
+        "locale": "multi"
       }
     },
     {
@@ -726,7 +755,8 @@
         "version": "0.0.8",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://swag.live"
+        "homepage": "https://swag.live",
+        "locale": "zh"
       }
     },
     {
@@ -748,7 +778,8 @@
         "version": "0.0.6",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://www.popkontv.com"
+        "homepage": "https://www.popkontv.com",
+        "locale": "zh"
       }
     },
     {
@@ -770,7 +801,8 @@
         "version": "0.0.7",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://www.redgifs.com"
+        "homepage": "https://www.redgifs.com",
+        "locale": "en"
       }
     },
     {
@@ -792,7 +824,8 @@
         "version": "0.0.16",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://fansly.com/explore/foryou"
+        "homepage": "https://fansly.com/explore/foryou",
+        "locale": "vi"
       }
     },
     {
@@ -814,7 +847,8 @@
         "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://aihuangdou.com"
+        "homepage": "https://aihuangdou.com",
+        "locale": "zh"
       }
     },
     {
@@ -836,7 +870,8 @@
         "version": "0.0.13",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://91crdjai.com"
+        "homepage": "https://91crdjai.com",
+        "locale": "zh"
       }
     },
     {
@@ -858,7 +893,8 @@
         "version": "0.0.16",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://huangguoai.com"
+        "homepage": "https://huangguoai.com",
+        "locale": "zh"
       }
     },
     {
@@ -880,7 +916,8 @@
         "version": "0.0.3",
         "nsfw": true,
         "defaultKind": "shorts",
-        "homepage": "https://rou.video/series"
+        "homepage": "https://rou.video/series",
+        "locale": "zh"
       }
     }
   ],
