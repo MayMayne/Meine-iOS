@@ -6,6 +6,7 @@ var UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605
 var DESKTOP_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 var MIN_FULL_BYTES = 1200000;
 var cachedSCClientId = null;
+var spotifyCoverCache = {};
 
 function cleanText(s) {
   return String(s || "")
@@ -30,7 +31,10 @@ function normText(s) {
 function hdCover(u) {
   var s = String(u || "").trim().replace(/^http:\/\//i, "https://");
   if (!s) return "";
-  return s.replace(/\/\d+x\d+bb\.(jpg|png|webp)/i, "/600x600bb.$1");
+  s = s.replace(/\/\d+x\d+bb\.(jpg|png|webp)/i, "/600x600bb.$1");
+  s = s.replace("ab67616d00001e02", "ab67616d0000b273");
+  s = s.replace("ab67616d00004851", "ab67616d0000b273");
+  return s;
 }
 
 async function verifyAudioSize(url) {
@@ -238,6 +242,26 @@ async function resolveViaJioSaavn(title, artist) {
   return null;
 }
 
+async function fetchSpotifyTrackCover(trackId, fallbackCover) {
+  if (!trackId) return fallbackCover;
+  if (spotifyCoverCache[trackId]) return spotifyCoverCache[trackId];
+  try {
+    var r = await axios.get("https://open.spotify.com/oembed", {
+      params: { url: "https://open.spotify.com/track/" + trackId },
+      headers: { "User-Agent": DESKTOP_UA },
+      timeout: 3200
+    });
+    var d = r.data;
+    if (typeof d === "string") { try { d = JSON.parse(d); } catch (e) {} }
+    var thumb = d && d.thumbnail_url ? hdCover(d.thumbnail_url) : "";
+    if (thumb) {
+      spotifyCoverCache[trackId] = thumb;
+      return thumb;
+    }
+  } catch (e) {}
+  return fallbackCover;
+}
+
 async function fetchSpotifyEmbedPlaylist(playlistId, fallbackCover) {
   try {
     var res = await axios.get("https://open.spotify.com/embed/playlist/" + encodeURIComponent(playlistId), {
@@ -251,21 +275,50 @@ async function fetchSpotifyEmbedPlaylist(playlistId, fallbackCover) {
     var entity = data && data.props && data.props.pageProps && data.props.pageProps.state && data.props.pageProps.state.data && data.props.pageProps.state.data.entity;
     var tracks = (entity && Array.isArray(entity.trackList)) ? entity.trackList : [];
     var cover = fallbackCover;
-    if (entity && entity.visualIdentity && Array.isArray(entity.visualIdentity.image) && entity.visualIdentity.image[0]) {
-      cover = entity.visualIdentity.image[0].url || cover;
+    if (entity && entity.coverArt && Array.isArray(entity.coverArt.sources) && entity.coverArt.sources[0] && entity.coverArt.sources[0].url) {
+      cover = entity.coverArt.sources[0].url;
+    } else if (entity && entity.visualIdentity && Array.isArray(entity.visualIdentity.image) && entity.visualIdentity.image[0] && entity.visualIdentity.image[0].url) {
+      cover = entity.visualIdentity.image[0].url;
     }
-    return tracks.map(function (tr, idx) {
+    cover = hdCover(cover) || fallbackCover;
+
+    var items = tracks.map(function (tr, idx) {
       var uri = String(tr.uri || ("sp_" + playlistId + "_" + idx));
-      var tid = uri.replace("spotify:track:", "");
+      var tid = uri.indexOf("spotify:track:") === 0 ? uri.replace("spotify:track:", "") : "";
+      var idPart = tid || ("row_" + playlistId + "_" + idx);
       return {
-        id: "sp_" + tid,
+        id: "sp_" + idPart,
+        _tid: tid,
         title: cleanText(tr.title || ""),
         artist: cleanText(String(tr.subtitle || "").replace(/\u00a0/g, " ")),
         album: cleanText((entity && entity.name) || "Spotify"),
-        artwork: cover,
+        artwork: (tid && spotifyCoverCache[tid]) ? spotifyCoverCache[tid] : cover,
         duration: Math.round(Number(tr.duration || 0) / 1000)
       };
     }).filter(function (x) { return x.title; });
+
+    // Hydrate real per-track 640x640 album artwork via Spotify oEmbed within safe JS budget (~5.5s)
+    var deadline = Date.now() + 5500;
+    var batchSize = 10;
+    for (var i = 0; i < items.length && Date.now() < deadline; i += batchSize) {
+      var slice = items.slice(i, i + batchSize);
+      await Promise.all(slice.map(async function (it) {
+        if (!it._tid || spotifyCoverCache[it._tid]) return;
+        if (Date.now() >= deadline) return;
+        it.artwork = await fetchSpotifyTrackCover(it._tid, cover);
+      }));
+    }
+
+    return items.map(function (it) {
+      return {
+        id: it.id,
+        title: it.title,
+        artist: it.artist,
+        album: it.album,
+        artwork: it.artwork || cover,
+        duration: it.duration
+      };
+    });
   } catch (e) { return []; }
 }
 
