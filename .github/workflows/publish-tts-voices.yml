@@ -11,12 +11,17 @@ on:
       tag:
         description: "Release tag for standalone voice assets"
         required: false
-        default: "meine-tts-voices-v1"
+        default: "meine-tts-voices-v2"
         type: string
       title:
         description: "Release title"
         required: false
-        default: "Meine Neural TTS Voices v1 — Nắng & Mưa (Standalone ONNX)"
+        default: "Meine Neural TTS Voices v2 Studio — Nắng & Mưa (Zero-Buzz Standalone ONNX)"
+        type: string
+      notes:
+        description: "Release notes"
+        required: false
+        default: "Studio v2 fine-tuned Piper 1.5 VITS Vietnamese neural TTS models (22.05 kHz Offline, Resemble-Enhance denoised dataset, frozen HiFi-GAN vocoder & phoneme encoder, natural expressive scales 0.667/0.8)."
         type: string
 
 permissions:
@@ -48,12 +53,11 @@ jobs:
           ASSETS=(meine_nang.onnx meine_nang.onnx.json meine_mua.onnx meine_mua.onnx.json)
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "${{ github.repository }}"
+            gh release edit "$TAG" --title "${{ inputs.title }}" --notes "${{ inputs.notes }}" --repo "${{ github.repository }}"
           else
             gh release create "$TAG" "${ASSETS[@]}" \
               --repo "${{ github.repository }}" \
               --target main \
               --title "${{ inputs.title }}" \
-              --notes "Standalone fine-tuned Piper 1.5 VITS Vietnamese neural TTS models (22.05 kHz Offline) for Meine iOS:
-          - **meine_nang.onnx** (63.51 MB): Giọng Nắng — Whisper held-out WER 0.1083, F0 209.6 Hz (target 215.1 Hz), MFCC timbre 0.9590
-          - **meine_mua.onnx** (63.51 MB): Giọng Mưa — Whisper held-out WER 0.0749, F0 228.6 Hz (target 218.5 Hz), MFCC timbre 0.9793"
+              --notes "${{ inputs.notes }}"
           fi

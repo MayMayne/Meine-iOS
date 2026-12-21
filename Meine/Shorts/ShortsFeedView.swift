@@ -4614,6 +4614,13 @@ private struct ShortsSubtitleSettingsSheet: View {
                 vieNeuInstalled.append(AIVoicePreset(id: name, name: "\(name) (VieNeu v3)", subtitle: "VieNeu v3 Nano · Offline"))
             }
         }
+        var studio5Installed: [AIVoicePreset] = []
+        if localMgr.installedPackIDs.contains("piper-vi-studio-5") {
+            for v in LocalAIModelCatalog.studio5Voices {
+                let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+                studio5Installed.append(AIVoicePreset(id: "studio:\(v.id)", name: "\(shortName) (Studio 5)", subtitle: "Studio 5 · 257h Offline"))
+            }
+        }
         var korvaInstalled: [AIVoicePreset] = []
         if localMgr.installedPackIDs.contains("korva-tts-onnx") {
             for v in LocalAIModelCatalog.korvaVoices where localMgr.installedKorvaVoiceIDs.contains(v.id) || LocalAIModelManager.isKorvaVoiceInstalledOnDisk(v.id) {
@@ -4623,15 +4630,18 @@ private struct ShortsSubtitleSettingsSheet: View {
         }
         let lowerModel = activeTTS.selectedSpeechModel.lowercased()
         if activeTTS.id == AppModel.builtInLocalMeineVoicesProviderID || lowerModel.contains("meine") {
-            return meineInstalled + korvaInstalled + vieNeuInstalled + ttsvnInstalled
+            return meineInstalled + studio5Installed + korvaInstalled + vieNeuInstalled + ttsvnInstalled
+        }
+        if activeTTS.id == AppModel.builtInLocalStudio5ProviderID || lowerModel.contains("studio5") {
+            return studio5Installed + meineInstalled + korvaInstalled + vieNeuInstalled + ttsvnInstalled
         }
         if activeTTS.id == AppModel.builtInLocalKorvaProviderID || lowerModel.contains("korva") {
-            return korvaInstalled + meineInstalled + vieNeuInstalled + ttsvnInstalled
+            return korvaInstalled + meineInstalled + studio5Installed + vieNeuInstalled + ttsvnInstalled
         }
         if activeTTS.id == AppModel.builtInLocalVieNeuProviderID || lowerModel.contains("vieneu") {
-            return vieNeuInstalled + meineInstalled + korvaInstalled + ttsvnInstalled
+            return vieNeuInstalled + meineInstalled + studio5Installed + korvaInstalled + ttsvnInstalled
         }
-        return ttsvnInstalled + meineInstalled + korvaInstalled + vieNeuInstalled
+        return ttsvnInstalled + meineInstalled + studio5Installed + korvaInstalled + vieNeuInstalled
     }
 
     private func sanitizeLocalAIVoiceOverrideIfNeeded(for instance: AIProviderInstance) {
@@ -4641,6 +4651,7 @@ private struct ShortsSubtitleSettingsSheet: View {
         if installed.isEmpty {
             let userPacks = LocalAIModelManager.shared.userImportedVoicePacks
             let isKnownLocal = LocalAIModelCatalog.canonicalMeineVoicePackID(for: cur, extraPacks: userPacks) != nil
+                || LocalAIModelCatalog.canonicalStudio5Voice(for: cur) != nil
                 || LocalAIModelCatalog.canonicalKorvaVoiceID(for: cur) != nil
                 || LocalAIModelCatalog.canonicalTTSVNVoiceID(for: cur) != nil
                 || LocalAIModelCatalog.canonicalVieNeuVoiceName(for: cur) != nil

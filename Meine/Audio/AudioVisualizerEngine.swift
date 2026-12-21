@@ -1491,64 +1491,80 @@ struct AudioVisualizerCanvasView: View {
         let useMetalGPU = allowGlow && !ProcessInfo.processInfo.isLowPowerModeEnabled
         let colors = resolvedColors
 
-        TimelineView(.animation(minimumInterval: targetInterval, paused: !activeTick)) { timeline in
-            let snap = stepAndSnapshot(now: timeline.date.timeIntervalSinceReferenceDate, activeTick: activeTick)
-            let styleF = preset.atmosphereStyle
-            let bloomF = preset.gpuBloomStrength
-            let chromaF = preset.gpuChromaSplit
-
-            ZStack {
-                if useMetalGPU {
-                    Rectangle()
-                        .fill(colors.bgMid)
-                        .visualEffect { content, proxy in
-                            content.colorEffect(
-                                ShaderLibrary.meineVisualizerAtmosphere(
-                                    .float2(Float(max(proxy.size.width, 2)), Float(max(proxy.size.height, 2))),
-                                    .float(snap.phase),
-                                    .float(snap.bass),
-                                    .float(snap.mid),
-                                    .float(styleF),
-                                    .color(colors.bgTop),
-                                    .color(colors.bgMid),
-                                    .color(colors.bgBot),
-                                    .color(colors.glowA),
-                                    .color(colors.glowB)
-                                )
-                            )
-                        }
-                }
-
-                Canvas { context, size in
-                    guard size.width > 4, size.height > 4 else { return }
-                    AudioVisualizerRenderer.render(
-                        preset: preset,
-                        context: &context,
-                        size: size,
-                        state: runtime,
-                        colors: colors,
-                        allowGlow: allowGlow,
-                        drawBackdropBase: !useMetalGPU
-                    )
-                }
-            }
-            .modifier(
-                VisualizerMetalOpticalFinishModifier(
-                    enabled: useMetalGPU,
-                    bloomStrength: bloomF,
-                    chromaSplit: chromaF,
-                    beatEnergy: snap.beat,
-                    touchPoint: snap.touchPoint,
-                    touchStrength: snap.touchStrength,
-                    touchTint: colors.glowA
-                )
+        if AudioVisualizerMetalPipelineHub.shared != nil {
+            AudioVisualizerMetalView(
+                preset: preset,
+                palette: palette,
+                isPlaying: isPlaying,
+                isActiveScene: scenePhase == .active,
+                accentColors: accentColors,
+                usePresetSignature: usePresetSignature,
+                touchPoint: touchPoint,
+                touchTick: touchTick,
+                spectrumProvider: spectrumProvider,
+                waveformProvider: waveformProvider
             )
-        }
-        .background(colors.bgBot)
-        .onChange(of: touchTick) { _, _ in
-            runtime.triggerTouch(at: touchPoint, strength: 1.0)
-            if !isPlaying {
-                shockwaveActive = true
+            .background(colors.bgBot)
+        } else {
+            TimelineView(.animation(minimumInterval: targetInterval, paused: !activeTick)) { timeline in
+                let snap = stepAndSnapshot(now: timeline.date.timeIntervalSinceReferenceDate, activeTick: activeTick)
+                let styleF = preset.atmosphereStyle
+                let bloomF = preset.gpuBloomStrength
+                let chromaF = preset.gpuChromaSplit
+
+                ZStack {
+                    if useMetalGPU {
+                        Rectangle()
+                            .fill(colors.bgMid)
+                            .visualEffect { content, proxy in
+                                content.colorEffect(
+                                    ShaderLibrary.meineVisualizerAtmosphere(
+                                        .float2(Float(max(proxy.size.width, 2)), Float(max(proxy.size.height, 2))),
+                                        .float(snap.phase),
+                                        .float(snap.bass),
+                                        .float(snap.mid),
+                                        .float(styleF),
+                                        .color(colors.bgTop),
+                                        .color(colors.bgMid),
+                                        .color(colors.bgBot),
+                                        .color(colors.glowA),
+                                        .color(colors.glowB)
+                                    )
+                                )
+                            }
+                    }
+
+                    Canvas { context, size in
+                        guard size.width > 4, size.height > 4 else { return }
+                        AudioVisualizerRenderer.render(
+                            preset: preset,
+                            context: &context,
+                            size: size,
+                            state: runtime,
+                            colors: colors,
+                            allowGlow: allowGlow,
+                            drawBackdropBase: !useMetalGPU
+                        )
+                    }
+                }
+                .modifier(
+                    VisualizerMetalOpticalFinishModifier(
+                        enabled: useMetalGPU,
+                        bloomStrength: bloomF,
+                        chromaSplit: chromaF,
+                        beatEnergy: snap.beat,
+                        touchPoint: snap.touchPoint,
+                        touchStrength: snap.touchStrength,
+                        touchTint: colors.glowA
+                    )
+                )
+            }
+            .background(colors.bgBot)
+            .onChange(of: touchTick) { _, _ in
+                runtime.triggerTouch(at: touchPoint, strength: 1.0)
+                if !isPlaying {
+                    shockwaveActive = true
+                }
             }
         }
     }
@@ -1620,7 +1636,7 @@ private struct VisualizerMetalOpticalFinishModifier: ViewModifier {
                             .float(tStr),
                             .color(tint)
                         ),
-                        maxSampleOffset: CGSize(width: 24, height: 24)
+                        maxSampleOffset: CGSize(width: 12, height: 12)
                     )
                 }
         } else {
@@ -1629,7 +1645,7 @@ private struct VisualizerMetalOpticalFinishModifier: ViewModifier {
     }
 }
 
-// MARK: - Lightweight Static Thumbnail Preview for 24-Preset Grid Picker
+// MARK: - Metal GPU Cached Thumbnail Preview for 24-Preset Grid Picker
 
 struct AudioVisualizerPresetThumbnail: View {
     let preset: AudioVisualizerPreset
@@ -1647,19 +1663,32 @@ struct AudioVisualizerPresetThumbnail: View {
         let colors = usePresetSignature
             ? preset.signatureWorld(accentColors: accentColors)
             : palette.resolve(accentColors: accentColors)
-        Canvas { context, size in
-            guard size.width > 4, size.height > 4 else { return }
-            AudioVisualizerRenderer.render(
-                preset: preset,
-                context: &context,
-                size: size,
-                state: previewState,
-                colors: colors,
-                allowGlow: true,
-                drawBackdropBase: true
-            )
+        if let thumb = AudioVisualizerMetalPipelineHub.shared?.renderThumbnail(
+            preset: preset,
+            palette: palette,
+            accentColors: accentColors,
+            usePresetSignature: usePresetSignature
+        ) {
+            Image(uiImage: thumb)
+                .resizable()
+                .scaledToFill()
+                .clipped()
+                .background(colors.bgBot)
+        } else {
+            Canvas { context, size in
+                guard size.width > 4, size.height > 4 else { return }
+                AudioVisualizerRenderer.render(
+                    preset: preset,
+                    context: &context,
+                    size: size,
+                    state: previewState,
+                    colors: colors,
+                    allowGlow: true,
+                    drawBackdropBase: true
+                )
+            }
+            .background(colors.bgBot)
         }
-        .background(colors.bgBot)
     }
 }
 

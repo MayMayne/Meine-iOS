@@ -55,7 +55,7 @@ struct LocalAIModelPack: Identifiable, Hashable, Sendable {
     /// Clear Vietnamese summary of the exact screens where this downloaded model activates inside Meine.
     var usageLocation: String {
         switch id {
-        case "korva-tts-onnx", "vieneu-tts-v3-nano", "ttsvn-vi-starter":
+        case "korva-tts-onnx", "vieneu-tts-v3-nano", "ttsvn-vi-starter", "piper-vi-studio-5":
             return "Đọc Truyện chữ · Thuyết minh Phim & Phim ngắn"
         case "sensevoice-stt-int8":
             return "AI nghe thoại tạo phụ đề trực tiếp (Phim & Phim ngắn)"
@@ -135,6 +135,16 @@ enum LocalAIModelCatalog {
         ("thien_tam", "Thiện Tâm")
     ]
 
+    static let studio5BaseURL = "https://huggingface.co/CakeByVPBank/piper-pgl-v4-vi_VN-version39_epoch39/resolve/main"
+
+    static let studio5Voices: [(id: String, speakerID: Int, displayName: String, gender: String)] = [
+        ("ngoc_lan", 0, "Ngọc Lan (Nữ Studio · 257h)", "female"),
+        ("minh_anh", 1, "Minh Anh (Nữ Studio · 257h)", "female"),
+        ("quang_huy", 2, "Quang Huy (Nam Studio · 257h)", "male"),
+        ("thu_ha", 3, "Thu Hà (Nữ Studio · 257h)", "female"),
+        ("yen_nhi", 4, "Yến Nhi (Nữ Studio · 257h)", "female")
+    ]
+
     static let korvaBaseURL = "https://huggingface.co/dogenthq/KorvaTTS/resolve/main"
 
     static let korvaVoices: [(id: String, displayName: String)] = [
@@ -152,14 +162,14 @@ enum LocalAIModelCatalog {
 
     static let voicePacksCDNBaseURL = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/ai-voices"
     static let voicePacksRawFallbackBaseURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/ai-voices"
-    static let voicePacksReleaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v1"
+    static let voicePacksReleaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v2"
 
     /// Strictly on-demand downloadable standalone neural TTS voice models hosted outside the IPA (Giọng Meine).
     static let downloadableVoicePacks: [LocalAIVoicePack] = [
         LocalAIVoicePack(
             id: "voice-tiktok-vi",
             displayName: "Nắng",
-            subtitle: "Mô hình TTS độc lập · Giọng nữ sáng rõ · 22kHz Offline",
+            subtitle: "Studio v2 · Giọng nữ sáng rõ · 22kHz Offline",
             language: "vi",
             gender: "female",
             refText: "Tất cả đều phải tự tranh, tự đoạt và giành lấy. Đừng vì một chút gió sương mà lung lay.",
@@ -175,7 +185,7 @@ enum LocalAIModelCatalog {
         LocalAIVoicePack(
             id: "voice-nomadland-vi",
             displayName: "Mưa",
-            subtitle: "Mô hình TTS độc lập · Giọng nữ trầm ấm tự sự · 22kHz Offline",
+            subtitle: "Studio v2 · Giọng nữ trầm ấm tự sự · 22kHz Offline",
             language: "vi",
             gender: "female",
             refText: "Để lại những ấn tượng sâu sắc trong lòng người đọc. Trong đó có câu chuyện về một người phụ nữ sáu mươi tuổi.",
@@ -231,6 +241,21 @@ enum LocalAIModelCatalog {
                 LocalAIModelFile(relativePath: "onnx/tts.json", downloadURL: "\(korvaBaseURL)/onnx/tts.json", expectedBytes: 8_493),
                 LocalAIModelFile(relativePath: "onnx/unicode_indexer.json", downloadURL: "\(korvaBaseURL)/onnx/unicode_indexer.json", expectedBytes: 277_676),
                 LocalAIModelFile(relativePath: "voice_styles/ngoc_huyen.json", downloadURL: "\(korvaBaseURL)/voice_styles/ngoc_huyen.json", expectedBytes: 273_504)
+            ]
+        )
+
+        let piperStudio5Pack = LocalAIModelPack(
+            id: "piper-vi-studio-5",
+            name: "Vietnamese Studio 5 Giọng (257h · BigVGAN)",
+            subtitle: "5 giọng sạch phòng thu (Ngọc Lan · Minh Anh · Quang Huy · Thu Hà · Yến Nhi) chỉ 73.5 MB",
+            category: .tts,
+            engineLabel: "BigVGAN-Snake · 22kHz",
+            licenseOrSource: "MIT · CakeByVPBank/piper-pgl-v4-vi_VN",
+            totalMB: 73.5,
+            voices: studio5Voices.map(\.id),
+            files: [
+                LocalAIModelFile(relativePath: "vi_VN-csa-voice-piper-v3-medium.onnx", downloadURL: "\(studio5BaseURL)/vi_VN-csa-voice-piper-v3-medium.onnx", expectedBytes: 77_100_991),
+                LocalAIModelFile(relativePath: "vi_VN-csa-voice-piper-v3-medium.onnx.json", downloadURL: "\(studio5BaseURL)/vi_VN-csa-voice-piper-v3-medium.onnx.json", expectedBytes: 5_200)
             ]
         )
 
@@ -388,6 +413,7 @@ enum LocalAIModelCatalog {
         return [
             sileroPack,
             genderPack,
+            piperStudio5Pack,
             ttsvnStarterPack,
             vieNeuPack,
             korvaPack,
@@ -412,6 +438,35 @@ enum LocalAIModelCatalog {
             let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
             if shortName.caseInsensitiveCompare(trimmed) == .orderedSame {
                 return v.id
+            }
+        }
+        return nil
+    }
+
+    /// Maps a Vietnamese Studio 5 (`piper-vi-studio-5`) voice token (`"studio:ngoc_lan"`, `"ngoc_lan"`, `"Ngọc Lan"`) to its canonical entry.
+    nonisolated static func canonicalStudio5Voice(for raw: String) -> (id: String, speakerID: Int, displayName: String, gender: String)? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let explicitPrefix = trimmed.lowercased().hasPrefix("studio:")
+        if explicitPrefix {
+            trimmed = String(trimmed.dropFirst("studio:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !trimmed.isEmpty else { return nil }
+        for v in studio5Voices {
+            if explicitPrefix && v.id.caseInsensitiveCompare(trimmed) == .orderedSame {
+                return v
+            }
+            if v.displayName.caseInsensitiveCompare(trimmed) == .orderedSame {
+                return v
+            }
+            // Keep "quang_huy" unambiguous against KorvaTTS unless explicitly prefixed with "studio:"
+            if !explicitPrefix && v.id == "quang_huy" { continue }
+            if v.id.caseInsensitiveCompare(trimmed) == .orderedSame {
+                return v
+            }
+            let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+            if shortName.caseInsensitiveCompare(trimmed) == .orderedSame {
+                return v
             }
         }
         return nil
@@ -605,7 +660,9 @@ final class LocalAIModelManager {
 
     var preferredLocalTTSVoice: String = {
         let saved = UserDefaults.standard.string(forKey: "meine.localai.ttsVoice") ?? "viet_thao"
-        if saved.lowercased().hasPrefix("meine:") || saved.lowercased().hasPrefix("korva:") {
+        if saved.lowercased().hasPrefix("meine:")
+            || saved.lowercased().hasPrefix("korva:")
+            || saved.lowercased().hasPrefix("studio:") {
             return saved
         }
         if let canonical = LocalAIModelCatalog.canonicalTTSVNVoiceID(for: saved) {
@@ -658,9 +715,10 @@ final class LocalAIModelManager {
         installedVoicePackIDs.contains { Self.isVoicePackStandaloneONNXInstalledOnDisk($0) }
     }
 
-    /// True when at least one authentic on-device neural TTS synthesis model (Giọng Meine ONNX, TTSVN, VieNeu-TTS v3, or KorvaTTS) is downloaded.
+    /// True when at least one authentic on-device neural TTS synthesis model (Giọng Meine ONNX, Studio 5, TTSVN, VieNeu-TTS v3, or KorvaTTS) is downloaded.
     var hasAnyNeuralTTSBackbone: Bool {
         hasAnyInstalledStandaloneVoicePack
+            || installedPackIDs.contains("piper-vi-studio-5")
             || hasAnyInstalledTTSVNVoice
             || installedPackIDs.contains("vieneu-tts-v3-nano")
             || installedPackIDs.contains("korva-tts-onnx")
@@ -703,6 +761,9 @@ final class LocalAIModelManager {
         customVoicePacksRootURL.appendingPathComponent(voiceID, isDirectory: true)
     }
 
+    nonisolated static let standaloneVoiceModelVersion = "v2-studio"
+    nonisolated static let vieneuVoiceEmbeddingVersion = "v2-denoised-multiclip"
+
     nonisolated static func voicePackStandaloneONNXPaths(for voiceID: String) -> (onnx: URL, json: URL) {
         let dir = voicePackDirectory(for: voiceID)
         return (
@@ -711,25 +772,44 @@ final class LocalAIModelManager {
         )
     }
 
+    nonisolated static func voicePackModelVersionURL(for voiceID: String) -> URL {
+        voicePackDirectory(for: voiceID).appendingPathComponent("model.version")
+    }
+
     nonisolated static func isVoicePackStandaloneONNXInstalledOnDisk(_ voiceID: String) -> Bool {
         let fm = FileManager.default
         let paths = voicePackStandaloneONNXPaths(for: voiceID)
         guard let onnxSize = (try? fm.attributesOfItem(atPath: paths.onnx.path)[.size] as? NSNumber)?.int64Value,
-              let jsonSize = (try? fm.attributesOfItem(atPath: paths.json.path)[.size] as? NSNumber)?.int64Value else {
+              let jsonSize = (try? fm.attributesOfItem(atPath: paths.json.path)[.size] as? NSNumber)?.int64Value,
+              onnxSize > 10_000_000, jsonSize > 256 else {
             return false
         }
-        return onnxSize > 10_000_000 && jsonSize > 256
+        // Automatically invalidate legacy v1 buzz-prone checkpoints on built-in Nắng/Mưa packs so clients upgrade seamlessly to Studio v2.
+        let isBuiltInStandalone = LocalAIModelCatalog.downloadableVoicePacks.contains(where: { $0.id == voiceID && $0.isStandaloneNeuralModel })
+        if isBuiltInStandalone {
+            if let marker = try? String(contentsOf: voicePackModelVersionURL(for: voiceID), encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               marker == standaloneVoiceModelVersion {
+                return true
+            }
+            if let cfgText = try? String(contentsOf: paths.json, encoding: .utf8),
+               cfgText.contains("v2-studio") {
+                return true
+            }
+            return false
+        }
+        return true
     }
 
     /// Returns on-disk standalone Piper VITS ONNX model paths (`model.onnx` + `model.onnx.json`) for a Giọng Meine pack,
-    /// transparently fetching them if the pack declares standalone URLs and only legacy files exist on disk.
+    /// transparently fetching or upgrading legacy v1 checkpoints to Studio v2 when needed.
     nonisolated static func ensureStandaloneONNXIfAvailable(for pack: LocalAIVoicePack) async -> (onnx: URL, json: URL)? {
         if isVoicePackStandaloneONNXInstalledOnDisk(pack.id) {
             return voicePackStandaloneONNXPaths(for: pack.id)
         }
         let catalogPack = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == pack.id })
-        let modelURL = pack.onnxModelURL ?? catalogPack?.onnxModelURL
-        let configURL = pack.onnxConfigURL ?? catalogPack?.onnxConfigURL
+        let modelURL = catalogPack?.onnxModelURL ?? pack.onnxModelURL
+        let configURL = catalogPack?.onnxConfigURL ?? pack.onnxConfigURL
         guard let modelURL, !modelURL.isEmpty, let configURL, !configURL.isEmpty else {
             return nil
         }
@@ -746,6 +826,9 @@ final class LocalAIModelManager {
             let onnxTmp = try await downloadFileWithFallback(primaryURLString: modelURL, timeout: 300)
             if fm.fileExists(atPath: destPaths.onnx.path) { try? fm.removeItem(at: destPaths.onnx) }
             try fm.moveItem(at: onnxTmp, to: destPaths.onnx)
+
+            try? standaloneVoiceModelVersion.write(to: voicePackModelVersionURL(for: pack.id), atomically: true, encoding: .utf8)
+            LocalAIRuntimeEngine.shared.invalidateVoiceConfigCache(cacheKey: "meine:\(pack.id)")
 
             return isVoicePackStandaloneONNXInstalledOnDisk(pack.id) ? destPaths : nil
         } catch {
@@ -764,14 +847,23 @@ final class LocalAIModelManager {
     }
 
     /// Ensures the real neural `vieneu_voice.json` (`speaker_emb` [192] + `style` [50, 256]) exists on disk for a Giọng Meine pack,
-    /// transparently upgrading already-downloaded packs via a ~107 KB fetch when missing.
+    /// transparently upgrading missing or legacy v1 embeddings to multi-clip denoised v2 embeddings (~107 KB).
     nonisolated static func ensureVieNeuEmbeddingIfAvailable(for pack: LocalAIVoicePack) async -> URL? {
+        let isBuiltIn = LocalAIModelCatalog.downloadableVoicePacks.contains(where: { $0.id == pack.id })
         if let existing = voicePackVieNeuEmbeddingURL(for: pack.id) {
-            return existing
+            if !isBuiltIn {
+                return existing
+            }
+            if let text = try? String(contentsOf: existing, encoding: .utf8),
+               text.contains(vieneuVoiceEmbeddingVersion) {
+                return existing
+            }
         }
-        let remoteURL = pack.vieneuVoiceURL
-            ?? LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == pack.id })?.vieneuVoiceURL
-        guard let remoteURL, !remoteURL.isEmpty else { return nil }
+        let remoteURL = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == pack.id })?.vieneuVoiceURL
+            ?? pack.vieneuVoiceURL
+        guard let remoteURL, !remoteURL.isEmpty else {
+            return voicePackVieNeuEmbeddingURL(for: pack.id)
+        }
         do {
             let dir = voicePackDirectory(for: pack.id)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -783,7 +875,7 @@ final class LocalAIModelManager {
             try FileManager.default.moveItem(at: tmpURL, to: dest)
             return voicePackVieNeuEmbeddingURL(for: pack.id)
         } catch {
-            return nil
+            return voicePackVieNeuEmbeddingURL(for: pack.id)
         }
     }
 
@@ -1045,6 +1137,10 @@ final class LocalAIModelManager {
                     let token = "korva:\(v)"
                     preferredLocalTTSVoice = token
                     notifyLocalTTSActivated(providerID: "localai.korva", voiceID: token)
+                } else if pack.id == "piper-vi-studio-5" {
+                    let token = "studio:\(LocalAIModelCatalog.studio5Voices[0].id)"
+                    preferredLocalTTSVoice = token
+                    notifyLocalTTSActivated(providerID: "localai.studio5", voiceID: token)
                 } else if pack.id == "vieneu-tts-v3-nano" {
                     let v = LocalAIModelCatalog.vieNeuNanoVoices.first ?? "Đức Trí"
                     preferredLocalTTSVoice = v
@@ -1310,6 +1406,12 @@ final class LocalAIModelManager {
                             self.activeVoicePackDownloads[packID] = smallShare + (1.0 - smallShare) * frac
                         }
                     }
+                    try? Self.standaloneVoiceModelVersion.write(
+                        to: Self.voicePackModelVersionURL(for: pack.id),
+                        atomically: true,
+                        encoding: .utf8
+                    )
+                    LocalAIRuntimeEngine.shared.invalidateVoiceConfigCache(cacheKey: "meine:\(pack.id)")
                 }
 
                 activeVoicePackDownloads[pack.id] = nil
@@ -1926,6 +2028,13 @@ struct LocalAIModelsView: View {
                             let genderTag = vp.gender == "female" ? "Nữ" : (vp.gender == "male" ? "Nam" : "Clone")
                             Text("\(vp.displayName) (\(genderTag) · Giọng Meine)\(suffix)")
                                 .tag(LocalAIModelCatalog.meineVoiceToken(for: vp.id))
+                        }
+                    }
+                    if manager.installedPackIDs.contains("piper-vi-studio-5") {
+                        Section("Vietnamese Studio 5 (257h · 22kHz)") {
+                            ForEach(LocalAIModelCatalog.studio5Voices, id: \.id) { v in
+                                Text("\(v.displayName) ✓").tag("studio:\(v.id)")
+                            }
                         }
                     }
                     if manager.installedPackIDs.contains("korva-tts-onnx") || manager.hasAnyInstalledKorvaVoice {

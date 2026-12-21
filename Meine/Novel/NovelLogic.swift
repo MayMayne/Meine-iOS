@@ -832,6 +832,16 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
             return installedRows + downloadableRows
         }
 
+        let isStudio5 = instance.id == "localai.studio5"
+            || lowerModel.contains("studio5")
+            || lowerBase.contains("studio5")
+        if isStudio5 {
+            return LocalAIModelCatalog.studio5Voices.map { v in
+                let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+                return AIVoicePreset(id: "studio:\(v.id)", name: shortName, subtitle: "Studio 5 · 257h BigVGAN Offline")
+            }
+        }
+
         let isKorva = instance.id == "localai.korva"
             || lowerModel.contains("korva")
             || lowerBase.contains("korva")
@@ -884,6 +894,13 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
                     name: pack.displayName,
                     subtitle: installed ? "Đã tải · Giọng Meine" : "Tải rời \(pack.formattedSize) · Giọng Meine"
                 ))
+            }
+            let studio5Dir = LocalAIModelManager.packDirectory(for: "piper-vi-studio-5")
+            if FileManager.default.fileExists(atPath: studio5Dir.appendingPathComponent("vi_VN-csa-voice-piper-v3-medium.onnx").path) {
+                for v in LocalAIModelCatalog.studio5Voices {
+                    let shortName = v.displayName.components(separatedBy: " (").first ?? v.displayName
+                    list.append(AIVoicePreset(id: "studio:\(v.id)", name: shortName, subtitle: "Đã tải · Studio 5 Offline"))
+                }
             }
             let korvaDir = LocalAIModelManager.packDirectory(for: "korva-tts-onnx")
             if FileManager.default.fileExists(atPath: korvaDir.appendingPathComponent("duration_predictor.onnx").path) {

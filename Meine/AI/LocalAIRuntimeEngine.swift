@@ -262,6 +262,22 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         return s
     }
 
+    private static let romanMap: [String: Int] = [
+        "I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "X": 10,
+        "XI": 11, "XII": 12, "XIII": 13, "XIV": 14, "XV": 15, "XVI": 16, "XVII": 17, "XVIII": 18, "XIX": 19, "XX": 20
+    ]
+
+    /// High-frequency Vietnamese grammatical function words that `espeak-ng -v vi` marks with secondary stress (`ˌ`)
+    /// instead of primary stress (`ˈ`), producing natural flowing rhythm rather than robotic staccato syllables.
+    private static let functionWords: Set<String> = [
+        "là", "của", "và", "đã", "sẽ", "bị", "được", "không", "có", "một",
+        "những", "các", "trong", "với", "cho", "để", "từ", "này", "đó", "thì",
+        "mà", "như", "rồi", "cũng", "vẫn", "lại", "rất", "quá", "mọi", "từng",
+        "ở", "đến", "về", "ra", "vào", "lên", "xuống", "qua", "theo", "bởi",
+        "vì", "nếu", "tuy", "nhưng", "hoặc", "hay", "còn", "đang", "vừa", "mới",
+        "khi", "lúc", "sau", "trước", "nên", "vậy", "thế", "nhỉ", "nhé", "ạ"
+    ]
+
     func normalizeVietnameseText(_ raw: String) -> String {
         var s = Self.expandVietnameseAcronyms(raw.precomposedStringWithCanonicalMapping)
             .replacingOccurrences(of: "\u{00A0}", with: " ")
@@ -269,6 +285,40 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             .replacingOccurrences(of: "...", with: ".")
             .replacingOccurrences(of: "—", with: ", ")
             .replacingOccurrences(of: "–", with: " - ")
+            .replacingOccurrences(of: "°C", with: " độ xê ")
+            .replacingOccurrences(of: "°c", with: " độ xê ")
+            .replacingOccurrences(of: "km/h", with: " ki lô mét trên giờ ")
+            .replacingOccurrences(of: " & ", with: " và ")
+
+        // Roman numerals after chapter/volume nouns: "Chương IV" -> "Chương bốn"
+        if let romRx = try? NSRegularExpression(pattern: #"(?i)\b(chương|tập|phần|quyển|hồi|mục)\s+([IVX]{1,5})\b"#) {
+            let matches = romRx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
+            for m in matches {
+                if let r0 = Range(m.range, in: s),
+                   let rPrefix = Range(m.range(at: 1), in: s),
+                   let rRom = Range(m.range(at: 2), in: s),
+                   let val = Self.romanMap[String(s[rRom]).uppercased()] {
+                    s.replaceSubrange(r0, with: "\(s[rPrefix]) \(Self.spellVietnameseNumber(val))")
+                }
+            }
+        }
+
+        // Clock times: 14:30 -> "mười bốn giờ ba mươi"
+        if let timeRx = try? NSRegularExpression(pattern: #"\b(\d{1,2}):(\d{2})\b"#) {
+            let matches = timeRx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
+            for m in matches {
+                if let r0 = Range(m.range, in: s),
+                   let rH = Range(m.range(at: 1), in: s),
+                   let rM = Range(m.range(at: 2), in: s),
+                   let hh = Int(s[rH]), let mm = Int(s[rM]),
+                   (0...23).contains(hh), (0...59).contains(mm) {
+                    let rep = mm == 0
+                        ? "\(Self.spellVietnameseNumber(hh)) giờ"
+                        : "\(Self.spellVietnameseNumber(hh)) giờ \(Self.spellVietnameseNumber(mm))"
+                    s.replaceSubrange(r0, with: rep)
+                }
+            }
+        }
 
         // Dates: DD/MM/YYYY
         if let dateRx = try? NSRegularExpression(pattern: #"\b(\d{1,2})/(\d{1,2})/(\d{4})\b"#) {
@@ -438,21 +488,28 @@ final class VietnameseIPAEngine: @unchecked Sendable {
 
     private func phonemizeWord(_ word: String) -> String {
         let w = word.precomposedStringWithCanonicalMapping
+        let rawIPA: String
         if let sp = special[w] {
-            return sp
-        }
-        if let rh = rhymes[w] {
-            return rh
-        }
-        for initPair in initials {
-            if w.hasPrefix(initPair.grapheme) && w.count > initPair.grapheme.count {
-                let rem = String(w.dropFirst(initPair.grapheme.count))
-                if let rh = rhymes[rem] {
-                    return initPair.ipa + rh
+            rawIPA = sp
+        } else if let rh = rhymes[w] {
+            rawIPA = rh
+        } else {
+            var matched: String? = nil
+            for initPair in initials {
+                if w.hasPrefix(initPair.grapheme) && w.count > initPair.grapheme.count {
+                    let rem = String(w.dropFirst(initPair.grapheme.count))
+                    if let rh = rhymes[rem] {
+                        matched = initPair.ipa + rh
+                        break
+                    }
                 }
             }
+            rawIPA = matched ?? fallbackPhonemizeLoanword(w)
         }
-        return fallbackPhonemizeLoanword(w)
+        if Self.functionWords.contains(w) && rawIPA.contains("ˈ") {
+            return rawIPA.replacingOccurrences(of: "ˈ", with: "ˌ")
+        }
+        return rawIPA
     }
 
     private static let toneDecomposition: [Character: (base: Character, tone: String)] = [
@@ -496,6 +553,14 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         }
 
         var body = ""
+        var stressedPlaced = false
+        func stressMark() -> String {
+            if !stressedPlaced {
+                stressedPlaced = true
+                return "ˈ"
+            }
+            return ""
+        }
         var i = plainChars.startIndex
         while i < plainChars.endIndex {
             let remStr = String(plainChars[i...])
@@ -514,17 +579,17 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             }
             let c = plainChars[i]
             switch c {
-            case "a": body += "ˈaː"
-            case "ă": body += "ˈa"
-            case "â": body += "ˈə"
-            case "e": body += "ˈɛ"
-            case "ê": body += "ˈe"
-            case "i", "y": body += "ˈi"
-            case "o": body += "ˈɔ"
-            case "ô": body += "ˈo"
-            case "ơ": body += "ˈəː"
-            case "u": body += "ˈu"
-            case "ư": body += "ˈɨ"
+            case "a": body += "\(stressMark())aː"
+            case "ă": body += "\(stressMark())a"
+            case "â": body += "\(stressMark())ə"
+            case "e": body += "\(stressMark())ɛ"
+            case "ê": body += "\(stressMark())e"
+            case "i", "y": body += "\(stressMark())i"
+            case "o": body += "\(stressMark())ɔ"
+            case "ô": body += "\(stressMark())o"
+            case "ơ": body += "\(stressMark())əː"
+            case "u": body += "\(stressMark())u"
+            case "ư": body += "\(stressMark())ɨ"
             case "đ": body += "ɗ"
             case "c", "k", "q": body += "k"
             case "t": body += "t̪"
@@ -760,19 +825,94 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
         state.activeHeavyKind = nextKind;
       }
 
-      function floatToPCM16Base64(floatArr, fadeSamples) {
-        const n = floatArr.length;
-        const pcm = new Int16Array(n);
-        const fade = Math.min(fadeSamples || 0, Math.floor(n / 4));
-        for (let i = 0; i < n; i++) {
-          let v = floatArr[i];
-          if (!Number.isFinite(v)) v = 0;
-          if (fade > 0) {
-            if (i < fade) v *= (i / fade);
-            else if (i >= n - fade) v *= ((n - 1 - i) / fade);
+      function floatToPCM16Base64(floatArr, fadeSamples, sampleRate) {
+        const sr = sampleRate || 22050;
+        const rawN = floatArr.length;
+        if (rawN <= 0) return '';
+
+        // 1. 1st-order DC-blocking high-pass filter (R = 0.995) removing DC bias clicks
+        const buf = new Float32Array(rawN);
+        let prevIn = 0.0;
+        let prevOut = 0.0;
+        for (let i = 0; i < rawN; i++) {
+          let x = floatArr[i];
+          if (!Number.isFinite(x)) x = 0.0;
+          const y = x - prevIn + 0.995 * prevOut;
+          prevIn = x;
+          prevOut = y;
+          buf[i] = y;
+        }
+
+        // 2. Clean energy-guided leading/trailing silence trim preserving 24ms breathing margin
+        const win = Math.max(64, Math.floor(sr * 0.015));
+        const margin = Math.floor(sr * 0.024);
+        let startIdx = 0;
+        let endIdx = rawN;
+        if (rawN > win * 4) {
+          let firstActive = -1;
+          let lastActive = -1;
+          for (let pos = 0; pos + win <= rawN; pos += win) {
+            let e = 0.0;
+            for (let j = 0; j < win; j++) {
+              const v = buf[pos + j];
+              e += v * v;
+            }
+            const rmsW = Math.sqrt(e / win);
+            if (rmsW > 0.0065) {
+              if (firstActive === -1) firstActive = pos;
+              lastActive = pos + win;
+            }
           }
-          if (v > 1.0) v = 1.0;
-          else if (v < -1.0) v = -1.0;
+          if (firstActive !== -1 && lastActive > firstActive) {
+            startIdx = Math.max(0, firstActive - margin);
+            endIdx = Math.min(rawN, lastActive + margin);
+          }
+        }
+        const n = Math.max(1, endIdx - startIdx);
+
+        // 3. Measure active RMS for gentle loudness leveling across clauses (never over-boosts noise floor)
+        let activeSqSum = 0.0;
+        let activeCount = 0;
+        for (let i = startIdx; i < endIdx; i++) {
+          const v = buf[i];
+          const a = v < 0 ? -v : v;
+          if (a > 0.008) {
+            activeSqSum += v * v;
+            activeCount++;
+          }
+        }
+        let gain = 1.0;
+        if (activeCount > 64) {
+          const activeRMS = Math.sqrt(activeSqSum / activeCount);
+          const targetRMS = 0.135;
+          if (activeRMS > 0.005) {
+            gain = targetRMS / activeRMS;
+            if (gain > 1.75) gain = 1.75; // cap +4.8 dB boost so quiet noise never rises
+            if (gain < 0.65) gain = 0.65;
+          }
+        }
+
+        // 4. Raised-cosine (Hann) edge fades + smooth soft-knee true-peak limiter (zero digital clipping!)
+        const pcm = new Int16Array(n);
+        const fadeIn = Math.min(Math.max(fadeSamples || Math.floor(sr * 0.010), 64), Math.floor(n / 4));
+        const fadeOut = Math.min(Math.max(Math.floor(sr * 0.016), fadeIn), Math.floor(n / 4));
+        const knee = 0.84;
+        const head = 0.11; // soft ceiling 0.95 (-0.45 dBFS)
+
+        for (let i = 0; i < n; i++) {
+          let v = buf[startIdx + i] * gain;
+          if (fadeIn > 0 && i < fadeIn) {
+            v *= 0.5 * (1.0 - Math.cos(Math.PI * (i / fadeIn)));
+          } else if (fadeOut > 0 && i >= n - fadeOut) {
+            v *= 0.5 * (1.0 - Math.cos(Math.PI * ((n - 1 - i) / fadeOut)));
+          }
+          const av = v < 0 ? -v : v;
+          if (av > knee) {
+            const limited = knee + head * Math.tanh((av - knee) / head);
+            v = v < 0 ? -limited : limited;
+          }
+          if (v > 0.995) v = 0.995;
+          else if (v < -0.995) v = -0.995;
           pcm[i] = v < 0 ? Math.round(v * 32768) : Math.round(v * 32767);
         }
         const bytes = new Uint8Array(pcm.buffer);
@@ -782,6 +922,46 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
           parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
         }
         return btoa(parts.join(''));
+      }
+
+      // Exact port of upstream KorvaTTS `audio_post.clean_tail`: removes detached trailing vocoder crackle bursts
+      function cleanKorvaTail(wav, sr) {
+        const frame = Math.max(64, Math.floor(0.01 * sr));
+        const searchStart = Math.max(0, wav.length - Math.floor(0.75 * sr));
+        const minGapSamples = Math.floor(0.12 * sr);
+        let gapStart = -1;
+        let run = 0;
+        let best = -1;
+        for (let i = searchStart; i + frame < wav.length; i += frame) {
+          let sq = 0.0;
+          for (let j = 0; j < frame; j++) {
+            const v = wav[i + j];
+            sq += v * v;
+          }
+          const rms = Math.sqrt(sq / frame);
+          if (rms < 0.008) {
+            if (run === 0) gapStart = i;
+            run += frame;
+          } else {
+            if (run >= minGapSamples) best = gapStart;
+            run = 0;
+          }
+        }
+        if (run >= minGapSamples) best = gapStart;
+        if (best >= 0) {
+          const afterStart = best + minGapSamples;
+          let peak = 0.0;
+          for (let i = afterStart; i < wav.length; i++) {
+            const a = wav[i] < 0 ? -wav[i] : wav[i];
+            if (a > peak) peak = a;
+          }
+          const afterLen = wav.length - afterStart;
+          if (peak < 0.05 || (afterLen <= Math.floor(0.35 * sr) && peak >= 0.40)) {
+            const keepEnd = Math.min(wav.length, best + Math.floor(0.05 * sr));
+            return wav.subarray(0, keepEnd);
+          }
+        }
+        return wav;
       }
 
       function float32ToBase64(floatArr) {
@@ -947,11 +1127,13 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
             ]), [3])
           };
           if (sess.inputNames.indexOf('sid') !== -1) {
-            feeds.sid = new ort.Tensor('int64', new BigInt64Array([0n]), [1]);
+            const sidVal = Number.isFinite(payload.speakerID) ? Math.max(0, Math.round(payload.speakerID)) : 0;
+            feeds.sid = new ort.Tensor('int64', new BigInt64Array([BigInt(sidVal)]), [1]);
           }
           const out = await sess.run(feeds);
           const wav = out[sess.outputNames[0]].data;
-          return { pcm16Base64: floatToPCM16Base64(wav, 180) };
+          const sr = payload.sampleRate || 22050;
+          return { pcm16Base64: floatToPCM16Base64(wav, Math.floor(sr * 0.010), sr) };
         },
 
         runVieNeu: async function(payload) {
@@ -1004,9 +1186,9 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
 
           const xLen = 144 * T;
           const x = new Float32Array(xLen);
-          let seed = 1337 + L * 31;
+          let seed = (1337 + L * 31 + (payload.seedOffset || 0)) >>> 0;
           function randUniform() {
-            seed = (seed * 1664525 + 1013904223) >>> 0;
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
             return (seed + 0.5) / 4294967296.0;
           }
           for (let i = 0; i < xLen; i += 2) {
@@ -1017,9 +1199,10 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
             if (i + 1 < xLen) x[i + 1] = mag * Math.sin(2.0 * Math.PI * u2);
           }
 
-          const steps = payload.steps || 6;
+          // Official VieNeu-TTS v3 Nano flow schedule: linear sway=0.0, steps=12..16, cfg=3.0 (fixes crackly sway=-1.0 jump!)
+          const steps = payload.steps || 12;
           const cfg = payload.cfg !== undefined ? payload.cfg : 3.0;
-          const sway = -1.0;
+          const sway = payload.sway !== undefined ? payload.sway : 0.0;
           const ts = new Float32Array(steps + 1);
           for (let k = 0; k <= steps; k++) {
             const u = k / steps;
@@ -1053,7 +1236,7 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
 
           const decOut = await eng.sDec.run({ x: new ort.Tensor('float32', x, [1, 144, T]) });
           const wav = decOut[eng.sDec.outputNames[0]].data;
-          return { pcm16Base64: floatToPCM16Base64(wav, 288) };
+          return { pcm16Base64: floatToPCM16Base64(wav, 288, 24000) };
         },
 
         runSileroVAD: async function(payload) {
@@ -1309,7 +1492,17 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
 
           let rawText = String(payload.text || '').trim();
           if (!rawText) throw new Error('Nội dung văn bản trống.');
-          rawText = rawText.normalize('NFKD').replace(/\\s+/g, ' ').trim();
+          // Exact port of upstream KorvaTTS `text_processor.normalize_text`
+          rawText = rawText
+            .normalize('NFKD')
+            .replace(/[–‑—]/g, '-')
+            .replace(/[“”]/g, '"')
+            .replace(/[‘’´`]/g, "'")
+            .replace(/[_\\[\\]|\\/#→←]/g, ' ')
+            .replace(/[♥☆♡©\\\\]/g, '')
+            .replace(/ ([,.!?;:'])/g, '$1')
+            .replace(/\\s+/g, ' ')
+            .trim();
           const lastCh = rawText.charAt(rawText.length - 1);
           if ('.!?;:,'.indexOf(lastCh) === -1) rawText += '.';
           const lang = String(payload.lang || 'vi').toLowerCase() === 'en' ? 'en' : 'vi';
@@ -1392,7 +1585,7 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
             }
           }
 
-          const totalSteps = Math.max(1, Math.min(32, Math.round(payload.totalSteps || 12)));
+          const totalSteps = Math.max(1, Math.min(32, Math.round(payload.totalSteps || 24)));
           const totalStepTensor = new ort.Tensor('float32', new Float32Array([totalSteps]), [1]);
           for (let step = 0; step < totalSteps; step++) {
             const curStepTensor = new ort.Tensor('float32', new Float32Array([step]), [1]);
@@ -1413,9 +1606,9 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
           const vocOut = await eng.sVoc.run(vocFeeds);
           const fullWav = vocOut[eng.sVoc.outputNames[0]].data;
           const trimmedLen = Math.min(fullWav.length, Math.max(1, wavLen));
-          const trimmedWav = fullWav.subarray(0, trimmedLen);
+          const cleanedWav = cleanKorvaTail(fullWav.subarray(0, trimmedLen), sampleRate);
           return {
-            pcm16Base64: floatToPCM16Base64(trimmedWav, 240),
+            pcm16Base64: floatToPCM16Base64(cleanedWav, Math.floor(sampleRate * 0.012), sampleRate),
             sampleRate: sampleRate
           };
         },
@@ -2142,6 +2335,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
     private enum ResolvedLocalTTSEngine: Sendable {
         case vieNeu(voiceName: String)
         case ttsvn(voiceID: String, config: TTSVNVoiceConfig)
+        case piperStudio(voiceID: String, speakerID: Int, config: TTSVNVoiceConfig)
         case korva(voice: String)
         case meineClone(pack: LocalAIVoicePack)
     }
@@ -2202,6 +2396,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices")
         let preferVieNeu = lowerModel.contains("vieneu")
         let preferKorva = lowerModel.contains("korva")
+        let preferStudio = lowerModel.contains("studio5") || lowerModel.contains("piper-studio")
         return try await synthesizeTTS(
             text: text,
             voiceID: voicePresetID,
@@ -2210,7 +2405,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             pitch: 1.0,
             highPriority: highPriority,
             preferKorva: preferKorva,
-            preferMeineClone: preferMeineClone
+            preferMeineClone: preferMeineClone,
+            preferStudio: preferStudio
         )
     }
 
@@ -2222,7 +2418,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         pitch: Double = 1.0,
         highPriority: Bool = true,
         preferKorva: Bool = false,
-        preferMeineClone: Bool = false
+        preferMeineClone: Bool = false,
+        preferStudio: Bool = false
     ) async throws -> Data {
         let clauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(
             text,
@@ -2237,7 +2434,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             voiceID: voiceID,
             preferVieNeu: preferVieNeu,
             preferKorva: preferKorva,
-            preferMeineClone: preferMeineClone
+            preferMeineClone: preferMeineClone,
+            preferStudio: preferStudio
         )
         let clampedSpeed = max(0.5, min(2.0, speed))
 
@@ -2257,8 +2455,10 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         "voice": voiceName,
                         "ids": ids,
                         "speed": clampedSpeed,
-                        "steps": 6,
-                        "cfg": 2.8
+                        "steps": 12,
+                        "cfg": 3.0,
+                        "sway": 0.0,
+                        "seedOffset": idx * 97
                     ],
                     priority: jobPriority
                 )
@@ -2289,6 +2489,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                     payload: [
                         "voiceID": resolvedTTSVNID,
                         "ids": ids,
+                        "sampleRate": voiceCfg.sampleRate,
                         "noiseScale": voiceCfg.noiseScale,
                         "lengthScale": voiceCfg.lengthScale / clampedSpeed,
                         "noiseW": voiceCfg.noiseW
@@ -2309,6 +2510,43 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             }
             return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: voiceCfg.sampleRate)
 
+        case .piperStudio(let voiceID, let speakerID, let voiceCfg):
+            var combinedPCM = Data()
+            let modelURL = "\(LocalONNXSchemeHandler.scheme)://models/piper-vi-studio-5/vi_VN-csa-voice-piper-v3-medium.onnx"
+            for (idx, item) in clauses.enumerated() {
+                try Task.checkCancellation()
+                let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
+                guard ids.count > 3 else { continue }
+                let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                    "runTTSVN",
+                    payload: [
+                        "voiceID": "studio5:\(voiceID)",
+                        "modelURL": modelURL,
+                        "speakerID": speakerID,
+                        "sampleRate": voiceCfg.sampleRate,
+                        "ids": ids,
+                        "noiseScale": voiceCfg.noiseScale,
+                        "lengthScale": voiceCfg.lengthScale / clampedSpeed,
+                        "noiseW": voiceCfg.noiseW
+                    ],
+                    priority: jobPriority
+                )
+                if let b64 = resp["pcm16Base64"] as? String,
+                   let pcmChunk = Data(base64Encoded: b64) {
+                    combinedPCM.append(pcmChunk)
+                    if idx < clauses.count - 1 && item.pauseMs > 0 {
+                        let silenceSamples = (voiceCfg.sampleRate * item.pauseMs) / 1_000
+                        combinedPCM.append(Data(count: silenceSamples * 2))
+                    }
+                }
+            }
+            guard !combinedPCM.isEmpty else {
+                throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Studio 5 không tạo ra dữ liệu âm thanh.")
+            }
+            return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: voiceCfg.sampleRate)
+
         case .korva(let voiceName):
             var combinedPCM = Data()
             var sampleRate = 44_100
@@ -2322,7 +2560,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         "voice": voiceName,
                         "lang": "vi",
                         "speed": clampedSpeed,
-                        "totalSteps": 12
+                        "totalSteps": 24
                     ],
                     priority: jobPriority
                 )
@@ -2360,6 +2598,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         payload: [
                             "voiceID": pack.id,
                             "modelURL": modelURL,
+                            "sampleRate": voiceCfg.sampleRate,
                             "ids": ids,
                             "noiseScale": voiceCfg.noiseScale,
                             "lengthScale": voiceCfg.lengthScale / clampedSpeed,
@@ -2401,8 +2640,10 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "voice": pack.displayName,
                             "ids": ids,
                             "speed": clampedSpeed,
-                            "steps": 8,
-                            "cfg": 2.9
+                            "steps": 14,
+                            "cfg": 3.0,
+                            "sway": 0.0,
+                            "seedOffset": idx * 97
                         ],
                         priority: jobPriority
                     )
@@ -2464,6 +2705,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices")
         let preferVieNeu = lowerModel.contains("vieneu")
         let preferKorva = lowerModel.contains("korva")
+        let preferStudio = lowerModel.contains("studio5") || lowerModel.contains("piper-studio")
         return synthesizeTTSClauseStream(
             text: text,
             voiceID: voicePresetID,
@@ -2472,7 +2714,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             pitch: 1.0,
             highPriority: highPriority,
             preferKorva: preferKorva,
-            preferMeineClone: preferMeineClone
+            preferMeineClone: preferMeineClone,
+            preferStudio: preferStudio
         )
     }
 
@@ -2484,7 +2727,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         pitch: Double = 1.0,
         highPriority: Bool = true,
         preferKorva: Bool = false,
-        preferMeineClone: Bool = false
+        preferMeineClone: Bool = false,
+        preferStudio: Bool = false
     ) -> AsyncThrowingStream<LocalTTSPCMClauseChunk, Error> {
         return AsyncThrowingStream { continuation in
             let worker = Task {
@@ -2502,7 +2746,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         voiceID: voiceID,
                         preferVieNeu: preferVieNeu,
                         preferKorva: preferKorva,
-                        preferMeineClone: preferMeineClone
+                        preferMeineClone: preferMeineClone,
+                        preferStudio: preferStudio
                     )
                     let clampedSpeed = max(0.5, min(2.0, speed))
 
@@ -2531,8 +2776,10 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     "voice": voiceName,
                                     "ids": entry.ids,
                                     "speed": clampedSpeed,
-                                    "steps": 6,
-                                    "cfg": 2.8
+                                    "steps": 12,
+                                    "cfg": 3.0,
+                                    "sway": 0.0,
+                                    "seedOffset": idx * 97
                                 ],
                                 priority: jobPriority
                             )
@@ -2584,6 +2831,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                 payload: [
                                     "voiceID": resolvedTTSVNID,
                                     "ids": entry.ids,
+                                    "sampleRate": voiceCfg.sampleRate,
                                     "noiseScale": voiceCfg.noiseScale,
                                     "lengthScale": voiceCfg.lengthScale / clampedSpeed,
                                     "noiseW": voiceCfg.noiseW
@@ -2595,6 +2843,64 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                   let pcmData = Data(base64Encoded: b64),
                                   pcmData.count >= 2 else {
                                 throw LocalAIRuntimeError.bridgeExecutionFailed("TTSVN không tạo ra dữ liệu âm thanh.")
+                            }
+                            let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
+                                ? (sampleRate * entry.pauseMs) / 1_000
+                                : 0
+                            let floatPCM = Self.pcm16DataToFloatSamples(
+                                pcmData,
+                                trailingSilenceSamples: trailingSilence
+                            )
+                            continuation.yield(LocalTTSPCMClauseChunk(
+                                pcmSamples: floatPCM,
+                                sampleRate: sampleRate,
+                                clauseIndex: idx,
+                                totalClauses: total
+                            ))
+                        }
+                        continuation.finish()
+
+                    case .piperStudio(let voiceID, let speakerID, let voiceCfg):
+                        let sampleRate = voiceCfg.sampleRate
+                        let modelURL = "\(LocalONNXSchemeHandler.scheme)://models/piper-vi-studio-5/vi_VN-csa-voice-piper-v3-medium.onnx"
+                        var prepared: [(ids: [Int], pauseMs: Int)] = []
+                        prepared.reserveCapacity(rawClauses.count)
+                        for item in rawClauses {
+                            let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                            let ids = VietnameseIPAEngine.shared.encodeForTTSVN(
+                                ipa: ipa,
+                                phonemeIDMap: voiceCfg.phonemeIDMap
+                            )
+                            if ids.count > 3 {
+                                prepared.append((ids, item.pauseMs))
+                            }
+                        }
+                        guard !prepared.isEmpty else {
+                            throw LocalAIRuntimeError.emptyInput
+                        }
+                        let total = prepared.count
+                        for (idx, entry) in prepared.enumerated() {
+                            try Task.checkCancellation()
+                            let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                            let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                                "runTTSVN",
+                                payload: [
+                                    "voiceID": "studio5:\(voiceID)",
+                                    "modelURL": modelURL,
+                                    "speakerID": speakerID,
+                                    "sampleRate": voiceCfg.sampleRate,
+                                    "ids": entry.ids,
+                                    "noiseScale": voiceCfg.noiseScale,
+                                    "lengthScale": voiceCfg.lengthScale / clampedSpeed,
+                                    "noiseW": voiceCfg.noiseW
+                                ],
+                                priority: jobPriority
+                            )
+                            try Task.checkCancellation()
+                            guard let b64 = resp["pcm16Base64"] as? String,
+                                  let pcmData = Data(base64Encoded: b64),
+                                  pcmData.count >= 2 else {
+                                throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Studio 5 không tạo ra dữ liệu âm thanh.")
                             }
                             let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
                                 ? (sampleRate * entry.pauseMs) / 1_000
@@ -2624,7 +2930,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     "voice": voiceName,
                                     "lang": "vi",
                                     "speed": clampedSpeed,
-                                    "totalSteps": 12
+                                    "totalSteps": 24
                                 ],
                                 priority: jobPriority
                             )
@@ -2679,6 +2985,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                         payload: [
                                             "voiceID": pack.id,
                                             "modelURL": modelURL,
+                                            "sampleRate": voiceCfg.sampleRate,
                                             "ids": entry.ids,
                                             "noiseScale": voiceCfg.noiseScale,
                                             "lengthScale": voiceCfg.lengthScale / clampedSpeed,
@@ -2733,8 +3040,10 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                             "voice": pack.displayName,
                                             "ids": entry.ids,
                                             "speed": clampedSpeed,
-                                            "steps": 8,
-                                            "cfg": 2.9
+                                            "steps": 14,
+                                            "cfg": 3.0,
+                                            "sway": 0.0,
+                                            "seedOffset": idx * 97
                                         ],
                                         priority: jobPriority
                                     )
@@ -2808,13 +3117,15 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         voiceID: String?,
         preferVieNeu: Bool,
         preferKorva: Bool = false,
-        preferMeineClone: Bool = false
+        preferMeineClone: Bool = false,
+        preferStudio: Bool = false
     ) async throws -> ResolvedLocalTTSEngine {
         let snapshot = await MainActor.run {
             let mgr = LocalAIModelManager.shared
             return (
                 vieNeuInstalled: mgr.installedPackIDs.contains("vieneu-tts-v3-nano"),
                 korvaInstalled: mgr.installedPackIDs.contains("korva-tts-onnx"),
+                studio5Installed: mgr.installedPackIDs.contains("piper-vi-studio-5"),
                 installedKorvaVoices: mgr.installedKorvaVoiceIDs,
                 installedTTSVN: mgr.installedTTSVNVoiceIDs,
                 installedVoicePacks: mgr.installedVoicePackIDs,
@@ -2825,6 +3136,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         }
         let vieNeuInstalled = snapshot.vieNeuInstalled
         let korvaInstalled = snapshot.korvaInstalled
+        let studio5Installed = snapshot.studio5Installed
         let installedKorvaVoices = snapshot.installedKorvaVoices
         let installedTTSVN = snapshot.installedTTSVN
         let installedVoicePacks = snapshot.installedVoicePacks
@@ -2867,6 +3179,16 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             return .meineClone(pack: pack)
         }
 
+        // 2. Vietnamese Studio 5 (257h BigVGAN-Snake multi-speaker Piper pack)
+        let requestedStudio = LocalAIModelCatalog.canonicalStudio5Voice(for: requestedRaw)
+        if studio5Installed, (preferStudio || requestedStudio != nil) {
+            let chosen = requestedStudio
+                ?? LocalAIModelCatalog.canonicalStudio5Voice(for: defaultVoice)
+                ?? LocalAIModelCatalog.studio5Voices[0]
+            let cfg = try loadPiperStudio5Config()
+            return .piperStudio(voiceID: chosen.id, speakerID: chosen.speakerID, config: cfg)
+        }
+
         let senseVoiceRecentlyActive: Bool = {
             cacheLock.lock()
             let last = lastSenseVoiceUptime
@@ -2876,14 +3198,14 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         }()
         let avoidVieNeuThrashing = ProcessInfo.processInfo.physicalMemory < 7_500_000_000
             && senseVoiceRecentlyActive
-            && !installedTTSVN.isEmpty
+            && (!installedTTSVN.isEmpty || studio5Installed)
 
         let requestedKorvaID = LocalAIModelCatalog.canonicalKorvaVoiceID(for: requestedRaw)
         let useKorva: Bool = {
             guard korvaInstalled else { return false }
             if preferKorva || requestedKorvaID != nil { return true }
             if avoidVieNeuThrashing { return false }
-            if installedTTSVN.isEmpty && !vieNeuInstalled { return true }
+            if installedTTSVN.isEmpty && !vieNeuInstalled && !studio5Installed { return true }
             return false
         }()
 
@@ -2910,7 +3232,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             if LocalAIModelCatalog.canonicalVieNeuVoiceName(for: requestedRaw) != nil && vieNeuInstalled {
                 return true
             }
-            if installedTTSVN.isEmpty && vieNeuInstalled { return true }
+            if installedTTSVN.isEmpty && !studio5Installed && vieNeuInstalled { return true }
             return false
         }()
 
@@ -2938,6 +3260,13 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             return .ttsvn(voiceID: resolvedTTSVNID, config: cfg)
         }
 
+        if studio5Installed {
+            let chosen = LocalAIModelCatalog.canonicalStudio5Voice(for: defaultVoice)
+                ?? LocalAIModelCatalog.studio5Voices[0]
+            let cfg = try loadPiperStudio5Config()
+            return .piperStudio(voiceID: chosen.id, speakerID: chosen.speakerID, config: cfg)
+        }
+
         // Last resort: if user installed ANY Giọng Meine pack (Nắng / Mưa / custom), use it immediately!
         if let fallbackPack = allVoicePacks.first(where: {
             installedVoicePacks.contains($0.id) || LocalAIModelManager.isVoicePackInstalledOnDisk($0.id)
@@ -2945,7 +3274,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             return .meineClone(pack: fallbackPack)
         }
 
-        throw LocalAIRuntimeError.modelNotInstalled("Giọng Meine (Nắng/Mưa), KorvaTTS, TTSVN hoặc VieNeu-TTS v3")
+        throw LocalAIRuntimeError.modelNotInstalled("Giọng Meine (Nắng/Mưa), Studio 5, KorvaTTS, TTSVN hoặc VieNeu-TTS v3")
     }
 
     // MARK: - Giọng Meine Reference Signature & Offline Timbre-Matched Synthesis
@@ -3003,13 +3332,16 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         return sig
     }
 
-    /// Maps any Local AI voice ID (`meine:...`, `korva:...`, VieNeu name, or TTSVN ID) to its canonical `AppModel` synthetic provider ID.
+    /// Maps any Local AI voice ID (`meine:...`, `studio:...`, `korva:...`, VieNeu name, or TTSVN ID) to its canonical `AppModel` synthetic provider ID.
     nonisolated static func providerID(
         forLocalVoiceID raw: String,
         extraPacks: [LocalAIVoicePack] = []
     ) -> String {
         if LocalAIModelCatalog.canonicalMeineVoicePackID(for: raw, extraPacks: extraPacks) != nil {
             return "localai.meine-voices"
+        }
+        if LocalAIModelCatalog.canonicalStudio5Voice(for: raw) != nil {
+            return "localai.studio5"
         }
         if LocalAIModelCatalog.canonicalKorvaVoiceID(for: raw) != nil {
             return "localai.korva"
@@ -3078,6 +3410,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 korvaInstalled: mgr.installedPackIDs.contains("korva-tts-onnx"),
                 korvaVoices: mgr.installedKorvaVoiceIDs,
                 vieNeuInstalled: mgr.installedPackIDs.contains("vieneu-tts-v3-nano"),
+                studio5Installed: mgr.installedPackIDs.contains("piper-vi-studio-5"),
                 ttsvnVoices: mgr.installedTTSVNVoiceIDs
             )
         }
@@ -3100,7 +3433,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         "voice": voice,
                         "lang": "vi",
                         "speed": speed,
-                        "totalSteps": 10
+                        "totalSteps": 20
                     ],
                     priority: priority
                 )
@@ -3129,8 +3462,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "voice": voiceName,
                             "ids": ids,
                             "speed": speed,
-                            "steps": 6,
-                            "cfg": 2.8
+                            "steps": 12,
+                            "cfg": 3.0,
+                            "sway": 0.0
                         ],
                         priority: priority
                     )
@@ -3146,7 +3480,44 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             }
         }
 
-        // 3. Next prefer installed TTSVN VITS 22.05kHz voice matching gender
+        // 3. Next prefer Vietnamese Studio 5 (257h BigVGAN-Snake) if installed
+        if snapshot.studio5Installed {
+            let studioVoice = isMale
+                ? LocalAIModelCatalog.studio5Voices[2] // Quang Huy
+                : LocalAIModelCatalog.studio5Voices[0] // Ngọc Lan
+            do {
+                let voiceCfg = try loadPiperStudio5Config()
+                let ipa = VietnameseIPAEngine.shared.phonemize(clause)
+                let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
+                if ids.count > 3 {
+                    let modelURL = "\(LocalONNXSchemeHandler.scheme)://models/piper-vi-studio-5/vi_VN-csa-voice-piper-v3-medium.onnx"
+                    let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                        "runTTSVN",
+                        payload: [
+                            "voiceID": "studio5:\(studioVoice.id)",
+                            "modelURL": modelURL,
+                            "speakerID": studioVoice.speakerID,
+                            "sampleRate": voiceCfg.sampleRate,
+                            "ids": ids,
+                            "noiseScale": voiceCfg.noiseScale,
+                            "lengthScale": voiceCfg.lengthScale / speed,
+                            "noiseW": voiceCfg.noiseW
+                        ],
+                        priority: priority
+                    )
+                    if let b64 = resp["pcm16Base64"] as? String,
+                       let pcmData = Data(base64Encoded: b64),
+                       pcmData.count >= 2 {
+                        return (Self.pcm16DataToFloatSamples(pcmData), voiceCfg.sampleRate)
+                    }
+                }
+            } catch {
+                if error is CancellationError { throw error }
+                lastNeuralError = error
+            }
+        }
+
+        // 4. Next prefer installed TTSVN VITS 22.05kHz voice matching gender
         if !snapshot.ttsvnVoices.isEmpty {
             let malePreferred = ["viet_thao", "ngoc_ngan", "minh_quang", "manh_dung", "minh_khang", "tran_thanh", "duy_oryx", "lac_phi", "tai_an", "thien_tam"]
             let femalePreferred = ["ngoc_huyen_new", "ban_mai", "mai_phuong", "my_tam", "thanh_phuong", "phuong_trang", "chieu_thanh"]
@@ -3162,6 +3533,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "runTTSVN",
                             payload: [
                                 "voiceID": chosenID,
+                                "sampleRate": voiceCfg.sampleRate,
                                 "ids": ids,
                                 "noiseScale": voiceCfg.noiseScale,
                                 "lengthScale": voiceCfg.lengthScale / speed,
@@ -3182,12 +3554,12 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             }
         }
 
-        // 4. NEVER silently fall back to robotic iPhone default AVSpeechSynthesizer!
+        // 5. NEVER silently fall back to robotic iPhone default AVSpeechSynthesizer!
         // Surface either the exact ONNX runtime error or guide the user to download a neural TTS backbone.
         if let lastNeuralError {
             throw LocalAIRuntimeError.bridgeExecutionFailed("Lõi AI tổng hợp cho Giọng Meine (\(pack.displayName)) gặp lỗi: \(lastNeuralError.localizedDescription)")
         }
-        throw LocalAIRuntimeError.modelNotInstalled("Giọng Meine (\(pack.displayName)) cần ít nhất 1 lõi AI đọc đã tải (TTSVN ~63.5 MB, VieNeu-TTS v3 hoặc KorvaTTS) thay vì giọng mặc định iPhone")
+        throw LocalAIRuntimeError.modelNotInstalled("Giọng Meine (\(pack.displayName)) cần ít nhất 1 lõi AI đọc đã tải (Studio 5 ~73.5 MB, TTSVN ~63.5 MB, VieNeu-TTS v3 hoặc KorvaTTS) thay vì giọng mặc định iPhone")
     }
 
     private final class OfflineSpeechBufferCapture: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
@@ -3397,9 +3769,10 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
         let sourceF0 = estimateVoicedF0(samples: samples, sampleRate: sampleRate)
             ?? (pack.gender.lowercased() == "male" ? 135.0 : 210.0)
-        let f0Ratio = max(0.68, min(1.42, signature.medianF0Hz / max(80.0, min(320.0, sourceF0))))
-        let userPitchCents = 1200.0 * log2(max(0.75, min(1.35, pitchMultiplier)))
-        let pitchCents = Float(max(-460.0, min(420.0, 1200.0 * log2(f0Ratio) * 0.72 + userPitchCents)))
+        let f0Ratio = max(0.84, min(1.18, signature.medianF0Hz / max(80.0, min(320.0, sourceF0))))
+        let userPitchCents = 1200.0 * log2(max(0.85, min(1.18, pitchMultiplier)))
+        // Cap AVAudioUnitTimePitch to +-140 cents (just over a semitone) so phase-vocoder formants never sound robotic or metallic.
+        let pitchCents = Float(max(-140.0, min(140.0, 1200.0 * log2(f0Ratio) * 0.35 + userPitchCents)))
 
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
@@ -3409,7 +3782,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         timePitch.pitch = pitchCents
         timePitch.rate = 1.0
 
-        // 3-band formant / tonal signature shaping tailored to Nắng, Mưa, or measured custom ref.wav
+        // Subtle studio EQ contour (+-1.8 dB max) tailored to Nắng, Mưa, or measured custom ref.wav
         let lowBand = eq.bands[0]
         lowBand.filterType = .lowShelf
         lowBand.frequency = 190
@@ -3417,32 +3790,32 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
         let midBand = eq.bands[1]
         midBand.filterType = .parametric
-        midBand.bandwidth = 1.1
+        midBand.bandwidth = 1.2
         midBand.bypass = false
 
         let highBand = eq.bands[2]
         highBand.filterType = .highShelf
-        highBand.frequency = 3200
+        highBand.frequency = 3400
         highBand.bypass = false
 
         if pack.id == "voice-tiktok-vi" {
-            // Nắng: crisp, airy, bright feminine articulation
-            lowBand.gain = -1.4
+            // Nắng: crisp, clear feminine articulation without harsh sibilance
+            lowBand.gain = -0.8
             midBand.frequency = 2350
-            midBand.gain = 1.8
-            highBand.gain = 2.4
+            midBand.gain = 0.9
+            highBand.gain = 1.1
         } else if pack.id == "voice-nomadland-vi" {
-            // Mưa: warm, deep, intimate narrative baritone
-            lowBand.gain = 3.2
+            // Mưa: warm, intimate narrative contour
+            lowBand.gain = 1.6
             midBand.frequency = 420
-            midBand.gain = 1.5
-            highBand.gain = -1.8
-        } else {
-            // User-imported custom voice: derive warmth & air directly from ref.wav spectral tilt
-            lowBand.gain = Float(max(-3.5, min(4.0, (signature.lowEnergyRatio - 0.30) * 14.0)))
-            midBand.frequency = 1200
             midBand.gain = 0.8
-            highBand.gain = Float(max(-3.5, min(4.0, (signature.highEnergyRatio - 0.24) * 14.0)))
+            highBand.gain = -1.0
+        } else {
+            // User-imported custom voice: derive gentle warmth & air directly from ref.wav spectral tilt
+            lowBand.gain = Float(max(-1.8, min(1.8, (signature.lowEnergyRatio - 0.30) * 6.0)))
+            midBand.frequency = 1200
+            midBand.gain = 0.4
+            highBand.gain = Float(max(-1.8, min(1.8, (signature.highEnergyRatio - 0.24) * 6.0)))
         }
 
         engine.attach(player)
@@ -3544,9 +3917,21 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         return out
     }
 
+    func invalidateVoiceConfigCache(cacheKey: String) {
+        cacheLock.lock()
+        ttsvnConfigCache.removeValue(forKey: cacheKey)
+        cacheLock.unlock()
+    }
+
     private func loadTTSVNConfig(voiceID: String) throws -> TTSVNVoiceConfig {
         let paths = LocalAIModelManager.ttsvnVoicePaths(for: voiceID)
         return try loadPiperVoiceConfig(jsonURL: paths.json, cacheKey: "ttsvn:\(voiceID)")
+    }
+
+    private func loadPiperStudio5Config() throws -> TTSVNVoiceConfig {
+        let jsonURL = LocalAIModelManager.packDirectory(for: "piper-vi-studio-5")
+            .appendingPathComponent("vi_VN-csa-voice-piper-v3-medium.onnx.json")
+        return try loadPiperVoiceConfig(jsonURL: jsonURL, cacheKey: "studio5:v3")
     }
 
     private func loadPiperVoiceConfig(jsonURL: URL, cacheKey: String) throws -> TTSVNVoiceConfig {
@@ -3565,9 +3950,12 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         let audioDict = root["audio"] as? [String: Any]
         let inferDict = root["inference"] as? [String: Any]
         let sr = (audioDict?["sample_rate"] as? Int) ?? 22_050
-        let noiseScale = (inferDict?["noise_scale"] as? Double) ?? 0.667
-        let lengthScale = (inferDict?["length_scale"] as? Double) ?? 1.0
-        let noiseW = (inferDict?["noise_w"] as? Double) ?? 0.8
+        // Floor legacy stiff robotic Piper scales (e.g., vais1000 0.5 / 0.333) to natural expressive prosody ranges.
+        let rawNoiseScale = (inferDict?["noise_scale"] as? Double) ?? 0.667
+        let noiseScale = max(0.60, min(0.85, rawNoiseScale))
+        let lengthScale = max(0.75, min(1.35, (inferDict?["length_scale"] as? Double) ?? 1.0))
+        let rawNoiseW = (inferDict?["noise_w"] as? Double) ?? 0.8
+        let noiseW = max(0.65, min(0.95, rawNoiseW))
 
         var idMap: [String: [Int]] = [:]
         idMap.reserveCapacity(rawMap.count)

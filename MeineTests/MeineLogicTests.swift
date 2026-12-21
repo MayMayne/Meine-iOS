@@ -15805,4 +15805,53 @@ final class MeineLogicTests: XCTestCase {
             XCTAssertLessThanOrEqual(fitted.width, 391.0, "\(hero.rawValue) exceeded portrait screen width!")
         }
     }
+
+    @MainActor
+    func testV6611StudioTTSAndMetalGPUVisualizers() {
+        // 1. Metal Uniform Buffer 256-byte alignment & 16-byte BloomPassParams match AudioVisualizerShaders.metal 1:1
+        XCTAssertEqual(MemoryLayout<VisualizerMetalUniforms>.stride, 256)
+        XCTAssertEqual(MemoryLayout<VisualizerBloomPassParams>.stride, 16)
+
+        // 2. Cross-architecture IEEE-754 binary16 half-float conversion accuracy
+        XCTAssertEqual(VisualizerMetalMath.floatToHalfBits(0.0), 0x0000)
+        XCTAssertEqual(VisualizerMetalMath.floatToHalfBits(1.0), 0x3C00)
+        XCTAssertEqual(VisualizerMetalMath.floatToHalfBits(-0.5), 0xB800)
+        XCTAssertEqual(VisualizerMetalMath.floatToHalfBits(2.0), 0x4000)
+
+        // 3. 128x1 RGBA16F audio texture packing produces exact 512 UInt16 texel channels
+        let rt = AudioVisualizerRuntimeState()
+        rt.seedStaticPreview()
+        var texels: [UInt16] = []
+        VisualizerMetalMath.packAudioTexels(state: rt, into: &texels)
+        XCTAssertEqual(texels.count, 512)
+        XCTAssertTrue(texels.contains(where: { $0 != 0 }))
+
+        // 4. All 24 presets map uniquely to shader indices 0...23
+        let indices = Set(AudioVisualizerPreset.allCases.map(\.metalShaderIndex))
+        XCTAssertEqual(indices.count, 24)
+        XCTAssertEqual(indices.min(), 0)
+        XCTAssertEqual(indices.max(), 23)
+
+        // 5. VietnameseIPAEngine Studio v2 prosody (function-word secondary stress ˌ, clock time, Roman numerals, single-stress loanwords)
+        let ipaClause = VietnameseIPAEngine.shared.phonemize("Chương IV lúc 14:30 và không có 25°C")
+        XCTAssertTrue(ipaClause.contains("ˌ"), "Function words should receive secondary stress ˌ for natural Vietnamese rhythm")
+        XCTAssertFalse(ipaClause.contains("14:30"), "Clock times must expand to spoken Vietnamese")
+        XCTAssertFalse(ipaClause.contains("°C"), "Temperature symbols must expand to độ C")
+
+        // 6. Giọng Meine v2 Studio release URLs & Studio 5 257h BigVGAN-Snake pack catalog routing
+        let nang = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-tiktok-vi" })
+        let mua = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-nomadland-vi" })
+        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v2") == true)
+        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v2") == true)
+        XCTAssertTrue(nang?.onnxModelURL?.hasSuffix("/meine_nang.onnx") == true)
+        XCTAssertTrue(mua?.onnxModelURL?.hasSuffix("/meine_mua.onnx") == true)
+
+        let studioPack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "piper-vi-studio-5" })
+        XCTAssertNotNil(studioPack)
+        XCTAssertEqual(LocalAIModelCatalog.studio5Voices.count, 5)
+        XCTAssertEqual(LocalAIModelCatalog.canonicalStudio5Voice(for: "studio:ngoc_lan")?.speakerID, 0)
+        XCTAssertEqual(LocalAIModelCatalog.canonicalStudio5Voice(for: "studio:quang_huy")?.speakerID, 2)
+        XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "studio:ngoc_lan"), AppModel.builtInLocalStudio5ProviderID)
+        XCTAssertTrue(AppModel.isSyntheticBuiltInLocalProviderID(AppModel.builtInLocalStudio5ProviderID))
+    }
 }

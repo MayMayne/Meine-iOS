@@ -9639,6 +9639,7 @@ final class AppModel {
 
     nonisolated static let builtInLocalTextProviderID = "localai.text.offline"
     nonisolated static let builtInLocalMeineVoicesProviderID = "localai.meine-voices"
+    nonisolated static let builtInLocalStudio5ProviderID = "localai.studio5"
     nonisolated static let builtInLocalKorvaProviderID = "localai.korva"
     nonisolated static let builtInLocalTTSProviderID = "localai.ttsvn"
     nonisolated static let builtInLocalVieNeuProviderID = "localai.vieneu"
@@ -9646,6 +9647,7 @@ final class AppModel {
     nonisolated static func isSyntheticBuiltInLocalProviderID(_ id: String) -> Bool {
         id == builtInLocalTextProviderID
             || id == builtInLocalMeineVoicesProviderID
+            || id == builtInLocalStudio5ProviderID
             || id == builtInLocalKorvaProviderID
             || id == builtInLocalTTSProviderID
             || id == builtInLocalVieNeuProviderID
@@ -9863,6 +9865,7 @@ final class AppModel {
         let localMgr = LocalAIModelManager.shared
         let preferredVoice = localMgr.preferredLocalTTSVoice
         let hasTTSVN = localMgr.hasAnyInstalledTTSVNVoice
+        let hasStudio5 = localMgr.installedPackIDs.contains("piper-vi-studio-5")
         let hasVieNeu = localMgr.installedPackIDs.contains("vieneu-tts-v3-nano")
         let hasKorva = localMgr.installedPackIDs.contains("korva-tts-onnx") || localMgr.hasAnyInstalledKorvaVoice
         let hasMeineVoices = localMgr.hasAnyInstalledVoicePack
@@ -9881,6 +9884,13 @@ final class AppModel {
                 return LocalAIModelCatalog.meineVoiceToken(for: firstInstalled.id)
             }
             return LocalAIModelCatalog.meineVoiceToken(for: "voice-tiktok-vi")
+        }()
+
+        let defaultStudio5VoiceID: String = {
+            if let canonical = LocalAIModelCatalog.canonicalStudio5Voice(for: preferredVoice) {
+                return "studio:\(canonical.id)"
+            }
+            return "studio:\(LocalAIModelCatalog.studio5Voices[0].id)"
         }()
 
         let defaultKorvaVoiceID: String = {
@@ -9906,6 +9916,19 @@ final class AppModel {
             selectedModel: "meine-clone-tts",
             selectedSpeechModel: "meine-clone-tts",
             ttsVoiceID: defaultMeineVoiceID
+        )
+
+        let studio5Instance = AIProviderInstance(
+            id: Self.builtInLocalStudio5ProviderID,
+            label: "AI Cục bộ — Studio 5 Giọng (257h Offline)",
+            vendor: .localOnDevice,
+            authMode: .keyless,
+            isEnabled: true,
+            baseURL: "localai://studio5",
+            appendV1Suffix: false,
+            selectedModel: "piper-studio5",
+            selectedSpeechModel: "piper-studio5",
+            ttsVoiceID: defaultStudio5VoiceID
         )
 
         let korvaInstance = AIProviderInstance(
@@ -9937,7 +9960,7 @@ final class AppModel {
         let ttsvnLabel: String
         if hasTTSVN {
             ttsvnLabel = "AI Cục bộ — TTSVN Offline"
-        } else if hasMeineVoices || hasKorva || hasVieNeu {
+        } else if hasMeineVoices || hasStudio5 || hasKorva || hasVieNeu {
             ttsvnLabel = "AI Cục bộ — TTSVN (Tải giọng lẻ)"
         } else {
             ttsvnLabel = "AI Cục bộ — TTSVN Offline"
@@ -9964,6 +9987,9 @@ final class AppModel {
             installedLocal.append(meineVoicesInstance)
         } else {
             downloadableLocal.append(meineVoicesInstance)
+        }
+        if hasStudio5 {
+            installedLocal.append(studio5Instance)
         }
         if hasKorva {
             installedLocal.append(korvaInstance)

@@ -2654,6 +2654,8 @@ struct NovelReaderView: View {
                                 let localMgr = LocalAIModelManager.shared
                                 let isMeineProvider = activeProv.id == AppModel.builtInLocalMeineVoicesProviderID
                                     || activeProv.selectedSpeechModel.lowercased().contains("meine")
+                                let isStudio5Provider = activeProv.id == AppModel.builtInLocalStudio5ProviderID
+                                    || activeProv.selectedSpeechModel.lowercased().contains("studio5")
                                 let isKorvaProvider = activeProv.id == AppModel.builtInLocalKorvaProviderID
                                     || activeProv.selectedSpeechModel.lowercased().contains("korva")
                                 let isVieNeuProvider = activeProv.id == AppModel.builtInLocalVieNeuProviderID
@@ -2661,6 +2663,7 @@ struct NovelReaderView: View {
 
                                 let needsBanner: Bool = {
                                     if isMeineProvider { return !localMgr.hasAnyInstalledVoicePack }
+                                    if isStudio5Provider { return !localMgr.installedPackIDs.contains("piper-vi-studio-5") }
                                     if isKorvaProvider { return !localMgr.installedPackIDs.contains("korva-tts-onnx") }
                                     if isVieNeuProvider { return !localMgr.installedPackIDs.contains("vieneu-tts-v3-nano") }
                                     return !localMgr.hasAnyInstalledLocalTTSModel

@@ -1130,53 +1130,38 @@ static inline float meineTriDither(float2 p) {
     half4 centerSample = layer.sample(position);
     float3 baseRGB = float3(centerSample.rgb);
 
-    // 1. Dual-ring 16-tap GPU Optical Bloom (inner crisp neon halo + outer velvety photographic scatter)
-    float bloomAmt = clamp(bloomStrength, 0.0, 1.6);
+    // 1. Tight continuous dual-ring Gaussian optical halo (eliminates discrete 8-tap wide-radius ghost dots!)
+    float bloomAmt = clamp(bloomStrength, 0.0, 1.4);
     float3 innerSum = float3(0.0);
     float3 outerSum = float3(0.0);
 
     if (bloomAmt > 0.01) {
-        float rIn = 5.4 + beatEnergy * 1.8;
-        float rOut = 15.5 + beatEnergy * 3.8;
+        float rIn = 1.9 + beatEnergy * 0.45;
+        float rOut = 4.2 + beatEnergy * 0.95;
         for (int i = 0; i < 8; ++i) {
             float3 sIn = float3(layer.sample(position + kVizRingInner[i] * rIn).rgb);
             float lIn = dot(sIn, float3(0.2126, 0.7152, 0.0722));
-            float kIn = smoothstep(0.16, 0.88, lIn);
+            float kIn = smoothstep(0.24, 0.92, lIn);
             innerSum += sIn * kIn;
 
             float3 sOut = float3(layer.sample(position + kVizRingOuter[i] * rOut).rgb);
             float lOut = dot(sOut, float3(0.2126, 0.7152, 0.0722));
-            float kOut = smoothstep(0.22, 0.94, lOut);
+            float kOut = smoothstep(0.32, 0.96, lOut);
             outerSum += sOut * kOut;
         }
         innerSum *= 0.125;
         outerSum *= 0.125;
 
-        // Boost chromatic richness of the bloom scatter so glowing halos stay jewel-deep (never muddy gray)
         float inLum = dot(innerSum, float3(0.2126, 0.7152, 0.0722));
-        innerSum = mix(float3(inLum), innerSum, 1.24);
+        innerSum = mix(float3(inLum), innerSum, 1.18);
         float outLum = dot(outerSum, float3(0.2126, 0.7152, 0.0722));
-        outerSum = mix(float3(outLum), outerSum, 1.28);
+        outerSum = mix(float3(outLum), outerSum, 1.22);
     }
 
-    // 2. Micro anamorphic optical prism dispersion strictly on bright crests (Meine signature glass polish)
-    float3 sharpRGB = baseRGB;
-    float baseLum = dot(baseRGB, float3(0.2126, 0.7152, 0.0722));
-    if (chromaSplit > 0.01 && baseLum > 0.28) {
-        float2 fromCenter = (position - safeSize * 0.5) / max(min(safeSize.x, safeSize.y), 1.0);
-        float2 dir = normalize(fromCenter + float2(0.0001, 0.0001));
-        float shift = (0.85 + beatEnergy * 0.85) * clamp(chromaSplit, 0.0, 2.0);
-        float rShift = float(layer.sample(position + dir * shift).r);
-        float bShift = float(layer.sample(position - dir * shift).b);
-        float mask = smoothstep(0.28, 0.85, baseLum) * 0.34;
-        sharpRGB.r = mix(sharpRGB.r, max(sharpRGB.r, rShift), mask);
-        sharpRGB.b = mix(sharpRGB.b, max(sharpRGB.b, bShift), mask);
-    }
-
-    // 3. Combine sharp core + dual-ring HDR light accumulation
-    float3 hdr = sharpRGB
-        + innerSum * (0.48 * bloomAmt)
-        + outerSum * (0.42 * bloomAmt);
+    // 2. Preserve razor-sharp primary geometry (no radial chroma smearing on thin lines)
+    float3 hdr = baseRGB
+        + innerSum * (0.42 * bloomAmt)
+        + outerSum * (0.28 * bloomAmt);
 
     // 4. Interactive Touch Resonance Shockwave (Meine Signature)
     float tStr = clamp(touchStrength, 0.0, 1.0);
