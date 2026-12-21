@@ -32,6 +32,7 @@ function hdCover(u) {
   var s = String(u || "").trim().replace(/^http:\/\//i, "https://");
   if (!s) return "";
   s = s.replace(/\/\d+x\d+bb\.(jpg|png|webp)/i, "/600x600bb.$1");
+  s = s.replace(/^https:\/\/image-cdn-[^/]+\.spotifycdn\.com\/image\//i, "https://i.scdn.co/image/");
   s = s.replace("ab67616d00001e02", "ab67616d0000b273");
   s = s.replace("ab67616d00004851", "ab67616d0000b273");
   return s;
@@ -249,7 +250,7 @@ async function fetchSpotifyTrackCover(trackId, fallbackCover) {
     var r = await axios.get("https://open.spotify.com/oembed", {
       params: { url: "https://open.spotify.com/track/" + trackId },
       headers: { "User-Agent": DESKTOP_UA },
-      timeout: 3200
+      timeout: 2200
     });
     var d = r.data;
     if (typeof d === "string") { try { d = JSON.parse(d); } catch (e) {} }
@@ -263,10 +264,11 @@ async function fetchSpotifyTrackCover(trackId, fallbackCover) {
 }
 
 async function fetchSpotifyEmbedPlaylist(playlistId, fallbackCover) {
+  var deadline = Date.now() + 5000;
   try {
     var res = await axios.get("https://open.spotify.com/embed/playlist/" + encodeURIComponent(playlistId), {
       headers: { "User-Agent": DESKTOP_UA, "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8" },
-      timeout: 8000
+      timeout: 4000
     });
     var html = String(res.data || "");
     var m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
@@ -297,16 +299,12 @@ async function fetchSpotifyEmbedPlaylist(playlistId, fallbackCover) {
       };
     }).filter(function (x) { return x.title; });
 
-    // Hydrate real per-track 640x640 album artwork via Spotify oEmbed within safe JS budget (~5.5s)
-    var deadline = Date.now() + 5500;
-    var batchSize = 10;
-    for (var i = 0; i < items.length && Date.now() < deadline; i += batchSize) {
-      var slice = items.slice(i, i + batchSize);
-      await Promise.all(slice.map(async function (it) {
-        if (!it._tid || spotifyCoverCache[it._tid]) return;
-        if (Date.now() >= deadline) return;
-        it.artwork = await fetchSpotifyTrackCover(it._tid, cover);
-      }));
+    // MusicFreeJSRuntime executes __nativeHTTP synchronously on one JS thread,
+    // so hydrate sequentially until the shared wall-clock deadline (~5s total).
+    for (var i = 0; i < items.length && Date.now() < deadline; i++) {
+      var it = items[i];
+      if (!it._tid || spotifyCoverCache[it._tid]) continue;
+      it.artwork = await fetchSpotifyTrackCover(it._tid, cover);
     }
 
     return items.map(function (it) {
