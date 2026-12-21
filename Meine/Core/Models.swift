@@ -2099,16 +2099,14 @@ enum SourceLanguage: String, CaseIterable, Identifiable, Codable, Hashable, Send
         }
 
         let name = up.displayTitle
-        let urlBlob = [
-            up.id,
-            up.config["baseURL"]?.string ?? "",
-            up.config["url"]?.string ?? "",
-            up.config["siteURL"]?.string ?? "",
-            up.config["homepage"]?.string ?? "",
-            up.config["sourceURL"]?.string ?? "",
-            up.config["pluginURL"]?.string ?? "",
-            up.config["source"]?.string ?? ""
-        ].joined(separator: " ")
+        let urlKeys = ["baseURL", "url", "siteURL", "homepage", "sourceURL", "pluginURL", "source"]
+        var urlParts: [String] = [up.id]
+        for key in urlKeys {
+            if let s = up.config[key]?.string, !s.isEmpty {
+                urlParts.append(s)
+            }
+        }
+        let urlBlob = urlParts.joined(separator: " ")
         let rawBlob = "\(name) \(urlBlob)"
         let lower = rawBlob.lowercased()
 
