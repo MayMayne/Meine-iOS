@@ -264,11 +264,10 @@ async function fetchSpotifyTrackCover(trackId, fallbackCover) {
 }
 
 async function fetchSpotifyEmbedPlaylist(playlistId, fallbackCover) {
-  var deadline = Date.now() + 5000;
   try {
     var res = await axios.get("https://open.spotify.com/embed/playlist/" + encodeURIComponent(playlistId), {
       headers: { "User-Agent": DESKTOP_UA, "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8" },
-      timeout: 4000
+      timeout: 5500
     });
     var html = String(res.data || "");
     var m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
@@ -284,39 +283,19 @@ async function fetchSpotifyEmbedPlaylist(playlistId, fallbackCover) {
     }
     cover = hdCover(cover) || fallbackCover;
 
-    var items = tracks.map(function (tr, idx) {
+    return tracks.map(function (tr, idx) {
       var uri = String(tr.uri || ("sp_" + playlistId + "_" + idx));
       var tid = uri.indexOf("spotify:track:") === 0 ? uri.replace("spotify:track:", "") : "";
       var idPart = tid || ("row_" + playlistId + "_" + idx);
       return {
         id: "sp_" + idPart,
-        _tid: tid,
         title: cleanText(tr.title || ""),
         artist: cleanText(String(tr.subtitle || "").replace(/\u00a0/g, " ")),
         album: cleanText((entity && entity.name) || "Spotify"),
-        artwork: (tid && spotifyCoverCache[tid]) ? spotifyCoverCache[tid] : cover,
+        artwork: cover,
         duration: Math.round(Number(tr.duration || 0) / 1000)
       };
     }).filter(function (x) { return x.title; });
-
-    // MusicFreeJSRuntime executes __nativeHTTP synchronously on one JS thread,
-    // so hydrate sequentially until the shared wall-clock deadline (~5s total).
-    for (var i = 0; i < items.length && Date.now() < deadline; i++) {
-      var it = items[i];
-      if (!it._tid || spotifyCoverCache[it._tid]) continue;
-      it.artwork = await fetchSpotifyTrackCover(it._tid, cover);
-    }
-
-    return items.map(function (it) {
-      return {
-        id: it.id,
-        title: it.title,
-        artist: it.artist,
-        album: it.album,
-        artwork: it.artwork || cover,
-        duration: it.duration
-      };
-    });
   } catch (e) { return []; }
 }
 

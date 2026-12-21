@@ -1935,7 +1935,7 @@ struct LocalAIModelsView: View {
                 isExpanded: $showAllKorvaVoices
             ) {
                 if !baseInstalled {
-                    Text("Tải gói nền KorvaTTS (~398 MB) ở danh sách trên trước khi phát thử giọng.")
+                    Text("Cần tải gói nền KorvaTTS (~398 MB) ở trên.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 2)
@@ -2017,7 +2017,7 @@ struct LocalAIModelsView: View {
                 if !hasVieNeu {
                     VStack(alignment: .leading, spacing: 6) {
                         Label(
-                            "Cần tải lõi VieNeu-TTS v3 Nano (ONNX) để Nắng & Mưa đọc đúng chất giọng đã train (neural speaker embedding 24kHz).",
+                            "Cần tải lõi VieNeu-TTS v3 Nano để dùng giọng Nắng & Mưa.",
                             systemImage: "waveform.and.mic"
                         )
                             .font(.caption2)
@@ -2030,7 +2030,7 @@ struct LocalAIModelsView: View {
                                 HapticTap.light()
                                 manager.downloadPack(vieNeuPack)
                             } label: {
-                                Label("Tải lõi VieNeu-TTS v3 Nano (281.7 MB)", systemImage: "arrow.down.circle.fill")
+                                Label("Tải VieNeu-TTS v3 Nano (281.7 MB)", systemImage: "arrow.down.circle.fill")
                                     .font(.caption.weight(.semibold))
                             }
                             .buttonStyle(.borderedProminent)
@@ -2039,7 +2039,7 @@ struct LocalAIModelsView: View {
                     }
                     .padding(.vertical, 4)
                 } else {
-                    Label("Đang dùng lõi VieNeu-TTS v3 Nano 24kHz · Đọc đúng giọng đã train.", systemImage: "checkmark.seal.fill")
+                    Label("Lõi VieNeu-TTS v3 Nano sẵn sàng", systemImage: "checkmark.seal.fill")
                         .font(.caption2)
                         .foregroundStyle(app.theme.successColor)
                         .padding(.vertical, 2)
@@ -2168,7 +2168,7 @@ struct LocalAIModelsView: View {
                     if hasDemucs {
                         Toggle("Tách nhạc nền giữ giọng sạch (HT-Demucs AI)", isOn: $importUseDemucsClean)
                     } else {
-                        Text("Tải mô hình HT-Demucs ở mục trên nếu muốn tách nhạc nền tự động trước khi lưu.")
+                        Text("Tải HT-Demucs ở trên để tự tách nhạc nền khi nhập.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

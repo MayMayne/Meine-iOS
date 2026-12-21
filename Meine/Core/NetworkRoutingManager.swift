@@ -1088,7 +1088,7 @@ struct NetworkRoutingSettingsView: View {
         } header: {
             Text("DNS mã hoá")
         } footer: {
-            Text("DNS chỉ áp dụng bên trong Meine và không làm chậm tốc độ tải phim. Xuất .mobileconfig nếu muốn áp dụng cho cả WebView và trình phát hệ thống.")
+            Text("Áp dụng trong Meine. Xuất .mobileconfig để bật toàn máy.")
         }
         .meineGlassListRow()
     }
@@ -1272,7 +1272,7 @@ struct NetworkRoutingSettingsView: View {
         } header: {
             Text("Proxy / Relay trong app")
         } footer: {
-            Text("Hỗ trợ định dạng dán nhanh: socks5://user:pass@host:port, http://host:port, https://host:port hoặc URL Cloudflare Worker. Mật khẩu và Token được lưu trong Keychain.")
+            Text("Hỗ trợ dán socks5://, http://, https:// hoặc Worker URL. Lưu an toàn trong Keychain.")
         }
         .meineGlassListRow()
     }
@@ -1325,7 +1325,7 @@ struct NetworkRoutingSettingsView: View {
         } header: {
             Text("VPN hệ thống")
         } footer: {
-            Text("Bản IPA cài ngoài không được iOS cấp quyền tạo VPN toàn máy bên trong app. Với trang bị chặn SNI, dùng Proxy/Worker ở trên hoặc bật 1.1.1.1 (WARP).")
+            Text("Dùng Proxy/Worker ở trên hoặc bật 1.1.1.1 (WARP) khi trang bị chặn SNI.")
         }
         .meineGlassListRow()
     }

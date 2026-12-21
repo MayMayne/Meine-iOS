@@ -26,9 +26,9 @@ enum ToolsHubRoute: String, Hashable, Identifiable {
 }
 
 private enum ToolsHubCategory: String, CaseIterable, Identifiable {
-    case musicAndMP3Tag = "Âm thanh & Nhạc · MP3tag"
-    case videoAndMedia = "Video & Chuyển đổi"
-    case filesAndTransfer = "Quản lý File & Truyền tải"
+    case musicAndMP3Tag = "Nhạc & Lyrics"
+    case videoAndMedia = "Video & Media"
+    case filesAndTransfer = "Tệp & Mạng LAN"
 
     var id: String { rawValue }
 
@@ -72,12 +72,12 @@ private struct ToolsHubItem: Identifiable {
 
 private enum ToolsHubCatalog {
     static let allItems: [ToolsHubItem] = [
-        // 1. Âm thanh & Nhạc · MP3tag
+        // 1. Nhạc & Lyrics
         ToolsHubItem(
             route: .musicTagEditor,
             category: .musicAndMP3Tag,
-            title: "Sửa thẻ nhạc · MP3tag",
-            subtitle: "Sửa ID3/M4A hàng loạt, bìa, lời, tách/đổi tên tệp",
+            title: "Thẻ nhạc & Bìa HD",
+            subtitle: "ID3/M4A · Đổi tên · Bìa",
             symbol: "tag.fill",
             tint: Color(hex: "#EC4899"),
             keywords: "mp3tag id3 m4a tag editor metadata cover artwork rename batch sua the nhac"
@@ -85,8 +85,8 @@ private enum ToolsHubCatalog {
         ToolsHubItem(
             route: .musicAutoMatch,
             category: .musicAndMP3Tag,
-            title: "Nhận diện & Tự điền thẻ",
-            subtitle: "ShazamKit quét tệp/micro & tìm ảnh bìa HD",
+            title: "Nhận diện bài hát",
+            subtitle: "Micro · Quét tệp · Bìa HD",
             symbol: "shazam.logo.fill",
             tint: Color(hex: "#0EA5E9"),
             keywords: "shazam shazamkit fingerprint auto match recognize identify cover art itunes nhan dien bai hat"
@@ -94,8 +94,8 @@ private enum ToolsHubCatalog {
         ToolsHubItem(
             route: .musicLibraryCheckup,
             category: .musicAndMP3Tag,
-            title: "Kiểm tra thư viện nhạc",
-            subtitle: "Tìm bài thiếu thẻ, thiếu bìa & phát hiện trùng lặp",
+            title: "Kiểm tra kho nhạc",
+            subtitle: "Thiếu thẻ · Dọn trùng lặp",
             symbol: "checkmark.shield.fill",
             tint: Color(hex: "#10B981"),
             keywords: "checkup library missing tags duplicates audit kiem tra thu vien trung lap"
@@ -104,18 +104,18 @@ private enum ToolsHubCatalog {
             route: .lyricsEditor,
             category: .musicAndMP3Tag,
             title: "Biên tập Lyrics",
-            subtitle: "Chỉnh sửa lời LRC đồng bộ & nhúng vào tệp nhạc",
+            subtitle: "Chỉnh LRC · Nhúng vào bài",
             symbol: "music.quarternote.3",
             tint: Color(hex: "#F43F5E"),
             keywords: "lyrics lrc editor audio music loi bai hat"
         ),
 
-        // 2. Video & Chuyển đổi
+        // 2. Video & Media
         ToolsHubItem(
             route: .videoAudioExtractor,
             category: .videoAndMedia,
             title: "Tách nhạc từ Video",
-            subtitle: "Xuất M4A/WAV & tự cắt 3 giây cuối (outro)",
+            subtitle: "Xuất M4A/WAV · Cắt outro",
             symbol: "waveform.path.badge.plus",
             tint: Color(hex: "#F97316"),
             keywords: "extract audio video to mp3 m4a wav outro trim tach nhac tu video"
@@ -123,67 +123,58 @@ private enum ToolsHubCatalog {
         ToolsHubItem(
             route: .videoTools,
             category: .videoAndMedia,
-            title: "Công cụ Video Offline",
-            subtitle: "FPS, HDR, ghép, đảo ngược, nén, Live Photo",
+            title: "Studio Video",
+            subtitle: "FPS · HDR · Ghép · Trích SRT",
             symbol: "film.stack",
             tint: Color(hex: "#8B5CF6"),
-            keywords: "video fps hdr merge reverse compress live photo offline"
+            keywords: "video fps hdr merge reverse compress live photo srt subtitle offline"
         ),
         ToolsHubItem(
             route: .mediaConverter,
             category: .videoAndMedia,
-            title: "Cắt/Ghép & Chuyển đổi",
-            subtitle: "Chuyển định dạng video & âm thanh cục bộ",
+            title: "Cắt, Ghép & Đổi định dạng",
+            subtitle: "Âm thanh · Video · Ảnh",
             symbol: "scissors",
             tint: Color(hex: "#A855F7"),
-            keywords: "trim merge convert mp4 mp3 m4a wav audio media converter cat ghep"
-        ),
-        ToolsHubItem(
-            route: .mediaCompression,
-            category: .videoAndMedia,
-            title: "Nén ảnh & PDF",
-            subtitle: "Giảm dung lượng ảnh & tài liệu nhanh gọn",
-            symbol: "doc.zipper",
-            tint: Color(hex: "#EF4444"),
-            keywords: "compress image pdf jpeg heic png resize nen giam dung luong"
+            keywords: "trim merge convert mp4 mp3 m4a wav audio image media converter cat ghep nen"
         ),
         ToolsHubItem(
             route: .gifStudio,
             category: .videoAndMedia,
             title: "Studio GIF",
-            subtitle: "Ảnh/Video → GIF động & tách khung PNG",
+            subtitle: "Video/Ảnh ↔ GIF · Tách PNG",
             symbol: "photo.stack",
             tint: Color(hex: "#14B8A6"),
             keywords: "gif studio animate frames video to gif extract png tao gif tach khung"
         ),
 
-        // 3. Quản lý File & Truyền tải
+        // 3. Tệp & Mạng LAN
         ToolsHubItem(
             route: .fileManager,
             category: .filesAndTransfer,
-            title: "Trình quản lý File",
-            subtitle: "Duyệt, giải nén ZIP/RAR/7Z & quản lý tệp cục bộ",
+            title: "Quản lý tệp",
+            subtitle: "Thư mục · ZIP / RAR / 7Z",
             symbol: "folder.fill",
             tint: Color(hex: "#0EA5E9"),
             keywords: "file manager browser zip archive folder documents quan ly tep"
         ),
         ToolsHubItem(
-            route: .trash,
-            category: .filesAndTransfer,
-            title: "Thùng rác (30 ngày)",
-            subtitle: "Khôi phục hoặc dọn tệp đã xóa tạm",
-            symbol: "trash.fill",
-            tint: Color(hex: "#64748B"),
-            keywords: "trash recycle bin restore delete 30 days thung rac khoi phuc"
-        ),
-        ToolsHubItem(
             route: .wifiServer,
             category: .filesAndTransfer,
-            title: "Máy chủ Wi-Fi / WebDAV",
-            subtitle: "Truyền tệp tốc độ cao qua mạng LAN",
+            title: "Wi-Fi / WebDAV",
+            subtitle: "Truyền tệp qua mạng LAN",
             symbol: "wifi",
             tint: Color(hex: "#0284C7"),
             keywords: "wifi webdav http lan server transfer upload download may chu"
+        ),
+        ToolsHubItem(
+            route: .trash,
+            category: .filesAndTransfer,
+            title: "Thùng rác",
+            subtitle: "Khôi phục trong 30 ngày",
+            symbol: "trash.fill",
+            tint: Color(hex: "#64748B"),
+            keywords: "trash recycle bin restore delete 30 days thung rac khoi phuc"
         )
     ]
 }
@@ -261,57 +252,48 @@ struct ToolsHubView: View {
             return matches.isEmpty ? nil : CategoryGroup(category: category, items: matches)
         }
         let columns = [
-            GridItem(.flexible(), spacing: 12),
-            GridItem(.flexible(), spacing: 12)
+            GridItem(.flexible(), spacing: 11),
+            GridItem(.flexible(), spacing: 11)
         ]
 
         return ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                heroHeaderCard
-
+            VStack(alignment: .leading, spacing: 18) {
                 searchBar
 
                 if groupedCategories.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 32, weight: .light))
+                            .font(.system(size: 28, weight: .light))
                             .foregroundStyle(secondaryInk)
-                        Text("Không tìm thấy công cụ phù hợp với \"\(searchQuery)\"")
+                        Text("Không tìm thấy \"\(searchQuery)\"")
                             .font(.subheadline)
                             .foregroundStyle(secondaryInk)
-                            .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(32)
+                    .padding(28)
                     .meineSurface(.scrollCard, cornerRadius: cardRadius)
                 } else {
                     ForEach(groupedCategories) { group in
                         let category = group.category
                         let items = group.items
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 7) {
                                 Image(systemName: category.symbol)
-                                    .font(.subheadline.weight(.semibold))
+                                    .font(.caption.weight(.bold))
                                     .foregroundStyle(category.tint)
                                 Text(category.rawValue)
-                                    .font(.headline.weight(.bold))
+                                    .font(.subheadline.weight(.bold))
                                     .foregroundStyle(ink)
                                 Spacer()
-                                Text("\(items.count)")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(category.tint.opacity(0.14), in: Capsule())
-                                    .foregroundStyle(category.tint)
                             }
                             .padding(.horizontal, 2)
 
-                            LazyVGrid(columns: columns, spacing: 12) {
+                            LazyVGrid(columns: columns, spacing: 11) {
                                 ForEach(items) { item in
                                     NavigationLink(value: item.route) {
                                         toolCard(item)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.965))
                                 }
                             }
                         }
@@ -335,49 +317,17 @@ struct ToolsHubView: View {
         }
     }
 
-    private var heroHeaderCard: some View {
-        HStack(spacing: 14) {
-            MeineIconBadge(
-                systemName: "wrench.and.screwdriver.fill",
-                tint: accent,
-                size: 46,
-                cornerRadius: controlRadius + 2
-            )
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text("Hộp công cụ Media & File")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(ink)
-                    Text("Gọn nhẹ")
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.green.opacity(0.16), in: Capsule())
-                        .foregroundStyle(.green)
-                }
-                Text("Sửa thẻ nhạc MP3tag, nhận diện ShazamKit, tách nhạc từ video, chuyển đổi media & quản lý tệp cục bộ.")
-                    .font(.caption)
-                    .foregroundStyle(secondaryInk)
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(14)
-        .meineSurface(.scrollCard, cornerRadius: cardRadius)
-    }
-
     private var searchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(secondaryInk)
-            TextField("Tìm công cụ (MP3tag, Shazam, tách nhạc, GIF, File…)", text: $searchQuery)
+            TextField("Tìm công cụ…", text: $searchQuery)
                 .font(.subheadline)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             if !searchQuery.isEmpty {
                 Button {
-                    searchQuery = ""
+                    withAnimation(MeineMotion.quickState) { searchQuery = "" }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(secondaryInk)
@@ -391,21 +341,21 @@ struct ToolsHubView: View {
     }
 
     private func toolCard(_ item: ToolsHubItem) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack {
                 MeineIconBadge(
                     systemName: item.symbol,
                     tint: item.tint,
-                    size: 38,
+                    size: 36,
                     cornerRadius: controlRadius
                 )
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(secondaryInk.opacity(0.65))
+                    .foregroundStyle(secondaryInk.opacity(0.55))
             }
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(ink)
@@ -413,16 +363,15 @@ struct ToolsHubView: View {
                     .multilineTextAlignment(.leading)
 
                 Text(item.subtitle)
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundStyle(secondaryInk)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                    .lineLimit(1)
             }
 
             Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
-        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 106, alignment: .topLeading)
+        .padding(13)
         .meineSurface(.scrollCard, cornerRadius: cardRadius)
     }
 

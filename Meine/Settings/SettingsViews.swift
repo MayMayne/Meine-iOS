@@ -117,26 +117,23 @@ struct SettingsRootView: View {
                         route: .toolsHub,
                         symbol: "wrench.and.screwdriver.fill",
                         title: "Hộp công cụ Offline",
-                        detail: app.hiddenRootTabs.contains(.tools) ? "Tab đang ẩn" : "16 công cụ",
-                        subtitle: app.hiddenRootTabs.contains(.tools)
-                            ? "Đang ẩn trên thanh Tab · Mở nhanh 16 công cụ cục bộ"
-                            : "Ảnh, PDF, Video, Audio, QR, JSON, Markdown & SQLite"
+                        detail: app.hiddenRootTabs.contains(.tools) ? "Tab đang ẩn" : "11 công cụ"
                     )
 
                     settingsRow(
                         route: .trash,
                         symbol: "trash.fill",
                         title: "Thùng rác (30 ngày)",
-                        detail: (trashManager?.itemCount ?? 0) > 0 ? (trashManager?.formattedTotalSize ?? "") : "",
-                        subtitle: "\(trashManager?.itemCount ?? 0) mục · Tự dọn sau 30 ngày"
+                        detail: (trashManager?.itemCount ?? 0) > 0
+                            ? "\(trashManager?.itemCount ?? 0) mục · \(trashManager?.formattedTotalSize ?? "")"
+                            : "Trống"
                     )
 
                     settingsRow(
                         route: .wifiServer,
                         symbol: "wifi",
                         title: "Máy chủ Wi-Fi / WebDAV",
-                        detail: (wifiServer?.isRunning ?? false) ? "Đang bật" : "",
-                        subtitle: wifiServer?.serverURLString ?? "Truyền file không dây qua trình duyệt & WebDAV"
+                        detail: wifiServer?.serverURLString ?? ((wifiServer?.isRunning ?? false) ? "Đang bật" : "Tắt")
                     )
 
                     settingsRow(
@@ -3175,7 +3172,7 @@ struct LinkedStorageSettingsView: View {
                     }
                 }
             } footer: {
-                Text("Tự động phát hiện các thiết bị quảng bá Bonjour `_smb._tcp` và `_webdav._tcp` trong mạng Wi-Fi cục bộ.")
+                Text("Tự tìm máy chủ SMB & WebDAV cùng mạng Wi-Fi.")
             }
 
             Section {
@@ -4541,7 +4538,7 @@ struct HistoryPrivacySettingsView: View {
         } header: {
             Text("Không lưu lịch sử theo nguồn")
         } footer: {
-            Text("Khi bật, tiến trình xem/đọc mới và widget của nguồn hoặc trang đó sẽ không được lưu lại.")
+            Text("Nguồn được bật sẽ không lưu tiến trình xem/đọc mới.")
         }
         .meineGlassListRow()
     }
@@ -4891,21 +4888,14 @@ struct TabMenuOrderSettingsView: View {
             } header: {
                 Text("Thứ tự & Hiển thị Tab chính")
             } footer: {
-                Text("Nhấn Sửa để kéo thả sắp xếp trực tiếp, hoặc dùng mũi tên lên/xuống. Tab Nguồn và Cài đặt được khóa cố định để bạn luôn có thể điều hướng.")
+                Text("Nhấn Sửa để kéo thả. Tab Nguồn và Cài đặt luôn hiển thị.")
             }
             .meineGlassListRow()
 
             Section {
-                Toggle(isOn: $app.rememberLastOpenedTab) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Nhớ tab mở gần nhất")
-                            .font(.subheadline.weight(.medium))
-                        Text("Tự động mở lại tab bạn đang dùng ở phiên trước khi khởi chạy ứng dụng.")
-                            .font(.caption2)
-                            .foregroundStyle(app.theme.secondaryInkColor)
-                    }
-                }
-                .tint(app.theme.filledAccentColor)
+                Toggle("Nhớ tab mở gần nhất", isOn: $app.rememberLastOpenedTab)
+                    .font(.subheadline.weight(.medium))
+                    .tint(app.theme.filledAccentColor)
 
                 Button {
                     HapticTap.success()
@@ -4964,26 +4954,6 @@ struct AlternateAppIconsSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 12) {
-                    MeineIconBadge(
-                        systemName: "app.dashed",
-                        tint: app.theme.filledAccentColor,
-                        size: 42,
-                        cornerRadius: app.theme.controlCornerRadius + 2
-                    )
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Tùy biến biểu tượng màn hình chính")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(app.theme.inkColor)
-                        Text("Chọn 1 trong \(MeineAlternateAppIcon.allCases.count) phong cách biểu tượng cho Meine trên Màn hình chính iOS.")
-                            .font(.caption)
-                            .foregroundStyle(app.theme.secondaryInkColor)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(14)
-                .meineSurface(.scrollCard, cornerRadius: app.theme.cardCornerRadius, border: app.theme.hairlineBorderColor)
-
                 if let statusMessage {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
@@ -5262,7 +5232,7 @@ struct PerformanceThermalSettingsView: View {
                     Text("Dọn bộ nhớ tức thì")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(app.theme.inkColor)
-                    Text("Xóa ảnh đã giải mã trong RAM, phân đoạn HLS nóng, bộ đệm proxy cục bộ và thông báo các mô-đun đang nghỉ giải phóng tài nguyên.")
+                    Text("Xóa đệm ảnh RAM, phân đoạn video tạm và giải phóng bộ nhớ.")
                         .font(.caption)
                         .foregroundStyle(app.theme.secondaryInkColor)
 

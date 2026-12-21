@@ -15525,4 +15525,155 @@ final class MeineLogicTests: XCTestCase {
             host.view.layoutIfNeeded()
         }
     }
+
+    // MARK: - Meine v6.6.8 Tests
+
+    func testV668MusicCoverHydratorNormalizationAndDetection() {
+        // 1) Regional Spotify CDN & thumbnail size upgrade -> universal 640x640 HD i.scdn.co
+        XCTAssertEqual(
+            MeineMusicCoverHydrator.normalizeArtworkURL("https://image-cdn-fa.spotifycdn.com/image/ab67616d00001e02abc123def456"),
+            "https://i.scdn.co/image/ab67616d0000b273abc123def456"
+        )
+        XCTAssertEqual(
+            MeineMusicCoverHydrator.normalizeArtworkURL("http://image-cdn-ak.spotifycdn.com/image/ab67616d00004851xyz789"),
+            "https://i.scdn.co/image/ab67616d0000b273xyz789"
+        )
+        // 2) Apple/iTunes low-res artwork upgraded to 600x600 HD
+        XCTAssertEqual(
+            MeineMusicCoverHydrator.normalizeArtworkURL("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/100x100bb.jpg"),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/600x600bb.jpg"
+        )
+        XCTAssertNil(MeineMusicCoverHydrator.normalizeArtworkURL("   "))
+
+        // 3) Spotify track ID extraction
+        let spItem = CatalogItem(
+            id: "mf_spotify_sp_2plbrEY59IikOBgBGLjaoe",
+            title: "Die With A Smile",
+            subtitle: "Lady Gaga, Bruno Mars",
+            kind: .music,
+            symbol: "music.note",
+            coverURL: nil,
+            artist: "Lady Gaga, Bruno Mars"
+        )
+        XCTAssertEqual(MeineMusicCoverHydrator.extractSpotifyTrackID(from: spItem), "2plbrEY59IikOBgBGLjaoe")
+
+        let nonSpItem = CatalogItem(
+            id: "mf_zing_ZW123456",
+            title: "Chạy Ngay Đi",
+            subtitle: "Sơn Tùng M-TP",
+            kind: .music,
+            symbol: "music.note",
+            coverURL: "https://i.scdn.co/image/ab67616d0000b273unique1"
+        )
+        XCTAssertNil(MeineMusicCoverHydrator.extractSpotifyTrackID(from: nonSpItem))
+
+        // 4) Detect repeated generic playlist cover (>=4 duplicates) & charts-images placeholder while preserving unique real covers
+        let sharedPlaylistCover = "https://i.scdn.co/image/ab67706c0000da84sharedplaylist"
+        var batch: [CatalogItem] = (0..<6).map { idx in
+            CatalogItem(
+                id: "mf_spotify_sp_\(String(format: "%022d", idx))",
+                title: "Track \(idx)",
+                subtitle: "Artist \(idx)",
+                kind: .music,
+                symbol: "music.note",
+                coverURL: sharedPlaylistCover
+            )
+        }
+        let realTrack = CatalogItem(
+            id: "mf_spotify_sp_1111111111111111111111",
+            title: "Real Cover Track",
+            subtitle: "Artist Real",
+            kind: .music,
+            symbol: "music.note",
+            coverURL: "https://i.scdn.co/image/ab67616d0000b273realunique999"
+        )
+        let chartPlaceholder = CatalogItem(
+            id: "mf_spotify_sp_2222222222222222222222",
+            title: "Chart Track",
+            subtitle: "Artist Chart",
+            kind: .music,
+            symbol: "music.note",
+            coverURL: "https://charts-images.scdn.co/assets/locale_en/regional/daily/region_vn_default.jpg"
+        )
+        batch.append(realTrack)
+        batch.append(chartPlaceholder)
+
+        let repeated = MeineMusicCoverHydrator.repeatedFallbackCovers(in: batch)
+        XCTAssertTrue(repeated.contains(sharedPlaylistCover))
+        XCTAssertTrue(MeineMusicCoverHydrator.needsHydration(item: batch[0], repeatedFallbackCovers: repeated))
+        XCTAssertTrue(MeineMusicCoverHydrator.needsHydration(item: spItem, repeatedFallbackCovers: repeated))
+        XCTAssertTrue(MeineMusicCoverHydrator.needsHydration(item: chartPlaceholder, repeatedFallbackCovers: repeated))
+        XCTAssertFalse(MeineMusicCoverHydrator.needsHydration(item: realTrack, repeatedFallbackCovers: repeated))
+    }
+
+    func testV668IntegratedToolsAndMeineMotionSanity() {
+        XCTAssertTrue(MusicTagFileEngine.videoExtensions.contains("mp4"))
+        XCTAssertTrue(MusicTagFileEngine.videoExtensions.contains("mov"))
+        XCTAssertTrue(MusicTagFileEngine.videoExtensions.contains("mkv"))
+        XCTAssertTrue(MusicTagFileEngine.audioExtensions.contains("mp3"))
+        XCTAssertTrue(MusicTagFileEngine.audioExtensions.contains("m4a"))
+        XCTAssertTrue(MusicTagFileEngine.audioExtensions.contains("flac"))
+
+        let cand = MusicAutoMatchCandidate(
+            id: "it_1",
+            title: "Nơi Này Có Anh",
+            artist: "Sơn Tùng M-TP",
+            album: "m-tp M-TP",
+            genre: "Pop",
+            year: "2017",
+            artworkURL: URL(string: "https://is1-ssl.mzstatic.com/image/thumb/1000x1000bb.jpg"),
+            sourceLabel: "iTunes"
+        )
+        XCTAssertEqual(cand.sourceLabel, "iTunes")
+        XCTAssertLessThanOrEqual(MeineMotion.staggerDelay(for: 20), 0.20)
+    }
+
+    @MainActor
+    func testV668SpatialDepthVisualizersRenderCleanly() {
+        let vizWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let spatialPresets: [AudioVisualizerPreset] = [
+            .audioTunnel, .prismBars, .neonSkyline, .liquidEQ,
+            .floatingCapsules, .solarHalo, .pulseRings, .nebulaParticles
+        ]
+        for preset in spatialPresets {
+            let host = UIHostingController(rootView: AudioVisualizerCanvasView(
+                preset: preset,
+                palette: preset.defaultPalette,
+                isPlaying: false,
+                accentColors: [Color(hex: "#00F0FF"), Color(hex: "#FF2A85")],
+                spectrumProvider: { [Float](repeating: 0.45, count: 48) },
+                waveformProvider: { [Float](repeating: 0.25, count: 64) }
+            ))
+            vizWindow.rootViewController = host
+            vizWindow.makeKeyAndVisible()
+            host.view.frame = vizWindow.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+
+        // Also verify full-screen visualizer with album-art ambient atmosphere coupling
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64))
+        let sampleArt = renderer.image { ctx in
+            UIColor.systemPink.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let fsHost = UIHostingController(rootView: AudioVisualizerFullScreenView(
+            trackTitle: "Test Track",
+            trackArtist: "Test Artist",
+            artworkImage: sampleArt,
+            accentColors: [.pink, .cyan],
+            isPlaying: false,
+            spectrumProvider: { [Float](repeating: 0.5, count: 48) },
+            preset: .constant(.nebulaParticles),
+            palette: .constant(.albumAuto),
+            onPrevious: {},
+            onTogglePlay: {},
+            onNext: {}
+        ))
+        vizWindow.rootViewController = fsHost
+        vizWindow.makeKeyAndVisible()
+        fsHost.view.frame = vizWindow.bounds
+        fsHost.view.setNeedsLayout()
+        fsHost.view.layoutIfNeeded()
+    }
 }

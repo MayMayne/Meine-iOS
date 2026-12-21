@@ -174,10 +174,19 @@ extension View {
 
 private struct ToolsLyricsEditorDestination: View {
     @Environment(AppModel.self) private var app
+    @State private var pickedLocalURL: URL? = nil
+    @State private var pickedTitle: String? = nil
+    @State private var pickedArtist: String? = nil
+    @State private var pickedInitialLyrics: String? = nil
+    @State private var showAudioPicker = false
 
     var body: some View {
         let active = app.activeAudioItem
+        let effectiveURL = pickedLocalURL ?? app.audioEngine.resolvedLocalEngineURL
+        let effectiveTitle = pickedTitle ?? active?.title ?? "Biên tập Lyrics"
+        let effectiveArtist = pickedArtist ?? active?.artist ?? active?.subtitle
         let initialLyrics: String = {
+            if let pickedInitialLyrics { return pickedInitialLyrics }
             guard let active,
                   app.activeLyrics.trackID == active.id,
                   !app.activeLyrics.lines.isEmpty else {
@@ -190,36 +199,77 @@ private struct ToolsLyricsEditorDestination: View {
                 return line.text
             }.joined(separator: "\n")
         }()
-        LyricsEditorSheet(
-            trackTitle: active?.title ?? "Lời bài hát",
-            trackArtist: active?.artist ?? active?.subtitle,
-            trackID: active?.id ?? "standalone",
-            localAudioURL: app.audioEngine.resolvedLocalEngineURL,
-            initialText: initialLyrics,
-            currentTimeProvider: {
-                MainActor.assumeIsolated { app.audioEngine.effectiveAudioSeconds }
-            },
-            onApplyLyrics: { _, parsed in
-                MainActor.assumeIsolated {
-                    if let active {
-                        app.activeLyrics.update(
-                            trackID: active.id,
-                            title: active.title,
-                            artist: active.artist ?? active.subtitle,
-                            lines: parsed.lines,
-                            syncMode: parsed.syncMode,
-                            format: parsed.format,
-                            aiTranslations: [:],
-                            showAITranslation: app.activeLyrics.showAITranslation,
-                            timeOffset: app.activeLyrics.timeOffset
-                        )
+
+        VStack(spacing: 0) {
+            if effectiveURL == nil {
+                HStack(spacing: 10) {
+                    Text("Chưa gắn tệp nhạc")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        HapticTap.light()
+                        showAudioPicker = true
+                    } label: {
+                        Label("Chọn từ Kho Meine", systemImage: "music.note.list")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(app.theme.filledAccentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(app.theme.filledAccentColor)
                     }
-                    app.showHUD("Đã áp dụng lời bài hát")
+                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
             }
-        )
+
+            LyricsEditorSheet(
+                trackTitle: effectiveTitle,
+                trackArtist: effectiveArtist,
+                trackID: pickedLocalURL?.lastPathComponent ?? active?.id ?? "standalone",
+                localAudioURL: effectiveURL,
+                initialText: initialLyrics,
+                currentTimeProvider: {
+                    MainActor.assumeIsolated { app.audioEngine.effectiveAudioSeconds }
+                },
+                onApplyLyrics: { _, parsed in
+                    MainActor.assumeIsolated {
+                        if let active, pickedLocalURL == nil {
+                            app.activeLyrics.update(
+                                trackID: active.id,
+                                title: active.title,
+                                artist: active.artist ?? active.subtitle,
+                                lines: parsed.lines,
+                                syncMode: parsed.syncMode,
+                                format: parsed.format,
+                                aiTranslations: [:],
+                                showAITranslation: app.activeLyrics.showAITranslation,
+                                timeOffset: app.activeLyrics.timeOffset
+                            )
+                        }
+                        app.showHUD("Đã áp dụng lời bài hát")
+                    }
+                }
+            )
+            .id(pickedLocalURL?.path ?? active?.id ?? "standalone")
+        }
         .toolbar(.hidden, for: .navigationBar)
         .hidesMeineTabBar()
+        .sheet(isPresented: $showAudioPicker) {
+            MeineMediaFilePickerSheet(kind: .audio, allowsMultiple: false, initiallySelected: []) { urls in
+                guard let url = urls.first else { return }
+                Task {
+                    let (rec, _) = await MusicTagFileEngine.loadRecord(for: url)
+                    await MainActor.run {
+                        pickedLocalURL = url
+                        pickedTitle = rec.title.isEmpty ? url.deletingPathExtension().lastPathComponent : rec.title
+                        pickedArtist = rec.artist.isEmpty ? nil : rec.artist
+                        pickedInitialLyrics = rec.lyrics
+                    }
+                }
+            }
+        }
     }
 }
 

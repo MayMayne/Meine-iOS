@@ -6743,7 +6743,8 @@ enum MeineMusicUpstreamEngine {
             default:
                 items = []
             }
-            return CatalogPageResult(items: items, hasNextPage: items.count >= 20, nextPage: page + 1, error: nil)
+            let hydrated = await MeineMusicCoverHydrator.shared.hydrateCovers(for: items)
+            return CatalogPageResult(items: hydrated, hasNextPage: hydrated.count >= 20, nextPage: page + 1, error: nil)
         }
 
         guard engine == .musicfree,
@@ -6771,6 +6772,7 @@ enum MeineMusicUpstreamEngine {
             let searchRes = await search(upstreamID: upstreamID, config: config, query: fallbackQuery, page: page)
             collected = searchRes.items
         }
+        collected = await MeineMusicCoverHydrator.shared.hydrateCovers(for: collected)
         return CatalogPageResult(items: collected, hasNextPage: collected.count >= 15, nextPage: page + 1, error: nil)
     }
 
@@ -6804,7 +6806,8 @@ enum MeineMusicUpstreamEngine {
             default:
                 items = []
             }
-            return (items, nil)
+            let hydrated = await MeineMusicCoverHydrator.shared.hydrateCovers(for: items)
+            return (hydrated, nil)
         }
 
         guard engine == .musicfree,
@@ -6825,7 +6828,8 @@ enum MeineMusicUpstreamEngine {
         }
         let rows = res["data"]?.array ?? res.array ?? []
         let mapped = rows.compactMap { mapMusicFreeTrack($0, pluginKey: key, siteName: siteName, scriptURL: scriptURL) }
-        return (mapped, nil)
+        let hydrated = await MeineMusicCoverHydrator.shared.hydrateCovers(for: mapped)
+        return (hydrated, nil)
     }
 
     // MARK: Album / Playlist Detail Hydration
@@ -6846,8 +6850,9 @@ enum MeineMusicUpstreamEngine {
             budgetSeconds: 9.0
         ) else { return nil }
         let list = res["musicList"]?.array ?? res["data"]?.array ?? []
-        let tracks = list.compactMap { mapMusicFreeTrack($0, pluginKey: parsed.pluginKey, siteName: source.name, scriptURL: parsed.scriptURL) }
+        var tracks = list.compactMap { mapMusicFreeTrack($0, pluginKey: parsed.pluginKey, siteName: source.name, scriptURL: parsed.scriptURL) }
         guard !tracks.isEmpty else { return nil }
+        tracks = await MeineMusicCoverHydrator.shared.hydrateCovers(for: tracks)
         var copy = work
         copy.episodes = tracks
         return copy
@@ -7683,7 +7688,9 @@ enum MeineMusicUpstreamEngine {
         let id = row["id"]?.stringified ?? row["songmid"]?.stringified ?? StableHash.sha256Hex(of: "\(pluginKey)|\(title)").prefix(12).description
         let artist = (row["artist"]?.string ?? row["singer"]?.string ?? siteName).trimmingCharacters(in: .whitespacesAndNewlines)
         let album = row["album"]?.string
-        let artwork = row["artwork"]?.string ?? row["cover"]?.string ?? row["pic"]?.string
+        let artwork = MeineMusicCoverHydrator.normalizeArtworkURL(
+            row["artwork"]?.string ?? row["cover"]?.string ?? row["pic"]?.string
+        )
         var dur = row["duration"]?.double
         if let d = dur, d > 36000 { dur = d / 1000.0 } // normalize ms -> sec
         let rawDirectURL = row["url"]?.string
@@ -7730,6 +7737,242 @@ enum MeineMusicUpstreamEngine {
         if low.contains(".ogg") { return "audio/ogg" }
         if low.contains(".mp3") { return "audio/mpeg" }
         return quality == .losslessFLAC || quality == .hiRes ? "audio/flac" : "audio/mpeg"
+    }
+}
+
+// MARK: - Concurrent HD Music Artwork Hydrator (Spotify oEmbed + iTunes + Deezer)
+
+actor MeineMusicCoverHydrator {
+    static let shared = MeineMusicCoverHydrator()
+
+    private var cache: [String: String] = [:]
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4.2
+        cfg.timeoutIntervalForResource = 8.0
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.httpShouldUsePipelining = true
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        return URLSession(configuration: cfg)
+    }()
+
+    nonisolated static func normalizeArtworkURL(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.lowercased().hasPrefix("http://") {
+            s = "https://" + s.dropFirst(7)
+        }
+        guard s.lowercased().hasPrefix("https://") else { return nil }
+        // Normalize regional Spotify CDN hosts (image-cdn-fa/ak.spotifycdn.com) -> universal i.scdn.co
+        if let regex = try? NSRegularExpression(pattern: #"^https://image-cdn-[^/]+\.spotifycdn\.com/image/"#, options: [.caseInsensitive]) {
+            let range = NSRange(s.startIndex..., in: s)
+            s = regex.stringByReplacingMatches(in: s, range: range, withTemplate: "https://i.scdn.co/image/")
+        }
+        // Upgrade Spotify 300px/64px thumbnails to 640x640 HD
+        s = s.replacingOccurrences(of: "ab67616d00001e02", with: "ab67616d0000b273")
+        s = s.replacingOccurrences(of: "ab67616d00004851", with: "ab67616d0000b273")
+        // Upgrade Apple/iTunes low-res artwork to 600x600 HD
+        if let itRegex = try? NSRegularExpression(pattern: #"/\d+x\d+bb\.(jpg|png|webp)"#, options: [.caseInsensitive]) {
+            let range = NSRange(s.startIndex..., in: s)
+            s = itRegex.stringByReplacingMatches(in: s, range: range, withTemplate: "/600x600bb.$1")
+        }
+        return s
+    }
+
+    nonisolated static func extractSpotifyTrackID(from item: CatalogItem) -> String? {
+        // Matches e.g. "mf_spotify_sp_2plbrEY59IikOBgBGLjaoe" or "sp_2plbrEY59IikOBgBGLjaoe"
+        if let range = item.id.range(of: "sp_") {
+            let candidate = String(item.id[range.upperBound...])
+            if candidate.count == 22, candidate.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func repeatedFallbackCovers(in items: [CatalogItem]) -> Set<String> {
+        var counts: [String: Int] = [:]
+        for item in items {
+            guard let cov = normalizeArtworkURL(item.coverURL) else { continue }
+            counts[cov, default: 0] += 1
+        }
+        var repeated: Set<String> = []
+        for (url, count) in counts {
+            if count >= 4 || url.lowercased().contains("charts-images.scdn.co") {
+                repeated.insert(url)
+            }
+        }
+        return repeated
+    }
+
+    nonisolated static func needsHydration(item: CatalogItem, repeatedFallbackCovers: Set<String>) -> Bool {
+        guard let normalized = normalizeArtworkURL(item.coverURL) else { return true }
+        if normalized.lowercased().contains("charts-images.scdn.co") { return true }
+        if repeatedFallbackCovers.contains(normalized) { return true }
+        return false
+    }
+
+    func hydrateCovers(for rawItems: [CatalogItem], maxConcurrency: Int = 10) async -> [CatalogItem] {
+        guard !rawItems.isEmpty else { return rawItems }
+
+        // 1) Normalize all existing URLs immediately
+        var items = rawItems.map { item -> CatalogItem in
+            var copy = item
+            copy.coverURL = Self.normalizeArtworkURL(item.coverURL)
+            return copy
+        }
+
+        let repeated = Self.repeatedFallbackCovers(in: items)
+        var pendingIndices: [Int] = []
+        pendingIndices.reserveCapacity(items.count)
+
+        for idx in items.indices {
+            guard Self.needsHydration(item: items[idx], repeatedFallbackCovers: repeated) else { continue }
+            let cacheKey = Self.cacheKey(for: items[idx])
+            if let hit = cache[cacheKey] {
+                items[idx].coverURL = hit
+            } else {
+                pendingIndices.append(idx)
+            }
+        }
+
+        guard !pendingIndices.isEmpty else { return items }
+
+        // 2) Resolve all remaining missing/playlist-placeholder covers concurrently via bounded TaskGroup
+        let workerLimit = max(1, min(maxConcurrency, pendingIndices.count))
+        let snapshot = items
+        var resolvedByIndex: [Int: (key: String, url: String)] = [:]
+
+        await withTaskGroup(of: (Int, String, String?)?.self) { group in
+            var nextCursor = 0
+
+            func enqueueNext() {
+                guard nextCursor < pendingIndices.count else { return }
+                let idx = pendingIndices[nextCursor]
+                nextCursor += 1
+                let item = snapshot[idx]
+                let key = Self.cacheKey(for: item)
+                let sess = self.session
+                group.addTask {
+                    let cover = await Self.resolveSingleCover(for: item, session: sess)
+                    return (idx, key, cover)
+                }
+            }
+
+            for _ in 0..<workerLimit {
+                enqueueNext()
+            }
+
+            for await result in group {
+                if let (idx, key, url) = result, let url, !url.isEmpty {
+                    resolvedByIndex[idx] = (key, url)
+                }
+                enqueueNext()
+            }
+        }
+
+        for (idx, entry) in resolvedByIndex {
+            items[idx].coverURL = entry.url
+            cache[entry.key] = entry.url
+        }
+        if cache.count > 1200 {
+            let excess = cache.count - 900
+            for k in Array(cache.keys.prefix(excess)) {
+                cache.removeValue(forKey: k)
+            }
+        }
+
+        return items
+    }
+
+    private nonisolated static func cacheKey(for item: CatalogItem) -> String {
+        if let spID = extractSpotifyTrackID(from: item) {
+            return "sp:\(spID)"
+        }
+        let t = item.title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let a = (item.artist ?? item.subtitle).folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return "q:\(t)|\(a)"
+    }
+
+    private nonisolated static func resolveSingleCover(for item: CatalogItem, session: URLSession) async -> String? {
+        // Priority 1: Exact Spotify Track oEmbed -> 640x640 HD i.scdn.co cover
+        if let spID = extractSpotifyTrackID(from: item),
+           let spCover = await fetchSpotifyOEmbedCover(trackID: spID, session: session) {
+            return spCover
+        }
+
+        let cleanTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return nil }
+        let rawArtist = (item.artist ?? item.subtitle).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = rawArtist.lowercased() == "spotify" ? "" : rawArtist
+        let query = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
+
+        // Priority 2: iTunes Search API -> 600x600 HD artwork
+        if let itunesCover = await fetchITunesCover(query: query, session: session) {
+            return itunesCover
+        }
+
+        // Priority 3: Deezer Search API -> cover_big
+        return await fetchDeezerCover(query: query, session: session)
+    }
+
+    private nonisolated static func fetchSpotifyOEmbedCover(trackID: String, session: URLSession) async -> String? {
+        var comps = URLComponents(string: "https://open.spotify.com/oembed")
+        comps?.queryItems = [URLQueryItem(name: "url", value: "https://open.spotify.com/track/\(trackID)")]
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 3.6)
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let thumb = obj["thumbnail_url"] as? String else {
+            return nil
+        }
+        return normalizeArtworkURL(thumb)
+    }
+
+    private nonisolated static func fetchITunesCover(query: String, session: URLSession) async -> String? {
+        var comps = URLComponents(string: "https://itunes.apple.com/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "term", value: query),
+            URLQueryItem(name: "country", value: "vn"),
+            URLQueryItem(name: "media", value: "music"),
+            URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "limit", value: "2")
+        ]
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 3.6)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = obj["results"] as? [[String: Any]],
+              let first = rows.first,
+              let rawArt = (first["artworkUrl100"] as? String) ?? (first["artworkUrl60"] as? String) else {
+            return nil
+        }
+        return normalizeArtworkURL(rawArt)
+    }
+
+    private nonisolated static func fetchDeezerCover(query: String, session: URLSession) async -> String? {
+        var comps = URLComponents(string: "https://api.deezer.com/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: "2")
+        ]
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 3.6)
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = obj["data"] as? [[String: Any]],
+              let first = rows.first,
+              let album = first["album"] as? [String: Any],
+              let rawArt = (album["cover_big"] as? String) ?? (album["cover_medium"] as? String) else {
+            return nil
+        }
+        return normalizeArtworkURL(rawArt)
     }
 }
 

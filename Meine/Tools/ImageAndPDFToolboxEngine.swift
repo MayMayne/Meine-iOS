@@ -3041,6 +3041,7 @@ struct GIFStudioToolView: View {
     // Video -> GIF
     @State private var pickedVideoItem: PhotosPickerItem?
     @State private var showVideoFileImporter = false
+    @State private var showMeineVideoPicker = false
     @State private var videoURL: URL?
     @State private var videoDuration: Double = 0
     @State private var trimStart: Double = 0
@@ -3134,6 +3135,11 @@ struct GIFStudioToolView: View {
         .sheet(isPresented: $showVideoFileImporter) {
             DocumentPicker(contentTypes: [.movie, .video]) { url in
                 Task { await loadVideoAsset(url) }
+            }
+        }
+        .sheet(isPresented: $showMeineVideoPicker) {
+            MeineMediaFilePickerSheet(kind: .video, allowsMultiple: false, initiallySelected: []) { urls in
+                if let url = urls.first { Task { await loadVideoAsset(url) } }
             }
         }
         .sheet(isPresented: $showGIFFileImporter) {
@@ -3259,27 +3265,40 @@ struct GIFStudioToolView: View {
 
     private var videoToGIFSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    HapticTap.light()
+                    showMeineVideoPicker = true
+                } label: {
+                    Label("Kho Meine", systemImage: "arrow.down.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(accent)
+                }
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+
                 PhotosPicker(selection: $pickedVideoItem, matching: .videos) {
-                    Label("Chọn Video", systemImage: "film")
-                        .font(.subheadline.weight(.semibold))
+                    Label("Ảnh", systemImage: "film")
+                        .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .frame(height: 44)
                         .background(accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .foregroundStyle(app?.theme.filledAccentInkColor ?? .white)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
                 Button {
                     showVideoFileImporter = true
                 } label: {
-                    Label("Chọn Tệp", systemImage: "folder")
-                        .font(.subheadline.weight(.semibold))
+                    Label("Tệp", systemImage: "folder")
+                        .font(.caption.weight(.semibold))
                         .frame(height: 44)
                         .padding(.horizontal, 14)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
             }
 
             if let videoURL, videoDuration > 0 {
@@ -3313,7 +3332,7 @@ struct GIFStudioToolView: View {
                     Slider(value: Binding(get: { Double(videoWidth) }, set: { videoWidth = Int(($0 / 80).rounded() * 80) }), in: 320...960, step: 80)
                 }
             } else {
-                Text("Chọn video để cắt đoạn (tối đa 15 giây) và chuyển thành GIF sắc nét.")
+                Text("Chọn video để cắt đoạn (tối đa 15s) thành GIF.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -3428,7 +3447,7 @@ struct GIFStudioToolView: View {
                     .buttonStyle(.plain)
                 }
             } else {
-                Text("Chọn tệp .gif để tách từng khung hình kèm thời gian hiển thị và xuất PNG.")
+                Text("Chọn tệp .gif để tách từng khung hình ra PNG.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

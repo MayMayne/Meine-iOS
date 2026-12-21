@@ -1,3 +1,4 @@
+import AVFAudio
 import AVFoundation
 import Network
 import PhotosUI
@@ -587,7 +588,10 @@ enum MusicTagFileEngine {
         guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
             throw MusicTagFileError.exportFailed("AVAssetExportSession không khả dụng.")
         }
-        let tmpURL = url.deletingLastPathComponent().appendingPathComponent(".meine_tag_\(UUID().uuidString).m4a")
+        let ext = url.pathExtension.lowercased()
+        let outFileType: AVFileType = (ext == "mp4") ? .mp4 : .m4a
+        let tmpExt = (ext == "mp4") ? "mp4" : "m4a"
+        let tmpURL = url.deletingLastPathComponent().appendingPathComponent(".meine_tag_\(UUID().uuidString).\(tmpExt)")
         try? FileManager.default.removeItem(at: tmpURL)
 
         var items: [AVMutableMetadataItem] = []
@@ -615,6 +619,10 @@ enum MusicTagFileEngine {
         if !draft.year.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             addItem(identifier: .iTunesMetadataReleaseDate, value: draft.year as NSString)
         }
+        let digitsOnly = draft.trackNumber.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+        if let trkNum = Int(digitsOnly), trkNum > 0 {
+            addItem(identifier: .iTunesMetadataTrackNumber, value: NSNumber(value: trkNum))
+        }
         if !draft.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             addItem(identifier: .iTunesMetadataUserComment, value: draft.comment as NSString)
         }
@@ -624,7 +632,7 @@ enum MusicTagFileEngine {
 
         exporter.metadata = items
         do {
-            try await exporter.export(to: tmpURL, as: .m4a)
+            try await exporter.export(to: tmpURL, as: outFileType)
             _ = try FileManager.default.replaceItemAt(url, withItemAt: tmpURL)
         } catch {
             try? FileManager.default.removeItem(at: tmpURL)
@@ -632,15 +640,29 @@ enum MusicTagFileEngine {
         }
     }
 
+    static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm", "ts"]
+
     static func discoverLocalAudioFiles() -> [URL] {
+        discoverLocalFiles(extensions: audioExtensions)
+    }
+
+    static func discoverLocalVideoFiles() -> [URL] {
+        discoverLocalFiles(extensions: videoExtensions)
+    }
+
+    private static func discoverLocalFiles(extensions: Set<String>) -> [URL] {
         let fm = FileManager.default
-        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return [] }
-        let searchRoots = [
-            docs,
-            docs.appendingPathComponent("Downloads", isDirectory: true),
-            docs.appendingPathComponent("ExtractedAudio", isDirectory: true),
-            docs.appendingPathComponent("Music", isDirectory: true)
-        ]
+        var searchRoots: [URL] = []
+        if let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            // Actual Meine DownloadsManager offline media root!
+            searchRoots.append(support.appendingPathComponent("Meine/Downloads/Files", isDirectory: true))
+        }
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            searchRoots.append(docs.appendingPathComponent("ExtractedAudio", isDirectory: true))
+            searchRoots.append(docs.appendingPathComponent("Music", isDirectory: true))
+            searchRoots.append(docs.appendingPathComponent("Downloads", isDirectory: true))
+            searchRoots.append(docs)
+        }
         var seen: Set<String> = []
         var found: [URL] = []
         for root in searchRoots where fm.fileExists(atPath: root.path) {
@@ -650,17 +672,338 @@ enum MusicTagFileEngine {
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for case let fileURL as URL in enumerator {
-                if fileURL.path.contains("/.Trash/") || fileURL.path.contains("/LocalAIModels/") || fileURL.path.contains("/MeineVoicePacks/") {
+                let p = fileURL.path
+                if p.contains("/.Trash/") || p.contains("/LocalAIModels/") || p.contains("/MeineVoicePacks/") || p.contains("/MeineLocalAI/") {
                     continue
                 }
-                if audioExtensions.contains(fileURL.pathExtension.lowercased()),
+                if extensions.contains(fileURL.pathExtension.lowercased()),
                    seen.insert(fileURL.standardizedFileURL.path).inserted {
                     found.append(fileURL)
                 }
-                if found.count >= 400 { break }
+                if found.count >= 500 { break }
             }
         }
         return found.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    /// Parallel iTunes + Deezer metadata & HD artwork search (works 100% on unsigned sideloaded IPAs without ShazamKit entitlements).
+    static func searchOnlineMetadata(query: String, limit: Int = 5) async -> [MusicAutoMatchCandidate] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        async let itunesTask = fetchITunesCandidates(query: trimmed, limit: limit)
+        async let deezerTask = fetchDeezerCandidates(query: trimmed, limit: limit)
+        let (itList, dzList) = await (itunesTask, deezerTask)
+
+        var seen: Set<String> = []
+        var merged: [MusicAutoMatchCandidate] = []
+        for cand in (itList + dzList) {
+            let key = "\(cand.title.lowercased())|\(cand.artist.lowercased())"
+            if seen.insert(key).inserted {
+                merged.append(cand)
+            }
+            if merged.count >= limit { break }
+        }
+        return merged
+    }
+
+    private static func fetchITunesCandidates(query: String, limit: Int) async -> [MusicAutoMatchCandidate] {
+        var comps = URLComponents(string: "https://itunes.apple.com/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "term", value: query),
+            URLQueryItem(name: "country", value: "vn"),
+            URLQueryItem(name: "media", value: "music"),
+            URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "limit", value: "\(limit)")
+        ]
+        guard let url = comps?.url,
+              let (data, resp) = try? await URLSession.shared.data(from: url),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = root["results"] as? [[String: Any]] else {
+            return []
+        }
+        return rows.compactMap { row -> MusicAutoMatchCandidate? in
+            guard let title = row["trackName"] as? String, !title.isEmpty else { return nil }
+            let artist = (row["artistName"] as? String) ?? ""
+            let album = row["collectionName"] as? String
+            let genre = row["primaryGenreName"] as? String
+            let year: String? = {
+                guard let rel = row["releaseDate"] as? String, rel.count >= 4 else { return nil }
+                return String(rel.prefix(4))
+            }()
+            let artURL: URL? = {
+                guard let raw = (row["artworkUrl100"] as? String) ?? (row["artworkUrl60"] as? String) else { return nil }
+                let hd = raw.replacingOccurrences(of: "100x100bb", with: "1000x1000bb")
+                    .replacingOccurrences(of: "60x60bb", with: "1000x1000bb")
+                return URL(string: hd)
+            }()
+            return MusicAutoMatchCandidate(
+                id: "it_\(row["trackId"] ?? title)",
+                title: title,
+                artist: artist,
+                album: album,
+                genre: genre,
+                year: year,
+                artworkURL: artURL,
+                sourceLabel: "iTunes"
+            )
+        }
+    }
+
+    private static func fetchDeezerCandidates(query: String, limit: Int) async -> [MusicAutoMatchCandidate] {
+        var comps = URLComponents(string: "https://api.deezer.com/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: "\(limit)")
+        ]
+        guard let url = comps?.url,
+              let (data, resp) = try? await URLSession.shared.data(from: url),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = root["data"] as? [[String: Any]] else {
+            return []
+        }
+        return rows.compactMap { row -> MusicAutoMatchCandidate? in
+            guard let title = row["title"] as? String, !title.isEmpty else { return nil }
+            let artist = (row["artist"] as? [String: Any])?["name"] as? String ?? ""
+            let albumObj = row["album"] as? [String: Any]
+            let album = albumObj?["title"] as? String
+            let artStr = (albumObj?["cover_xl"] as? String) ?? (albumObj?["cover_big"] as? String) ?? (albumObj?["cover_medium"] as? String)
+            return MusicAutoMatchCandidate(
+                id: "dz_\(row["id"] ?? title)",
+                title: title,
+                artist: artist,
+                album: album,
+                genre: nil,
+                year: nil,
+                artworkURL: artStr.flatMap(URL.init(string:)),
+                sourceLabel: "Deezer"
+            )
+        }
+    }
+}
+
+struct MusicAutoMatchCandidate: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let artist: String
+    let album: String?
+    let genre: String?
+    let year: String?
+    let artworkURL: URL?
+    let sourceLabel: String
+}
+
+// MARK: - Shared Meine Library & Local Media Picker (Downloads + Active Player + Local Documents)
+
+enum MeineMediaPickerKind: Sendable {
+    case audio
+    case video
+}
+
+struct MeineMediaPickerItem: Identifiable, Hashable, Sendable {
+    var id: String { url.standardizedFileURL.path }
+    let url: URL
+    let title: String
+    let subtitle: String
+    let badge: String
+    let isFromDownloads: Bool
+}
+
+struct MeineMediaFilePickerSheet: View {
+    let kind: MeineMediaPickerKind
+    let allowsMultiple: Bool
+    let initiallySelected: Set<URL>
+    let onConfirm: ([URL]) -> Void
+
+    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var pickedPaths: Set<String> = []
+    @State private var items: [MeineMediaPickerItem] = []
+
+    private var accent: Color { app?.theme.filledAccentColor ?? Color(hex: "#EC4899") }
+
+    var body: some View {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = q.isEmpty ? items : items.filter {
+            $0.title.lowercased().contains(q) || $0.subtitle.lowercased().contains(q) || $0.badge.lowercased().contains(q)
+        }
+        let downloadedItems = filtered.filter(\.isFromDownloads)
+        let localItems = filtered.filter { !$0.isFromDownloads }
+
+        NavigationStack {
+            List {
+                if kind == .audio,
+                   let activeItem = app?.activeAudioItem,
+                   let localURL = app?.audioEngine.resolvedLocalEngineURL,
+                   FileManager.default.fileExists(atPath: localURL.path) {
+                    Section("Đang phát") {
+                        pickerRow(MeineMediaPickerItem(
+                            url: localURL,
+                            title: activeItem.title,
+                            subtitle: activeItem.artist ?? activeItem.subtitle,
+                            badge: localURL.pathExtension.uppercased(),
+                            isFromDownloads: true
+                        ))
+                    }
+                }
+
+                if !downloadedItems.isEmpty {
+                    Section("Đã tải trong Meine (\(downloadedItems.count))") {
+                        ForEach(downloadedItems) { item in
+                            pickerRow(item)
+                        }
+                    }
+                }
+
+                if !localItems.isEmpty {
+                    Section("Tệp cục bộ (\(localItems.count))") {
+                        ForEach(localItems) { item in
+                            pickerRow(item)
+                        }
+                    }
+                }
+
+                if downloadedItems.isEmpty && localItems.isEmpty {
+                    Text(kind == .audio ? "Chưa có tệp nhạc nào trong Kho Meine." : "Chưa có video nào trong Kho Meine.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .searchable(text: $query, prompt: kind == .audio ? "Tìm bài hát…" : "Tìm video…")
+            .navigationTitle(kind == .audio ? "Kho nhạc Meine" : "Kho video Meine")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Đóng") { dismiss() }
+                }
+                if allowsMultiple {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Chọn (\(pickedPaths.count))") {
+                            let selected = items.filter { pickedPaths.contains($0.id) }.map(\.url)
+                            onConfirm(selected)
+                            dismiss()
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(pickedPaths.isEmpty)
+                    }
+                }
+            }
+        }
+        .meineSheetPresentation()
+        .onAppear {
+            pickedPaths = Set(initiallySelected.map { $0.standardizedFileURL.path })
+            items = buildItems()
+        }
+    }
+
+    @ViewBuilder
+    private func pickerRow(_ item: MeineMediaPickerItem) -> some View {
+        let isPicked = pickedPaths.contains(item.id)
+        Button {
+            HapticTap.selection()
+            if allowsMultiple {
+                if isPicked { pickedPaths.remove(item.id) } else { pickedPaths.insert(item.id) }
+            } else {
+                onConfirm([item.url])
+                dismiss()
+            }
+        } label: {
+            HStack(spacing: 10) {
+                if allowsMultiple {
+                    Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isPicked ? accent : .secondary)
+                } else {
+                    Image(systemName: kind == .audio ? "music.note" : "film")
+                        .foregroundStyle(accent)
+                        .frame(width: 24)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(item.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text(item.badge)
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(accent.opacity(0.14), in: Capsule())
+                    .foregroundStyle(accent)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func buildItems() -> [MeineMediaPickerItem] {
+        var seen: Set<String> = []
+        var out: [MeineMediaPickerItem] = []
+
+        if let app {
+            for rec in app.downloads.records {
+                let matchesKind = (kind == .audio && rec.kind == .music)
+                    || (kind == .video && (rec.kind == .cinema || rec.kind == .shortFilm || rec.kind == .shorts))
+                guard matchesKind,
+                      let url = app.downloads.localMediaURL(sourceID: rec.sourceID, itemID: rec.itemID),
+                      FileManager.default.fileExists(atPath: url.path) else {
+                    continue
+                }
+                let std = url.standardizedFileURL.path
+                if seen.insert(std).inserted {
+                    let sizeText = ByteCountFormatter.string(fromByteCount: rec.fileSizeBytes, countStyle: .file)
+                    let sub = [rec.artist ?? rec.subtitle, sizeText].filter { !$0.isEmpty }.joined(separator: " · ")
+                    out.append(MeineMediaPickerItem(
+                        url: url,
+                        title: rec.title,
+                        subtitle: sub,
+                        badge: url.pathExtension.uppercased(),
+                        isFromDownloads: true
+                    ))
+                }
+            }
+        }
+
+        let localURLs = kind == .audio
+            ? MusicTagFileEngine.discoverLocalAudioFiles()
+            : MusicTagFileEngine.discoverLocalVideoFiles()
+        for url in localURLs {
+            let std = url.standardizedFileURL.path
+            guard seen.insert(std).inserted else { continue }
+            let sz = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            out.append(MeineMediaPickerItem(
+                url: url,
+                title: url.deletingPathExtension().lastPathComponent,
+                subtitle: ByteCountFormatter.string(fromByteCount: sz, countStyle: .file),
+                badge: url.pathExtension.uppercased(),
+                isFromDownloads: false
+            ))
+        }
+        return out
+    }
+}
+
+/// Zero-OOM Transferable video representation for `PhotosPicker` (streams directly to temp file instead of loading Data into RAM).
+private struct MeinePickedVideoTransferable: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("meine_pick_\(UUID().uuidString).\(ext)")
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            return Self(url: dest)
+        }
     }
 }
 
@@ -677,17 +1020,17 @@ struct MusicTagEditorView: View {
     @State private var filenamePattern: MusicTagFilenamePattern = .autoSmart
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isLoading = false
+    @State private var isAutoMatching = false
     @State private var isSaving = false
     @State private var statusMessage: String?
     @State private var showLibraryPicker = false
-    @State private var libraryFiles: [URL] = []
 
     private var accent: Color { app?.theme.filledAccentColor ?? Color(hex: "#EC4899") }
     private var isBatchMode: Bool { selectedURLs.count > 1 }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 fileSelectionCard
 
                 if selectedURLs.isEmpty {
@@ -695,11 +1038,11 @@ struct MusicTagEditorView: View {
                 } else if isLoading {
                     HStack(spacing: 10) {
                         ProgressView().tint(accent)
-                        Text("Đang đọc thẻ âm thanh…")
+                        Text("Đang đọc thẻ…")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 100)
+                    .frame(maxWidth: .infinity, minHeight: 90)
                     .meineSurface(.scrollCard, cornerRadius: 18)
                 } else {
                     if isBatchMode {
@@ -723,7 +1066,7 @@ struct MusicTagEditorView: View {
             .padding(.top, 10)
             .padding(.bottom, 32)
         }
-        .navigationTitle("Sửa thẻ nhạc · MP3tag")
+        .navigationTitle("Thẻ nhạc & Bìa HD")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
         .onAppear {
@@ -741,67 +1084,38 @@ struct MusicTagEditorView: View {
                     await MainActor.run {
                         draft.artworkData = jpeg
                         draft.artworkChanged = true
-                        statusMessage = "Đã chọn ảnh bìa mới (\(ByteCountFormatter.string(fromByteCount: Int64(jpeg.count), countStyle: .file)))."
+                        statusMessage = "Đã chọn ảnh bìa (\(ByteCountFormatter.string(fromByteCount: Int64(jpeg.count), countStyle: .file)))."
                     }
                 }
             }
         }
         .sheet(isPresented: $showLibraryPicker) {
-            NavigationStack {
-                List {
-                    if libraryFiles.isEmpty {
-                        Text("Chưa có tệp nhạc cục bộ trong Thư mục ứng dụng / Downloads.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(libraryFiles, id: \.path) { url in
-                            let picked = selectedURLs.contains(url)
-                            Button {
-                                HapticTap.selection()
-                                if picked {
-                                    selectedURLs.removeAll { $0 == url }
-                                } else {
-                                    selectedURLs.append(url)
-                                }
-                            } label: {
-                                HStack {
-                                    Image(systemName: picked ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(picked ? accent : .secondary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(url.lastPathComponent)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Text(url.pathExtension.uppercased())
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .navigationTitle("Nhạc cục bộ (\(libraryFiles.count))")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Xong") {
-                            showLibraryPicker = false
-                            activeIndex = 0
-                            Task { await loadCurrentTrack() }
-                        }
-                        .fontWeight(.semibold)
-                    }
-                }
+            MeineMediaFilePickerSheet(
+                kind: .audio,
+                allowsMultiple: true,
+                initiallySelected: Set(selectedURLs)
+            ) { urls in
+                selectedURLs = urls
+                activeIndex = 0
+                Task { await loadCurrentTrack() }
             }
-            .meineSheetPresentation()
         }
     }
 
     private var fileSelectionCard: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
+            Button {
+                HapticTap.light()
+                showLibraryPicker = true
+            } label: {
+                Label("Kho Meine", systemImage: "music.note.list")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(accent)
+            }
+            .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+
             Button {
                 HapticTap.light()
                 UIKitFolderPickerPresenter.shared.presentFilePicker(
@@ -817,38 +1131,24 @@ struct MusicTagEditorView: View {
                     onCancel: {}
                 )
             } label: {
-                Label("Chọn từ Tệp", systemImage: "folder.badge.plus")
-                    .font(.caption.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: 42)
-                    .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .foregroundStyle(accent)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                HapticTap.light()
-                libraryFiles = MusicTagFileEngine.discoverLocalAudioFiles()
-                showLibraryPicker = true
-            } label: {
-                Label("Chọn nhạc trong máy", systemImage: "music.note.list")
+                Label("Từ Tệp", systemImage: "folder.badge.plus")
                     .font(.caption.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 42)
                     .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .foregroundStyle(.primary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
         }
     }
 
     private var emptyPickerCard: some View {
-        VStack(spacing: 12) {
-            MeineIconBadge(systemName: "tag.fill", tint: accent, size: 54, cornerRadius: 16)
-            Text("Sửa thẻ nhạc ID3 / M4A / FLAC")
-                .font(.headline.weight(.bold))
-            Text("Chỉnh sửa tiêu đề, nghệ sĩ, album, ảnh bìa, lời bài hát nhúng, tách thẻ từ tên tệp hoặc đổi tên tệp hàng loạt.")
+        VStack(spacing: 10) {
+            MeineIconBadge(systemName: "tag.fill", tint: accent, size: 48, cornerRadius: 14)
+            Text("Chọn bài hát để sửa thẻ")
+                .font(.subheadline.weight(.semibold))
+            Text("ID3 · M4A · Bìa HD · Lời nhúng")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(24)
@@ -858,11 +1158,11 @@ struct MusicTagEditorView: View {
     private var batchStripCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("Chế độ sửa hàng loạt (\(selectedURLs.count) tệp)", systemImage: "square.stack.3d.up.fill")
+                Label("Hàng loạt (\(selectedURLs.count) tệp)", systemImage: "square.stack.3d.up.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(accent)
                 Spacer()
-                Button("Xóa danh sách") {
+                Button("Xóa hết") {
                     selectedURLs.removeAll()
                     activeRecord = nil
                     draft = MusicTagDraft()
@@ -895,60 +1195,140 @@ struct MusicTagEditorView: View {
     }
 
     private var artworkAndSpecsCard: some View {
-        HStack(spacing: 14) {
-            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                ZStack(alignment: .bottomTrailing) {
-                    if let art = draft.artworkData, let img = UIImage(data: art) {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 82, height: 82)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    } else {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(accent.opacity(0.14))
-                            .frame(width: 82, height: 82)
-                            .overlay {
-                                Image(systemName: "photo.badge.plus")
-                                    .font(.title2)
-                                    .foregroundStyle(accent)
-                            }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 14) {
+                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                    ZStack(alignment: .bottomTrailing) {
+                        if let art = draft.artworkData, let img = UIImage(data: art) {
+                            Image(uiImage: img)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 82, height: 82)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        } else {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(accent.opacity(0.14))
+                                .frame(width: 82, height: 82)
+                                .overlay {
+                                    Image(systemName: "photo.badge.plus")
+                                        .font(.title2)
+                                        .foregroundStyle(accent)
+                                }
+                        }
+                        Image(systemName: "pencil.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.white, accent)
+                            .offset(x: 4, y: 4)
                     }
-                    Image(systemName: "pencil.circle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(.white, accent)
-                        .offset(x: 4, y: 4)
                 }
-            }
-            .buttonStyle(.plain)
+                .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 5) {
-                Text(activeRecord?.fileName ?? "Tệp âm thanh")
-                    .font(.subheadline.weight(.bold))
-                    .lineLimit(2)
-                if let rec = activeRecord {
-                    HStack(spacing: 6) {
-                        specBadge(rec.formatLabel)
-                        if rec.bitrateKbps > 0 { specBadge("\(rec.bitrateKbps) kbps") }
-                        specBadge("\(String(format: "%.1f", Double(rec.sampleRateHz) / 1000.0)) kHz")
-                        specBadge(rec.channels == 1 ? "Mono" : "Stereo")
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(activeRecord?.fileName ?? "Tệp âm thanh")
+                        .font(.subheadline.weight(.bold))
+                        .lineLimit(2)
+                    if let rec = activeRecord {
+                        HStack(spacing: 5) {
+                            specBadge(rec.formatLabel)
+                            if rec.bitrateKbps > 0 { specBadge("\(rec.bitrateKbps) kbps") }
+                            specBadge("\(String(format: "%.1f", Double(rec.sampleRateHz) / 1000.0)) kHz")
+                        }
+                        Text(ByteCountFormatter.string(fromByteCount: rec.fileSizeBytes, countStyle: .file))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
-                    Text(ByteCountFormatter.string(fromByteCount: rec.fileSizeBytes, countStyle: .file))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    if draft.artworkData != nil {
+                        Button("Xóa ảnh bìa", role: .destructive) {
+                            draft.artworkData = nil
+                            draft.artworkChanged = true
+                        }
+                        .font(.caption2.weight(.semibold))
+                    }
                 }
-                if draft.artworkData != nil {
-                    Button("Xóa ảnh bìa", role: .destructive) {
-                        draft.artworkData = nil
-                        draft.artworkChanged = true
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    HapticTap.light()
+                    Task { await autoFetchHDMetadataAndCover() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isAutoMatching {
+                            ProgressView().controlSize(.mini).tint(accent)
+                        } else {
+                            Image(systemName: "sparkles")
+                        }
+                        Text("Tự tìm bìa & thẻ HD")
                     }
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .foregroundStyle(accent)
+                }
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                .disabled(isAutoMatching)
+
+                if selectedURLs.indices.contains(activeIndex) {
+                    let url = selectedURLs[activeIndex]
+                    Button {
+                        HapticTap.light()
+                        let localItem = CatalogItem(
+                            id: "tag_preview_\(url.lastPathComponent)",
+                            title: draft.title.nilIfEmpty ?? url.deletingPathExtension().lastPathComponent,
+                            subtitle: draft.artist.nilIfEmpty ?? "Tệp cục bộ",
+                            kind: .music,
+                            symbol: "music.note",
+                            streamURL: url.absoluteString,
+                            badge: url.pathExtension.uppercased(),
+                            artist: draft.artist.nilIfEmpty
+                        )
+                        app?.startMusicPlaybackFromWidget(
+                            sourceID: SourceID(rawValue: "meine.local.tagger"),
+                            item: localItem,
+                            openPlayer: true
+                        )
+                    } label: {
+                        Label("Nghe thử", systemImage: "play.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 36)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                 }
             }
-            Spacer(minLength: 0)
         }
         .padding(14)
         .meineSurface(.scrollCard, cornerRadius: 18)
+    }
+
+    private func autoFetchHDMetadataAndCover() async {
+        guard let rec = activeRecord else { return }
+        isAutoMatching = true
+        defer { isAutoMatching = false }
+        let parsed = MusicTagParserEngine.parseTagsFromFilename(rec.fileName)
+        let qTitle = draft.title.nilIfEmpty ?? parsed.title ?? MusicTagParserEngine.cleanBaseName(rec.fileName)
+        let qArtist = draft.artist.nilIfEmpty ?? parsed.artist ?? ""
+        let query = [qTitle, qArtist].filter { !$0.isEmpty }.joined(separator: " ")
+        let matches = await MusicTagFileEngine.searchOnlineMetadata(query: query, limit: 1)
+        guard let best = matches.first else {
+            statusMessage = "Không tìm thấy thông tin khớp."
+            return
+        }
+        if draft.title.isEmpty { draft.title = best.title }
+        if draft.artist.isEmpty { draft.artist = best.artist }
+        if draft.album.isEmpty, let al = best.album { draft.album = al }
+        if draft.genre.isEmpty, let ge = best.genre { draft.genre = ge }
+        if draft.year.isEmpty, let yr = best.year { draft.year = yr }
+        if let artURL = best.artworkURL,
+           let data = try? await URLSession.shared.data(from: artURL).0,
+           !data.isEmpty {
+            draft.artworkData = data
+            draft.artworkChanged = true
+        }
+        statusMessage = "Đã lấy bìa & thẻ từ \(best.sourceLabel) — bấm Lưu để ghi vào tệp."
     }
 
     private func specBadge(_ text: String) -> some View {
@@ -1207,21 +1587,26 @@ struct MusicTagEditorView: View {
 private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate {
     var isMatching = false
     var isListeningMic = false
-    var matchedTitle: String?
-    var matchedArtist: String?
-    var matchedAlbum: String?
-    var matchedGenre: String?
-    var matchedYear: String?
-    var matchedArtworkURL: URL?
-    var statusText: String = "Chọn tệp nhạc hoặc bấm nghe micro để nhận diện bằng ShazamKit."
+    var candidates: [MusicAutoMatchCandidate] = []
+    var selectedCandidate: MusicAutoMatchCandidate?
+    var statusText: String? = nil
+
+    var matchedTitle: String? { selectedCandidate?.title }
+    var matchedArtist: String? { selectedCandidate?.artist }
+    var matchedAlbum: String? { selectedCandidate?.album }
+    var matchedGenre: String? { selectedCandidate?.genre }
+    var matchedYear: String? { selectedCandidate?.year }
+    var matchedArtworkURL: URL? { selectedCandidate?.artworkURL }
 
     @ObservationIgnored private var session: SHSession?
     @ObservationIgnored private var audioEngine: AVAudioEngine?
+    @ObservationIgnored private var pendingFileFallbackURL: URL?
 
     func matchFile(at url: URL) async {
         stopMic()
+        pendingFileFallbackURL = url
         isMatching = true
-        statusText = "Đang trích xuất dấu vân tay âm thanh (ShazamKit)…"
+        statusText = "Đang nhận diện…"
         do {
             let signature = try await Task.detached(priority: .userInitiated) {
                 try Self.generateSignature(from: url)
@@ -1231,20 +1616,31 @@ private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate {
             self.session = shSession
             shSession.match(signature)
         } catch {
-            isMatching = false
-            statusText = "Không thể tạo dấu vân tay từ tệp: \(error.localizedDescription)"
+            await fallbackMatchFromFilenameAndTags(url: url)
         }
     }
 
     func toggleMicRecognition() {
         if isListeningMic {
             stopMic()
-            statusText = "Đã dừng nghe micro."
+            statusText = nil
             return
         }
+        Task {
+            let granted = await AVAudioApplication.requestRecordPermission()
+            guard granted else {
+                statusText = "Chưa cấp quyền Micro trong Cài đặt iPhone."
+                return
+            }
+            startMicListening()
+        }
+    }
+
+    private func startMicListening() {
+        pendingFileFallbackURL = nil
         isMatching = true
         isListeningMic = true
-        statusText = "Đang lắng nghe bài hát xung quanh…"
+        statusText = "Đang nghe…"
 
         let shSession = SHSession()
         shSession.delegate = self
@@ -1264,7 +1660,7 @@ private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate {
             try engine.start()
         } catch {
             stopMic()
-            statusText = "Không thể mở micro: \(error.localizedDescription)"
+            statusText = "Không mở được micro: \(error.localizedDescription)"
         }
     }
 
@@ -1283,42 +1679,31 @@ private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate {
         isMatching = false
     }
 
-    func searchITunesMetadata(query: String) async {
+    func searchOnlineMetadata(query: String) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        stopMic()
         isMatching = true
-        statusText = "Đang tìm thông tin bài hát & ảnh bìa HD từ iTunes…"
+        statusText = "Đang tìm…"
         defer { isMatching = false }
 
-        var comps = URLComponents(string: "https://itunes.apple.com/search")
-        comps?.queryItems = [
-            URLQueryItem(name: "term", value: trimmed),
-            URLQueryItem(name: "entity", value: "song"),
-            URLQueryItem(name: "limit", value: "1")
-        ]
-        guard let url = comps?.url else { return }
-        do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            if let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let results = root["results"] as? [[String: Any]],
-               let first = results.first {
-                matchedTitle = first["trackName"] as? String
-                matchedArtist = first["artistName"] as? String
-                matchedAlbum = first["collectionName"] as? String
-                matchedGenre = first["primaryGenreName"] as? String
-                if let release = first["releaseDate"] as? String, release.count >= 4 {
-                    matchedYear = String(release.prefix(4))
-                }
-                if let artStr = first["artworkUrl100"] as? String {
-                    matchedArtworkURL = URL(string: artStr.replacingOccurrences(of: "100x100bb", with: "1000x1000bb"))
-                }
-                statusText = "Đã tìm thấy thông tin khớp từ iTunes!"
-            } else {
-                statusText = "Không tìm thấy bài hát khớp trên iTunes."
-            }
-        } catch {
-            statusText = "Lỗi tìm kiếm iTunes: \(error.localizedDescription)"
-        }
+        let found = await MusicTagFileEngine.searchOnlineMetadata(query: trimmed, limit: 5)
+        candidates = found
+        selectedCandidate = found.first
+        statusText = found.isEmpty ? "Không tìm thấy bài hát khớp." : nil
+    }
+
+    private func fallbackMatchFromFilenameAndTags(url: URL) async {
+        let (rec, _) = await MusicTagFileEngine.loadRecord(for: url)
+        let parsed = MusicTagParserEngine.parseTagsFromFilename(rec.fileName)
+        let title = rec.title.nilIfEmpty ?? parsed.title ?? MusicTagParserEngine.cleanBaseName(rec.fileName)
+        let artist = rec.artist.nilIfEmpty ?? parsed.artist ?? ""
+        let query = [title, artist].filter { !$0.isEmpty }.joined(separator: " ")
+        let found = await MusicTagFileEngine.searchOnlineMetadata(query: query, limit: 5)
+        isMatching = false
+        candidates = found
+        selectedCandidate = found.first
+        statusText = found.isEmpty ? "Không khớp tự động — thử nhập tên bài bên trên." : nil
     }
 
     nonisolated private static func generateSignature(from url: URL) throws -> SHSignature {
@@ -1328,7 +1713,6 @@ private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate {
         let file = try AVAudioFile(forReading: url)
         let format = file.processingFormat
         let generator = SHSignatureGenerator()
-        // Sample up to ~12 seconds starting 10s in (or from 0 if short track)
         let sampleRate = format.sampleRate
         let totalFrames = file.length
         let startFrame: AVAudioFramePosition = totalFrames > AVAudioFramePosition(sampleRate * 24)
@@ -1340,7 +1724,7 @@ private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate {
         var readTotal: AVAudioFrameCount = 0
 
         guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize) else {
-            throw NSError(domain: "MeineShazam", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ đệm âm thanh"])
+            throw NSError(domain: "MeineShazam", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không tạo được bộ đệm âm thanh"])
         }
         while readTotal < maxFramesToRead {
             let remaining = min(chunkSize, maxFramesToRead - readTotal)
@@ -1354,49 +1738,56 @@ private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate {
 
     nonisolated func session(_ session: SHSession, didFind match: SHMatch) {
         let item = match.mediaItems.first
-        let title = item?.title
-        let artist = item?.artist
+        let title = item?.title ?? ""
+        let artist = item?.artist ?? ""
         let genre = item?.genres.first
         let artworkURL = item?.artworkURL
         Task { @MainActor in
             self.stopMic()
-            self.matchedTitle = title
-            self.matchedArtist = artist
-            self.matchedGenre = genre
-            self.matchedArtworkURL = artworkURL
-            self.statusText = "Đã nhận diện thành công qua ShazamKit!"
-            // Enrich album & release year via iTunes in background
-            if let q = [artist, title].compactMap({ $0 }).joined(separator: " ").nilIfEmpty {
-                await self.enrichMissingAlbumAndYear(query: q)
+            let primary = MusicAutoMatchCandidate(
+                id: "shazam_\(title)_\(artist)",
+                title: title,
+                artist: artist,
+                album: nil,
+                genre: genre,
+                year: nil,
+                artworkURL: artworkURL,
+                sourceLabel: "Shazam"
+            )
+            self.candidates = [primary]
+            self.selectedCandidate = primary
+            self.statusText = nil
+            if let q = [title, artist].filter({ !$0.isEmpty }).joined(separator: " ").nilIfEmpty {
+                let enriched = await MusicTagFileEngine.searchOnlineMetadata(query: q, limit: 3)
+                if let best = enriched.first {
+                    let merged = MusicAutoMatchCandidate(
+                        id: primary.id,
+                        title: primary.title.nilIfEmpty ?? best.title,
+                        artist: primary.artist.nilIfEmpty ?? best.artist,
+                        album: best.album,
+                        genre: primary.genre ?? best.genre,
+                        year: best.year,
+                        artworkURL: best.artworkURL ?? primary.artworkURL,
+                        sourceLabel: "Shazam"
+                    )
+                    self.selectedCandidate = merged
+                    self.candidates = [merged] + enriched.dropFirst()
+                }
             }
         }
     }
 
     nonisolated func session(_ session: SHSession, didNotFindMatchFor signature: SHSignature, error: Error?) {
-        let msg = error?.localizedDescription ?? "Không nhận diện được bài hát này."
         Task { @MainActor in
             self.stopMic()
-            self.statusText = msg
-        }
-    }
-
-    private func enrichMissingAlbumAndYear(query: String) async {
-        var comps = URLComponents(string: "https://itunes.apple.com/search")
-        comps?.queryItems = [
-            URLQueryItem(name: "term", value: query),
-            URLQueryItem(name: "entity", value: "song"),
-            URLQueryItem(name: "limit", value: "1")
-        ]
-        guard let url = comps?.url,
-              let (data, _) = try? await URLSession.shared.data(from: url),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let first = (root["results"] as? [[String: Any]])?.first else { return }
-        if matchedAlbum == nil { matchedAlbum = first["collectionName"] as? String }
-        if matchedYear == nil, let rel = first["releaseDate"] as? String, rel.count >= 4 {
-            matchedYear = String(rel.prefix(4))
-        }
-        if matchedArtworkURL == nil, let artStr = first["artworkUrl100"] as? String {
-            matchedArtworkURL = URL(string: artStr.replacingOccurrences(of: "100x100bb", with: "1000x1000bb"))
+            if let fileURL = self.pendingFileFallbackURL {
+                // Unsigned sideloaded IPAs lack ShazamKit App ID entitlement — transparently fall back to iTunes/Deezer matching!
+                self.pendingFileFallbackURL = nil
+                self.isMatching = true
+                await self.fallbackMatchFromFilenameAndTags(url: fileURL)
+            } else {
+                self.statusText = "Không nhận diện được qua Shazam (IPA cài ngoài cần tìm theo tên hoặc tệp)."
+            }
         }
     }
 }
@@ -1407,8 +1798,10 @@ private extension String {
 
 struct MusicAutoMatchView: View {
     @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.dismiss) private var dismiss
     @State private var coordinator = ShazamAutoMatchCoordinator()
     @State private var targetFileURL: URL?
+    @State private var showMeineAudioPicker = false
     @State private var manualQuery = ""
     @State private var fillMissingOnly = true
     @State private var isWriting = false
@@ -1417,12 +1810,21 @@ struct MusicAutoMatchView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Nhận diện bài hát (ShazamKit)")
-                        .font(.subheadline.weight(.bold))
+                    HStack(spacing: 8) {
+                        Button {
+                            HapticTap.light()
+                            showMeineAudioPicker = true
+                        } label: {
+                            Label("Kho Meine", systemImage: "music.note.list")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .background(accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .foregroundStyle(accent)
+                        }
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
-                    HStack(spacing: 10) {
                         Button {
                             HapticTap.light()
                             UIKitFolderPickerPresenter.shared.presentFilePicker(
@@ -1435,56 +1837,89 @@ struct MusicAutoMatchView: View {
                                 onCancel: {}
                             )
                         } label: {
-                            Label("Quét tệp nhạc", systemImage: "waveform.badge.magnifyingglass")
+                            Label("Tệp", systemImage: "folder")
                                 .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .foregroundStyle(accent)
+                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .foregroundStyle(.primary)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
                         Button {
                             HapticTap.light()
                             coordinator.toggleMicRecognition()
                         } label: {
-                            Label(coordinator.isListeningMic ? "Dừng nghe" : "Nghe micro", systemImage: coordinator.isListeningMic ? "stop.circle.fill" : "mic.fill")
+                            Label(coordinator.isListeningMic ? "Dừng" : "Micro", systemImage: coordinator.isListeningMic ? "stop.circle.fill" : "mic.fill")
                                 .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .frame(maxWidth: .infinity, minHeight: 42)
                                 .background((coordinator.isListeningMic ? Color.red : Color.purple).opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .foregroundStyle(coordinator.isListeningMic ? .red : .purple)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                     }
 
                     HStack(spacing: 8) {
-                        TextField("Hoặc gõ tên bài hát / ca sĩ để tìm bìa HD…", text: $manualQuery)
+                        TextField("Tên bài hát, ca sĩ…", text: $manualQuery)
                             .font(.subheadline)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .submitLabel(.search)
+                            .onSubmit {
+                                Task { await coordinator.searchOnlineMetadata(query: manualQuery) }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         Button("Tìm") {
                             HapticTap.light()
-                            Task { await coordinator.searchITunesMetadata(query: manualQuery) }
+                            Task { await coordinator.searchOnlineMetadata(query: manualQuery) }
                         }
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 14)
                         .frame(minHeight: 38)
-                        .background(accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .foregroundStyle(.white)
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.95))
                     }
 
-                    HStack(spacing: 8) {
-                        if coordinator.isMatching {
-                            ProgressView().controlSize(.small).tint(accent)
+                    if coordinator.isMatching || coordinator.statusText != nil {
+                        HStack(spacing: 8) {
+                            if coordinator.isMatching {
+                                ProgressView().controlSize(.small).tint(accent)
+                            }
+                            if let st = coordinator.statusText {
+                                Text(st)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        Text(coordinator.statusText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(14)
                 .meineSurface(.scrollCard, cornerRadius: 18)
+
+                if coordinator.candidates.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(coordinator.candidates) { cand in
+                                let picked = coordinator.selectedCandidate?.id == cand.id
+                                Button {
+                                    HapticTap.selection()
+                                    withAnimation(MeineMotion.quickState) {
+                                        coordinator.selectedCandidate = cand
+                                    }
+                                } label: {
+                                    Text("\(cand.title) · \(cand.sourceLabel)")
+                                        .font(.caption2.weight(picked ? .bold : .medium))
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 7)
+                                        .background(picked ? accent : Color.primary.opacity(0.08), in: Capsule())
+                                        .foregroundStyle(picked ? .white : .primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
 
                 if let title = coordinator.matchedTitle {
                     VStack(alignment: .leading, spacing: 12) {
@@ -1497,16 +1932,18 @@ struct MusicAutoMatchView: View {
                                         Color.primary.opacity(0.08)
                                     }
                                 }
-                                .frame(width: 76, height: 76)
+                                .frame(width: 78, height: 78)
                                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(title)
                                     .font(.headline.weight(.bold))
-                                if let artist = coordinator.matchedArtist {
+                                    .lineLimit(2)
+                                if let artist = coordinator.matchedArtist, !artist.isEmpty {
                                     Text(artist)
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
                                 HStack(spacing: 6) {
                                     if let album = coordinator.matchedAlbum {
@@ -1520,7 +1957,21 @@ struct MusicAutoMatchView: View {
                             Spacer()
                         }
 
-                        Toggle("Chỉ bổ sung trường còn thiếu (không ghi đè thẻ cũ)", isOn: $fillMissingOnly)
+                        Button {
+                            HapticTap.light()
+                            let q = [title, coordinator.matchedArtist ?? ""].filter { !$0.isEmpty }.joined(separator: " ")
+                            app?.pendingCrossSourceSearch = q
+                            dismiss()
+                        } label: {
+                            Label("Tìm nghe trong Meine", systemImage: "magnifyingglass")
+                                .font(.caption.weight(.bold))
+                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
+
+                        Toggle("Chỉ bổ sung thẻ còn thiếu", isOn: $fillMissingOnly)
                             .font(.caption.weight(.medium))
 
                         if let fileURL = targetFileURL {
@@ -1531,7 +1982,7 @@ struct MusicAutoMatchView: View {
                                 HStack {
                                     if isWriting { ProgressView().tint(.white) }
                                     Image(systemName: "arrow.down.doc.fill")
-                                    Text("Ghi thẻ & ảnh bìa vào \(fileURL.lastPathComponent)")
+                                    Text("Ghi thẻ vào \(fileURL.lastPathComponent)")
                                         .font(.caption.weight(.bold))
                                         .lineLimit(1)
                                 }
@@ -1539,24 +1990,19 @@ struct MusicAutoMatchView: View {
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .background(accent.gradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
                             .disabled(isWriting)
                         } else {
                             Button {
-                                UIKitFolderPickerPresenter.shared.presentFilePicker(
-                                    contentTypes: [.audio, .mp3, .mpeg4Audio, .wav, .data],
-                                    asCopy: false,
-                                    onPick: { url in targetFileURL = url },
-                                    onCancel: {}
-                                )
+                                showMeineAudioPicker = true
                             } label: {
-                                Label("Chọn tệp nhạc để áp dụng thẻ này", systemImage: "folder")
+                                Label("Chọn tệp nhạc để ghi thẻ", systemImage: "music.note.list")
                                     .font(.caption.weight(.semibold))
                                     .frame(maxWidth: .infinity, minHeight: 42)
                                     .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                     .foregroundStyle(accent)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
                         }
                     }
                     .padding(14)
@@ -1567,10 +2013,18 @@ struct MusicAutoMatchView: View {
             .padding(.top, 10)
             .padding(.bottom, 32)
         }
-        .navigationTitle("Nhận diện & Tự điền thẻ")
+        .navigationTitle("Nhận diện bài hát")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
         .onDisappear { coordinator.stopMic() }
+        .sheet(isPresented: $showMeineAudioPicker) {
+            MeineMediaFilePickerSheet(kind: .audio, allowsMultiple: false, initiallySelected: []) { urls in
+                if let picked = urls.first {
+                    targetFileURL = picked
+                    Task { await coordinator.matchFile(at: picked) }
+                }
+            }
+        }
     }
 
     private func applyMatchToFile(_ url: URL) async {
@@ -1603,8 +2057,8 @@ struct MusicAutoMatchView: View {
         )
         do {
             try await MusicTagFileEngine.writeTags(draft, to: url)
-            coordinator.statusText = "Đã tự động điền thẻ & ảnh bìa vào tệp thành công!"
-            app?.showHUD("Đã tự điền thẻ bài hát")
+            coordinator.statusText = "Đã ghi thẻ & bìa HD."
+            app?.showHUD("Đã lưu thẻ bài hát")
         } catch {
             coordinator.statusText = error.localizedDescription
         }
@@ -1617,6 +2071,7 @@ struct MusicLibraryCheckupView: View {
     @Environment(AppModel.self) private var app: AppModel?
     @State private var report: MusicLibraryCheckupReport?
     @State private var isScanning = false
+    @State private var autoFillingPath: String?
     @State private var selectedFilter = 0 // 0 = Missing, 1 = Duplicates, 2 = Complete
     @State private var editingURL: URL?
 
@@ -1625,39 +2080,14 @@ struct MusicLibraryCheckupView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Kiểm tra sức khỏe thư viện nhạc")
-                            .font(.subheadline.weight(.bold))
-                        Text("Phát hiện tệp thiếu nghệ sĩ/album/ảnh bìa và bài hát trùng lặp.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button {
-                        HapticTap.light()
-                        Task { await runScan() }
-                    } label: {
-                        Label("Quét lại", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(accent.opacity(0.14), in: Capsule())
-                            .foregroundStyle(accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(14)
-                .meineSurface(.scrollCard, cornerRadius: 18)
-
                 if isScanning {
                     HStack(spacing: 10) {
                         ProgressView().tint(accent)
-                        Text("Đang quét thẻ ID3 / M4A trong kho cục bộ…")
+                        Text("Đang quét kho nhạc…")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 90)
+                    .frame(maxWidth: .infinity, minHeight: 84)
                     .meineSurface(.scrollCard, cornerRadius: 18)
                 } else if let report {
                     HStack(spacing: 10) {
@@ -1675,15 +2105,15 @@ struct MusicLibraryCheckupView: View {
 
                     if selectedFilter == 0 {
                         if report.missingTagTracks.isEmpty {
-                            emptyState("Tuyệt vời! Mọi tệp nhạc cục bộ đều có đủ thẻ cơ bản.")
+                            emptyState("Mọi tệp nhạc đều đã đủ thẻ.")
                         } else {
                             ForEach(report.missingTagTracks) { track in
-                                trackCheckupRow(track)
+                                trackCheckupRow(track, showAutoFill: true)
                             }
                         }
                     } else if selectedFilter == 1 {
                         if report.duplicateGroups.isEmpty {
-                            emptyState("Không phát hiện bài hát trùng lặp nào.")
+                            emptyState("Không có bài hát trùng lặp.")
                         } else {
                             ForEach(report.duplicateGroups) { group in
                                 VStack(alignment: .leading, spacing: 8) {
@@ -1702,7 +2132,7 @@ struct MusicLibraryCheckupView: View {
                                             Button(role: .destructive) {
                                                 HapticTap.light()
                                                 _ = try? LocalTrashManager.shared.moveToTrash(at: track.url)
-                                                app?.showHUD("Đã chuyển vào Thùng rác (30 ngày)")
+                                                app?.showHUD("Đã chuyển vào Thùng rác")
                                                 Task { await runScan() }
                                             } label: {
                                                 Image(systemName: "trash")
@@ -1720,10 +2150,10 @@ struct MusicLibraryCheckupView: View {
                         }
                     } else {
                         if report.completeTracks.isEmpty {
-                            emptyState("Chưa có tệp nhạc nào đủ toàn bộ thẻ.")
+                            emptyState("Chưa có bài hát đủ thẻ.")
                         } else {
                             ForEach(report.completeTracks) { track in
-                                trackCheckupRow(track)
+                                trackCheckupRow(track, showAutoFill: false)
                             }
                         }
                     }
@@ -1733,9 +2163,20 @@ struct MusicLibraryCheckupView: View {
             .padding(.top, 10)
             .padding(.bottom, 32)
         }
-        .navigationTitle("Kiểm tra thư viện nhạc")
+        .navigationTitle("Kiểm tra kho nhạc")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    HapticTap.light()
+                    Task { await runScan() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(isScanning)
+            }
+        }
         .task { await runScan() }
         .sheet(item: Binding(
             get: { editingURL.map { IdentifiableURL(url: $0) } },
@@ -1765,6 +2206,7 @@ struct MusicLibraryCheckupView: View {
         VStack(spacing: 4) {
             Text("\(count)")
                 .font(.title3.weight(.bold).monospacedDigit())
+                .contentTransition(.numericText())
                 .foregroundStyle(tint)
             Text(title)
                 .font(.caption2.weight(.semibold))
@@ -1775,13 +2217,14 @@ struct MusicLibraryCheckupView: View {
         .meineSurface(.scrollCard, cornerRadius: 16)
     }
 
-    private func trackCheckupRow(_ track: MusicTagTrackRecord) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
+    private func trackCheckupRow(_ track: MusicTagTrackRecord, showAutoFill: Bool) -> some View {
+        let isFilling = autoFillingPath == track.url.path
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(track.title.isEmpty ? track.fileName : track.title)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
-                Text(track.artist.isEmpty ? track.fileName : "\(track.artist) · \(track.formatLabel)")
+                Text(track.artist.isEmpty ? track.formatLabel : "\(track.artist) · \(track.formatLabel)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1792,6 +2235,25 @@ struct MusicLibraryCheckupView: View {
                 }
             }
             Spacer()
+            if showAutoFill {
+                Button {
+                    HapticTap.light()
+                    Task { await autoFillTrack(track) }
+                } label: {
+                    if isFilling {
+                        ProgressView().controlSize(.mini).tint(accent)
+                            .frame(width: 28, height: 28)
+                    } else {
+                        Image(systemName: "wand.and.stars")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 32, height: 32)
+                            .background(Color.orange.opacity(0.14), in: Circle())
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(autoFillingPath != nil)
+            }
             Button {
                 HapticTap.selection()
                 editingURL = track.url
@@ -1818,6 +2280,45 @@ struct MusicLibraryCheckupView: View {
             .meineSurface(.scrollCard, cornerRadius: 18)
     }
 
+    private func autoFillTrack(_ track: MusicTagTrackRecord) async {
+        autoFillingPath = track.url.path
+        defer { autoFillingPath = nil }
+
+        let parsed = MusicTagParserEngine.parseTagsFromFilename(track.fileName)
+        let qTitle = track.title.nilIfEmpty ?? parsed.title ?? MusicTagParserEngine.cleanBaseName(track.fileName)
+        let qArtist = track.artist.nilIfEmpty ?? parsed.artist ?? ""
+        let query = [qTitle, qArtist].filter { !$0.isEmpty }.joined(separator: " ")
+        let matches = await MusicTagFileEngine.searchOnlineMetadata(query: query, limit: 1)
+        guard let best = matches.first else {
+            app?.showHUD("Không tìm thấy thông tin khớp")
+            return
+        }
+        let (existing, existingArt) = await MusicTagFileEngine.loadRecord(for: track.url)
+        var newArt = existingArt
+        if newArt == nil, let artURL = best.artworkURL {
+            newArt = try? await URLSession.shared.data(from: artURL).0
+        }
+        let draft = MusicTagDraft(
+            title: existing.title.nilIfEmpty ?? best.title,
+            artist: existing.artist.nilIfEmpty ?? best.artist,
+            album: existing.album.nilIfEmpty ?? (best.album ?? ""),
+            genre: existing.genre.nilIfEmpty ?? (best.genre ?? ""),
+            year: existing.year.nilIfEmpty ?? (best.year ?? ""),
+            trackNumber: existing.trackNumber,
+            comment: existing.comment,
+            lyrics: existing.lyrics,
+            artworkData: newArt,
+            artworkChanged: newArt != existingArt
+        )
+        do {
+            try await MusicTagFileEngine.writeTags(draft, to: track.url)
+            app?.showHUD("Đã tự điền thẻ cho \(best.title)")
+            await runScan()
+        } catch {
+            app?.showHUD(error.localizedDescription)
+        }
+    }
+
     private func runScan() async {
         isScanning = true
         let urls = MusicTagFileEngine.discoverLocalAudioFiles()
@@ -1838,6 +2339,7 @@ struct VideoAudioExtractorView: View {
     @Environment(AppModel.self) private var app: AppModel?
     @State private var sourceVideoURL: URL?
     @State private var selectedPhotoVideo: PhotosPickerItem?
+    @State private var showMeineVideoPicker = false
     @State private var durationSeconds: Double = 0
     @State private var outputFormat: String = "m4a" // "m4a" | "wav"
     @State private var autoTrimOutro3s = true
@@ -1849,16 +2351,28 @@ struct VideoAudioExtractorView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 10) {
-                    PhotosPicker(selection: $selectedPhotoVideo, matching: .videos) {
-                        Label("Chọn từ Ảnh", systemImage: "photo.on.rectangle")
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Button {
+                        HapticTap.light()
+                        showMeineVideoPicker = true
+                    } label: {
+                        Label("Kho Meine", systemImage: "arrow.down.circle.fill")
                             .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .background(accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .foregroundStyle(accent)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+
+                    PhotosPicker(selection: $selectedPhotoVideo, matching: .videos) {
+                        Label("Ảnh", systemImage: "photo.on.rectangle")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
                     Button {
                         HapticTap.light()
@@ -1872,41 +2386,43 @@ struct VideoAudioExtractorView: View {
                             onCancel: {}
                         )
                     } label: {
-                        Label("Chọn từ Tệp", systemImage: "folder")
+                        Label("Tệp", systemImage: "folder")
                             .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .frame(maxWidth: .infinity, minHeight: 42)
                             .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .foregroundStyle(.primary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                 }
 
                 VStack(alignment: .leading, spacing: 12) {
                     if let url = sourceVideoURL {
-                        HStack {
+                        HStack(spacing: 10) {
                             Image(systemName: "film.fill").foregroundStyle(accent)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(url.lastPathComponent).font(.subheadline.weight(.bold)).lineLimit(1)
-                                Text(durationSeconds > 0 ? "Thời lượng: \(Int(durationSeconds)) giây" : "Sẵn sàng trích xuất")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                if durationSeconds > 0 {
+                                    Text(TimeCodes.format(durationSeconds))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
                         }
                     } else {
-                        Text("Chọn video bất kỳ từ Thư viện Ảnh hoặc ứng dụng Tệp để tách âm thanh chất lượng cao.")
+                        Text("Chưa chọn video")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
 
-                    Picker("Định dạng âm thanh xuất", selection: $outputFormat) {
-                        Text("M4A (AAC · Nhẹ & Tương thích)").tag("m4a")
-                        Text("WAV (PCM gốc · Không nén)").tag("wav")
+                    Picker("Định dạng", selection: $outputFormat) {
+                        Text("M4A (AAC)").tag("m4a")
+                        Text("WAV (PCM)").tag("wav")
                     }
                     .pickerStyle(.segmented)
 
-                    Toggle("Tự động cắt 3 giây cuối (outro TikTok / Douyin)", isOn: $autoTrimOutro3s)
-                        .font(.caption.weight(.medium))
+                    Toggle("Cắt 3 giây cuối (outro)", isOn: $autoTrimOutro3s)
+                        .font(.subheadline.weight(.medium))
 
                     Button {
                         HapticTap.light()
@@ -1915,14 +2431,14 @@ struct VideoAudioExtractorView: View {
                         HStack {
                             if isExporting { ProgressView().tint(.white) }
                             Image(systemName: "waveform.path.badge.plus")
-                            Text(isExporting ? "Đang trích xuất âm thanh…" : "Trích xuất âm thanh ngay")
+                            Text(isExporting ? "Đang tách nhạc…" : "Tách nhạc")
                                 .font(.subheadline.weight(.bold))
                         }
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity, minHeight: 46)
                         .background(accent.gradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
                     .disabled(sourceVideoURL == nil || isExporting)
                 }
                 .padding(14)
@@ -1930,29 +2446,55 @@ struct VideoAudioExtractorView: View {
 
                 if let exportedAudioURL {
                     VStack(alignment: .leading, spacing: 10) {
-                        Label("Đã lưu tại Documents/ExtractedAudio/\(exportedAudioURL.lastPathComponent)", systemImage: "checkmark.circle.fill")
+                        Label(exportedAudioURL.lastPathComponent, systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.green)
+                            .lineLimit(1)
 
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
+                            Button {
+                                HapticTap.light()
+                                let localItem = CatalogItem(
+                                    id: "extracted_\(exportedAudioURL.lastPathComponent)",
+                                    title: exportedAudioURL.deletingPathExtension().lastPathComponent,
+                                    subtitle: "Tách từ Video",
+                                    kind: .music,
+                                    symbol: "waveform",
+                                    streamURL: exportedAudioURL.absoluteString,
+                                    badge: outputFormat.uppercased()
+                                )
+                                app?.startMusicPlaybackFromWidget(
+                                    sourceID: SourceID(rawValue: "meine.local.extracted"),
+                                    item: localItem,
+                                    openPlayer: true
+                                )
+                            } label: {
+                                Label("Phát ngay", systemImage: "play.fill")
+                                    .font(.caption.weight(.bold))
+                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .background(accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+
                             NavigationLink {
                                 MusicTagEditorView(preselectedURLs: [exportedAudioURL])
                             } label: {
-                                Label("Sửa thẻ MP3tag ngay", systemImage: "tag.fill")
+                                Label("Sửa thẻ", systemImage: "tag.fill")
                                     .font(.caption.weight(.bold))
                                     .frame(maxWidth: .infinity, minHeight: 40)
                                     .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     .foregroundStyle(accent)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
                             ShareLink(item: exportedAudioURL) {
-                                Label("Chia sẻ", systemImage: "square.and.arrow.up")
+                                Image(systemName: "square.and.arrow.up")
                                     .font(.caption.weight(.bold))
-                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .frame(width: 44, height: 40)
                                     .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                         }
                     }
                     .padding(14)
@@ -1970,17 +2512,23 @@ struct VideoAudioExtractorView: View {
             .padding(.top, 10)
             .padding(.bottom, 32)
         }
-        .navigationTitle("Trích xuất âm thanh từ Video")
+        .navigationTitle("Tách nhạc từ Video")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
+        .sheet(isPresented: $showMeineVideoPicker) {
+            MeineMediaFilePickerSheet(kind: .video, allowsMultiple: false, initiallySelected: []) { urls in
+                if let picked = urls.first {
+                    sourceVideoURL = picked
+                    Task { await inspectVideo(picked) }
+                }
+            }
+        }
         .onChange(of: selectedPhotoVideo) { _, item in
             guard let item else { return }
             Task {
-                if let movieData = try? await item.loadTransferable(type: Data.self) {
-                    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("meine_vid_\(UUID().uuidString).mp4")
-                    try? movieData.write(to: tmp, options: .atomic)
-                    await MainActor.run { sourceVideoURL = tmp }
-                    await inspectVideo(tmp)
+                if let picked = try? await item.loadTransferable(type: MeinePickedVideoTransferable.self) {
+                    await MainActor.run { sourceVideoURL = picked.url }
+                    await inspectVideo(picked.url)
                 }
             }
         }
@@ -2025,8 +2573,8 @@ struct VideoAudioExtractorView: View {
             }
 
             exportedAudioURL = outURL
-            statusMessage = "Trích xuất thành công!"
-            app?.showHUD("Đã trích xuất \(outURL.lastPathComponent)")
+            statusMessage = nil
+            app?.showHUD("Đã tách \(outURL.lastPathComponent)")
         } catch {
             statusMessage = error.localizedDescription
         }

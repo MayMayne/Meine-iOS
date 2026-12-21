@@ -2216,13 +2216,17 @@ struct OfflineVideoToolsView: View {
 
     private enum ActiveSheet: Identifiable {
         case pickSingleFile
+        case pickSingleMeine
         case pickMergeFiles
+        case pickMergeMeine
         case share(URL)
 
         var id: String {
             switch self {
             case .pickSingleFile: return "pick-single"
+            case .pickSingleMeine: return "pick-single-meine"
             case .pickMergeFiles: return "pick-merge"
+            case .pickMergeMeine: return "pick-merge-meine"
             case .share(let u): return "share-\(u.path)"
             }
         }
@@ -2247,7 +2251,7 @@ struct OfflineVideoToolsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 toolSelectorStrip
 
                 if let banner = statusBanner {
@@ -2280,7 +2284,7 @@ struct OfflineVideoToolsView: View {
         .scrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
-        .navigationTitle("Công cụ Video Offline")
+        .navigationTitle("Studio Video")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
         .toolbar {
@@ -2299,8 +2303,16 @@ struct OfflineVideoToolsView: View {
                 DocumentPicker(contentTypes: videoDocumentTypes, asCopy: true) { pickedURL in
                     Task { await loadSingleSource(url: pickedURL) }
                 }
+            case .pickSingleMeine:
+                MeineMediaFilePickerSheet(kind: .video, allowsMultiple: false, initiallySelected: []) { urls in
+                    if let u = urls.first { Task { await loadSingleSource(url: u) } }
+                }
             case .pickMergeFiles:
                 MultiDocumentPicker(contentTypes: videoDocumentTypes, asCopy: true) { urls in
+                    Task { await appendMergeURLs(urls) }
+                }
+            case .pickMergeMeine:
+                MeineMediaFilePickerSheet(kind: .video, allowsMultiple: true, initiallySelected: Set(mergeURLs)) { urls in
                     Task { await appendMergeURLs(urls) }
                 }
             case .share(let shareURL):
@@ -2476,7 +2488,7 @@ struct OfflineVideoToolsView: View {
                         .foregroundStyle(app.theme.secondaryInkColor)
                 }
             } else {
-                Text("Chọn video từ Thư viện Ảnh hoặc ứng dụng Tệp để bắt đầu xử lý cục bộ trên iPhone.")
+                Text("Chưa chọn video")
                     .font(.caption)
                     .foregroundStyle(app.theme.secondaryInkColor)
             }
@@ -2485,9 +2497,23 @@ struct OfflineVideoToolsView: View {
             let pickerFill = app.theme.chipUnselectedFill
             let pickerRadius = app.theme.controlCornerRadius
             let pickerBorder = app.theme.chipBorderColor
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    HapticTap.light()
+                    activeSheet = .pickSingleMeine
+                } label: {
+                    Label("Kho Meine", systemImage: "arrow.down.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: pickerRadius, style: .continuous))
+                }
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                .disabled(isProcessing)
+
                 PhotosPicker(selection: $singlePhotoPickerItem, matching: .videos) {
-                    Label("Từ Ảnh", systemImage: "photo.on.rectangle")
+                    Label("Ảnh", systemImage: "photo.on.rectangle")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -2504,7 +2530,7 @@ struct OfflineVideoToolsView: View {
                     HapticTap.light()
                     activeSheet = .pickSingleFile
                 } label: {
-                    Label("Từ Tệp", systemImage: "folder")
+                    Label("Tệp", systemImage: "folder")
                 }
                 .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                 .disabled(isProcessing)
@@ -2534,7 +2560,7 @@ struct OfflineVideoToolsView: View {
             }
 
             if mergeURLs.isEmpty {
-                Text("Thêm từ 2 video trở lên. Meine tự động căn chỉnh hướng xoay (dọc/ngang) và tỷ lệ khung hình.")
+                Text("Chọn từ 2 video trở lên để ghép.")
                     .font(.caption)
                     .foregroundStyle(app.theme.secondaryInkColor)
             } else {
@@ -2603,9 +2629,23 @@ struct OfflineVideoToolsView: View {
             let mergePickerFill = app.theme.chipUnselectedFill
             let mergePickerRadius = app.theme.controlCornerRadius
             let mergePickerBorder = app.theme.chipBorderColor
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    HapticTap.light()
+                    activeSheet = .pickMergeMeine
+                } label: {
+                    Label("Kho Meine", systemImage: "arrow.down.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .foregroundStyle(app.theme.filledAccentColor)
+                        .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: mergePickerRadius, style: .continuous))
+                }
+                .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                .disabled(isProcessing)
+
                 PhotosPicker(selection: $mergePhotoPickerItems, maxSelectionCount: 12, matching: .videos) {
-                    Label("Thêm từ Ảnh", systemImage: "plus.rectangle.on.rectangle")
+                    Label("Ảnh", systemImage: "plus.rectangle.on.rectangle")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -2622,7 +2662,7 @@ struct OfflineVideoToolsView: View {
                     HapticTap.light()
                     activeSheet = .pickMergeFiles
                 } label: {
-                    Label("Thêm từ Tệp", systemImage: "folder.badge.plus")
+                    Label("Tệp", systemImage: "folder.badge.plus")
                 }
                 .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                 .disabled(isProcessing)
@@ -2737,18 +2777,10 @@ struct OfflineVideoToolsView: View {
 
     private var reverseControls: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Toggle(isOn: $reverseAudio) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Đảo ngược cả âm thanh")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(app.theme.inkColor)
-                    Text("Xử lý theo phân đoạn 1–2 giây để giữ RAM ổn định, không tràn bộ nhớ trên iPhone.")
-                        .font(.caption)
-                        .foregroundStyle(app.theme.secondaryInkColor)
-                }
-            }
-            .tint(app.theme.filledAccentColor)
-            .disabled(isProcessing)
+            Toggle("Đảo ngược cả âm thanh", isOn: $reverseAudio)
+                .font(.footnote.weight(.semibold))
+                .tint(app.theme.filledAccentColor)
+                .disabled(isProcessing)
 
             Button {
                 startReverseVideo()
@@ -2972,7 +3004,7 @@ struct OfflineVideoToolsView: View {
                 }
                 .padding(.vertical, 6)
             } else if sourceURL == nil {
-                Text("Chọn tệp video MKV, WebM, MP4, MOV hoặc M4V từ Tệp để trích xuất phụ đề thành file .srt.")
+                Text("Chọn video MKV, MP4 hoặc MOV để trích phụ đề .srt.")
                     .font(.caption)
                     .foregroundStyle(app.theme.secondaryInkColor)
             } else if embeddedTracks.isEmpty {

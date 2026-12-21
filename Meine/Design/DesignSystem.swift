@@ -1967,22 +1967,22 @@ struct SheetFeedbackBanner: View {
 // MARK: - GPU-Friendly Motion Tokens (Elastic Liquid Springs & Reduced-Motion Safe)
 
 enum MeineMotion {
-    static let revealCurve = Animation.spring(response: 0.42, dampingFraction: 0.84, blendDuration: 0.12)
-    static let quickState = Animation.spring(response: 0.28, dampingFraction: 0.82)
-    static let drawerSpring = Animation.spring(response: 0.38, dampingFraction: 0.80, blendDuration: 0.10)
-    static let pillSpring = Animation.spring(response: 0.34, dampingFraction: 0.72, blendDuration: 0.08)
-    static let cardPress = Animation.spring(response: 0.24, dampingFraction: 0.68)
-    static let heroSpring = Animation.spring(response: 0.48, dampingFraction: 0.78, blendDuration: 0.14)
+    static let revealCurve = Animation.smooth(duration: 0.32, extraBounce: 0.0)
+    static let quickState = Animation.snappy(duration: 0.22, extraBounce: 0.0)
+    static let drawerSpring = Animation.smooth(duration: 0.30, extraBounce: 0.02)
+    static let pillSpring = Animation.snappy(duration: 0.24, extraBounce: 0.04)
+    static let cardPress = Animation.interactiveSpring(response: 0.20, dampingFraction: 0.80, blendDuration: 0.04)
+    static let heroSpring = Animation.smooth(duration: 0.38, extraBounce: 0.02)
     static let reducedFade = Animation.easeOut(duration: 0.12)
 
     static func staggerDelay(for index: Int) -> Double {
-        min(Double(max(0, index)) * 0.032, 0.28)
+        min(Double(max(0, index)) * 0.024, 0.20)
     }
 }
 
-/// Tactile card press style with elastic spring compression & micro-specular depth feedback.
+/// Tactile card press style with 120Hz compositor-only spring feedback (zero offscreen brightness pass).
 struct TactileCardButtonStyle: ButtonStyle {
-    var pressScale: CGFloat = 0.955
+    var pressScale: CGFloat = 0.965
     var onPressBegan: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1990,8 +1990,7 @@ struct TactileCardButtonStyle: ButtonStyle {
         let scale: CGFloat = reduceMotion ? 1.0 : (configuration.isPressed ? pressScale : 1.0)
         configuration.label
             .scaleEffect(scale)
-            .brightness(configuration.isPressed ? 0.03 : 0.0)
-            .opacity(configuration.isPressed ? 0.94 : 1.0)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
             .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.cardPress, value: configuration.isPressed)
             .onChange(of: configuration.isPressed) { _, pressed in
                 if pressed {
@@ -6919,11 +6918,21 @@ enum CoverImagePipeline {
 
     static func loadOutcome(urlString: String, maxPixelSize: Int = 512, isPrefetch: Bool = false) async -> CoverLoadOutcome {
         guard !urlString.isEmpty else { return .permanentFailure }
-        let (memKey, bucket) = cacheKey(urlString: urlString, maxPixelSize: maxPixelSize)
+        let normalizedURLString: String = {
+            if urlString.contains(".spotifycdn.com/image/"),
+               let regex = try? NSRegularExpression(pattern: #"^https?://image-cdn-[^/]+\.spotifycdn\.com/image/"#, options: [.caseInsensitive]) {
+                let range = NSRange(urlString.startIndex..., in: urlString)
+                return regex.stringByReplacingMatches(in: urlString, range: range, withTemplate: "https://i.scdn.co/image/")
+                    .replacingOccurrences(of: "ab67616d00001e02", with: "ab67616d0000b273")
+                    .replacingOccurrences(of: "ab67616d00004851", with: "ab67616d0000b273")
+            }
+            return urlString
+        }()
+        let (memKey, bucket) = cacheKey(urlString: normalizedURLString, maxPixelSize: maxPixelSize)
         if let cached = memoryImage(for: memKey) {
             return .loaded(cached)
         }
-        guard let url = MediaLocator.url(for: urlString) else { return .permanentFailure }
+        guard let url = MediaLocator.url(for: normalizedURLString) else { return .permanentFailure }
         return await CoverImageCoordinator.shared.fetchOutcome(memKey: memKey, url: url, bucket: bucket, isPrefetch: isPrefetch)
     }
 

@@ -1335,17 +1335,23 @@ struct OfflineMediaConverterView: View {
 
     private enum ActivePickerSheet: Identifiable {
         case trimSourceAudio
+        case meineTrimAudio
         case appendClipAudio
         case speedSourceAudio
+        case meineSpeedAudio
         case convertSourceFile
+        case meineConvertMedia
         case shareFile(URL)
 
         var id: String {
             switch self {
             case .trimSourceAudio: return "trimSourceAudio"
+            case .meineTrimAudio: return "meineTrimAudio"
             case .appendClipAudio: return "appendClipAudio"
             case .speedSourceAudio: return "speedSourceAudio"
+            case .meineSpeedAudio: return "meineSpeedAudio"
             case .convertSourceFile: return "convertSourceFile"
+            case .meineConvertMedia: return "meineConvertMedia"
             case .shareFile(let u): return "share:\(u.lastPathComponent)"
             }
         }
@@ -1399,7 +1405,7 @@ struct OfflineMediaConverterView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 Picker("Công cụ chuyển đổi", selection: $activeTab) {
                     ForEach(ConverterTab.allCases) { tab in
                         Text(tab.rawValue).tag(tab)
@@ -1418,7 +1424,7 @@ struct OfflineMediaConverterView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             ProgressView().controlSize(.small)
-                            Text("Đang xử lý ngoại tuyến…")
+                            Text("Đang xử lý…")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             Text("\(Int((progressValue * 100).rounded()))%")
@@ -1447,7 +1453,7 @@ struct OfflineMediaConverterView: View {
             }
             .padding(16)
         }
-        .navigationTitle("Xử lý Media ngoại tuyến")
+        .navigationTitle("Cắt, Ghép & Đổi định dạng")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
         .sheet(item: $activeSheet) { sheet in
@@ -1455,6 +1461,10 @@ struct OfflineMediaConverterView: View {
             case .trimSourceAudio:
                 DocumentPicker(contentTypes: [.audio, .mpeg4Audio, .mp3, .wav, .item]) { url in
                     Task { await loadTrimSource(url: url) }
+                }
+            case .meineTrimAudio:
+                MeineMediaFilePickerSheet(kind: .audio, allowsMultiple: false, initiallySelected: []) { urls in
+                    if let url = urls.first { Task { await loadTrimSource(url: url) } }
                 }
             case .appendClipAudio:
                 DocumentPicker(contentTypes: [.audio, .mpeg4Audio, .mp3, .wav, .item]) { url in
@@ -1464,9 +1474,17 @@ struct OfflineMediaConverterView: View {
                 DocumentPicker(contentTypes: [.audio, .mpeg4Audio, .mp3, .wav, .item]) { url in
                     Task { await loadSpeedSource(url: url) }
                 }
+            case .meineSpeedAudio:
+                MeineMediaFilePickerSheet(kind: .audio, allowsMultiple: false, initiallySelected: []) { urls in
+                    if let url = urls.first { Task { await loadSpeedSource(url: url) } }
+                }
             case .convertSourceFile:
                 DocumentPicker(contentTypes: pickerContentTypes(for: mediaCategory)) { url in
                     loadConvertSource(url: url)
+                }
+            case .meineConvertMedia:
+                MeineMediaFilePickerSheet(kind: mediaCategory == .video ? .video : .audio, allowsMultiple: false, initiallySelected: []) { urls in
+                    if let url = urls.first { loadConvertSource(url: url) }
                 }
             case .shareFile(let url):
                 ShareSheet(items: [url])
@@ -1496,22 +1514,37 @@ struct OfflineMediaConverterView: View {
     private var trimAndMergeSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             cardContainer {
-                HStack {
+                VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(trimAudioURL == nil ? "Chọn tệp nhạc để cắt sóng âm" : trimTitle)
+                        Text(trimAudioURL == nil ? "Chưa chọn tệp nhạc" : trimTitle)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                        Text(trimAudioURL == nil ? "Hỗ trợ MP3, M4A, WAV, FLAC, CAF" : "Thời lượng: \(TimeCodes.format(trimDuration))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if trimAudioURL != nil {
+                            Text(TimeCodes.format(trimDuration))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    Spacer()
-                    Button {
-                        activeSheet = .trimSourceAudio
-                    } label: {
-                        Label(trimAudioURL == nil ? "Chọn tệp" : "Đổi tệp", systemImage: "folder.badge.plus")
+                    HStack(spacing: 8) {
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .meineTrimAudio
+                        } label: {
+                            Label("Kho Meine", systemImage: "music.note.list")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 38)
+                                .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+
+                        Button {
+                            activeSheet = .trimSourceAudio
+                        } label: {
+                            Label("Tệp", systemImage: "folder.badge.plus")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                     }
-                    .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
                 }
 
                 if trimAudioURL != nil {
@@ -1586,7 +1619,7 @@ struct OfflineMediaConverterView: View {
                 }
 
                 if mergeClips.isEmpty {
-                    Text("Bỏ trống danh sách để chỉ xuất đoạn cắt phía trên, hoặc thêm nhiều đoạn để ghép nối liền mạch.")
+                    Text("Thêm nhiều đoạn để ghép nối.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -1680,22 +1713,37 @@ struct OfflineMediaConverterView: View {
     private var speedAndLoudnessSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             cardContainer {
-                HStack {
+                VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(speedAudioURL?.lastPathComponent ?? "Chọn tệp âm thanh nguồn")
+                        Text(speedAudioURL?.lastPathComponent ?? "Chưa chọn tệp nhạc")
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                        Text(speedDuration > 0 ? "Thời lượng gốc: \(TimeCodes.format(speedDuration))" : "Giữ nguyên cao độ tự nhiên & chuẩn hóa -14 LUFS")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if speedDuration > 0 {
+                            Text(TimeCodes.format(speedDuration))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    Spacer()
-                    Button {
-                        activeSheet = .speedSourceAudio
-                    } label: {
-                        Label("Chọn nhạc", systemImage: "music.note")
+                    HStack(spacing: 8) {
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .meineSpeedAudio
+                        } label: {
+                            Label("Kho Meine", systemImage: "music.note.list")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 38)
+                                .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+
+                        Button {
+                            activeSheet = .speedSourceAudio
+                        } label: {
+                            Label("Tệp", systemImage: "folder")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                     }
-                    .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
                 }
             }
 
@@ -1814,20 +1862,30 @@ struct OfflineMediaConverterView: View {
                             Text("\(convertSourceURL.pathExtension.uppercased()) · \(formatByteCount(convertSourceSizeBytes))")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                        } else {
-                            Text(mediaCategory == .audio ? "Chọn tệp nhạc hoặc video (MP4/MOV) để tách âm thanh" : "Xử lý 100% ngoại tuyến ngay trên thiết bị")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
                 }
 
                 HStack(spacing: 8) {
+                    if mediaCategory == .audio || mediaCategory == .video {
+                        Button {
+                            HapticTap.light()
+                            activeSheet = .meineConvertMedia
+                        } label: {
+                            Label("Kho Meine", systemImage: "arrow.down.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                        }
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                    }
+
                     Button {
                         activeSheet = .convertSourceFile
                     } label: {
-                        Label("Từ Tệp", systemImage: "folder")
+                        Label("Tệp", systemImage: "folder")
                     }
                     .buttonStyle(MeineButtonStyle(.secondary, compact: true))
 
@@ -1836,9 +1894,9 @@ struct OfflineMediaConverterView: View {
                             selection: $pickedPhotoItem,
                             matching: mediaCategory == .image ? .images : .videos
                         ) {
-                            Label("Từ Thư viện ảnh", systemImage: "photo.on.rectangle")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 44)
+                            Label("Ảnh", systemImage: "photo.on.rectangle")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 42)
                                 .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
