@@ -10236,7 +10236,7 @@ private struct SourceGenrePickerSheet: View {
                         extraSelectedGenres: initialSelectedGenres
                     )
                     let allGenres = segmented.all
-                    func matchesQuery(_ opt: HomeGenreOption) -> Bool {
+                    let matchesQuery: (HomeGenreOption) -> Bool = { opt in
                         guard !foldedQ.isEmpty else { return true }
                         return GenreSlugHelper.fold(opt.genre.name).contains(foldedQ)
                             || GenreSlugHelper.fold(opt.genre.slug).contains(foldedQ)

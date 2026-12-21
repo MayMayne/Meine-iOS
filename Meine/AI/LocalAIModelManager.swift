@@ -2028,7 +2028,7 @@ struct LocalAIModelsView: View {
                         } else if let vieNeuPack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "vieneu-tts-v3-nano" }) {
                             Button {
                                 HapticTap.light()
-                                manager.download(vieNeuPack)
+                                manager.downloadPack(vieNeuPack)
                             } label: {
                                 Label("Tải lõi VieNeu-TTS v3 Nano (281.7 MB)", systemImage: "arrow.down.circle.fill")
                                     .font(.caption.weight(.semibold))
