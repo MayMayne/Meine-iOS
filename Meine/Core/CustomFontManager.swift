@@ -843,7 +843,6 @@ enum CustomFontManager {
             case .thoughtLight: return "SJ-CasinoHand"
             case .shoutBrush: return "UEE-BDCartoonShout"
             case .horrorRough: return "UEE-CCEvilDoings-Italic"
-            case .cuteHand: return "SJRedpawsRegular"
             case .systemPixel: return "UEE-DisposableDroidBB"
             case .floatingDisplay: return "UEE-Bangers-Regular"
             case .floatingLight: return "SJ-CasinoHand"
