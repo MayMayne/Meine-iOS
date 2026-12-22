@@ -3422,7 +3422,7 @@ struct MangaReaderView: View {
             // Auto Story Context Memory: scan translated chapter dialogue in background and enrich series context for next chapters
             if backend == .aiGateway && appModel.mangaTranslationSettings.autoStoryContextMemory {
                 let storyKey = ctx.storyID
-                let chapLabel = chap.title
+                let chapLabel = chap.item.title
                 let scanAICfg = await appModel.ensureFreshActiveAIConfig()
                 let sampleCount = min(totalCount, 12)
                 Task.detached(priority: .utility) {
