@@ -5574,7 +5574,7 @@ enum LyricsAPIResolver {
         guard !cleanTitle.isEmpty else { return [] }
         let cleanArtist = MeineNativeMusicEngine.cleanArtistForLyrics(artist)
         let durBucket = duration.map { "\(Int(($0 / 5.0).rounded() * 5))" } ?? ""
-        let cacheKey = "\(cleanTitle.lowercased())|\(cleanArtist.lowercased())|\(durBucket)"
+        let cacheKey = "v2:\(cleanTitle.lowercased())|\(cleanArtist.lowercased())|\(durBucket)"
         if !bypassCache, let cached = await LRCLIBCache.shared.getMulti(cacheKey) {
             return cached
         }
@@ -5598,7 +5598,7 @@ enum LyricsAPIResolver {
             guard let url = comps.url else { return (nil, false, false) }
             var req = URLRequest(url: url)
             req.timeoutInterval = 5.5
-            req.setValue("Meine/5.62 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
+            req.setValue("Meine/6.6.12 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
             MeineFastCDN.applyFastTransport(to: &req)
             do {
                 let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
@@ -5608,16 +5608,31 @@ enum LyricsAPIResolver {
                     let rTitle = (row["trackName"] as? String ?? row["name"] as? String ?? cleanTitle).trimmingCharacters(in: .whitespacesAndNewlines)
                     let rArtist = (row["artistName"] as? String ?? cleanArtist).trimmingCharacters(in: .whitespacesAndNewlines)
                     let rDur = row["duration"] as? Double
+                    guard let exactScore = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+                        targetTitle: cleanTitle,
+                        targetArtist: cleanArtist,
+                        targetDuration: duration,
+                        candidateTitle: rTitle,
+                        candidateArtist: rArtist,
+                        candidateDuration: rDur
+                    ) else {
+                        return (nil, false, false)
+                    }
                     if let synced = (row["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !synced.isEmpty {
                         let parsed = LyricParser.parseWithMode(synced)
-                        if parsed.isSynced && LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) {
-                            return (LRCLIBHit(title: rTitle, artist: rArtist, duration: rDur, text: synced, isSynced: true, score: 200), false, false)
+                        if parsed.isSynced
+                            && LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration)
+                            && MeineNativeMusicEngine.isLyricsLanguageCompatible(targetTitle: cleanTitle, targetArtist: cleanArtist, parsedLines: parsed.lines, metadataLanguage: nil) {
+                            return (LRCLIBHit(title: rTitle, artist: rArtist, duration: rDur, text: synced, isSynced: true, score: max(exactScore, 118)), false, false)
                         }
                     }
                     if let plain = (row["plainLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !plain.isEmpty {
-                        return (LRCLIBHit(title: rTitle, artist: rArtist, duration: rDur, text: plain, isSynced: false, score: 150), false, false)
+                        let parsed = LyricParser.parseWithMode(plain)
+                        if MeineNativeMusicEngine.isLyricsLanguageCompatible(targetTitle: cleanTitle, targetArtist: cleanArtist, parsedLines: parsed.lines, metadataLanguage: nil) {
+                            return (LRCLIBHit(title: rTitle, artist: rArtist, duration: rDur, text: plain, isSynced: false, score: max(exactScore, 108)), false, false)
+                        }
                     }
                     return (nil, false, false)
                 }
@@ -5636,7 +5651,7 @@ enum LyricsAPIResolver {
             guard let sURL = searchComps.url else { return ([], false, false) }
             var req = URLRequest(url: sURL)
             req.timeoutInterval = 5.5
-            req.setValue("Meine/5.62 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
+            req.setValue("Meine/6.6.12 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
             MeineFastCDN.applyFastTransport(to: &req)
             do {
                 let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
@@ -5659,14 +5674,19 @@ enum LyricsAPIResolver {
                         if let synced = (row["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                            !synced.isEmpty {
                             let parsed = LyricParser.parseWithMode(synced)
-                            if parsed.isSynced && LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration) {
+                            if parsed.isSynced
+                                && LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration)
+                                && MeineNativeMusicEngine.isLyricsLanguageCompatible(targetTitle: cleanTitle, targetArtist: cleanArtist, parsedLines: parsed.lines, metadataLanguage: nil) {
                                 found.append(LRCLIBHit(title: rTitle.isEmpty ? cleanTitle : rTitle, artist: rArtist, duration: rDur, text: synced, isSynced: true, score: score))
                                 continue
                             }
                         }
                         if let plain = (row["plainLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                            !plain.isEmpty {
-                            found.append(LRCLIBHit(title: rTitle.isEmpty ? cleanTitle : rTitle, artist: rArtist, duration: rDur, text: plain, isSynced: false, score: score))
+                            let parsed = LyricParser.parseWithMode(plain)
+                            if MeineNativeMusicEngine.isLyricsLanguageCompatible(targetTitle: cleanTitle, targetArtist: cleanArtist, parsedLines: parsed.lines, metadataLanguage: nil) {
+                                found.append(LRCLIBHit(title: rTitle.isEmpty ? cleanTitle : rTitle, artist: rArtist, duration: rDur, text: plain, isSynced: false, score: score))
+                            }
                         }
                     }
                     return (found, false, false)
@@ -5722,7 +5742,7 @@ enum LyricsAPIResolver {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return nil }
         let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = "\(cleanTitle.lowercased())|\(cleanArtist.lowercased())"
+        let key = "v2:\(cleanTitle.lowercased())|\(cleanArtist.lowercased())"
         if let cached = await LRCLIBCache.shared.get(key) {
             return cached.isEmpty ? nil : cached
         }

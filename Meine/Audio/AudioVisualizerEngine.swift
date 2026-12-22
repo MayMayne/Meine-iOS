@@ -126,17 +126,17 @@ enum AudioVisualizerPreset: String, CaseIterable, Identifiable, Codable, Sendabl
         }
     }
 
-    /// GPU Metal dual-ring HDR optical bloom intensity calibrated per preset.
+    /// GPU Metal dual-ring HDR optical bloom intensity calibrated per preset (restrained for razor-crisp OLED jewel contrast).
     var gpuBloomStrength: Float {
         switch self {
-        case .floatingCapsules, .mirrorHorizon, .lissajousCurve, .blackHole:
-            return 1.12
-        case .audioTunnel, .prismBars, .liquidEQ, .solarHalo, .crystalShards, .bassFireworks, .auroraRibbon, .harmonicSilk:
-            return 0.98
+        case .lissajousCurve, .blackHole, .solarHalo, .bassFireworks:
+            return 0.88
+        case .audioTunnel, .prismBars, .mirrorHorizon, .liquidEQ, .floatingCapsules, .crystalShards, .auroraRibbon, .harmonicSilk:
+            return 0.74
         case .neonSkyline, .laserOscilloscope, .dnaHelix, .pulseRings, .nebulaParticles, .cyberColumns, .orbitRings, .duneWaves, .sonarRadar:
-            return 0.84
+            return 0.62
         case .matrixLED, .vinylSpectrum, .classicVU:
-            return 0.50
+            return 0.36
         }
     }
 

@@ -8537,7 +8537,15 @@ struct AudioPlayerView: View {
             }
             return 0
         }()
-        let base = syncTier + formatBonus + translationBonus
+        // Match-confidence band takes precedence over sync format so a verified exact song NEVER loses to a fuzzy wrong-song hit!
+        let matchBonus: Int = {
+            guard let ms = opt.matchScore else { return 90 }
+            if ms >= 96 { return 145 }
+            if ms >= 84 { return 115 }
+            if ms >= 72 { return 55 }
+            return -120
+        }()
+        let base = syncTier + formatBonus + translationBonus + matchBonus
         return opt.isEmbedded ? max(0, base - 2) : base + 4
     }
 
@@ -9080,7 +9088,8 @@ struct AudioPlayerView: View {
                                 providerName: cand.label,
                                 isWordSynced: parsed.syncMode == .wordSynced,
                                 hasTranslation: hasTrans,
-                                previewLine: preview
+                                previewLine: preview,
+                                matchScore: cand.matchScore
                             )
                             LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: opt)
                             batch.append(ParsedLyricBatchCandidate(option: opt, lines: parsed.lines, format: parsed.format, syncMode: parsed.syncMode))
@@ -9167,7 +9176,9 @@ struct AudioPlayerView: View {
                         return nil
                     }
                     let parsed = LyricParser.parseWithMode(unwrapped)
-                    guard !parsed.lines.isEmpty else { return nil }
+                    guard !parsed.lines.isEmpty,
+                          LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: duration),
+                          MeineNativeMusicEngine.isLyricsLanguageCompatible(targetTitle: title, targetArtist: artist, parsedLines: parsed.lines, metadataLanguage: nil) else { return nil }
                     let wordSynced = parsed.syncMode == .wordSynced
                     return MeineResolvedLyricCandidate(
                         id: "api-lyrics:\(upID)",
@@ -9177,7 +9188,8 @@ struct AudioPlayerView: View {
                         text: unwrapped,
                         isWordSynced: wordSynced,
                         hasTranslation: parsed.lines.contains { ($0.translation?.isEmpty == false) },
-                        priority: wordSynced ? 95 : (parsed.isSynced ? 68 : 24)
+                        priority: wordSynced ? 95 : (parsed.isSynced ? 68 : 24),
+                        matchScore: 88.0
                     )
                 }
             }
@@ -9189,7 +9201,9 @@ struct AudioPlayerView: View {
         }
     }
 
-    /// Queries ALL Stage 1 & Stage 2 Lyrics APIs in parallel plus custom query search & upstream `lyricsURL` templates.
+    /// Queries ALL Stage 1 & Stage 2 Lyrics APIs in parallel plus upstream `lyricsURL` templates.
+    /// IMPORTANT: Relaxed `searchLyricsByCustomQuery` ONLY runs when the user explicitly enters a manual custom query —
+    /// automatic scans strictly enforce title + artist + duration + language verification so wrong songs NEVER get auto-selected!
     private func searchAllLyricsAPIsForCurrentTrack(customQuery: String? = nil, silent: Bool = false) {
         guard !isSearchingAllLyricsAPIs else { return }
         if !silent {
@@ -9208,6 +9222,7 @@ struct AudioPlayerView: View {
         let musicSchemeRef = MeineMusicUpstreamEngine.isTrackScheme(track.streamURL) ? track.streamURL
             : (MeineMusicUpstreamEngine.isTrackScheme(track.detailURL) ? track.detailURL : nil)
         let trimmedCustom = (customQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let isExplicitCustomQuery = !trimmedCustom.isEmpty
 
         isSearchingAllLyricsAPIs = true
         lastAutoSearchedLyricsTrackID = trackID
@@ -9219,7 +9234,7 @@ struct AudioPlayerView: View {
             let queryArtist: String?
             let customSearchString: String
             let effectiveSchemeRef: String?
-            if !trimmedCustom.isEmpty {
+            if isExplicitCustomQuery {
                 let parts = trimmedCustom.components(separatedBy: " - ")
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
@@ -9238,16 +9253,11 @@ struct AudioPlayerView: View {
             async let strictTask = MeineMusicUpstreamEngine.resolveTrackLyrics(
                 title: queryTitle,
                 artist: queryArtist,
-                album: trimmedCustom.isEmpty ? track.album : nil,
+                album: isExplicitCustomQuery ? nil : track.album,
                 duration: trackDuration,
                 trackURL: effectiveSchemeRef,
                 installedUpstreams: installedMusic,
                 includeAllStages: true
-            )
-            async let customTask = MeineMusicUpstreamEngine.searchLyricsByCustomQuery(
-                query: customSearchString,
-                installedUpstreams: installedMusic,
-                trackDuration: trackDuration
             )
             async let templateTask = Self.fetchCustomUpstreamLyricsTemplates(
                 upstreams: activeSourceUpstreams,
@@ -9255,9 +9265,16 @@ struct AudioPlayerView: View {
                 trackID: trackID,
                 title: queryTitle,
                 artist: queryArtist,
-                album: trimmedCustom.isEmpty ? track.album : nil,
+                album: isExplicitCustomQuery ? nil : track.album,
                 duration: trackDuration
             )
+            async let customTask: [MeineResolvedLyricCandidate] = isExplicitCustomQuery
+                ? MeineMusicUpstreamEngine.searchLyricsByCustomQuery(
+                    query: customSearchString,
+                    installedUpstreams: installedMusic,
+                    trackDuration: trackDuration
+                )
+                : []
 
             let combined = (await strictTask) + (await templateTask) + (await customTask)
             guard current.id == trackID else { return }
@@ -9277,6 +9294,11 @@ struct AudioPlayerView: View {
                     let hint = LyricFormat(rawValue: cand.formatRaw.lowercased())
                     let parsed = LyricParser.parseWithMode(trimmed, formatHint: hint)
                     guard !parsed.lines.isEmpty else { continue }
+                    if !isExplicitCustomQuery {
+                        guard LyricParser.isTimingCompatible(lines: parsed.lines, syncMode: parsed.syncMode, trackDuration: trackDuration) else {
+                            continue
+                        }
+                    }
                     let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
                     let hasTrans = parsed.lines.contains(where: { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })
                     let opt = LyricTrackOption(
@@ -9289,7 +9311,8 @@ struct AudioPlayerView: View {
                         providerName: cand.label,
                         isWordSynced: parsed.syncMode == .wordSynced,
                         hasTranslation: hasTrans,
-                        previewLine: preview
+                        previewLine: preview,
+                        matchScore: cand.matchScore
                     )
                     LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: opt)
                     out.append(ParsedLyricBatchCandidate(option: opt, lines: parsed.lines, format: parsed.format, syncMode: parsed.syncMode))
@@ -9328,8 +9351,9 @@ struct AudioPlayerView: View {
             let isImportPinned = selectedLyricOptionID?.hasPrefix("import:") ?? false
             if parsedLines.isEmpty, let first = availableLyricOptions.first {
                 selectLyricOption(first)
-            } else if !userPinnedLyricOptionForTrack && !isImportPinned && lyricSyncMode == .lineSynced,
-                      let bestWordOpt = availableLyricOptions.first(where: { $0.isWordSynced }),
+            } else if !isExplicitCustomQuery && !userPinnedLyricOptionForTrack && !isImportPinned && lyricSyncMode == .lineSynced,
+                      let currentSelected = availableLyricOptions.first(where: { $0.id == selectedLyricOptionID }),
+                      let bestWordOpt = availableLyricOptions.first(where: { $0.isWordSynced && optionSyncRank($0) > optionSyncRank(currentSelected) }),
                       let rawInline = bestWordOpt.inlineText {
                 let bestFmt = LyricFormat(rawValue: bestWordOpt.formatRaw.lowercased()) ?? .lrc
                 let bestParsed = LyricParser.parseWithMode(rawInline, formatHint: bestFmt)

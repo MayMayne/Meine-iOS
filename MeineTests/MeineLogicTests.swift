@@ -15838,11 +15838,11 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(ipaClause.contains("14:30"), "Clock times must expand to spoken Vietnamese")
         XCTAssertFalse(ipaClause.contains("°C"), "Temperature symbols must expand to độ C")
 
-        // 6. Giọng Meine v2 Studio release URLs & Studio 5 257h BigVGAN-Snake pack catalog routing
+        // 6. Giọng Meine v3 Studio release URLs & Studio 5 257h BigVGAN-Snake pack catalog routing
         let nang = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-tiktok-vi" })
         let mua = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-nomadland-vi" })
-        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v2") == true)
-        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v2") == true)
+        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v3") == true)
+        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v3") == true)
         XCTAssertTrue(nang?.onnxModelURL?.hasSuffix("/meine_nang.onnx") == true)
         XCTAssertTrue(mua?.onnxModelURL?.hasSuffix("/meine_mua.onnx") == true)
 
@@ -15854,4 +15854,152 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LocalAIRuntimeEngine.providerID(forLocalVoiceID: "studio:ngoc_lan"), AppModel.builtInLocalStudio5ProviderID)
         XCTAssertTrue(AppModel.isSyntheticBuiltInLocalProviderID(AppModel.builtInLocalStudio5ProviderID))
     }
+
+    func testV6612CompactVisualizersExpressiveTTSAndStrictLyrics() {
+        // 1. Strict Music Lyrics Matching — zero wrong-song / wrong-artist / wrong-version / wrong-language collisions
+        XCTAssertNil(
+            MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+                targetTitle: "Mưa",
+                targetArtist: "Thùy Chi",
+                targetDuration: 245,
+                candidateTitle: "Mưa Rơi Lặng Thầm",
+                candidateArtist: "Thùy Chi",
+                candidateDuration: 245
+            ),
+            "Short title 'Mưa' must never match a longer unrelated title 'Mưa Rơi Lặng Thầm'"
+        )
+        XCTAssertNil(
+            MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+                targetTitle: "Mưa",
+                targetArtist: "Thùy Chi",
+                targetDuration: 245,
+                candidateTitle: "Mua",
+                candidateArtist: "Thùy Chi",
+                candidateDuration: 245
+            ),
+            "Distinct Vietnamese diacritics ('Mưa' vs 'Mua') must not collide"
+        )
+        XCTAssertNil(
+            MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+                targetTitle: "Hương",
+                targetArtist: "Min",
+                targetDuration: 210,
+                candidateTitle: "Hương",
+                candidateArtist: "Minh Hằng",
+                candidateDuration: 210
+            ),
+            "Whole-token artist matching must reject 'Min' matching prefix of 'Minh Hằng'"
+        )
+        for badVersion in ["Em Gái Mưa (Instrumental)", "Em Gái Mưa (Karaoke)", "Em Gái Mưa Remix", "Em Gái Mưa (Cover)"] {
+            XCTAssertNil(
+                MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+                    targetTitle: "Em Gái Mưa",
+                    targetArtist: "Hương Tràm",
+                    targetDuration: 295,
+                    candidateTitle: badVersion,
+                    candidateArtist: "Hương Tràm",
+                    candidateDuration: 295
+                ),
+                "Unrequested variant '\(badVersion)' must be hard-rejected"
+            )
+        }
+        let dashScore = MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+            targetTitle: "Sơn Tùng M-TP - Lạc Trôi",
+            targetArtist: "",
+            targetDuration: 233,
+            candidateTitle: "Lạc Trôi",
+            candidateArtist: "Sơn Tùng M-TP",
+            candidateDuration: 234
+        )
+        XCTAssertNotNil(dashScore)
+        XCTAssertGreaterThanOrEqual(dashScore ?? 0, 90.0)
+
+        let englishLines = LyricParser.parseWithMode(
+            "[00:08.00]Falling rain outside my window tonight\n[00:14.00]Waiting here until the morning light",
+            formatHint: .lrc
+        ).lines
+        XCTAssertFalse(
+            MeineMusicPluginEngine.isLyricsLanguageCompatible(
+                targetTitle: "Em Gái Mưa",
+                targetArtist: "Hương Tràm",
+                parsedLines: englishLines,
+                metadataLanguage: "ko"
+            ),
+            "Korean/English metadata must be rejected for Vietnamese track 'Em Gái Mưa'"
+        )
+
+        let verifiedLineSynced = MeineResolvedLyricCandidate(
+            id: "exact-lrc",
+            provider: "LRCLIB",
+            label: "Exact Track",
+            formatRaw: "lrc",
+            text: "[00:12.00]Mưa rơi nhẹ qua khung cửa\n[00:25.00]Nhớ em trong chiều thu",
+            isWordSynced: false,
+            hasTranslation: false,
+            priority: 60,
+            matchScore: 98.0
+        )
+        let unverifiedWrongWordSynced = MeineResolvedLyricCandidate(
+            id: "wrong-word",
+            provider: "KPoe",
+            label: "Wrong Song Word Sync",
+            formatRaw: "lrc",
+            text: "[00:10.00]<00:10.00>Totally <00:10.50>wrong <00:11.00>song\n[00:20.00]<00:20.00>Another <00:20.50>line",
+            isWordSynced: true,
+            hasTranslation: false,
+            priority: 110,
+            matchScore: 68.0
+        )
+        let ranked = MeineMusicPluginEngine.dedupeAndRankLyricsCandidates(
+            [unverifiedWrongWordSynced, verifiedLineSynced],
+            duration: 210,
+            enforceTiming: true
+        )
+        XCTAssertEqual(ranked.first?.id, "exact-lrc", "High-confidence verified match must strictly outrank weaker word-synced hit")
+
+        // 2. Zero-Swallow Vietnamese IPA + Expressive Clause Prosody + Studio v3 Voice Catalog
+        XCTAssertEqual(VietnameseIPAEngine.functionWords, ["là", "không", "đã", "nhưng", "chưa", "như"])
+        let trickyIPA = VietnameseIPAEngine.shared.phonemize("hoa hòa hóa khóa xóa hoạch khuya nhà lúc chúc quá rất trong lại rồi")
+        XCTAssertFalse(trickyIPA.contains("ˌ"), "Content words (nhà, lúc, chúc, quá, rất, trong, lại, rồi) must keep primary stress ˈ")
+        XCTAssertTrue(trickyIPA.contains("hwˈaː1"), "Patched vi_ipa_table.json must map 'hoa' cleanly to canonical hwˈaː1")
+        XCTAssertTrue(trickyIPA.contains("xwˈiə1"), "Patched vi_ipa_table.json must map 'khuya' cleanly to canonical xwˈiə1")
+
+        let clauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(
+            "Ôi trời đẹp quá! Bạn có nghe thấy không? Đêm khuya thanh vắng... một câu chuyện rất dài không có dấu chấm phẩy nào cả để kiểm tra việc tự động ngắt dòng an toàn không bị nuốt âm tiết cuối cùng",
+            maxChars: 65,
+            firstClauseMaxChars: 55
+        )
+        XCTAssertGreaterThanOrEqual(clauses.count, 4)
+        XCTAssertEqual(clauses[0].pauseMs, 340, "Exclamation clause should pause 340ms")
+        XCTAssertEqual(clauses[1].pauseMs, 340, "Question clause should pause 340ms")
+        XCTAssertEqual(clauses[2].pauseMs, 420, "Ellipsis clause should pause 420ms")
+        for item in clauses {
+            guard let last = item.clause.trimmingCharacters(in: .whitespacesAndNewlines).last else {
+                XCTFail("Empty clause emitted")
+                continue
+            }
+            XCTAssertTrue(".,!?".contains(last), "Every synthesis clause must terminate with punctuation to prevent syllable swallowing: '\(item.clause)'")
+        }
+
+        let exclaimProsody = VietnameseIPAEngine.expressiveProsody(for: "Tuyệt vời quá!")
+        let questionProsody = VietnameseIPAEngine.expressiveProsody(for: "Thật sao?")
+        let ellipsisProsody = VietnameseIPAEngine.expressiveProsody(for: "Lặng lẽ trôi...")
+        XCTAssertGreaterThan(exclaimProsody.speedMultiplier, 1.0)
+        XCTAssertGreaterThan(exclaimProsody.noiseScaleDelta, 0.0)
+        XCTAssertGreaterThan(questionProsody.noiseWDelta, 0.0)
+        XCTAssertLessThan(ellipsisProsody.speedMultiplier, 1.0)
+
+        XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v3"))
+        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v3-studio")
+        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v3-kaldi")
+
+        // 3. Compact, Crisp, Restrained-Bloom Metal GPU Visualizers (24 Presets, 8 Palettes)
+        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 24)
+        XCTAssertEqual(AudioVisualizerPalette.allCases.count, 8)
+        for preset in AudioVisualizerPreset.allCases {
+            XCTAssertGreaterThanOrEqual(preset.gpuBloomStrength, 0.30, "\(preset.rawValue) bloom too dim")
+            XCTAssertLessThanOrEqual(preset.gpuBloomStrength, 0.90, "\(preset.rawValue) bloom too blown-out")
+        }
+    }
 }
+

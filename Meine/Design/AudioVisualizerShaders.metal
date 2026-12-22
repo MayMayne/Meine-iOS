@@ -151,12 +151,22 @@ static inline float sampleWaveR(texture1d<float> audioTex, float x) {
     return clamp(audioTex.sample(kVizLinearSampler, clamp(x, 0.005f, 0.995f)).a, -1.2f, 1.2f);
 }
 
-// Physical incandescent filament glow: razor-crisp anti-aliased white-hot core + silky exponential optical scatter
+// Logical iOS point size in uv.y units (1/844 on iPhone portrait — physically invariant across 2x/3x Retina & thermal scaling!)
+static inline float vizPtY(constant VisualizerUniforms &u) {
+    return clamp(u.extraState.w, 1.0f, 4.0f) / max(u.viewportAndTime.y, 1.0f);
+}
+
+// Logical iOS point size in min-edge normalized `pn` units (1/390 on iPhone portrait — invariant across portrait/landscape/Retina!)
+static inline float vizPtN(constant VisualizerUniforms &u) {
+    return clamp(u.extraState.w, 1.0f, 4.0f) / max(min(u.viewportAndTime.x, u.viewportAndTime.y), 1.0f);
+}
+
+// Physical incandescent filament glow: razor-crisp anti-aliased jewel-saturated core + tight optical inner halo (zero muddy fog!)
 static inline float3 vizNeonFilament(float d, float coreW, float haloW, float3 tint, float3 hi, float intensity) {
-    float core = smoothstep(coreW * 1.6f, coreW * 0.25f, d);
-    float innerGlow = exp(-d / max(haloW * 0.35f, 1e-4f));
-    float outerGlow = exp(-d / max(haloW * 1.65f, 1e-4f));
-    float3 c = tint * (innerGlow * 0.85f + outerGlow * 0.32f) + mix(tint, hi, 0.80f) * core * 1.35f;
+    float core = smoothstep(coreW * 1.45f, coreW * 0.18f, d);
+    float innerGlow = exp(-d / max(haloW * 0.28f, 1e-4f));
+    float outerGlow = exp(-d / max(haloW * 1.15f, 1e-4f));
+    float3 c = tint * (innerGlow * 0.64f + outerGlow * 0.10f) + mix(tint, hi, 0.48f) * core * 1.24f;
     return c * intensity;
 }
 
@@ -170,60 +180,56 @@ static inline float vizStarLayer(float2 uv, float scale, float time, float densi
     float2 off = (rnd - 0.5f) * 0.72f;
     float d = length(f - off);
     float tw = 0.55f + 0.45f * sin(time * (1.8f + rnd.y * 3.5f) + rnd.x * 40.0f);
-    float sz = mix(0.018f, 0.055f, fract(rnd.x * 19.7f));
+    float sz = mix(0.015f, 0.044f, fract(rnd.x * 19.7f));
     return smoothstep(sz, 0.0f, d) * tw;
 }
 
 // ============================================================================
 // PRESET 00: ĐƯỜNG HẦM ÂM THANH (Audio Tunnel — Fileso IMG_5546 Elevated!)
-// Perspective 3D heptagonal wireframe neon tunnel + radial struts + plasma core
+// Razor-crisp rotating 7-sided wireframe neon tunnel + curved vertex struts + pearl core
 // ============================================================================
-static inline float3 viz00_audioTunnel(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz00_audioTunnel(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
     float beat = u.fxParams.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float pt = vizPtN(u);
 
     float3 col = vizBackdrop(u, uv);
-    float r = length(p);
-    float ang = atan2(p.y, p.x);
+    float r = length(pn);
+    float ang = atan2(pn.y, pn.x);
 
-    // Central luminous violet-white optical portal core
-    float portalCore = exp(-r * r * (58.0f - bass * 18.0f));
-    float portalHalo = exp(-r * (4.4f - bass * 0.9f));
-    col += mix(u.glowA.rgb, u.stop2.rgb, 0.45f) * portalHalo * (0.48f + bass * 0.35f);
-    col += mix(u.highlight.rgb, float3(1.0f), 0.75f) * portalCore * (1.55f + beat * 0.45f);
+    // Compact luminous violet-white optical pearl core in dead center (leaves inner cyan rings razor-sharp!)
+    float portalCore = exp(-r * r * (115.0f - bass * 20.0f));
+    float portalHalo = exp(-r * (8.8f - bass * 1.1f));
+    col += mix(u.glowA.rgb, u.stop2.rgb, 0.45f) * portalHalo * (0.48f + bass * 0.24f);
+    col += mix(u.highlight.rgb, float3(1.0f), 0.80f) * portalCore * (1.35f + beat * 0.30f);
 
-    // 7-sided perspective heptagonal tunnel rings receding smoothly into infinity
+    // 7-sided perspective heptagonal tunnel rings receding smoothly in min-edge `pn` space
     const int kSides = 7;
     const float segAng = kTau / float(kSides);
-    const int kRings = 18;
-    float scroll = fract(t * (0.42f + bass * 0.12f));
+    const int kRings = 16;
+    float scroll = fract(t * (0.38f + bass * 0.10f));
+    float twistBase = t * 0.20f;
+    float twistAmp = 0.78f + sin(t * 0.50f) * 0.28f;
 
-    // Radial corner depth struts connecting vertices across depth
-    float twistBase = t * 0.22f;
-    float strutTwist = sin(t * 0.45f) * 0.12f;
-    for (int s = 0; s < kSides; ++s) {
-        float a0 = twistBase + float(s) * segAng;
-        float a1 = a0 + strutTwist * 1.4f;
-        float2 innerPt = float2(cos(a1), sin(a1)) * 0.09f;
-        float2 outerPt = float2(cos(a0 - strutTwist * 0.6f), sin(a0 - strutTwist * 0.6f)) * 1.25f;
-        float dStrut = vizSdSegment(p, innerPt, outerPt);
-        float depthFade = smoothstep(0.06f, 0.24f, r) * (1.0f - smoothstep(0.65f, 1.15f, r));
-        float3 sCol = vizPalette5(u, clamp(1.0f - r * 0.95f, 0.0f, 1.0f));
-        col += sCol * exp(-dStrut / (px * 2.4f)) * 0.34f * depthFade;
-    }
+    // Fine depth struts curving smoothly through vertex corners across depth
+    float approxDepth = pow(clamp((r - 0.10f) / 1.08f, 0.0f, 1.0f), 1.0f / 2.30f);
+    float strutRot = twistBase + (1.0f - approxDepth) * twistAmp;
+    float strutSector = abs(vizWrap(ang - strutRot - segAng * 0.5f, segAng) - segAng * 0.5f);
+    float dStrut = strutSector * r;
+    float strutFade = smoothstep(0.11f, 0.24f, r) * (1.0f - smoothstep(0.95f, 1.35f, r));
+    float3 strutCol = vizPalette5(u, clamp(1.0f - approxDepth * 0.92f, 0.0f, 1.0f));
+    col += strutCol * exp(-dStrut / (pt * 0.85f)) * 0.28f * strutFade;
 
     for (int i = 0; i < kRings; ++i) {
-        // z in [0.05..1.0] where small z is far away, large z is foreground
         float fracDepth = (float(i) + scroll) / float(kRings);
-        float persp = pow(fracDepth, 2.35f);
+        float persp = pow(fracDepth, 2.30f);
         float bin = sampleFFT(audioTex, 1.0f - fracDepth * 0.85f);
-        float rad = mix(0.085f, 1.12f, persp) * (1.0f + bin * 0.085f + beat * 0.035f * persp);
-        float rot = twistBase + (1.0f - fracDepth) * (0.85f + sin(t * 0.55f) * 0.35f);
+        float rad = mix(0.10f, 1.18f, persp) * (1.0f + bin * 0.065f + beat * 0.025f * persp);
+        float rot = twistBase + (1.0f - fracDepth) * twistAmp;
 
-        // Exact analytic regular heptagon boundary SDF in polar-folded sector!
+        // Exact analytic regular heptagon boundary SDF in polar-folded sector
         float localAng = ang - rot;
         float sector = vizWrap(localAng, segAng) - segAng * 0.5f;
         float2 q = float2(cos(sector), abs(sin(sector))) * r;
@@ -234,14 +240,13 @@ static inline float3 viz00_audioTunnel(float2 uv, float2 p, constant VisualizerU
             dPoly = length(q - float2(apothem, halfEdge));
         }
 
-        float fadeIn = smoothstep(0.02f, 0.20f, fracDepth);
-        float fadeOut = 1.0f - smoothstep(0.92f, 1.02f, fracDepth);
+        float fadeIn = smoothstep(0.03f, 0.20f, fracDepth);
+        float fadeOut = 1.0f - smoothstep(0.90f, 1.01f, fracDepth);
         float depthWeight = fadeIn * fadeOut;
-        float lineW = mix(px * 1.15f, px * 2.85f, persp);
-        float haloW = mix(px * 4.0f, px * 11.0f, persp);
-        // Chromatic depth transition: hot coral-pink outer -> electric violet -> crisp cyan center
-        float3 ringTint = vizPalette5(u, clamp(1.0f - fracDepth * 0.95f + mid * 0.08f, 0.0f, 1.0f));
-        float energyBoost = (0.72f + bin * 0.72f + beat * 0.25f) * depthWeight;
+        float lineW = mix(pt * 0.62f, pt * 1.35f, persp);
+        float haloW = mix(pt * 2.1f, pt * 5.2f, persp);
+        float3 ringTint = vizPalette5(u, clamp(1.0f - fracDepth * 0.95f + mid * 0.06f, 0.0f, 1.0f));
+        float energyBoost = (0.72f + bin * 0.52f + beat * 0.18f) * depthWeight;
         col += vizNeonFilament(dPoly, lineW, haloW, ringTint, u.highlight.rgb, energyBoost);
     }
 
@@ -250,197 +255,193 @@ static inline float3 viz00_audioTunnel(float2 uv, float2 p, constant VisualizerU
 
 // ============================================================================
 // PRESET 01: THANH LĂNG TRỤ (Prism Bars — Fileso IMG_5547 Elevated!)
-// Slender incandescent glass bars + decoupled peak caps + mirror floor & perspective grid
+// Compact slender glassy prism bars + floating caps + crisp mirror floor & perspective grid
 // ============================================================================
-static inline float3 viz01_prismBars(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz01_prismBars(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
+    float aspect = u.viewportAndTime.w;
 
     float3 col = vizBackdrop(u, uv);
-    float horizonY = 0.635f;
+    float horizonY = 0.642f;
 
-    // Ambient volumetric light pool hovering behind bars
-    float backPool = exp(-pow((uv.y - (horizonY - 0.14f)) / 0.22f, 2.0f)) * exp(-pow((uv.x - 0.5f) / 0.52f, 2.0f));
-    col += mix(u.glowA.rgb, u.glowB.rgb, uv.x) * backPool * (0.20f + bass * 0.16f);
+    // Restrained ambient horizon reflection glow (keeps upper 45% pure velvet dark OLED!)
+    float backPool = exp(-pow((uv.y - (horizonY - 0.07f)) / 0.11f, 2.0f)) * exp(-pow((uv.x - 0.5f) / 0.48f, 2.0f));
+    col += mix(u.glowA.rgb, u.glowB.rgb, uv.x) * backPool * (0.09f + bass * 0.07f);
 
-    // Perspective synthwave mirror floor grid below horizon (analytic screen-space derivatives — zero quad seam!)
+    // Perspective synthwave mirror floor grid below horizon (crisp hairline wireframe!)
     if (uv.y > horizonY) {
         float dy = max(uv.y - horizonY, 0.002f);
-        float depthZ = 0.14f / dy;
-        float worldX = (uv.x - 0.5f) * depthZ * 2.15f;
-        float worldZ = depthZ + t * 0.45f;
+        float depthZ = 0.135f / dy;
+        float worldX = (uv.x - 0.5f) * depthZ * 2.10f;
+        float worldZ = depthZ + t * 0.40f;
 
-        float dWorldX = max(depthZ * 2.15f * 2.2f / max(u.viewportAndTime.x, 1.0f), 0.012f);
-        float dWorldZ = max((0.14f / (dy * dy)) * 1.45f * px, 0.012f);
-        float gx = abs(fract(worldX * 2.2f + 0.5f) - 0.5f) / dWorldX;
+        float dWorldX = max(depthZ * 2.10f * 2.25f * (ptY * aspect), 0.015f);
+        float dWorldZ = max((0.135f / (dy * dy)) * 1.45f * ptY * 0.55f, 0.015f);
+        float gx = abs(fract(worldX * 2.25f + 0.5f) - 0.5f) / dWorldX;
         float gz = abs(fract(worldZ * 1.45f) - 0.5f) / dWorldZ;
-        float lineX = 1.0f - smoothstep(0.55f, 1.55f, gx);
-        float lineZ = 1.0f - smoothstep(0.55f, 1.55f, gz);
+        float lineX = 1.0f - smoothstep(0.35f, 1.05f, gx);
+        float lineZ = 1.0f - smoothstep(0.35f, 1.05f, gz);
         float grid = max(lineX, lineZ);
-        float gridFade = smoothstep(0.0f, 0.025f, dy) * exp(-dy * 4.4f);
+        float gridFade = smoothstep(0.0f, 0.018f, dy) * exp(-dy * 4.2f);
         float3 gridTint = mix(u.stop1.rgb, u.stop2.rgb, uv.x);
-        col += gridTint * grid * gridFade * (0.48f + mid * 0.22f);
+        col += gridTint * grid * gridFade * (0.42f + mid * 0.18f);
     }
 
-    // 36 slender glowing prism bars across [0.05..0.95]
-    const float barSpanL = 0.045f;
-    const float barSpanR = 0.955f;
-    const float numBars = 36.0f;
+    // 34 sleek compact prism bars across [0.05..0.95] (maxH = 0.195 -> exact Fileso IMG_5547!)
+    const float barSpanL = 0.050f;
+    const float barSpanR = 0.950f;
+    const float numBars = 34.0f;
     float normX = (uv.x - barSpanL) / (barSpanR - barSpanL);
     if (normX >= -0.02f && normX <= 1.02f) {
         float cellF = clamp(normX * numBars, 0.0f, numBars - 0.001f);
         float barIdx = floor(cellF);
         float barU = (barIdx + 0.5f) / numBars;
-        float cellX = fract(cellF) - 0.5f; // [-0.5..0.5]
-        float barW = 0.27f; // slender crisp proportion matching Fileso IMG_5547!
+        float cellX = fract(cellF) - 0.5f;
+        float barW = 0.24f; // razor-crisp separation gaps!
 
         float spec = sampleFFT(audioTex, barU * 0.88f);
         float pk = max(samplePeak(audioTex, barU * 0.88f), spec);
-        float maxH = 0.34f;
-        float barH = max(0.012f, spec * maxH);
-        float peakH = max(barH + 0.012f, pk * maxH + 0.014f);
+        float maxH = 0.195f;
+        float barH = max(0.008f, spec * maxH);
+        float peakH = max(barH + 0.008f, pk * maxH + 0.009f);
         float3 barTint = vizPalette5(u, barU);
 
-        float aspect = u.viewportAndTime.w;
         float cellWidthWorld = (barSpanR - barSpanL) / numBars;
         float localX = cellX * cellWidthWorld * aspect;
         float halfW = barW * cellWidthWorld * aspect;
 
-        // Upper primary glowing prism bar
-        if (uv.y <= horizonY + 0.02f) {
+        // Upper primary crisp incandescent glass bar
+        if (uv.y <= horizonY + 0.012f) {
             float yAbove = horizonY - uv.y;
-            float2 q = float2(localX, yAbove - barH * 0.5f);
-            float dBar = vizSdRoundBox(q, float2(halfW, barH * 0.5f), halfW * 0.92f);
+            float2 q = float2(localX, yAbove - barH * 0.5f - 0.002f);
+            float dBar = vizSdRoundBox(q, float2(halfW, barH * 0.5f), halfW * 0.85f);
 
-            // Crisp filled bar body with vertical gradient + luminous white-hot vertical core
-            float fillMask = smoothstep(px * 1.6f, -px * 0.6f, dBar);
-            float heightGrad = smoothstep(0.0f, max(barH, 0.02f), yAbove);
-            float centerCore = exp(-pow(localX / max(halfW * 0.52f, 1e-4f), 2.0f));
-            float3 bodyCol = mix(barTint * 0.55f, mix(barTint, u.highlight.rgb, 0.58f), heightGrad * 0.72f + centerCore * 0.45f);
-            col += bodyCol * fillMask * (1.05f + spec * 0.55f);
+            float fillMask = smoothstep(ptY * 0.55f, -ptY * 0.25f, dBar);
+            float heightGrad = smoothstep(0.0f, max(barH, 0.015f), yAbove);
+            float centerCore = exp(-pow(localX / max(halfW * 0.48f, 1e-4f), 2.0f));
+            float3 bodyCol = mix(barTint * 0.52f, mix(barTint, u.highlight.rgb, 0.52f), heightGrad * 0.68f + centerCore * 0.42f);
+            col += bodyCol * fillMask * (1.02f + spec * 0.35f);
 
-            // Soft optical aura right around bar
-            float aura = exp(-max(dBar, 0.0f) / (px * 14.0f));
-            col += barTint * aura * (0.28f + spec * 0.24f);
+            // Tight subtle edge aura right around bar
+            float aura = exp(-max(dBar, 0.0f) / (ptY * 3.8f));
+            col += barTint * aura * (0.15f + spec * 0.14f);
 
-            // Decoupled glowing floating peak cap pill!
+            // Crisp decoupled floating peak cap pill
             float2 qCap = float2(localX, yAbove - peakH);
-            float dCap = vizSdRoundBox(qCap, float2(halfW * 1.02f, px * 2.2f), px * 2.0f);
-            float capMask = smoothstep(px * 1.4f, -px * 0.4f, dCap);
-            float capGlow = exp(-max(dCap, 0.0f) / (px * 8.0f));
-            col += mix(barTint, float3(1.0f), 0.75f) * capMask * 1.35f + barTint * capGlow * 0.42f;
+            float dCap = vizSdRoundBox(qCap, float2(halfW * 1.05f, ptY * 0.95f), ptY * 0.9f);
+            float capMask = smoothstep(ptY * 0.45f, -ptY * 0.2f, dCap);
+            float capGlow = exp(-max(dCap, 0.0f) / (ptY * 2.8f));
+            col += mix(barTint, float3(1.0f), 0.78f) * capMask * 1.25f + barTint * capGlow * 0.26f;
         }
 
-        // Inverted mirror floor reflection below horizon
+        // Clean fading floor reflection below horizon
         if (uv.y > horizonY) {
             float yBelow = uv.y - horizonY;
-            float reflH = barH * 0.72f;
-            float2 qRefl = float2(localX, yBelow - reflH * 0.5f);
-            float dRefl = vizSdRoundBox(qRefl, float2(halfW * 0.95f, reflH * 0.5f), halfW * 0.8f);
-            float reflMask = smoothstep(px * 2.5f, -px * 0.4f, dRefl);
-            float vFade = exp(-yBelow * 9.5f) * 0.42f;
-            col += barTint * reflMask * vFade * (0.85f + spec * 0.4f);
+            float reflH = barH * 0.56f;
+            float2 qRefl = float2(localX, yBelow - reflH * 0.5f - 0.002f);
+            float dRefl = vizSdRoundBox(qRefl, float2(halfW * 0.95f, reflH * 0.5f), halfW * 0.75f);
+            float reflMask = smoothstep(ptY * 0.8f, -ptY * 0.2f, dRefl);
+            float vFade = exp(-yBelow * 12.0f) * 0.36f;
+            col += barTint * reflMask * vFade * (0.85f + spec * 0.3f);
         }
     }
 
-    // Razor-sharp incandescent horizon laser line
+    // Razor-sharp hairline horizon line
     float dHoriz = abs(uv.y - horizonY);
     float horizMask = smoothstep(0.02f, 0.08f, uv.x) * (1.0f - smoothstep(0.92f, 0.98f, uv.x));
     float3 hTint = mix(u.stop0.rgb, u.stop4.rgb, uv.x);
-    col += vizNeonFilament(dHoriz, px * 1.2f, px * 7.5f, hTint, u.highlight.rgb, 0.95f * horizMask);
+    col += vizNeonFilament(dHoriz, ptY * 0.55f, ptY * 2.8f, hTint, u.highlight.rgb, 0.92f * horizMask);
 
     return col;
 }
 
 // ============================================================================
 // PRESET 02: CHÂN TRỜI GƯƠNG (Mirror Horizon — Fileso IMG_5548 Elevated!)
-// Symmetrical jewel spectrum (bass center -> blue treble outer) + mirror reflection + floating embers
+// Compact symmetrical jewel bars + white-hot tips + segmented downward mirror + embers
 // ============================================================================
-static inline float3 viz02_mirrorHorizon(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz02_mirrorHorizon(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float beat = u.fxParams.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
+    float aspect = u.viewportAndTime.w;
 
     float3 col = vizBackdrop(u, uv);
     float horizonY = 0.50f;
 
-    // Warm atmospheric halo behind center crest
-    float centerGlow = exp(-pow((uv.x - 0.5f) / 0.36f, 2.0f)) * exp(-pow((uv.y - horizonY) / 0.22f, 2.0f));
-    col += mix(u.glowA.rgb, u.stop1.rgb, 0.5f) * centerGlow * (0.24f + bass * 0.22f);
+    // Restrained warm studio halo strictly behind center crest
+    float centerGlow = exp(-pow((uv.x - 0.5f) / 0.30f, 2.0f)) * exp(-pow((uv.y - horizonY) / 0.13f, 2.0f));
+    col += mix(u.glowA.rgb, u.stop1.rgb, 0.5f) * centerGlow * (0.12f + bass * 0.10f);
 
-    // 46 slender symmetrical mirror bars (bass centered, tapering cleanly to cool blue outer dots)
-    const float spanL = 0.035f;
-    const float spanR = 0.965f;
-    const float numBars = 46.0f;
+    // 44 ultra-slim symmetrical mirror bars across [0.045..0.955] (maxH = 0.175 -> exact Fileso IMG_5548!)
+    const float spanL = 0.045f;
+    const float spanR = 0.955f;
+    const float numBars = 44.0f;
     float normX = (uv.x - spanL) / (spanR - spanL);
     if (normX >= 0.0f && normX <= 1.0f) {
         float cellF = clamp(normX * numBars, 0.0f, numBars - 0.001f);
         float barIdx = floor(cellF);
         float barU = (barIdx + 0.5f) / numBars;
-        float symDist = abs(barU - 0.5f) * 2.0f; // 0 at center, 1 at outer edges
+        float symDist = abs(barU - 0.5f) * 2.0f;
         float cellX = fract(cellF) - 0.5f;
 
-        // Symmetrical frequency mapping: center = energetic low-mids/bass, outer = delicate treble
         float spec = sampleFFT(audioTex, symDist * 0.78f);
-        float env = pow(max(1.0f - symDist * 0.88f, 0.08f), 0.72f);
-        float barH = max(0.009f, spec * env * 0.32f);
-        // Jewel color spectrum matching Fileso IMG_5548: coral center -> amber -> lime -> teal -> sky blue outer!
-        float3 barTint = vizPalette5(u, clamp(symDist * 1.05f, 0.0f, 1.0f));
+        float env = pow(max(1.0f - symDist * 0.88f, 0.06f), 0.78f);
+        float barH = max(0.0065f, spec * env * 0.175f);
+        float3 barTint = vizPalette5(u, clamp(symDist * 1.04f, 0.0f, 1.0f));
 
-        float aspect = u.viewportAndTime.w;
         float cellW = (spanR - spanL) / numBars;
         float localX = cellX * cellW * aspect;
-        float halfW = 0.26f * cellW * aspect;
+        float halfW = 0.24f * cellW * aspect;
 
-        // Upper luminous white-capped rounded bar
-        if (uv.y <= horizonY + 0.015f) {
+        // Upper luminous white-capped slim bar
+        if (uv.y <= horizonY + 0.01f) {
             float yUp = horizonY - uv.y;
-            float2 q = float2(localX, yUp - barH * 0.5f - 0.005f);
+            float2 q = float2(localX, yUp - barH * 0.5f - 0.0035f);
             float dBar = vizSdRoundBox(q, float2(halfW, barH * 0.5f), halfW * 0.95f);
-            float fillMask = smoothstep(px * 1.4f, -px * 0.5f, dBar);
-            float tipHot = smoothstep(barH * 0.45f, barH, yUp);
-            float3 body = mix(barTint, u.highlight.rgb, 0.25f + tipHot * 0.65f);
-            col += body * fillMask * (1.12f + spec * 0.55f);
-            col += barTint * exp(-max(dBar, 0.0f) / (px * 13.0f)) * (0.26f + spec * 0.24f);
+            float fillMask = smoothstep(ptY * 0.50f, -ptY * 0.25f, dBar);
+            float tipHot = smoothstep(barH * 0.52f, barH, yUp);
+            float3 body = mix(barTint, u.highlight.rgb, 0.04f + tipHot * 0.52f);
+            col += body * fillMask * (1.02f + spec * 0.30f);
+            col += barTint * exp(-max(dBar, 0.0f) / (ptY * 3.4f)) * (0.12f + spec * 0.12f);
         }
 
-        // Deep segmented mirror reflection below horizon
+        // Authentic discrete horizontally-segmented mirror reflection below horizon (Fileso IMG_5548!)
         if (uv.y > horizonY) {
             float yDn = uv.y - horizonY;
             float reflH = barH * 0.78f;
-            float2 qR = float2(localX, yDn - reflH * 0.5f - 0.006f);
-            float dR = vizSdRoundBox(qR, float2(halfW * 0.96f, reflH * 0.5f), halfW * 0.8f);
-            float maskR = smoothstep(px * 2.0f, -px * 0.4f, dR);
-            // Subtle mirror ripple striping
-            float scanRipple = 0.78f + 0.22f * sin(yDn * 220.0f - t * 3.5f);
-            float fadeR = exp(-yDn * 8.2f) * 0.44f * scanRipple;
-            col += barTint * maskR * fadeR * (0.9f + spec * 0.35f);
+            float2 qR = float2(localX, yDn - reflH * 0.5f - 0.0045f);
+            float dR = vizSdRoundBox(qR, float2(halfW * 0.94f, reflH * 0.5f), halfW * 0.75f);
+            float maskR = smoothstep(ptY * 0.65f, -ptY * 0.20f, dR);
+            // Crisp horizontal dash gaps every ~3.2pt
+            float dashCell = fract(yDn / max(ptY * 3.4f, 1e-4f));
+            float dashMask = smoothstep(0.10f, 0.22f, dashCell) * (1.0f - smoothstep(0.76f, 0.88f, dashCell));
+            float fadeR = exp(-yDn * 11.5f) * 0.44f * (0.18f + 0.82f * dashMask);
+            col += barTint * maskR * fadeR * (0.90f + spec * 0.30f);
         }
     }
 
-    // Glowing horizon seam with central white optical flare
+    // Razor-sharp golden horizon hairline + tight center pinpoint star flare
     float dH = abs(uv.y - horizonY);
-    float edgeFade = 1.0f - smoothstep(0.38f, 0.50f, abs(uv.x - 0.5f));
+    float edgeFade = 1.0f - smoothstep(0.40f, 0.50f, abs(uv.x - 0.5f));
     float3 hCol = vizPalette5(u, abs(uv.x - 0.5f) * 2.0f);
-    col += vizNeonFilament(dH, px * 1.1f, px * 6.5f, hCol, u.highlight.rgb, 1.05f * edgeFade);
-    float centerFlare = exp(-length((uv - float2(0.5f, horizonY)) * float2(3.5f, 22.0f)));
-    col += float3(1.0f, 0.96f, 0.90f) * centerFlare * (0.85f + beat * 0.55f);
+    col += vizNeonFilament(dH, ptY * 0.50f, ptY * 2.4f, hCol, u.highlight.rgb, 0.95f * edgeFade);
+    float centerFlare = exp(-length((uv - float2(0.5f, horizonY)) * float2(5.5f, 38.0f)));
+    col += float3(1.0f, 0.96f, 0.90f) * centerFlare * (0.75f + beat * 0.40f);
 
-    // Floating warm dust bokeh motes rising above spectrum
-    for (int i = 0; i < 18; ++i) {
+    // Subtle tiny floating dust bokeh motes rising softly
+    for (int i = 0; i < 16; ++i) {
         float fi = float(i);
-        float rx = 0.12f + vizHash11(fi * 17.3f + 1.7f) * 0.76f;
-        float ry = fract(vizHash11(fi * 31.1f + 3.1f) - t * (0.045f + vizHash11(fi * 7.9f) * 0.05f));
-        float py = mix(horizonY - 0.30f, horizonY + 0.04f, ry);
-        float dx = (uv.x - rx) * u.viewportAndTime.w;
-        float dy = uv.y - py;
-        float dm = length(float2(dx, dy));
-        float mote = exp(-dm * dm / (px * px * 22.0f));
+        float rx = 0.14f + vizHash11(fi * 17.3f + 1.7f) * 0.72f;
+        float ry = fract(vizHash11(fi * 31.1f + 3.1f) - t * (0.04f + vizHash11(fi * 7.9f) * 0.045f));
+        float py = mix(horizonY - 0.22f, horizonY + 0.02f, ry);
+        float dm = length(float2((uv.x - rx) * aspect, uv.y - py));
+        float mote = exp(-dm * dm / (ptY * ptY * 4.5f));
         float3 mCol = vizPalette5(u, abs(rx - 0.5f) * 2.0f);
-        col += mix(mCol, u.highlight.rgb, 0.5f) * mote * (0.35f + bass * 0.35f) * sin(ry * kPi);
+        col += mix(mCol, u.highlight.rgb, 0.5f) * mote * (0.30f + bass * 0.25f) * sin(ry * kPi);
     }
 
     return col;
@@ -448,56 +449,57 @@ static inline float3 viz02_mirrorHorizon(float2 uv, float2 p, constant Visualize
 
 // ============================================================================
 // PRESET 03: ĐƯỜNG CHÂN TRỜI NEON (Neon Skyline — Fileso IMG_5550 Elevated!)
-// Layered synthwave skyscrapers + glowing moon + lit windows + waterline reflection & scanlines
+// 11 crisp obsidian skyscrapers + tiny square windows + frosted moon + scanline water
 // ============================================================================
-static inline float3 viz03_neonSkyline(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz03_neonSkyline(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
     float aspect = u.viewportAndTime.w;
+    float minDim = min(aspect, 1.0f);
 
     float3 col = vizBackdrop(u, uv);
-    float waterY = 0.64f;
+    float waterY = 0.642f;
 
-    // Crisp night starfield in upper sky
+    // Crisp twinkling night starfield in upper sky
     if (uv.y < waterY) {
-        float stars = vizStarLayer(uv * float2(aspect, 1.0f), 14.0f, t, 0.84f)
-                    + vizStarLayer(uv * float2(aspect, 1.0f) + 3.7f, 26.0f, t * 0.8f, 0.90f) * 0.65f;
-        col += mix(u.highlight.rgb, u.stop3.rgb, 0.3f) * stars * (1.0f - smoothstep(0.15f, waterY, uv.y));
+        float stars = vizStarLayer(uv * float2(aspect, 1.0f), 14.0f, t, 0.85f)
+                    + vizStarLayer(uv * float2(aspect, 1.0f) + 3.7f, 26.0f, t * 0.8f, 0.91f) * 0.60f;
+        col += mix(u.highlight.rgb, u.stop3.rgb, 0.25f) * stars * (1.0f - smoothstep(0.15f, waterY, uv.y));
     }
 
-    // Translucent frosted Synthwave Moon behind towers (and striped reflection below water)
-    float2 moonCenter = float2(0.50f, waterY - 0.065f);
-    float moonR = 0.125f + bass * 0.008f;
+    // Translucent frosted lavender Synthwave Moon (compact minDim-fitted!) behind central towers
+    float2 moonCenter = float2(0.50f, waterY - 0.055f);
+    float moonR = (0.195f + bass * 0.008f) * minDim;
     float2 mp = float2((uv.x - moonCenter.x) * aspect, uv.y - moonCenter.y);
     float dMoon = length(mp) - moonR;
     if (uv.y < waterY) {
-        float moonMask = smoothstep(px * 2.0f, -px * 2.0f, dMoon);
+        float moonMask = smoothstep(ptY * 0.8f, -ptY * 0.8f, dMoon);
         float moonGrad = smoothstep(moonR, -moonR, mp.y);
-        float3 moonCol = mix(u.stop1.rgb * 0.45f, u.highlight.rgb, moonGrad * 0.85f);
-        col += moonCol * moonMask * 0.48f;
-        col += u.stop0.rgb * exp(-max(dMoon, 0.0f) * 14.0f) * 0.22f;
+        float3 moonCol = mix(u.stop1.rgb * 0.35f, u.highlight.rgb, moonGrad * 0.92f);
+        col += moonCol * moonMask * 0.56f;
+        col += u.stop0.rgb * exp(-max(dMoon, 0.0f) / (0.045f * minDim)) * 0.14f;
     } else {
-        // Horizontal synthwave scanline-sliced moon reflection on water!
+        // Horizontal synthwave scanline-sliced pink moon reflection in water (Fileso IMG_5550!)
         float2 mrp = float2((uv.x - moonCenter.x) * aspect, (waterY - (uv.y - waterY)) - moonCenter.y);
-        float dMoonRefl = length(mrp) - moonR * 1.02f;
-        float stripe = smoothstep(0.25f, 0.65f, sin((uv.y - waterY) * 290.0f - t * 4.5f));
-        float moonReflMask = smoothstep(px * 2.5f, -px * 1.5f, dMoonRefl) * stripe * exp(-(uv.y - waterY) * 7.5f);
-        col += mix(u.stop0.rgb, u.stop1.rgb, 0.35f) * moonReflMask * 0.58f;
+        float dMoonRefl = length(mrp) - moonR * 1.01f;
+        float stripe = smoothstep(0.18f, 0.55f, sin((uv.y - waterY) * 260.0f - t * 3.5f));
+        float moonReflMask = smoothstep(ptY * 1.0f, -ptY * 0.6f, dMoonRefl) * stripe * exp(-(uv.y - waterY) * 8.5f);
+        col += mix(u.stop0.rgb, u.stop1.rgb, 0.30f) * moonReflMask * 0.62f;
     }
 
-    // Distant atmospheric silhouette towers (depth layer)
+    // Distant atmospheric dark silhouette towers behind foreground skyline
     if (uv.y < waterY) {
-        float bgIdx = floor(uv.x * 18.0f);
-        float bgH = 0.09f + vizHash11(bgIdx * 11.7f + 2.3f) * 0.16f + sampleFFT(audioTex, (bgIdx + 0.5f) / 18.0f) * 0.035f;
+        float bgIdx = floor(uv.x * 16.0f);
+        float bgH = 0.075f + vizHash11(bgIdx * 11.7f + 2.3f) * 0.145f + sampleFFT(audioTex, (bgIdx + 0.5f) / 16.0f) * 0.028f;
         if (waterY - uv.y < bgH) {
-            col = mix(col, mix(u.bgMid.rgb, u.stop2.rgb, 0.24f), 0.72f);
+            col = mix(col, mix(u.bgMid.rgb, u.stop2.rgb, 0.22f), 0.72f);
         }
     }
 
-    // Foreground neon-outlined architectural skyscrapers (14 precision towers across width)
-    const float kTowers = 14.0f;
+    // 11 architectural foreground skyscrapers (exact Fileso IMG_5550 crisp proportion!)
+    const float kTowers = 11.0f;
     float yLocal = (uv.y < waterY) ? (waterY - uv.y) : (uv.y - waterY);
     bool isRefl = (uv.y >= waterY);
 
@@ -505,154 +507,150 @@ static inline float3 viz03_neonSkyline(float2 uv, float2 p, constant VisualizerU
     float tIdx = floor(tx);
     float fX = fract(tx) - 0.5f;
     float tU = (tIdx + 0.5f) / kTowers;
-    float bin = sampleFFT(audioTex, abs(tU - 0.5f) * 1.6f + 0.05f);
-    float baseH = 0.075f + vizHash11(tIdx * 23.17f + 5.1f) * 0.155f;
-    float towerH = baseH + bin * (0.115f + 0.04f * vizHash11(tIdx * 9.3f));
-    float halfW = (0.38f + vizHash11(tIdx * 4.7f) * 0.08f) * (1.0f / kTowers) * aspect;
+    float bin = sampleFFT(audioTex, abs(tU - 0.5f) * 1.55f + 0.05f);
+    float baseH = 0.075f + vizHash11(tIdx * 23.17f + 5.1f) * 0.135f;
+    float towerH = baseH + bin * (0.072f + 0.025f * vizHash11(tIdx * 9.3f));
+    float halfW = (0.37f + vizHash11(tIdx * 4.7f) * 0.06f) * (1.0f / kTowers) * aspect;
     float lx = fX * (1.0f / kTowers) * aspect;
 
-    // Slight water shimmer distortion on reflection
-    float reflWarp = isRefl ? (sin(yLocal * 160.0f - t * 5.0f) * px * 2.2f) : 0.0f;
+    float reflWarp = isRefl ? (sin(yLocal * 150.0f - t * 4.2f) * ptY * 0.85f) : 0.0f;
     float2 qBox = float2(lx + reflWarp, yLocal - towerH * 0.5f);
-    float dBox = vizSdRoundBox(qBox, float2(halfW, towerH * 0.5f), px * 1.0f);
+    float dBox = vizSdRoundBox(qBox, float2(halfW, towerH * 0.5f), ptY * 0.35f);
 
     if (!isRefl) {
-        // Dark crisp obsidian tower interior occluding moon & back towers
-        float inside = smoothstep(px * 1.0f, -px * 0.5f, dBox);
-        float3 glassShade = mix(u.bgBot.rgb * 0.85f, u.bgMid.rgb * 1.15f, clamp(yLocal / max(towerH, 0.01f), 0.0f, 1.0f));
-        col = mix(col, glassShade, inside * 0.94f);
+        // Opaque deep obsidian skyscraper interior (cleanly occludes frosted moon!)
+        float inside = smoothstep(ptY * 0.45f, -ptY * 0.25f, dBox);
+        float3 glassShade = mix(u.bgBot.rgb * 0.82f, u.bgMid.rgb * 0.96f, clamp(yLocal / max(towerH, 0.01f), 0.0f, 1.0f));
+        col = mix(col, glassShade, inside * 0.96f);
 
-        // Procedural glowing cyan & magenta skyscraper windows
-        if (dBox < -px * 4.5f) {
-            float2 wGrid = float2((lx + halfW) / max(halfW * 2.0f, 0.01f) * 4.0f, yLocal * 65.0f);
+        // Crisp 2-column architectural square cyan & magenta skyscraper windows!
+        if (dBox < -ptY * 2.2f) {
+            float2 wGrid = float2((lx + halfW) / max(halfW * 2.0f, 0.005f) * 3.0f, yLocal * 78.0f);
             float2 wID = floor(wGrid);
             float2 wF = fract(wGrid);
             float wRnd = vizHash21(wID + float2(tIdx * 13.0f, 7.0f));
-            float winOn = step(0.68f, wRnd);
-            float winBox = step(0.28f, wF.x) * step(wF.x, 0.72f) * step(0.30f, wF.y) * step(wF.y, 0.70f);
-            float3 winCol = (fract(wRnd * 19.3f) > 0.42f) ? u.stop3.rgb : u.stop0.rgb;
-            float flicker = 0.75f + 0.25f * sin(t * 2.5f + wRnd * 30.0f);
-            col += winCol * winOn * winBox * flicker * (0.95f + mid * 0.45f);
+            float winOn = step(0.64f, wRnd);
+            float winBox = step(0.30f, wF.x) * step(wF.x, 0.70f) * step(0.28f, wF.y) * step(wF.y, 0.72f);
+            float3 winCol = (fract(wRnd * 19.3f) > 0.40f) ? u.stop3.rgb : u.stop0.rgb;
+            float flicker = 0.78f + 0.22f * sin(t * 2.2f + wRnd * 30.0f);
+            col += winCol * winOn * winBox * flicker * (0.95f + mid * 0.30f);
         }
 
-        // Razor-crisp magenta-pink neon skyscraper outline (top + side edges)
+        // Razor-crisp 1.1pt magenta-pink architectural neon border
         float dEdge = abs(dBox);
         float3 neonEdge = mix(u.stop0.rgb, u.stop1.rgb, clamp(yLocal / max(towerH, 0.01f), 0.0f, 1.0f));
-        col += vizNeonFilament(dEdge, px * 1.25f, px * 7.5f, neonEdge, u.highlight.rgb, 1.05f + bin * 0.35f);
+        col += vizNeonFilament(dEdge, ptY * 0.62f, ptY * 2.8f, neonEdge, u.highlight.rgb, 1.02f + bin * 0.25f);
 
-        // Glowing rooftop antenna mast + beacon orb on tall towers
+        // Delicate rooftop antenna spire + pinpoint beacon orb
         if (vizHash11(tIdx * 41.3f) > 0.48f) {
-            float mastH = 0.022f + vizHash11(tIdx * 12.1f) * 0.018f;
+            float mastH = 0.016f + vizHash11(tIdx * 12.1f) * 0.014f;
             float dMast = vizSdSegment(float2(lx, yLocal), float2(0.0f, towerH), float2(0.0f, towerH + mastH));
-            col += vizNeonFilament(dMast, px * 0.9f, px * 4.5f, u.stop0.rgb, u.highlight.rgb, 0.95f);
+            col += vizNeonFilament(dMast, ptY * 0.45f, ptY * 1.8f, u.stop0.rgb, u.highlight.rgb, 0.90f);
             float dBeacon = length(float2(lx, yLocal - (towerH + mastH)));
-            col += vizNeonFilament(dBeacon, px * 2.4f, px * 8.0f, u.stop0.rgb, float3(1.0f), 1.25f + bass * 0.5f);
+            col += vizNeonFilament(dBeacon, ptY * 1.05f, ptY * 3.0f, u.stop0.rgb, float3(1.0f), 1.15f + bass * 0.35f);
         }
     } else {
-        // Shimmering water reflection of neon skyline + horizontal synthwave water lines
+        // Delicate shimmering water reflection of neon skyline wireframes + water scanlines
         float dEdgeR = abs(dBox);
-        float reflFade = exp(-yLocal * 5.6f);
-        float3 reflCol = mix(u.stop0.rgb, u.stop2.rgb, clamp(yLocal * 3.0f, 0.0f, 1.0f));
-        col += reflCol * exp(-dEdgeR / (px * 2.6f)) * reflFade * 0.48f;
+        float reflFade = exp(-yLocal * 6.2f);
+        float3 reflCol = mix(u.stop0.rgb, u.stop2.rgb, clamp(yLocal * 3.2f, 0.0f, 1.0f));
+        col += reflCol * exp(-dEdgeR / (ptY * 1.05f)) * reflFade * 0.46f;
 
-        // Horizontal cyan/violet water scanlines receding cleanly
-        float lineDist = abs(fract(yLocal * 44.0f - t * 0.35f) - 0.5f);
-        float waterLine = smoothstep(0.08f, 0.0f, lineDist) * reflFade;
-        col += mix(u.stop3.rgb, u.stop1.rgb, clamp(yLocal * 3.2f, 0.0f, 1.0f)) * waterLine * 0.22f;
+        float lineDist = abs(fract(yLocal * 46.0f - t * 0.30f) - 0.5f);
+        float waterLine = smoothstep(0.06f, 0.0f, lineDist) * reflFade;
+        col += mix(u.stop3.rgb, u.stop1.rgb, clamp(yLocal * 3.2f, 0.0f, 1.0f)) * waterLine * 0.20f;
     }
 
     // Razor-sharp cyan neon waterline horizon
     float dWater = abs(uv.y - waterY);
-    col += vizNeonFilament(dWater, px * 1.35f, px * 9.0f, u.stop3.rgb, u.highlight.rgb, 1.25f + bass * 0.35f);
+    col += vizNeonFilament(dWater, ptY * 0.68f, ptY * 3.2f, u.stop3.rgb, u.highlight.rgb, 1.18f + bass * 0.25f);
 
     return col;
 }
 
 // ============================================================================
 // PRESET 04: EQ CHẤT LỎNG (Liquid EQ — Fileso IMG_5551 Elevated!)
-// 4 silky glowing liquid wave crests + submerged sapphire caustic body + refractive bubbles
+// 4 razor-crisp glowing spectral waves + crest spark pearls + translucent body + glass bubbles
 // ============================================================================
 static inline float vizLiquidWaveHeight(float x, float layerIdx, float t, float bass, texture1d<float> audioTex) {
-    // Center-weighted mountain crest envelope matching Fileso IMG_5551!
-    float bell = exp(-pow((x - 0.5f) / 0.36f, 2.0f));
+    // Compact center-weighted spectral mountain crest matching Fileso IMG_5551!
+    float bell = exp(-pow((x - 0.5f) / 0.33f, 2.0f));
     float spec = sampleFFT(audioTex, clamp(abs(x - 0.5f) * 1.65f + layerIdx * 0.06f, 0.02f, 0.96f));
-    float w1 = sin(x * 16.0f + t * (1.8f + layerIdx * 0.35f) + layerIdx * 1.7f) * 0.022f;
-    float w2 = sin(x * 31.0f - t * (2.6f + layerIdx * 0.25f) + layerIdx * 3.1f) * 0.011f;
-    float w3 = cos(x * 52.0f + t * 3.4f - layerIdx * 2.2f) * 0.005f;
-    float baseLine = 0.66f - layerIdx * 0.024f;
-    float lift = (0.045f + spec * (0.175f - layerIdx * 0.016f) + bass * 0.03f) * (0.28f + 0.72f * bell);
-    return baseLine - lift + (w1 + w2 + w3) * (0.55f + spec * 0.85f);
+    float w1 = sin(x * 18.0f + t * (1.7f + layerIdx * 0.32f) + layerIdx * 1.7f) * 0.017f;
+    float w2 = sin(x * 34.0f - t * (2.4f + layerIdx * 0.22f) + layerIdx * 3.1f) * 0.0085f;
+    float w3 = cos(x * 54.0f + t * 3.1f - layerIdx * 2.2f) * 0.004f;
+    float baseLine = 0.678f - layerIdx * 0.020f;
+    float lift = (0.032f + spec * (0.125f - layerIdx * 0.012f) + bass * 0.022f) * (0.24f + 0.76f * bell);
+    return baseLine - lift + (w1 + w2 + w3) * (0.50f + spec * 0.75f);
 }
 
-static inline float3 viz04_liquidEQ(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz04_liquidEQ(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
     float aspect = u.viewportAndTime.w;
 
     float3 col = vizBackdrop(u, uv);
 
-    // Evaluate 4 layered translucent liquid wave curves (back-to-front: magenta -> violet -> cobalt -> electric cyan)
+    // 4 crisp overlapping liquid spectral curves (back-to-front: magenta -> violet -> cobalt -> electric cyan)
     float frontWaveY = 1.0f;
     for (int li = 3; li >= 0; --li) {
         float fl = float(li);
         float yC = vizLiquidWaveHeight(uv.x, fl, t, bass, audioTex);
-        // Compute analytic derivative via tight finite difference for constant-thickness screen-space stroke!
-        float eps = 0.0025f;
+        float eps = 0.0022f;
         float yR = vizLiquidWaveHeight(uv.x + eps, fl, t, bass, audioTex);
         float slope = (yR - yC) / eps;
         float distPerp = abs(uv.y - yC) / sqrt(1.0f + slope * slope);
 
         if (li == 0) frontWaveY = yC;
 
-        float3 layerCol = vizPalette5(u, (3.0f - fl) / 3.5f);
+        float3 layerCol = vizPalette5(u, (3.0f - fl) / 3.4f);
 
-        // Translucent submerged water fill below each wave crest
+        // Smooth translucent submerged sapphire-violet gradient below each wave
         if (uv.y > yC) {
-            float depth = clamp((uv.y - yC) / 0.42f, 0.0f, 1.0f);
-            float fillAlpha = (li == 0) ? 0.56f : (0.14f + (3.0f - fl) * 0.05f);
-            float3 bodyTint = mix(layerCol * 0.68f, u.bgBot.rgb * 1.45f + u.stop1.rgb * 0.25f, depth);
-            col = mix(col, bodyTint, fillAlpha * (1.0f - depth * 0.35f));
+            float depth = clamp((uv.y - yC) / 0.36f, 0.0f, 1.0f);
+            float fillAlpha = (li == 0) ? 0.52f : (0.11f + (3.0f - fl) * 0.04f);
+            float3 bodyTint = mix(layerCol * 0.58f, u.bgBot.rgb * 1.35f + u.stop1.rgb * 0.22f, depth);
+            col = mix(col, bodyTint, fillAlpha * (1.0f - depth * 0.32f));
         }
 
-        // Silky luminous glowing wave crest ribbon (razor-sharp front cyan crest!)
-        float coreW = (li == 0) ? (px * 1.9f) : (px * 1.25f);
-        float haloW = (li == 0) ? (px * 11.0f) : (px * 6.5f);
-        float crestIntensity = (li == 0) ? (1.35f + bass * 0.35f) : (0.72f + (3.0f - fl) * 0.14f);
+        // Razor-crisp glowing wave crest line
+        float coreW = (li == 0) ? (ptY * 0.85f) : (ptY * 0.56f);
+        float haloW = (li == 0) ? (ptY * 3.8f) : (ptY * 2.2f);
+        float crestIntensity = (li == 0) ? (1.28f + bass * 0.28f) : (0.70f + (3.0f - fl) * 0.12f);
         col += vizNeonFilament(distPerp, coreW, haloW, layerCol, u.highlight.rgb, crestIntensity);
 
-        // Sparkling pearl-white crest glint nodes on sharp peaks of front two waves
+        // Pinpoint pearl-white spark beads perched on peaks of the front cyan & cobalt curves
         if (li <= 1) {
             float yL = vizLiquidWaveHeight(uv.x - eps, fl, t, bass, audioTex);
-            float curv = max(0.0f, (yL + yR - 2.0f * yC) * 420.0f);
-            float peakSpark = smoothstep(0.45f, 1.8f, curv) * exp(-distPerp / (px * 4.5f));
-            col += float3(1.0f, 0.99f, 1.0f) * peakSpark * 1.25f;
+            float curv = max(0.0f, (yL + yR - 2.0f * yC) * 460.0f);
+            float peakSpark = smoothstep(0.55f, 1.85f, curv) * exp(-distPerp / (ptY * 1.8f));
+            col += float3(1.0f, 0.99f, 1.0f) * peakSpark * 1.15f;
         }
     }
 
-    // Animated underwater optical caustics inside the front submerged liquid volume
+    // Subtle underwater optical caustics + crisp 1pt hollow glass bubbles (Fileso IMG_5551!)
     if (uv.y > frontWaveY) {
-        float subMask = smoothstep(frontWaveY, frontWaveY + 0.05f, uv.y);
+        float subMask = smoothstep(frontWaveY, frontWaveY + 0.045f, uv.y);
         float2 q = float2(uv.x * aspect, uv.y) * 5.2f;
-        float c1 = sin(q.x * 1.4f + t * 1.3f + cos(q.y * 1.5f - t * 0.9f));
-        float c2 = cos(q.x * 2.1f - q.y * 1.7f + t * 0.8f);
-        float caustic = pow(clamp(0.5f + 0.5f * c1 * c2, 0.0f, 1.0f), 4.0f);
-        col += mix(u.stop3.rgb, u.highlight.rgb, 0.4f) * caustic * subMask * (0.20f + mid * 0.16f);
+        float c1 = sin(q.x * 1.4f + t * 1.2f + cos(q.y * 1.5f - t * 0.85f));
+        float c2 = cos(q.x * 2.1f - q.y * 1.7f + t * 0.75f);
+        float caustic = pow(clamp(0.5f + 0.5f * c1 * c2, 0.0f, 1.0f), 4.5f);
+        col += mix(u.stop3.rgb, u.highlight.rgb, 0.4f) * caustic * subMask * (0.12f + mid * 0.10f);
 
-        // Crisp rising refractive glass bubbles with rim glow & miniature specular glint (Fileso IMG_5551!)
-        for (int b = 0; b < 24; ++b) {
+        for (int b = 0; b < 22; ++b) {
             float fb = float(b);
             float bx = 0.06f + vizHash11(fb * 19.7f + 0.4f) * 0.88f;
-            float rise = fract(vizHash11(fb * 37.3f + 2.1f) - t * (0.045f + vizHash11(fb * 11.3f) * 0.045f));
-            float by = mix(frontWaveY + 0.02f, 0.98f, rise);
-            float bRad = mix(px * 3.0f, px * 7.8f, vizHash11(fb * 53.1f));
+            float rise = fract(vizHash11(fb * 37.3f + 2.1f) - t * (0.042f + vizHash11(fb * 11.3f) * 0.04f));
+            float by = mix(frontWaveY + 0.02f, 0.96f, rise);
+            float bRad = mix(ptY * 2.0f, ptY * 5.2f, vizHash11(fb * 53.1f));
             float2 bp = float2((uv.x - bx) * aspect, uv.y - by);
             float bd = length(bp);
-            float rim = exp(-abs(bd - bRad) / (px * 1.15f)) * 0.65f;
-            float specDot = exp(-length(bp - float2(-bRad * 0.34f, -bRad * 0.34f)) / (px * 1.4f)) * 0.95f;
-            float bAlpha = smoothstep(frontWaveY, frontWaveY + 0.06f, by) * (1.0f - smoothstep(0.92f, 1.0f, by));
-            col += mix(u.stop3.rgb, float3(1.0f), 0.65f) * (rim + specDot) * bAlpha;
+            float rim = exp(-abs(bd - bRad) / (ptY * 0.48f)) * 0.58f;
+            float specDot = exp(-length(bp - float2(-bRad * 0.35f, -bRad * 0.35f)) / (ptY * 0.55f)) * 0.88f;
+            float bAlpha = smoothstep(frontWaveY, frontWaveY + 0.05f, by) * (1.0f - smoothstep(0.92f, 1.0f, by));
+            col += mix(u.stop3.rgb, float3(1.0f), 0.70f) * (rim + specDot) * bAlpha;
         }
     }
 
@@ -661,29 +659,28 @@ static inline float3 viz04_liquidEQ(float2 uv, float2 p, constant VisualizerUnif
 
 // ============================================================================
 // PRESET 05: VIÊN NANG NỔI (Floating Capsules — Fileso IMG_5552 Elevated!)
-// 3D studio-lit specular floating capsules along flowing silk wave + reflective studio floor bar
+// Compact slender 3D warm-gold -> mint capsules + razor silk thread + whisper floor sheen
 // ============================================================================
-static inline float3 viz05_floatingCapsules(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz05_floatingCapsules(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
     float aspect = u.viewportAndTime.w;
 
     float3 col = vizBackdrop(u, uv);
 
-    // Warm smoked studio gallery spotlight pool
-    float studioPool = exp(-pow(length((uv - float2(0.5f, 0.49f)) * float2(1.15f, 1.45f)) / 0.45f, 2.0f));
-    col += mix(u.glowA.rgb, u.glowB.rgb, smoothstep(0.15f, 0.85f, uv.x)) * studioPool * (0.16f + bass * 0.12f);
+    // Subtle warm gallery spotlight right behind capsule cluster (huge calm charcoal margins!)
+    float studioPool = exp(-pow(length((uv - float2(0.5f, 0.49f)) * float2(1.25f, 2.20f)) / 0.42f, 2.0f));
+    col += mix(u.glowA.rgb, u.glowB.rgb, smoothstep(0.18f, 0.82f, uv.x)) * studioPool * (0.09f + bass * 0.07f);
 
-    // 28 studio-lit 3D floating capsules across [0.055..0.945]
-    const float spanL = 0.055f;
-    const float spanR = 0.945f;
-    const float numCaps = 28.0f;
+    // 26 sleek compact 3D pill capsules across [0.065..0.935] (halfH <= 0.072 -> exact Fileso IMG_5552!)
+    const float spanL = 0.065f;
+    const float spanR = 0.935f;
+    const float numCaps = 26.0f;
     float normX = (uv.x - spanL) / (spanR - spanL);
 
-    // Flowing sine wave ribbon spine weaving across capsule centers
-    float spineY = 0.495f + sin(normX * kTau * 0.85f - t * 1.6f) * (0.036f + mid * 0.014f);
+    float spineY = 0.495f + sin(normX * kTau * 0.85f - t * 1.45f) * (0.025f + mid * 0.010f);
 
     if (normX >= -0.02f && normX <= 1.02f) {
         float cellF = clamp(normX * numCaps, 0.0f, numCaps - 0.001f);
@@ -692,172 +689,167 @@ static inline float3 viz05_floatingCapsules(float2 uv, float2 p, constant Visual
         float cellX = fract(cellF) - 0.5f;
 
         float spec = sampleFFT(audioTex, cU * 0.85f);
-        float cCenterY = 0.495f + sin(cU * kTau * 0.85f - t * 1.6f) * (0.036f + mid * 0.014f);
-        float bell = 0.35f + 0.65f * exp(-pow((cU - 0.28f) / 0.42f, 2.0f));
-        float halfH = max(0.012f, (0.018f + spec * 0.125f * (0.65f + 0.35f * bell)));
+        float cCenterY = 0.495f + sin(cU * kTau * 0.85f - t * 1.45f) * (0.025f + mid * 0.010f);
+        float bell = 0.30f + 0.70f * exp(-pow((cU - 0.25f) / 0.38f, 2.0f));
+        float halfH = max(0.0075f, (0.009f + spec * 0.068f * (0.60f + 0.40f * bell)));
 
         float cellW = (spanR - spanL) / numCaps;
         float localX = cellX * cellW * aspect;
-        float halfW = 0.31f * cellW * aspect;
+        float halfW = 0.25f * cellW * aspect;
 
         float2 q = float2(localX, uv.y - cCenterY);
         float dCap = vizSdRoundBox(q, float2(halfW, halfH), halfW * 0.98f);
         float3 capTint = vizPalette5(u, cU);
 
-        // Creamy 3D cylindrical glass shading inside capsule
-        float mask = smoothstep(px * 1.5f, -px * 0.6f, dCap);
+        // Creamy cylindrical glass shading with crisp highlight top
+        float mask = smoothstep(ptY * 0.55f, -ptY * 0.25f, dCap);
         if (mask > 0.001f) {
             float nx = clamp(localX / max(halfW, 1e-4f), -1.0f, 1.0f);
             float ny = clamp((uv.y - cCenterY) / max(halfH, 1e-4f), -1.0f, 1.0f);
             float nz = sqrt(max(0.0f, 1.0f - nx * nx));
-            // Vertical gradient: warm golden-white top -> rich jewel bottom
             float topLight = smoothstep(0.85f, -0.95f, ny);
             float cylSpec = pow(max(0.0f, dot(normalize(float3(nx, ny * 0.2f, nz)), normalize(float3(-0.35f, -0.35f, 0.86f)))), 6.0f);
             float rimFresnel = pow(1.0f - nz, 2.2f);
-            float3 shade = mix(capTint * 0.68f, mix(capTint, u.highlight.rgb, 0.72f), topLight * 0.82f);
-            shade += u.highlight.rgb * (cylSpec * 0.55f + rimFresnel * 0.30f);
-            col += shade * mask * (1.05f + spec * 0.38f);
+            float3 shade = mix(capTint * 0.68f, mix(capTint, u.highlight.rgb, 0.42f), topLight * 0.78f);
+            shade += u.highlight.rgb * (cylSpec * 0.38f + rimFresnel * 0.20f);
+            col += shade * mask * (0.98f + spec * 0.24f);
         }
 
-        // Soft volumetric golden-mint aura behind each capsule
-        float aura = exp(-max(dCap, 0.0f) / (px * 15.0f));
-        col += capTint * aura * (0.28f + spec * 0.25f);
+        // Tight subtle optical halo hugging each capsule (never muddy!)
+        float aura = exp(-max(dCap, 0.0f) / (ptY * 3.8f));
+        col += capTint * aura * (0.14f + spec * 0.14f);
     }
 
-    // Razor-crisp silk wave filament weaving seamlessly across capsule centers
+    // Razor-crisp golden-to-cyan silk wave thread gliding across capsule centers
     if (normX >= 0.0f && normX <= 1.0f) {
-        float slope = cos(normX * kTau * 0.85f - t * 1.6f) * kTau * 0.85f * (0.036f + mid * 0.014f) / (spanR - spanL);
+        float slope = cos(normX * kTau * 0.85f - t * 1.45f) * kTau * 0.85f * (0.025f + mid * 0.010f) / (spanR - spanL);
         float dSilk = abs(uv.y - spineY) / sqrt(1.0f + slope * slope);
         float3 silkCol = vizPalette5(u, normX);
-        col += vizNeonFilament(dSilk, px * 1.15f, px * 7.0f, silkCol, float3(1.0f, 0.99f, 0.92f), 1.15f);
+        col += vizNeonFilament(dSilk, ptY * 0.50f, ptY * 2.6f, silkCol, float3(1.0f, 0.99f, 0.92f), 1.08f);
     }
 
-    // Subtle reflective studio floor spectrum sheen bar at bottom (Fileso IMG_5552!)
-    float floorY = 0.79f;
-    float2 qFloor = float2((uv.x - 0.5f) * aspect, (uv.y - floorY) * 14.0f);
-    float dFloor = vizSdRoundBox(qFloor, float2(0.45f * aspect, 0.055f), 0.05f);
-    float floorMask = smoothstep(0.04f, -0.02f, dFloor);
+    // Whisper-subtle flat studio floor spectrum reflection bar far below (Fileso IMG_5552!)
+    float floorY = 0.785f;
+    float2 qFloor = float2((uv.x - 0.5f) * aspect, (uv.y - floorY) * 16.0f);
+    float dFloor = vizSdRoundBox(qFloor, float2(0.44f * aspect, 0.048f), 0.044f);
+    float floorMask = smoothstep(0.035f, -0.015f, dFloor);
     float3 floorCol = vizPalette5(u, clamp(normX, 0.0f, 1.0f));
-    float floorMod = 0.45f + 0.55f * sampleFFT(audioTex, clamp(normX, 0.02f, 0.98f));
-    col += floorCol * floorMask * floorMod * 0.28f;
+    float floorMod = 0.40f + 0.60f * sampleFFT(audioTex, clamp(normX, 0.02f, 0.98f));
+    col += floorCol * floorMask * floorMod * 0.20f;
 
     return col;
 }
 
 // ============================================================================
-// PRESET 06: NHẬT THỰC HÀO QUANG (Solar Halo — Total Eclipse Plasma Corona!)
-// Volumetric FBM solar corona streamers + diamond-ring Fresnel rim + dark obsidian moon
+// PRESET 06: NHẬT THỰC HÀO QUANG (Solar Halo — Compact Total Eclipse Corona!)
+// Compact min-edge fitted obsidian moon + fiery FBM corona + diamond-ring flare
 // ============================================================================
-static inline float3 viz06_solarHalo(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz06_solarHalo(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float beat = u.fxParams.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float pt = vizPtN(u);
 
     float3 col = vizBackdrop(u, uv);
-    float2 c = p * float2(1.0f, 1.0f);
-    float r = length(c);
-    float ang = atan2(c.y, c.x);
+    float r = length(pn);
+    float ang = atan2(pn.y, pn.x);
     float angU = fract(ang / kTau + 0.5f);
 
-    // Subtle background starfield
-    col += u.highlight.rgb * vizStarLayer(p + 1.5f, 16.0f, t, 0.88f) * smoothstep(0.24f, 0.48f, r) * 0.55f;
+    // Subtle crisp starfield outside corona
+    col += u.highlight.rgb * vizStarLayer(pn + 1.5f, 9.0f, t, 0.87f) * smoothstep(0.28f, 0.55f, r) * 0.52f;
 
-    float moonR = 0.165f + bass * 0.012f;
+    // Compact obsidian moon (38% portrait width) leaving massive velvet OLED margins!
+    float moonR = 0.190f + bass * 0.010f;
     float spec = sampleFFT(audioTex, abs(angU * 2.0f - 1.0f) * 0.85f);
 
-    // Volumetric polar FBM plasma corona radiating outward
-    if (r > moonR * 0.92f) {
+    if (r > moonR * 0.94f) {
         float radial = max(0.0f, r - moonR);
-        float2 polarP = float2(ang * 3.0f, r * 7.5f - t * 0.65f);
-        float n1 = vizFBM(polarP + float2(t * 0.15f, 0.0f));
-        float n2 = vizFBM(polarP * 2.1f - float2(t * 0.28f, t * 0.45f));
-        float rays = 0.55f + 0.45f * sin(ang * 14.0f + n1 * 4.2f - t * 0.7f);
-        float coronaReach = 0.16f + spec * 0.20f + bass * 0.08f + n1 * 0.11f;
-        float corona = exp(-radial / max(coronaReach, 0.02f)) * (0.55f + 0.45f * rays) * (0.65f + 0.55f * n2);
-        float3 coronaCol = vizPalette5(u, clamp(radial * 2.8f + n1 * 0.25f, 0.0f, 1.0f));
-        col += coronaCol * corona * (1.25f + bass * 0.65f);
+        float2 polarP = float2(ang * 3.0f, r * 6.5f - t * 0.58f);
+        float n1 = vizFBM(polarP + float2(t * 0.14f, 0.0f));
+        float n2 = vizFBM(polarP * 2.1f - float2(t * 0.25f, t * 0.40f));
+        float rays = 0.55f + 0.45f * sin(ang * 14.0f + n1 * 4.0f - t * 0.65f);
+        float coronaReach = 0.105f + spec * 0.115f + bass * 0.045f + n1 * 0.065f;
+        float corona = exp(-radial / max(coronaReach, 0.018f)) * (0.55f + 0.45f * rays) * (0.65f + 0.55f * n2);
+        float3 coronaCol = vizPalette5(u, clamp(radial * 4.2f + n1 * 0.22f, 0.0f, 1.0f));
+        col += coronaCol * corona * (1.12f + bass * 0.48f);
 
-        // Audio-reactive delicate radial plasma filaments
+        // Delicate radial solar plasma filaments
         float filamentAngle = fract(ang / kTau * 64.0f) - 0.5f;
         float filDist = abs(filamentAngle) * r * kTau / 64.0f;
-        float filLen = 0.04f + spec * 0.14f;
-        float filMask = smoothstep(filLen, 0.0f, radial) * exp(-filDist / (px * 1.8f));
-        col += mix(u.stop1.rgb, u.highlight.rgb, 0.5f) * filMask * (0.55f + spec * 0.75f);
+        float filLen = 0.028f + spec * 0.095f;
+        float filMask = smoothstep(filLen, 0.0f, radial) * exp(-filDist / (pt * 0.85f));
+        col += mix(u.stop1.rgb, u.highlight.rgb, 0.5f) * filMask * (0.48f + spec * 0.62f);
     }
 
-    // Razor-bright incandescent Fresnel eclipse rim + Baily's bead diamond flare
+    // Razor-bright incandescent Fresnel eclipse rim
     float dRim = abs(r - moonR);
     float3 rimTint = mix(u.stop0.rgb, u.stop2.rgb, 0.35f + 0.35f * sin(ang * 2.0f + t));
-    col += vizNeonFilament(dRim, px * 1.4f, px * 10.0f, rimTint, float3(1.0f, 0.98f, 0.90f), 1.35f + beat * 0.55f);
+    col += vizNeonFilament(dRim, pt * 0.72f, pt * 3.6f, rimTint, float3(1.0f, 0.98f, 0.90f), 1.28f + beat * 0.42f);
 
-    // Diamond-ring optical flare orbiting top-right edge
+    // Pinpoint Baily's bead diamond-ring flare orbiting top-right edge
     float beadAng = -0.68f + sin(t * 0.32f) * 0.28f;
     float2 beadPos = float2(cos(beadAng), sin(beadAng)) * moonR;
-    float dBead = length(c - beadPos);
-    float beadCore = exp(-dBead * dBead / (0.00055f + bass * 0.0004f));
-    float anamorphicStreak = exp(-abs(c.y - beadPos.y) / (px * 3.5f)) * exp(-abs(c.x - beadPos.x) * 6.5f);
-    col += float3(1.0f, 0.95f, 0.85f) * (beadCore * (1.45f + beat * 0.8f) + anamorphicStreak * (0.45f + bass * 0.45f));
+    float dBead = length(pn - beadPos);
+    float beadCore = exp(-dBead * dBead / (0.00038f + bass * 0.00025f));
+    float anamorphicStreak = exp(-abs(pn.y - beadPos.y) / (pt * 1.4f)) * exp(-abs(pn.x - beadPos.x) * 8.5f);
+    col += float3(1.0f, 0.95f, 0.85f) * (beadCore * (1.40f + beat * 0.65f) + anamorphicStreak * (0.42f + bass * 0.35f));
 
-    // Pitch-black obsidian occulting moon disc with faint ash-blue earthshine
-    float moonMask = smoothstep(moonR + px * 1.6f, moonR - px * 1.6f, r);
-    float3 earthshine = u.bgTop.rgb * 0.45f;
-    col = mix(col, earthshine, moonMask * 0.97f);
+    // Pitch-black obsidian occulting moon disc
+    float moonMask = smoothstep(moonR + pt * 0.7f, moonR - pt * 0.7f, r);
+    col = mix(col, u.bgTop.rgb * 0.40f, moonMask * 0.98f);
 
     return col;
 }
 
 // ============================================================================
-// PRESET 07: DAO ĐỘNG KÝ CRT (Laser Oscilloscope — True Phosphor Electron Beam!)
-// Curved studio oscilloscope graticule + velocity-brightened dual phosphor beams
+// PRESET 07: DAO ĐỘNG KÝ CRT (Laser Oscilloscope — Precision Phosphor Beam!)
+// Crisp studio graticule + restrained centered dual electron phosphor beams
 // ============================================================================
-static inline float3 viz07_laserOscilloscope(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz07_laserOscilloscope(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
 
-    // Subtle CRT glass barrel curvature
     float2 c = uv - 0.5f;
     float r2 = dot(c, c);
-    float2 crtUV = c * (1.0f + r2 * 0.14f) + 0.5f;
+    float2 crtUV = c * (1.0f + r2 * 0.11f) + 0.5f;
     float3 col = vizBackdrop(u, crtUV);
 
-    // Precision studio oscilloscope graticule grid + fine center-axis calibration ticks
-    float2 gridPos = (crtUV - 0.5f) * float2(10.0f, 16.0f);
+    // Subtle precision studio oscilloscope graticule confined gracefully to center band
+    float2 gridPos = (crtUV - 0.5f) * float2(10.0f, 18.0f);
     float2 gLine = abs(fract(gridPos + 0.5f) - 0.5f);
-    float gridMask = max(smoothstep(0.025f, 0.0f, gLine.x), smoothstep(0.025f, 0.0f, gLine.y));
-    float centerCross = max(smoothstep(px * 1.6f, 0.0f, abs(crtUV.x - 0.5f)), smoothstep(px * 1.6f, 0.0f, abs(crtUV.y - 0.5f)));
-    float tickX = smoothstep(px * 6.0f, 0.0f, abs(crtUV.y - 0.5f)) * smoothstep(0.04f, 0.0f, abs(fract(gridPos.x * 5.0f + 0.5f) - 0.5f));
-    float tickY = smoothstep(px * 6.0f, 0.0f, abs(crtUV.x - 0.5f)) * smoothstep(0.04f, 0.0f, abs(fract(gridPos.y * 5.0f + 0.5f) - 0.5f));
-    col += u.stop0.rgb * (gridMask * 0.065f + centerCross * 0.14f + max(tickX, tickY) * 0.16f);
+    float gridMask = max(smoothstep(0.018f, 0.0f, gLine.x), smoothstep(0.018f, 0.0f, gLine.y));
+    float centerCross = max(smoothstep(ptY * 0.6f, 0.0f, abs(crtUV.x - 0.5f)), smoothstep(ptY * 0.6f, 0.0f, abs(crtUV.y - 0.5f)));
+    float tickX = smoothstep(ptY * 2.5f, 0.0f, abs(crtUV.y - 0.5f)) * smoothstep(0.035f, 0.0f, abs(fract(gridPos.x * 5.0f + 0.5f) - 0.5f));
+    float tickY = smoothstep(ptY * 2.5f, 0.0f, abs(crtUV.x - 0.5f)) * smoothstep(0.035f, 0.0f, abs(fract(gridPos.y * 5.0f + 0.5f) - 0.5f));
+    float graticuleFade = smoothstep(0.42f, 0.18f, abs(crtUV.y - 0.5f));
+    col += u.stop0.rgb * (gridMask * 0.048f + centerCross * 0.11f + max(tickX, tickY) * 0.13f) * graticuleFade;
 
-    // Dual-channel electron beam with velocity-dependent phosphor brightness!
     float xN = clamp(crtUV.x, 0.005f, 0.995f);
     float eps = 0.004f;
-    float amp = 0.175f + bass * 0.045f;
+    float amp = 0.105f + bass * 0.028f; // compact restrained amplitude!
 
-    // Channel A (Primary bright emerald-cyan phosphor beam)
+    // Channel A (Primary razor-crisp emerald-cyan phosphor beam)
     float wL0 = sampleWaveL(audioTex, xN) * amp;
     float wL1 = sampleWaveL(audioTex, xN + eps) * amp;
     float slopeL = (wL1 - wL0) / eps;
     float dL = abs((crtUV.y - 0.50f) - wL0) / sqrt(1.0f + slopeL * slopeL);
-    float velBrightL = 1.0f / (0.65f + abs(slopeL) * 0.25f);
+    float velBrightL = 1.0f / (0.68f + abs(slopeL) * 0.24f);
     float3 beamColL = mix(u.stop0.rgb, u.stop1.rgb, xN);
-    col += vizNeonFilament(dL, px * 1.45f, px * 10.5f, beamColL, u.highlight.rgb, (1.15f + mid * 0.35f) * velBrightL);
+    col += vizNeonFilament(dL, ptY * 0.68f, ptY * 3.6f, beamColL, u.highlight.rgb, (1.12f + mid * 0.28f) * velBrightL);
 
-    // Channel B (Secondary harmonic cyan-violet persistence trace)
-    float wR0 = sampleWaveR(audioTex, xN) * amp * 0.72f;
-    float wR1 = sampleWaveR(audioTex, xN + eps) * amp * 0.72f;
+    // Channel B (Delicate secondary cyan-violet persistence trace)
+    float wR0 = sampleWaveR(audioTex, xN) * amp * 0.68f;
+    float wR1 = sampleWaveR(audioTex, xN + eps) * amp * 0.68f;
     float slopeR = (wR1 - wR0) / eps;
     float dR = abs((crtUV.y - 0.50f) - wR0) / sqrt(1.0f + slopeR * slopeR);
     float3 beamColR = mix(u.stop2.rgb, u.stop3.rgb, xN);
-    col += vizNeonFilament(dR, px * 1.05f, px * 7.5f, beamColR, u.highlight.rgb, 0.58f);
+    col += vizNeonFilament(dR, ptY * 0.48f, ptY * 2.5f, beamColR, u.highlight.rgb, 0.55f);
 
-    // Delicate phosphor CRT micro-scanlines & subtle tube corner vignette
-    col *= 0.94f + 0.06f * sin(crtUV.y * u.viewportAndTime.y * 0.95f + t * 2.0f);
-    float crtMask = smoothstep(0.0f, 0.02f, crtUV.x) * smoothstep(1.0f, 0.98f, crtUV.x)
-                  * smoothstep(0.0f, 0.02f, crtUV.y) * smoothstep(1.0f, 0.98f, crtUV.y);
+    col *= 0.95f + 0.05f * sin(crtUV.y * u.viewportAndTime.y * 0.90f + t * 1.8f);
+    float crtMask = smoothstep(0.0f, 0.018f, crtUV.x) * smoothstep(1.0f, 0.982f, crtUV.x)
+                  * smoothstep(0.0f, 0.018f, crtUV.y) * smoothstep(1.0f, 0.982f, crtUV.y);
     col *= crtMask;
 
     return col;
@@ -865,76 +857,101 @@ static inline float3 viz07_laserOscilloscope(float2 uv, float2 p, constant Visua
 
 // ============================================================================
 // PRESET 08: ĐỒ THỊ LISSAJOUS (Lissajous Curve — Fileso IMG_5561 Elevated!)
-// Continuous integrated parametric stereo plasma knot + ghost trail + incandescent crossing flares
+// Compact 54%-width centered stereo plasma knot + gossamer echo + pinpoint crossing flares
 // ============================================================================
 static inline float2 vizLissajousPt(float s, float t, float bass, float mid, float treble, texture1d<float> audioTex) {
     float a = s * kTau;
-    float wL = sampleWaveL(audioTex, s) * (0.048f + bass * 0.042f);
-    float wR = sampleWaveR(audioTex, s) * (0.048f + mid * 0.042f);
-    float r = 0.255f + bass * 0.045f;
-    float x = sin(3.0f * a + t * 0.72f) * r * 0.88f
-            + sin(5.0f * a - t * 0.45f) * (0.048f + treble * 0.035f)
+    float wL = sampleWaveL(audioTex, s) * (0.036f + bass * 0.026f);
+    float wR = sampleWaveR(audioTex, s) * (0.036f + mid * 0.026f);
+    // Compact radius 0.225 in pn -> total span ~54% of portrait screen width (exact Fileso IMG_5561!)
+    float r = 0.225f + bass * 0.024f;
+    float x = sin(3.0f * a + t * 0.68f) * r * 0.88f
+            + sin(5.0f * a - t * 0.42f) * (0.036f + treble * 0.022f)
             + wL * cos(a * 2.0f);
-    float y = sin(4.0f * a + t * 0.58f + 0.95f) * r * 0.96f
-            + cos(2.0f * a + t * 0.85f) * (0.052f + mid * 0.035f)
+    float y = sin(4.0f * a + t * 0.55f + 0.95f) * r * 0.96f
+            + cos(2.0f * a + t * 0.80f) * (0.040f + mid * 0.022f)
             + wR * sin(a * 2.0f);
     return float2(x, y);
 }
 
-static inline float3 viz08_lissajousCurve(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz08_lissajousCurve(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
     float treble = u.audioEnergy.z;
     float beat = u.fxParams.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float pt = vizPtN(u);
 
     float3 col = vizBackdrop(u, uv);
 
-    // Velvety obsidian-plum central aura
-    float aura = exp(-dot(p, p) * 7.5f);
-    col += mix(u.glowA.rgb, u.glowB.rgb, 0.5f + 0.5f * sin(t * 0.4f)) * aura * (0.14f + bass * 0.12f);
+    // Subtle deep plum central aura strictly behind the knot (huge velvety dark OLED margins!)
+    float aura = exp(-dot(pn, pn) * 14.0f);
+    col += mix(u.glowA.rgb, u.glowB.rgb, 0.5f + 0.5f * sin(t * 0.4f)) * aura * (0.085f + bass * 0.07f);
 
-    // Quick bounding radius early-exit outside knot envelope for peak 120fps thermal efficiency!
-    if (length(p) < 0.48f) {
-        const int kSegs = 80;
+    if (length(pn) < 0.44f) {
+        const int kSegs = 96;
         float2 prevMain = vizLissajousPt(0.0f, t, bass, mid, treble, audioTex);
-        float2 prevGhost = vizLissajousPt(0.0f, t - 0.16f, bass * 0.9f, mid * 0.9f, treble * 0.9f, audioTex) * 1.05f;
-        float accumHeat = 0.0f;
+        float2 prevGhost = vizLissajousPt(0.0f, t - 0.18f, bass * 0.88f, mid * 0.88f, treble * 0.88f, audioTex) * 1.05f;
+
+        float minDMain = 1e5f;
+        float bestSMain = 0.0f;
+        int bestIMain = -100;
+        float secondDMain = 1e5f;
+
+        float minDGhost = 1e5f;
+        float bestSGhost = 0.0f;
 
         for (int i = 1; i <= kSegs; ++i) {
             float s = float(i) / float(kSegs);
             float2 curMain = vizLissajousPt(s, t, bass, mid, treble, audioTex);
-            float2 curGhost = vizLissajousPt(s, t - 0.16f, bass * 0.9f, mid * 0.9f, treble * 0.9f, audioTex) * 1.05f;
+            float2 curGhost = vizLissajousPt(s, t - 0.18f, bass * 0.88f, mid * 0.88f, treble * 0.88f, audioTex) * 1.05f;
 
-            float dM = vizSdSegment(p, prevMain, curMain);
-            float dG = vizSdSegment(p, prevGhost, curGhost);
-            float3 segTint = vizPalette5(u, fract(s * 1.5f + t * 0.06f));
+            float dM = vizSdSegment(pn, prevMain, curMain);
+            float dG = vizSdSegment(pn, prevGhost, curGhost);
 
-            // Razor-crisp variable-glow neon plasma thread (exact Fileso IMG_5561 delicacy!)
-            float core = exp(-dM * dM / (px * px * 4.8f));
-            float soft = exp(-dM / (px * 11.5f));
-            accumHeat += core;
-            col += segTint * (soft * 0.085f + core * 0.34f);
-
-            // Delicate gossamer echo trail
-            col += mix(segTint, u.stop3.rgb, 0.45f) * exp(-dG / (px * 3.2f)) * 0.042f;
+            if (dM < minDMain) {
+                int ringDist = min(abs(i - bestIMain), kSegs - abs(i - bestIMain));
+                if (ringDist >= 5) {
+                    secondDMain = min(secondDMain, minDMain);
+                }
+                minDMain = dM;
+                bestSMain = s;
+                bestIMain = i;
+            } else {
+                int ringDist = min(abs(i - bestIMain), kSegs - abs(i - bestIMain));
+                if (ringDist >= 5 && dM < secondDMain) {
+                    secondDMain = dM;
+                }
+            }
+            if (dG < minDGhost) {
+                minDGhost = dG;
+                bestSGhost = s;
+            }
 
             prevMain = curMain;
             prevGhost = curGhost;
         }
 
-        // Overlapping knot intersections naturally ignite into pearl-white optical flare hotspots!
-        float hotspot = smoothstep(0.65f, 2.2f, accumHeat);
-        col += float3(1.0f, 0.97f, 1.0f) * hotspot * (0.95f + beat * 0.55f);
+        // Continuous silky-smooth razor neon ribbon (ZERO segment joint dots!)
+        float3 mainTint = vizPalette5(u, fract(bestSMain * 1.5f + t * 0.055f));
+        col += vizNeonFilament(minDMain, pt * 0.88f, pt * 4.4f, mainTint, u.highlight.rgb, 1.18f + bass * 0.25f);
 
-        // 3 traveling bright optical energy beads gliding along the Lissajous plasma knot
-        for (int b = 0; b < 3; ++b) {
-            float bs = fract(t * (0.14f + float(b) * 0.03f) + float(b) * 0.333f);
+        // Gossamer rose-violet harmonic echo ribbon
+        float3 ghostTint = mix(vizPalette5(u, fract(bestSGhost * 1.5f + t * 0.055f + 0.35f)), u.stop3.rgb, 0.45f);
+        col += vizNeonFilament(minDGhost, pt * 0.50f, pt * 2.4f, ghostTint, u.highlight.rgb, 0.52f);
+
+        // True non-adjacent curve intersections ignite into smooth pinpoint star flares!
+        float crossDist = length(float2(minDMain, secondDMain));
+        float crossFlare = exp(-crossDist / (pt * 5.2f)) * exp(-crossDist * crossDist / (pt * pt * 18.0f));
+        col += float3(1.0f, 0.96f, 1.0f) * crossFlare * (1.25f + beat * 0.50f);
+
+        // 2 crisp glowing energy pearls gliding smoothly along the knot
+        for (int b = 0; b < 2; ++b) {
+            float bs = fract(t * (0.14f + float(b) * 0.04f) + float(b) * 0.50f);
             float2 bp = vizLissajousPt(bs, t, bass, mid, treble, audioTex);
-            float bd = length(p - bp);
-            float3 bCol = vizPalette5(u, float(b) * 0.42f);
-            col += bCol * exp(-bd / 0.048f) * 0.55f + float3(1.0f) * exp(-bd * bd / 0.00028f) * (1.35f + beat * 0.5f);
+            float bd = length(pn - bp);
+            float3 bCol = vizPalette5(u, float(b) * 0.55f);
+            col += bCol * exp(-bd / (pt * 13.0f)) * 0.48f + float3(1.0f) * exp(-bd * bd / (pt * pt * 4.2f)) * (1.35f + beat * 0.45f);
         }
     }
 
@@ -942,22 +959,21 @@ static inline float3 viz08_lissajousCurve(float2 uv, float2 p, constant Visualiz
 }
 
 // ============================================================================
-// PRESET 09: XOẮN DNA (DNA Helix — Glossy 3D Translucent Double Helix!)
-// Depth-sorted 3D helical strands + FFT base-pair rungs + specular phosphate orbs
+// PRESET 09: XOẮN DNA (DNA Helix — Compact 3D Translucent Double Helix!)
+// Min-edge fitted 3D helical strands + FFT base-pair rungs + glossy phosphate pearls
 // ============================================================================
-static inline float3 viz09_dnaHelix(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz09_dnaHelix(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float pt = vizPtN(u);
 
     float3 col = vizBackdrop(u, uv);
-    // Gentle artistic diagonal presentation (~18 degrees)
-    float2 q = vizRot(p, 0.28f);
+    float2 q = vizRot(pn, 0.26f);
 
-    // Subtle biological ambient light spine
-    col += mix(u.glowA.rgb, u.glowB.rgb, uv.y) * exp(-abs(q.x) * 5.5f) * (0.13f + bass * 0.09f);
+    // Subtle delicate ambient spine glow
+    col += mix(u.glowA.rgb, u.glowB.rgb, uv.y) * exp(-abs(q.x) * 8.0f) * (0.075f + bass * 0.055f);
 
-    const int kPairs = 18;
+    const int kPairs = 16;
     float2 prevA = float2(0.0f);
     float2 prevB = float2(0.0f);
     float prevZA = 0.0f;
@@ -965,56 +981,53 @@ static inline float3 viz09_dnaHelix(float2 uv, float2 p, constant VisualizerUnif
 
     for (int i = 0; i < kPairs; ++i) {
         float fi = float(i) / float(kPairs - 1);
-        float yPos = mix(-0.42f, 0.42f, fi);
+        float yPos = mix(-0.46f, 0.46f, fi);
         float bin = sampleFFT(audioTex, fi * 0.85f);
-        float twist = fi * kTau * 1.85f - t * 1.25f;
-        float helixR = 0.135f + bin * 0.048f + bass * 0.015f;
+        float twist = fi * kTau * 1.75f - t * 1.20f;
+        float helixR = 0.145f + bin * 0.036f + bass * 0.012f;
 
         float xA = cos(twist) * helixR;
-        float zA = sin(twist); // [-1..1]
+        float zA = sin(twist);
         float xB = -xA;
         float zB = -zA;
 
-        float scaleA = 1.0f / (1.0f - zA * 0.22f);
-        float scaleB = 1.0f / (1.0f - zB * 0.22f);
+        float scaleA = 1.0f / (1.0f - zA * 0.20f);
+        float scaleB = 1.0f / (1.0f - zB * 0.20f);
         float2 ptA = float2(xA * scaleA, yPos);
         float2 ptB = float2(xB * scaleB, yPos);
 
-        // Luminous base-pair hydrogen bond rung connecting strand A <-> strand B
         float dRung = vizSdSegment(q, ptA, ptB);
         float rungU = clamp((q.x - ptA.x) / ((ptB.x - ptA.x) + sign(ptB.x - ptA.x + 1e-5f) * 1e-4f), 0.0f, 1.0f);
         float3 rungCol = mix(u.stop0.rgb, u.stop3.rgb, rungU);
         float rungDepth = 0.55f + 0.45f * max(zA, zB);
-        col += vizNeonFilament(dRung, px * 1.1f, px * 5.8f, rungCol, u.highlight.rgb, (0.45f + bin * 0.55f) * rungDepth);
+        col += vizNeonFilament(dRung, pt * 0.55f, pt * 2.4f, rungCol, u.highlight.rgb, (0.42f + bin * 0.48f) * rungDepth);
 
-        // Helical backbone segments
         if (i > 0) {
             float depthA = smoothstep(-1.2f, 1.0f, (zA + prevZA) * 0.5f);
             float depthB = smoothstep(-1.2f, 1.0f, (zB + prevZB) * 0.5f);
             float dSegA = vizSdSegment(q, prevA, ptA);
             float dSegB = vizSdSegment(q, prevB, ptB);
-            col += vizNeonFilament(dSegA, px * mix(1.0f, 2.3f, depthA), px * mix(5.0f, 10.5f, depthA), u.stop0.rgb, u.highlight.rgb, 0.42f + 0.75f * depthA);
-            col += vizNeonFilament(dSegB, px * mix(1.0f, 2.3f, depthB), px * mix(5.0f, 10.5f, depthB), u.stop3.rgb, u.highlight.rgb, 0.42f + 0.75f * depthB);
+            col += vizNeonFilament(dSegA, pt * mix(0.55f, 1.25f, depthA), pt * mix(2.2f, 4.5f, depthA), u.stop0.rgb, u.highlight.rgb, 0.42f + 0.68f * depthA);
+            col += vizNeonFilament(dSegB, pt * mix(0.55f, 1.25f, depthB), pt * mix(2.2f, 4.5f, depthB), u.stop3.rgb, u.highlight.rgb, 0.42f + 0.68f * depthB);
         }
 
-        // 3D glossy illuminated phosphate nucleotide spheres at both strand joints
-        float rA = mix(0.0085f, 0.0175f, smoothstep(-1.0f, 1.0f, zA)) * (1.0f + bin * 0.28f);
-        float rB = mix(0.0085f, 0.0175f, smoothstep(-1.0f, 1.0f, zB)) * (1.0f + bin * 0.28f);
+        float rA = mix(0.011f, 0.021f, smoothstep(-1.0f, 1.0f, zA)) * (1.0f + bin * 0.22f);
+        float rB = mix(0.011f, 0.021f, smoothstep(-1.0f, 1.0f, zB)) * (1.0f + bin * 0.22f);
         float2 dPA = q - ptA;
         float2 dPB = q - ptB;
         float lA = length(dPA);
         float lB = length(dPB);
-        if (lA < rA * 2.5f) {
-            float mA = smoothstep(rA + px, rA - px, lA);
+        if (lA < rA * 2.4f) {
+            float mA = smoothstep(rA + pt * 0.5f, rA - pt * 0.5f, lA);
             float specA = exp(-length(dPA - float2(-rA * 0.3f, -rA * 0.3f)) / max(rA * 0.35f, 1e-4f));
-            col += (u.stop0.rgb * (0.75f + 0.4f * zA) + float3(1.0f) * specA * 0.85f) * mA;
-            col += u.stop0.rgb * exp(-max(lA - rA, 0.0f) / (px * 8.0f)) * 0.38f;
+            col += (u.stop0.rgb * (0.75f + 0.38f * zA) + float3(1.0f) * specA * 0.82f) * mA;
+            col += u.stop0.rgb * exp(-max(lA - rA, 0.0f) / (pt * 3.5f)) * 0.28f;
         }
-        if (lB < rB * 2.5f) {
-            float mB = smoothstep(rB + px, rB - px, lB);
+        if (lB < rB * 2.4f) {
+            float mB = smoothstep(rB + pt * 0.5f, rB - pt * 0.5f, lB);
             float specB = exp(-length(dPB - float2(-rB * 0.3f, -rB * 0.3f)) / max(rB * 0.35f, 1e-4f));
-            col += (u.stop3.rgb * (0.75f + 0.4f * zB) + float3(1.0f) * specB * 0.85f) * mB;
-            col += u.stop3.rgb * exp(-max(lB - rB, 0.0f) / (px * 8.0f)) * 0.38f;
+            col += (u.stop3.rgb * (0.75f + 0.38f * zB) + float3(1.0f) * specB * 0.82f) * mB;
+            col += u.stop3.rgb * exp(-max(lB - rB, 0.0f) / (pt * 3.5f)) * 0.28f;
         }
 
         prevA = ptA; prevB = ptB; prevZA = zA; prevZB = zB;
@@ -1024,213 +1037,195 @@ static inline float3 viz09_dnaHelix(float2 uv, float2 p, constant VisualizerUnif
 }
 
 // ============================================================================
-// PRESET 10: CỰC QUANG BẮC CỰC (Aurora Ribbon — Volumetric Raymarched Curtains!)
-// True volumetric vertical FBM light curtains + starlit fjord mountains + glassy reflection
+// PRESET 10: CỰC QUANG BẮC CỰC (Aurora Ribbon — Gossamer Arctic Curtains!)
+// Delicate vertical FBM light curtains + alpine fjord ridge + glassy mirror reflection
 // ============================================================================
 static inline float3 vizAuroraCurtains(float2 uv, float t, float bass, float mid, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float3 accum = float3(0.0f);
     for (int layer = 0; layer < 4; ++layer) {
         float fl = float(layer);
-        float speed = (0.14f + fl * 0.055f) * (1.0f + mid * 0.2f);
-        float x = uv.x * (2.6f + fl * 0.8f) + t * speed * ((layer % 2 == 0) ? 1.0f : -0.8f);
+        float speed = (0.13f + fl * 0.05f) * (1.0f + mid * 0.18f);
+        float x = uv.x * (2.6f + fl * 0.75f) + t * speed * ((layer % 2 == 0) ? 1.0f : -0.8f);
         float spec = sampleFFT(audioTex, clamp(uv.x * 0.85f + fl * 0.04f, 0.02f, 0.96f));
-        float waveY = 0.34f + fl * 0.06f
-                    + sin(x * 1.45f + fl * 2.1f) * 0.055f
-                    + cos(x * 2.8f - t * 0.42f) * 0.028f
-                    - spec * 0.085f;
+        float waveY = 0.38f + fl * 0.052f
+                    + sin(x * 1.45f + fl * 2.1f) * 0.045f
+                    + cos(x * 2.8f - t * 0.40f) * 0.022f
+                    - spec * 0.068f;
 
-        // Vertical luminous shimmer striations (characteristic of real Aurora Borealis!)
-        float rays = vizFBM(float2(x * 3.8f + sin(uv.y * 2.0f + t * 0.3f) * 0.4f, fl * 5.3f + t * 0.12f));
-        float fineStreaks = 0.55f + 0.45f * sin(x * 24.0f + rays * 8.0f);
+        float rays = vizFBM(float2(x * 4.2f + sin(uv.y * 2.0f + t * 0.3f) * 0.35f, fl * 5.3f + t * 0.12f));
+        float fineStreaks = 0.50f + 0.50f * sin(x * 28.0f + rays * 8.0f);
 
-        // Sharp glowing bottom curtain rim fading smoothly upward into space
         float dy = waveY - uv.y;
-        float bottomEdge = smoothstep(-0.025f, 0.015f, dy);
-        float upFade = exp(-max(dy, 0.0f) / (0.16f + spec * 0.14f + bass * 0.05f));
-        float curtain = bottomEdge * upFade * pow(clamp(rays * 1.35f, 0.0f, 1.0f), 1.6f) * fineStreaks;
+        float bottomEdge = smoothstep(-0.020f, 0.012f, dy);
+        float upFade = exp(-max(dy, 0.0f) / (0.125f + spec * 0.095f + bass * 0.035f));
+        float curtain = bottomEdge * upFade * pow(clamp(rays * 1.32f, 0.0f, 1.0f), 1.75f) * fineStreaks;
 
-        // Realistic altitude gradient: electric emerald base -> cyan -> luminous violet-magenta crown!
-        float altT = clamp(max(dy, 0.0f) * 3.2f + fl * 0.14f, 0.0f, 1.0f);
+        float altT = clamp(max(dy, 0.0f) * 3.8f + fl * 0.14f, 0.0f, 1.0f);
         float3 curCol = vizPalette5(u, altT);
-        accum += curCol * curtain * (0.72f + spec * 0.65f);
+        accum += curCol * curtain * (0.62f + spec * 0.52f);
     }
     return accum;
 }
 
-static inline float3 viz10_auroraRibbon(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz10_auroraRibbon(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
     float aspect = u.viewportAndTime.w;
-    float horizonY = 0.69f;
+    float horizonY = 0.68f;
 
     float3 col = vizBackdrop(u, uv);
 
-    // Alpine snow-capped fjord mountain silhouette
     float mX = uv.x * 5.2f;
-    float mountain = horizonY - (0.045f + 0.055f * abs(sin(mX * 1.15f + 0.7f))
-                               + 0.028f * vizValueNoise(float2(mX * 2.8f, 1.3f))
-                               + 0.016f * sin(mX * 3.7f - 1.1f));
+    float mountain = horizonY - (0.040f + 0.048f * abs(sin(mX * 1.15f + 0.7f))
+                               + 0.024f * vizValueNoise(float2(mX * 2.8f, 1.3f))
+                               + 0.014f * sin(mX * 3.7f - 1.1f));
 
     if (uv.y < horizonY) {
-        // Starlit Arctic night sky
-        float stars = vizStarLayer(uv * float2(aspect, 1.0f), 16.0f, t, 0.83f)
-                    + vizStarLayer(uv * float2(aspect, 1.0f) + 5.1f, 30.0f, t * 0.7f, 0.90f) * 0.6f;
-        col += u.highlight.rgb * stars * (1.0f - smoothstep(0.45f, horizonY, uv.y));
-
-        // Volumetric Aurora Borealis curtains
+        float stars = vizStarLayer(uv * float2(aspect, 1.0f), 16.0f, t, 0.84f)
+                    + vizStarLayer(uv * float2(aspect, 1.0f) + 5.1f, 30.0f, t * 0.7f, 0.91f) * 0.55f;
+        col += u.highlight.rgb * stars * (1.0f - smoothstep(0.42f, horizonY, uv.y));
         col += vizAuroraCurtains(uv, t, bass, mid, u, audioTex);
 
-        // Dark alpine ridge silhouette with subtle aurora rim bounce
         if (uv.y > mountain) {
-            float rim = exp(-(uv.y - mountain) * 140.0f);
-            col = mix(u.bgBot.rgb * 0.55f, u.stop0.rgb * 0.35f, rim * 0.45f);
+            float rim = exp(-(uv.y - mountain) * 160.0f);
+            col = mix(u.bgBot.rgb * 0.52f, u.stop0.rgb * 0.35f, rim * 0.42f);
         }
     } else {
-        // Calm Arctic fjord water mirroring the volumetric aurora with gentle wind ripples!
         float yRefl = horizonY - (uv.y - horizonY) * 1.18f;
-        float ripple = sin((uv.y - horizonY) * 140.0f - t * 2.8f + vizValueNoise(float2(uv.x * 16.0f, uv.y * 40.0f)) * 4.0f) * 0.014f;
+        float ripple = sin((uv.y - horizonY) * 145.0f - t * 2.6f + vizValueNoise(float2(uv.x * 16.0f, uv.y * 40.0f)) * 3.8f) * 0.012f;
         float2 reflUV = float2(clamp(uv.x + ripple, 0.0f, 1.0f), clamp(yRefl, 0.0f, horizonY));
         float3 aurRefl = vizAuroraCurtains(reflUV, t, bass, mid, u, audioTex);
-        float fade = exp(-(uv.y - horizonY) * 3.8f);
-        col += aurRefl * fade * 0.58f;
-        // Subtle water surface glint line
-        col += u.stop1.rgb * exp(-abs(uv.y - horizonY) * 180.0f) * 0.35f;
+        float fade = exp(-(uv.y - horizonY) * 4.4f);
+        col += aurRefl * fade * 0.52f;
+        col += u.stop1.rgb * exp(-abs(uv.y - horizonY) * 200.0f) * 0.30f;
     }
 
     return col;
 }
 
 // ============================================================================
-// PRESET 11: MƯA RƠI MẶT NƯỚC (Pulse Rings — Realistic Moonlit Rain Ripples!)
-// Physically foreshortened multi-crest water ripples + falling rain streaks + mist sheen
+// PRESET 11: MƯA RƠI MẶT NƯỚC (Pulse Rings — Delicate Moonlit Rain Ripples!)
+// Crisp capillary water ripples + gossamer falling rain streaks
 // ============================================================================
-static inline float3 viz11_pulseRings(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz11_pulseRings(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
     float aspect = u.viewportAndTime.w;
+    float minDim = min(aspect, 1.0f);
 
     float3 col = vizBackdrop(u, uv);
-    float waterHorizon = 0.44f;
+    float waterHorizon = 0.45f;
 
-    // Moonlit misty night sky reflection band near horizon
-    float mist = exp(-pow((uv.y - waterHorizon) / 0.14f, 2.0f));
-    col += mix(u.glowA.rgb, u.glowB.rgb, 0.5f) * mist * (0.20f + bass * 0.12f);
+    float mist = exp(-pow((uv.y - waterHorizon) / 0.11f, 2.0f));
+    col += mix(u.glowA.rgb, u.glowB.rgb, 0.5f) * mist * (0.12f + bass * 0.08f);
 
-    // 10 concentric capillary raindrop ripple rings across foreshortened water plane
-    if (uv.y > waterHorizon - 0.04f) {
-        float waterMask = smoothstep(waterHorizon - 0.02f, waterHorizon + 0.06f, uv.y);
+    if (uv.y > waterHorizon - 0.03f) {
+        float waterMask = smoothstep(waterHorizon - 0.015f, waterHorizon + 0.055f, uv.y);
         for (int i = 0; i < 10; ++i) {
             float fi = float(i);
             float cycleLen = 2.1f + vizHash11(fi * 13.7f) * 1.4f;
-            float phase = fract((t * (0.85f + bass * 0.15f) + vizHash11(fi * 29.3f) * 5.0f) / cycleLen);
-            float seed = floor((t * (0.85f + bass * 0.15f) + vizHash11(fi * 29.3f) * 5.0f) / cycleLen);
-            float rx = 0.14f + vizHash11(fi * 17.1f + seed * 3.7f) * 0.72f;
-            float ry = mix(waterHorizon + 0.06f, 0.88f, vizHash11(fi * 43.9f + seed * 7.1f));
-            float depthScale = mix(0.45f, 1.15f, (ry - waterHorizon) / (0.90f - waterHorizon));
+            float phase = fract((t * (0.85f + bass * 0.14f) + vizHash11(fi * 29.3f) * 5.0f) / cycleLen);
+            float seed = floor((t * (0.85f + bass * 0.14f) + vizHash11(fi * 29.3f) * 5.0f) / cycleLen);
+            float rx = 0.15f + vizHash11(fi * 17.1f + seed * 3.7f) * 0.70f;
+            float ry = mix(waterHorizon + 0.06f, 0.86f, vizHash11(fi * 43.9f + seed * 7.1f));
+            float depthScale = mix(0.45f, 1.08f, (ry - waterHorizon) / (0.88f - waterHorizon));
 
             float bin = sampleFFT(audioTex, fract(fi * 0.13f));
-            float maxR = (0.14f + bin * 0.08f) * depthScale;
+            float maxR = (0.165f + bin * 0.075f) * minDim * depthScale;
             float curR = phase * maxR;
-            // Perspective ellipse foreshortening (flat circles viewed at angle)
-            float2 dp = float2((uv.x - rx) * aspect, (uv.y - ry) * 3.25f);
+            float2 dp = float2((uv.x - rx) * aspect, (uv.y - ry) * 3.15f);
             float dist = length(dp);
 
-            // Multi-crest realistic capillary ripple wave (primary + 2 trailing harmonics!)
             float fade = (1.0f - phase) * smoothstep(0.0f, 0.08f, phase);
             float3 rCol = vizPalette5(u, fract(fi * 0.19f + phase * 0.25f));
             float d0 = abs(dist - curR);
-            float d1 = abs(dist - max(0.0f, curR - 0.018f * depthScale));
-            float d2 = abs(dist - max(0.0f, curR - 0.034f * depthScale));
-            float rWave = exp(-d0 / (px * 3.8f)) * 1.15f
-                        + exp(-d1 / (px * 4.5f)) * 0.58f * smoothstep(0.12f, 0.35f, phase)
-                        + exp(-d2 / (px * 5.5f)) * 0.28f * smoothstep(0.24f, 0.50f, phase);
+            float d1 = abs(dist - max(0.0f, curR - 0.022f * minDim * depthScale));
+            float d2 = abs(dist - max(0.0f, curR - 0.042f * minDim * depthScale));
+            float rWave = exp(-d0 / (ptY * 1.45f)) * 1.10f
+                        + exp(-d1 / (ptY * 1.85f)) * 0.52f * smoothstep(0.12f, 0.35f, phase)
+                        + exp(-d2 / (ptY * 2.25f)) * 0.24f * smoothstep(0.24f, 0.50f, phase);
 
-            // Specular highlight stronger on front/back rim facing moon
-            float specBoost = 0.72f + 0.52f * abs(dp.y / max(dist, 1e-4f));
-            col += mix(rCol, u.highlight.rgb, 0.45f * exp(-d0 / (px * 1.8f))) * rWave * fade * specBoost * waterMask * (0.78f + bin * 0.45f);
+            float specBoost = 0.72f + 0.48f * abs(dp.y / max(dist, 1e-4f));
+            col += mix(rCol, u.highlight.rgb, 0.45f * exp(-d0 / (ptY * 0.8f))) * rWave * fade * specBoost * waterMask * (0.76f + bin * 0.40f);
 
-            // Tiny impact splash pearl right when drop hits water (phase < 0.12)
-            if (phase < 0.14f) {
-                float sp = sin(phase / 0.14f * kPi);
-                float dSplash = length(float2((uv.x - rx) * aspect, (uv.y - (ry - sp * 0.016f * depthScale))));
-                col += float3(1.0f) * exp(-dSplash / (px * 3.5f)) * sp * 1.2f * waterMask;
+            if (phase < 0.13f) {
+                float sp = sin(phase / 0.13f * kPi);
+                float dSplash = length(float2((uv.x - rx) * aspect, (uv.y - (ry - sp * 0.014f * depthScale))));
+                col += float3(1.0f) * exp(-dSplash / (ptY * 1.4f)) * sp * 1.15f * waterMask;
             }
         }
     }
 
-    // Crisp gossamer falling rain streaks drifting diagonally across sky & water
+    // Crisp gossamer falling rain streaks
     for (int r = 0; r < 18; ++r) {
         float fr = float(r);
-        float speed = 1.55f + vizHash11(fr * 11.3f) * 1.15f;
+        float speed = 1.55f + vizHash11(fr * 11.3f) * 1.10f;
         float dropP = fract(t * speed * 0.55f + vizHash11(fr * 27.9f));
         float startX = 0.08f + vizHash11(fr * 7.3f + floor(t * speed * 0.55f + vizHash11(fr * 27.9f)) * 1.9f) * 0.88f;
-        float yHead = mix(-0.08f, 0.84f, dropP);
-        float len = 0.032f + mid * 0.015f;
+        float yHead = mix(-0.06f, 0.84f, dropP);
+        float len = 0.028f + mid * 0.012f;
         float2 head = float2(startX * aspect, yHead);
         float2 tail = head + float2(len * 0.16f, -len);
         float dRain = vizSdSegment(float2(uv.x * aspect, uv.y), tail, head);
         float rainAlpha = smoothstep(0.0f, 0.15f, dropP) * (1.0f - smoothstep(0.82f, 1.0f, dropP));
-        col += mix(u.stop0.rgb, u.highlight.rgb, 0.65f) * exp(-dRain / (px * 1.25f)) * 0.42f * rainAlpha;
+        col += mix(u.stop0.rgb, u.highlight.rgb, 0.65f) * exp(-dRain / (ptY * 0.55f)) * 0.40f * rainAlpha;
     }
 
     return col;
 }
 
 // ============================================================================
-// PRESET 12: TINH VÂN HẠT SÁNG (Nebula Particles — Domain-Warped Cosmic Nebula!)
-// Volumetric domain-warped FBM gas clouds + multi-layer warp starfield + diffraction flares
+// PRESET 12: TINH VÂN HẠT SÁNG (Nebula Particles — Compact Deep-Space Nebula!)
+// Min-edge fitted domain-warped jewel nebula + pinpoint 4-point diffraction stars
 // ============================================================================
-static inline float3 viz12_nebulaParticles(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz12_nebulaParticles(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
     float beat = u.fxParams.x;
 
     float3 col = vizBackdrop(u, uv);
-    float r = length(p);
+    float r = length(pn);
 
-    // Multi-octave domain-warped cosmic nebula gas clouds
-    float2 q = vizRot(p, t * 0.055f) * 2.6f;
+    float2 q = vizRot(pn, t * 0.055f) * 2.2f;
     float2 warp = float2(
-        vizFBM(q + float2(t * 0.08f, -t * 0.06f)),
-        vizFBM(q + float2(-t * 0.07f + 4.1f, t * 0.09f + 2.3f))
+        vizFBM(q + float2(t * 0.075f, -t * 0.055f)),
+        vizFBM(q + float2(-t * 0.065f + 4.1f, t * 0.085f + 2.3f))
     );
-    float neb1 = vizFBM(q + warp * 1.65f);
-    float neb2 = vizFBM(q * 1.9f - warp * 1.35f + float2(3.1f, 1.7f));
-    float radialEnv = exp(-r * r * 2.2f);
-    float spec = sampleFFT(audioTex, clamp(r * 1.25f, 0.02f, 0.96f));
+    float neb1 = vizFBM(q + warp * 1.55f);
+    float neb2 = vizFBM(q * 1.85f - warp * 1.30f + float2(3.1f, 1.7f));
+    float radialEnv = exp(-r * r * 5.2f);
+    float spec = sampleFFT(audioTex, clamp(r * 1.45f, 0.02f, 0.96f));
 
     float3 cloudA = vizPalette5(u, clamp(neb1 * 0.9f + 0.1f, 0.0f, 1.0f));
     float3 cloudB = vizPalette5(u, clamp(neb2 * 0.85f + 0.25f, 0.0f, 1.0f));
-    col += cloudA * pow(max(neb1, 0.001f), 2.2f) * radialEnv * (0.95f + bass * 0.65f);
-    col += cloudB * pow(max(neb2, 0.001f), 2.8f) * radialEnv * (0.72f + mid * 0.55f + spec * 0.45f);
+    col += cloudA * pow(max(neb1, 0.001f), 2.4f) * radialEnv * (0.85f + bass * 0.50f);
+    col += cloudB * pow(max(neb2, 0.001f), 3.0f) * radialEnv * (0.65f + mid * 0.45f + spec * 0.35f);
 
-    // Central luminous supernova heart
-    float core = exp(-r * r * (22.0f - bass * 6.5f));
-    col += mix(u.glowA.rgb, u.highlight.rgb, 0.65f) * core * (0.85f + beat * 0.55f);
+    float core = exp(-r * r * (34.0f - bass * 8.0f));
+    col += mix(u.glowA.rgb, u.highlight.rgb, 0.65f) * core * (0.78f + beat * 0.42f);
 
-    // 3 parallax layers of crisp hyperspace stars streaming outward with diffraction spikes
     for (int layer = 0; layer < 3; ++layer) {
         float fl = float(layer);
-        float z = fract(t * (0.14f + fl * 0.04f) + fl * 0.333f);
-        float scale = mix(18.0f, 3.2f, z);
+        float z = fract(t * (0.13f + fl * 0.038f) + fl * 0.333f);
+        float scale = mix(11.0f, 2.2f, z);
         float fade = smoothstep(0.0f, 0.22f, z) * (1.0f - smoothstep(0.80f, 1.0f, z));
-        float2 sp = p * scale + float2(fl * 7.3f, fl * 11.9f);
+        float2 sp = pn * scale + float2(fl * 7.3f, fl * 11.9f);
         float2 id = floor(sp);
         float2 f = fract(sp) - 0.5f;
         float2 rnd = vizHash22(id + fl * 19.0f);
-        if (rnd.x > 0.62f) {
+        if (rnd.x > 0.66f) {
             float2 off = (rnd - 0.5f) * 0.65f;
             float2 dVec = f - off;
             float d = length(dVec);
-            float sz = mix(0.03f, 0.09f, fract(rnd.y * 13.7f)) * (1.0f + bass * 0.35f);
-            float star = exp(-d / sz) + exp(-abs(dVec.x) / (sz * 0.16f)) * exp(-abs(dVec.y) / (sz * 2.2f)) * 0.55f
-                                     + exp(-abs(dVec.y) / (sz * 0.16f)) * exp(-abs(dVec.x) / (sz * 2.2f)) * 0.55f;
-            float3 sCol = mix(vizPalette5(u, fract(rnd.y * 7.1f)), float3(1.0f), 0.55f);
-            col += sCol * star * fade * 0.85f;
+            float sz = mix(0.022f, 0.062f, fract(rnd.y * 13.7f)) * (1.0f + bass * 0.25f);
+            float star = exp(-d / sz) + exp(-abs(dVec.x) / (sz * 0.14f)) * exp(-abs(dVec.y) / (sz * 2.0f)) * 0.48f
+                                     + exp(-abs(dVec.y) / (sz * 0.14f)) * exp(-abs(dVec.x) / (sz * 2.0f)) * 0.48f;
+            float3 sCol = mix(vizPalette5(u, fract(rnd.y * 7.1f)), float3(1.0f), 0.58f);
+            col += sCol * star * fade * 0.78f;
         }
     }
 
@@ -1238,35 +1233,32 @@ static inline float3 viz12_nebulaParticles(float2 uv, float2 p, constant Visuali
 }
 
 // ============================================================================
-// PRESET 13: DÀN RACK HI-FI LED (Matrix LED — Studio Anodized Spectrum Rack!)
-// Precision 16×22 beveled backlit glass LED analyzer + peak-hold diodes + brushed bezel
+// PRESET 13: DÀN RACK HI-FI LED (Matrix LED — Compact Studio Rack Analyzer!)
+// Precision 16×20 beveled micro-LED matrix framed cleanly inside center chassis
 // ============================================================================
-static inline float3 viz13_matrixLED(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz13_matrixLED(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float bass = u.audioEnergy.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
 
-    // Dark anodized brushed studio aluminum chassis
-    float brush = vizValueNoise(float2(uv.x * 12.0f, uv.y * 420.0f)) * 0.018f;
+    float brush = vizValueNoise(float2(uv.x * 12.0f, uv.y * 420.0f)) * 0.015f;
     float3 col = vizBackdrop(u, uv) + brush;
 
-    // Centered studio glass display window
-    float2 winMin = float2(0.06f, 0.27f);
-    float2 winMax = float2(0.94f, 0.74f);
+    // Sleek compact centered glass display window (34% screen height!)
+    float2 winMin = float2(0.085f, 0.330f);
+    float2 winMax = float2(0.915f, 0.670f);
     float2 winCenter = (winMin + winMax) * 0.5f;
     float2 winHalf = (winMax - winMin) * 0.5f;
     float dWin = vizSdRoundBox((uv - winCenter) * float2(u.viewportAndTime.w, 1.0f),
-                               float2(winHalf.x * u.viewportAndTime.w, winHalf.y), 0.022f);
+                               float2(winHalf.x * u.viewportAndTime.w, winHalf.y), 0.018f);
 
-    // Metallic beveled glass bezel frame
-    float bezel = exp(-abs(dWin) / (px * 2.2f));
-    col += float3(0.28f, 0.32f, 0.38f) * bezel * 0.45f;
+    float bezel = exp(-abs(dWin) / (ptY * 0.95f));
+    col += float3(0.30f, 0.34f, 0.40f) * bezel * 0.48f;
 
     if (dWin < 0.0f) {
-        // Recessed deep smoked acrylic panel
-        col = float3(0.016f, 0.020f, 0.028f);
+        col = float3(0.015f, 0.018f, 0.026f);
         float2 gUV = (uv - winMin) / (winMax - winMin);
         const float cols = 16.0f;
-        const float rows = 22.0f;
+        const float rows = 20.0f;
         float2 cellCoord = float2(gUV.x * cols, (1.0f - gUV.y) * rows);
         float2 id = floor(cellCoord);
         float2 f = fract(cellCoord) - 0.5f;
@@ -1276,34 +1268,29 @@ static inline float3 viz13_matrixLED(float2 uv, float2 p, constant VisualizerUni
         float spec = sampleFFT(audioTex, colU * 0.88f);
         float pk = max(samplePeak(audioTex, colU * 0.88f), spec);
 
-        float litLevel = spec * rows * 0.96f;
-        float peakRow = floor(clamp(pk * rows * 0.96f, 0.0f, rows - 1.0f));
+        float litLevel = spec * rows * 0.94f;
+        float peakRow = floor(clamp(pk * rows * 0.94f, 0.0f, rows - 1.0f));
         bool isLit = (id.y < litLevel);
         bool isPeak = (abs(id.y - peakRow) < 0.5f) && (pk > 0.04f);
 
-        // Beveled micro-LED lens capsule SDF
-        float dCell = vizSdRoundBox(f, float2(0.36f, 0.30f), 0.10f);
-        float cellMask = smoothstep(0.06f, -0.04f, dCell);
+        float dCell = vizSdRoundBox(f, float2(0.34f, 0.28f), 0.09f);
+        float cellMask = smoothstep(0.055f, -0.035f, dCell);
 
-        // Classic audiophile Hi-Fi LED gradient: emerald -> lime -> warm amber -> hot crimson peak!
         float3 ledCol = vizPalette5(u, clamp(rowU * 1.05f, 0.0f, 1.0f));
-        // Subtle 3D lens specular dome inside each LED
-        float lensDome = 0.72f + 0.48f * exp(-dot(f + float2(0.0f, 0.08f), f + float2(0.0f, 0.08f)) * 12.0f);
+        float lensDome = 0.74f + 0.44f * exp(-dot(f + float2(0.0f, 0.08f), f + float2(0.0f, 0.08f)) * 12.0f);
 
         if (isLit) {
-            float topSoft = clamp(litLevel - id.y, 0.25f, 1.0f);
-            col += ledCol * lensDome * cellMask * (1.12f + bass * 0.20f) * topSoft;
-            col += ledCol * exp(-max(dCell, 0.0f) * 8.5f) * 0.26f * topSoft;
+            float topSoft = clamp(litLevel - id.y, 0.28f, 1.0f);
+            col += ledCol * lensDome * cellMask * (1.08f + bass * 0.16f) * topSoft;
+            col += ledCol * exp(-max(dCell, 0.0f) * 10.5f) * 0.18f * topSoft;
         } else if (isPeak) {
-            col += mix(ledCol, float3(1.0f), 0.45f) * lensDome * cellMask * 1.35f;
-            col += ledCol * exp(-max(dCell, 0.0f) * 7.5f) * 0.35f;
+            col += mix(ledCol, float3(1.0f), 0.48f) * lensDome * cellMask * 1.28f;
+            col += ledCol * exp(-max(dCell, 0.0f) * 9.0f) * 0.24f;
         } else {
-            // Subtle unlit smoked glass diode recess
-            col += float3(0.045f, 0.055f, 0.068f) * cellMask;
+            col += float3(0.040f, 0.048f, 0.060f) * cellMask;
         }
 
-        // Diagonal glossy glass cover sheen over LED display
-        float glassSheen = smoothstep(0.55f, 0.0f, gUV.x * 0.6f + gUV.y) * 0.045f;
+        float glassSheen = smoothstep(0.55f, 0.0f, gUV.x * 0.6f + gUV.y) * 0.038f;
         col += float3(0.7f, 0.85f, 1.0f) * glassSheen;
     }
 
@@ -1311,236 +1298,223 @@ static inline float3 viz13_matrixLED(float2 uv, float2 p, constant VisualizerUni
 }
 
 // ============================================================================
-// PRESET 14: ĐĨA THAN TURNTABLE (Vinyl Spectrum — Realistic Audiophile Deck!)
-// Anisotropic micro-groove vinyl specular reflections + spinning label + spectrum ring + S-tonearm
+// PRESET 14: ĐĨA THAN TURNTABLE (Vinyl Spectrum — Perfectly Fitted Audiophile Deck!)
+// Compact min-edge platter (52% width) + outer 64-bar radial spectrum + full unclipped S-tonearm
 // ============================================================================
-static inline float3 viz14_vinylSpectrum(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz14_vinylSpectrum(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float isPlaying = u.fxParams.w;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float pt = vizPtN(u);
 
     float3 col = vizBackdrop(u, uv);
-    float2 center = float2(-0.02f, 0.01f);
-    float2 q = p - center;
+    // Compact min-edge turntable geometry: platter + spectrum + tonearm sit cleanly inside [-0.42..+0.42] (ZERO clipping!)
+    float2 center = float2(-0.045f, 0.01f);
+    float2 q = pn - center;
     float r = length(q);
     float ang = atan2(q.y, q.x);
     float spin = t * (isPlaying > 0.5f ? 1.55f : 0.15f);
 
-    float discR = 0.245f;
-    float labelR = 0.088f;
+    float discR = 0.255f;
+    float labelR = 0.092f;
 
-    // Outer optical spectrum halo orbiting the vinyl platter
+    // Outer delicate 64-bar optical spectrum halo orbiting the vinyl platter (max r = 0.365)
     float angU = fract((ang + kPi) / kTau);
     float spec = sampleFFT(audioTex, abs(angU * 2.0f - 1.0f) * 0.85f);
-    if (r > discR + 0.008f) {
-        float barLen = 0.012f + spec * 0.105f;
-        float radialD = r - (discR + 0.014f);
+    if (r > discR + 0.010f) {
+        float barLen = 0.010f + spec * 0.092f;
+        float radialD = r - (discR + 0.015f);
         float sector = fract(angU * 64.0f) - 0.5f;
-        float barMask = smoothstep(0.32f, 0.18f, abs(sector))
-                      * smoothstep(-px * 2.0f, px * 2.0f, radialD)
-                      * smoothstep(barLen + px * 2.0f, barLen - px * 2.0f, radialD);
+        float barMask = smoothstep(0.28f, 0.14f, abs(sector))
+                      * smoothstep(-pt * 0.7f, pt * 0.7f, radialD)
+                      * smoothstep(barLen + pt * 0.7f, barLen - pt * 0.7f, radialD);
         float3 sCol = vizPalette5(u, abs(angU * 2.0f - 1.0f));
-        col += mix(sCol, u.highlight.rgb, 0.35f * (radialD / max(barLen, 0.01f))) * barMask * (1.05f + spec * 0.55f);
-        col += sCol * exp(-abs(radialD - barLen * 0.5f) * 28.0f) * smoothstep(0.45f, 0.0f, abs(sector)) * 0.18f * (0.4f + spec);
+        col += mix(sCol, u.highlight.rgb, 0.35f * (radialD / max(barLen, 0.01f))) * barMask * (1.02f + spec * 0.42f);
+        col += sCol * exp(-abs(radialD - barLen * 0.5f) * 36.0f) * smoothstep(0.42f, 0.0f, abs(sector)) * 0.12f * (0.4f + spec);
     }
 
-    // Soft platter drop shadow + champagne rim ring
-    float shadow = exp(-max(r - discR, 0.0f) * 24.0f) * 0.45f;
+    // Platter drop shadow + champagne brushed rim ring
+    float shadow = exp(-max(r - discR, 0.0f) * 26.0f) * 0.45f;
     col *= (1.0f - shadow);
-    col += mix(u.stop0.rgb, float3(0.85f, 0.78f, 0.65f), 0.5f) * exp(-abs(r - discR) / (px * 2.2f)) * 0.75f;
+    col += mix(u.stop0.rgb, float3(0.85f, 0.78f, 0.65f), 0.5f) * exp(-abs(r - discR) / (pt * 0.95f)) * 0.72f;
 
-    // Realistic vinyl record surface with anisotropic micro-grooves & twin diagonal specular sheen!
+    // Realistic vinyl surface with micro-grooves & anisotropic twin-lobe specular reflection
     if (r < discR) {
-        float discMask = smoothstep(discR, discR - px * 2.0f, r);
-        // Micro-groove concentric modulation
-        float grooves = 0.5f + 0.5f * sin(r * 780.0f + sin(ang * 2.0f + spin) * 0.6f);
-        float fineGroove = 0.5f + 0.5f * sin(r * 1950.0f);
-        // Anisotropic twin-lobe light reflection (the hallmark of real vinyl!)
+        float discMask = smoothstep(discR, discR - pt * 0.7f, r);
+        float grooves = 0.5f + 0.5f * sin(r * 680.0f + sin(ang * 2.0f + spin) * 0.55f);
+        float fineGroove = 0.5f + 0.5f * sin(r * 1650.0f);
         float sheenAng = sin(2.0f * (ang - 0.65f));
         float anisoSpec = pow(max(0.0f, sheenAng), 5.0f) * 0.36f + pow(max(0.0f, -sheenAng), 10.0f) * 0.14f;
-        float trackBands = 0.82f + 0.18f * smoothstep(0.02f, 0.0f, abs(fract(r * 26.0f) - 0.5f));
-        float3 vinylCol = float3(0.032f, 0.030f, 0.035f) * (0.78f + 0.22f * grooves)
+        float trackBands = 0.82f + 0.18f * smoothstep(0.02f, 0.0f, abs(fract(r * 24.0f) - 0.5f));
+        float3 vinylCol = float3(0.030f, 0.028f, 0.034f) * (0.78f + 0.22f * grooves)
                         + mix(u.stop0.rgb, float3(0.95f, 0.92f, 0.88f), 0.65f) * anisoSpec * (0.55f + 0.45f * fineGroove) * trackBands;
         col = mix(col, vinylCol, discMask);
 
-        // Spinning warm artistic center vinyl record label
         if (r < labelR) {
-            float lMask = smoothstep(labelR, labelR - px * 1.5f, r);
+            float lMask = smoothstep(labelR, labelR - pt * 0.6f, r);
             float lAng = ang - spin;
             float3 lCol = mix(u.stop0.rgb, u.stop2.rgb, 0.5f + 0.5f * sin(lAng + r * 14.0f));
-            float lRing = smoothstep(px * 1.8f, 0.0f, abs(r - labelR * 0.62f));
-            lCol = lCol * (0.75f + 0.25f * sin(lAng * 2.0f)) + u.highlight.rgb * lRing * 0.55f;
+            float lRing = smoothstep(pt * 0.8f, 0.0f, abs(r - labelR * 0.62f));
+            lCol = lCol * (0.76f + 0.24f * sin(lAng * 2.0f)) + u.highlight.rgb * lRing * 0.52f;
             col = mix(col, lCol, lMask);
         }
-        // Brushed chrome center spindle pin
-        float spindle = smoothstep(0.011f, 0.008f, r);
-        col = mix(col, float3(0.88f, 0.86f, 0.82f) * (0.6f + 0.4f * (q.x - q.y) * 55.0f), spindle);
+        float spindle = smoothstep(0.013f, 0.009f, r);
+        col = mix(col, float3(0.88f, 0.86f, 0.82f) * (0.6f + 0.4f * (q.x - q.y) * 45.0f), spindle);
     }
 
-    // Sleek metallic audiophile S-shaped tonearm on right side
-    float2 pivot = center + float2(discR * 1.06f, -discR * 0.78f);
-    float2 elbow = center + float2(discR * 0.96f, 0.04f);
-    float2 stylus = center + float2(discR * 0.66f, discR * 0.34f + sin(t * 2.0f) * 0.002f);
-    float dArm1 = vizSdSegment(p, pivot, elbow);
-    float dArm2 = vizSdSegment(p, elbow, stylus);
-    float dArm = min(dArm1, dArm2);
-    float armBody = smoothstep(px * 4.5f, px * 1.8f, dArm);
-    float armHighlight = smoothstep(px * 1.8f, 0.0f, dArm);
+    // Complete sleek audiophile S-tonearm sitting cleanly inside right margin (x <= 0.38!)
+    float2 pivot = center + float2(discR * 1.24f, -discR * 0.82f);
+    float2 elbow = center + float2(discR * 1.12f,  0.04f);
+    float2 stylus = center + float2(discR * 0.70f, discR * 0.36f + sin(t * 2.0f) * 0.002f);
+    float dArm = min(vizSdSegment(pn, pivot, elbow), vizSdSegment(pn, elbow, stylus));
+    float armBody = smoothstep(pt * 2.1f, pt * 0.8f, dArm);
+    float armHighlight = smoothstep(pt * 0.8f, 0.0f, dArm);
     col = mix(col, float3(0.55f, 0.54f, 0.52f) + float3(0.45f) * armHighlight, armBody);
-    // Pivot gimbal ring & glowing amber stylus head
-    float dPivot = length(p - pivot);
-    col = mix(col, float3(0.42f, 0.40f, 0.38f), smoothstep(0.032f, 0.028f, dPivot));
-    col += u.stop0.rgb * exp(-abs(dPivot - 0.028f) / (px * 1.6f)) * 0.6f;
-    float dStylus = length(p - stylus);
-    col += vizNeonFilament(dStylus, px * 2.5f, px * 9.0f, u.stop0.rgb, float3(1.0f), 1.15f + bass * 0.45f);
+    float dPivot = length(pn - pivot);
+    col = mix(col, float3(0.40f, 0.38f, 0.36f), smoothstep(0.036f, 0.031f, dPivot));
+    col += u.stop0.rgb * exp(-abs(dPivot - 0.031f) / (pt * 0.75f)) * 0.58f;
+    float dStylus = length(pn - stylus);
+    col += vizNeonFilament(dStylus, pt * 1.1f, pt * 3.8f, u.stop0.rgb, float3(1.0f), 1.10f + bass * 0.35f);
 
     return col;
 }
 
 // ============================================================================
 // PRESET 15: ĐÊM SA MẠC SAHARA (Dune Waves — Starlit Desert & Rim-Lit Dunes!)
-// Layered wind-sculpted desert ridges + glowing crescent moon + acoustic golden wind silk
+// Compact crescent moon + delicate wind ribbon + crisp moonlight-rimmed Sahara dunes
 // ============================================================================
-static inline float3 viz15_duneWaves(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz15_duneWaves(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
     float aspect = u.viewportAndTime.w;
+    float minDim = min(aspect, 1.0f);
 
     float3 col = vizBackdrop(u, uv);
 
-    // Desert twilight atmospheric horizon glow
-    float dusk = exp(-pow((uv.y - 0.56f) / 0.24f, 2.0f));
-    col += mix(u.stop2.rgb, u.stop1.rgb, 0.5f) * dusk * (0.28f + bass * 0.14f);
+    float dusk = exp(-pow((uv.y - 0.58f) / 0.19f, 2.0f));
+    col += mix(u.stop2.rgb, u.stop1.rgb, 0.5f) * dusk * (0.18f + bass * 0.10f);
 
-    // Crisp desert starfield
-    float stars = vizStarLayer(uv * float2(aspect, 1.0f), 15.0f, t, 0.83f)
-                + vizStarLayer(uv * float2(aspect, 1.0f) + 2.9f, 28.0f, t * 0.8f, 0.89f) * 0.6f;
+    float stars = vizStarLayer(uv * float2(aspect, 1.0f), 15.0f, t, 0.84f)
+                + vizStarLayer(uv * float2(aspect, 1.0f) + 2.9f, 28.0f, t * 0.8f, 0.90f) * 0.55f;
     col += u.highlight.rgb * stars * (1.0f - smoothstep(0.18f, 0.56f, uv.y));
 
-    // Luminous sculpted Crescent Moon (exact dual-circle SDF subtraction!)
-    float2 moonC = float2(0.72f, 0.24f);
+    // Compact minDim-fitted Crescent Moon
+    float2 moonC = float2(0.73f, 0.27f);
     float2 mp = float2((uv.x - moonC.x) * aspect, uv.y - moonC.y);
-    float dOuter = length(mp) - 0.068f;
-    float dCut = length(mp - float2(-0.026f, -0.012f)) - 0.060f;
+    float dOuter = length(mp) - 0.105f * minDim;
+    float dCut = length(mp - float2(-0.040f, -0.018f) * minDim) - 0.092f * minDim;
     float dCrescent = max(dOuter, -dCut);
-    float crescentMask = smoothstep(px * 1.5f, -px * 1.2f, dCrescent);
-    col += mix(u.stop0.rgb, float3(1.0f, 0.98f, 0.90f), 0.72f) * crescentMask * 1.45f;
-    col += u.stop1.rgb * exp(-length(mp) * 9.0f) * (0.36f + bass * 0.16f);
+    float crescentMask = smoothstep(ptY * 0.65f, -ptY * 0.5f, dCrescent);
+    col += mix(u.stop0.rgb, float3(1.0f, 0.98f, 0.90f), 0.72f) * crescentMask * 1.38f;
+    col += u.stop1.rgb * exp(-length(mp) / (0.14f * minDim)) * (0.28f + bass * 0.12f);
 
-    // Shimmering desert gold wind-sand harmonic ribbon drifting above dunes
-    float wY = 0.48f + sin(uv.x * 7.5f - t * 0.95f) * 0.032f + sampleWaveL(audioTex, uv.x) * 0.028f;
+    // Delicate golden wind-sand harmonic thread above dunes
+    float wY = 0.50f + sin(uv.x * 7.5f - t * 0.90f) * 0.024f + sampleWaveL(audioTex, uv.x) * 0.022f;
     float dWind = abs(uv.y - wY);
-    col += vizNeonFilament(dWind, px * 1.0f, px * 9.0f, u.stop0.rgb, u.highlight.rgb, 0.68f + mid * 0.35f);
+    col += vizNeonFilament(dWind, ptY * 0.48f, ptY * 2.8f, u.stop0.rgb, u.highlight.rgb, 0.62f + mid * 0.28f);
 
-    // 4 layered perspective Sahara sand dunes with glowing moonlight rim-lit crests!
     for (int d = 0; d < 4; ++d) {
         float fd = float(d);
-        float baseY = 0.54f + fd * 0.088f;
+        float baseY = 0.57f + fd * 0.078f;
         float freq = 2.6f + fd * 0.95f;
         float phase = t * (0.14f + fd * 0.045f) * ((d % 2 == 0) ? 1.0f : -0.7f);
         float spec = sampleFFT(audioTex, clamp(uv.x * 0.75f + fd * 0.06f, 0.02f, 0.96f));
         float ridge = baseY
-                    - sin(uv.x * freq + phase + fd * 1.7f) * (0.045f - fd * 0.005f)
-                    - cos(uv.x * freq * 1.85f - phase * 0.6f) * 0.018f
-                    - spec * (0.042f - fd * 0.005f);
+                    - sin(uv.x * freq + phase + fd * 1.7f) * (0.036f - fd * 0.004f)
+                    - cos(uv.x * freq * 1.85f - phase * 0.6f) * 0.014f
+                    - spec * (0.032f - fd * 0.004f);
 
         float distRidge = uv.y - ridge;
-        float3 duneFill = mix(u.stop3.rgb * (0.42f - fd * 0.07f), u.bgBot.rgb * 0.85f, clamp(distRidge * 4.5f, 0.0f, 1.0f));
-        float fillMask = smoothstep(-px * 1.5f, px * 1.5f, distRidge);
+        float3 duneFill = mix(u.stop3.rgb * (0.38f - fd * 0.06f), u.bgBot.rgb * 0.85f, clamp(distRidge * 4.8f, 0.0f, 1.0f));
+        float fillMask = smoothstep(-ptY * 0.6f, ptY * 0.6f, distRidge);
         col = mix(col, duneFill, fillMask * 0.96f);
 
-        // Glowing golden-amber crest rim light tracing the wind-carved dune edge!
         float3 rimCol = vizPalette5(u, fd / 3.5f);
-        col += vizNeonFilament(abs(distRidge), px * 1.25f, px * (8.5f - fd * 1.2f), rimCol, u.highlight.rgb, (0.95f - fd * 0.14f) + spec * 0.45f);
+        col += vizNeonFilament(abs(distRidge), ptY * 0.58f, ptY * (3.2f - fd * 0.4f), rimCol, u.highlight.rgb, (0.90f - fd * 0.14f) + spec * 0.35f);
     }
 
     return col;
 }
 
 // ============================================================================
-// PRESET 16: LĂNG KÍNH CẦU VỒNG (Crystal Shards — Optical Glass Prism & Rainbow!)
-// Faceted optical crystal prism + white incident laser + continuous 7-band Newton dispersion fan
+// PRESET 16: LĂNG KÍNH CẦU VỒNG (Crystal Shards — Compact Optical Glass Prism!)
+// Min-edge fitted optical prism + coherent white laser + crisp 7-band Newton rainbow fan
 // ============================================================================
-static inline float3 viz16_crystalShards(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz16_crystalShards(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float beat = u.fxParams.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float pt = vizPtN(u);
 
     float3 col = vizBackdrop(u, uv);
-    float2 prismC = float2(-0.02f, 0.01f);
-    float prismR = 0.165f + bass * 0.008f;
+    float2 prismC = float2(-0.04f, 0.01f);
+    float prismR = 0.195f + bass * 0.008f;
 
-    // 1. Crisp coherent white incident light beam striking left face of prism
-    float2 beamStart = float2(-0.65f, 0.095f);
+    // 1. Crisp coherent white incident laser entering left face
+    float2 beamStart = float2(-0.56f, 0.09f);
     float2 beamHit = prismC + float2(-prismR * 0.46f, 0.015f);
-    float dInBeam = vizSdSegment(p, beamStart, beamHit);
-    col += vizNeonFilament(dInBeam, px * 2.1f, px * 13.0f, float3(0.88f, 0.95f, 1.0f), float3(1.0f), 1.35f + bass * 0.35f);
+    float dInBeam = vizSdSegment(pn, beamStart, beamHit);
+    col += vizNeonFilament(dInBeam, pt * 0.95f, pt * 4.5f, float3(0.88f, 0.95f, 1.0f), float3(1.0f), 1.28f + bass * 0.25f);
 
-    // 2. Continuous 7-band Newton spectral dispersion rainbow fan exiting right face!
+    // 2. Crisp 7-band Newton spectral dispersion rainbow fan exiting right face
     float2 exitCenter = prismC + float2(prismR * 0.44f, 0.018f);
-    if (p.x > exitCenter.x - 0.06f) {
-        float2 dE = p - exitCenter;
+    if (pn.x > exitCenter.x - 0.05f) {
+        float2 dE = pn - exitCenter;
         float distOut = max(dE.x, 0.0f);
         float fanAng = atan2(dE.y, max(dE.x, 0.001f));
-        // Fan spans angles [-0.36 .. +0.44] radians
-        float fanMin = -0.34f - bass * 0.04f;
-        float fanMax =  0.42f + bass * 0.04f;
+        float fanMin = -0.32f - bass * 0.03f;
+        float fanMax =  0.40f + bass * 0.03f;
         float fanT = (fanAng - fanMin) / max(fanMax - fanMin, 0.01f);
-        if (fanT >= -0.08f && fanT <= 1.08f) {
+        if (fanT >= -0.06f && fanT <= 1.06f) {
             float cT = clamp(fanT, 0.0f, 1.0f);
             float spec = sampleFFT(audioTex, cT * 0.88f);
-            // Smooth Newton spectral rainbow color (Crimson -> Orange -> Gold -> Emerald -> Cyan -> Cobalt -> Violet)
             float3 rainbow = 0.55f + 0.45f * cos(kTau * (cT * 0.82f + float3(0.0f, 0.33f, 0.67f)));
-            float beamEdge = smoothstep(-0.06f, 0.04f, fanT) * (1.0f - smoothstep(0.96f, 1.06f, fanT));
-            float ripple = 0.72f + 0.28f * sin(cT * 7.0f * kTau + sin(t * 2.5f + distOut * 12.0f) * 0.6f);
-            float distFade = exp(-distOut * 0.65f) * smoothstep(-0.02f, 0.04f, dE.x);
-            col += rainbow * beamEdge * ripple * distFade * (0.72f + spec * 0.95f + beat * 0.25f);
+            float beamEdge = smoothstep(-0.05f, 0.04f, fanT) * (1.0f - smoothstep(0.96f, 1.05f, fanT));
+            float ripple = 0.72f + 0.28f * sin(cT * 7.0f * kTau + sin(t * 2.4f + distOut * 10.0f) * 0.55f);
+            float distFade = exp(-distOut * 1.15f) * smoothstep(-0.02f, 0.04f, dE.x);
+            col += rainbow * beamEdge * ripple * distFade * (0.68f + spec * 0.82f + beat * 0.22f);
         }
     }
 
-    // 3. Internal refracted luminous caustic wedge inside the glass prism
-    float2 tp = p - prismC;
+    // 3. Internal refracted caustic wedge inside optical prism
+    float2 tp = pn - prismC;
     float dTri = vizSdEquilateralTriangle(float2(tp.x, -tp.y), prismR);
     if (dTri < 0.0f) {
-        // Internal white-to-spectral caustic gradient bridging entry -> exit face
-        float dInternal = vizSdSegment(p, beamHit, exitCenter);
-        float spread = clamp((p.x - beamHit.x) / max(exitCenter.x - beamHit.x, 0.01f), 0.0f, 1.0f);
-        float innerBeam = exp(-dInternal / (0.012f + spread * 0.042f));
-        float3 glassTint = mix(float3(0.10f, 0.16f, 0.26f), float3(0.24f, 0.32f, 0.46f), smoothstep(0.15f, -0.15f, tp.y));
-        float3 caust = mix(float3(1.0f), vizPalette5(u, clamp((tp.y + 0.08f) * 6.0f, 0.0f, 1.0f)), spread * 0.75f);
-        col = mix(col, glassTint, 0.62f) + caust * innerBeam * (0.95f + bass * 0.45f);
-        // Internal faceted bevel highlight
-        float facet = smoothstep(0.008f, 0.0f, abs(tp.x - tp.y * 0.35f)) * 0.16f;
+        float dInternal = vizSdSegment(pn, beamHit, exitCenter);
+        float spread = clamp((pn.x - beamHit.x) / max(exitCenter.x - beamHit.x, 0.01f), 0.0f, 1.0f);
+        float innerBeam = exp(-dInternal / (0.014f + spread * 0.045f));
+        float3 glassTint = mix(float3(0.09f, 0.15f, 0.24f), float3(0.22f, 0.30f, 0.44f), smoothstep(0.18f, -0.18f, tp.y));
+        float3 caust = mix(float3(1.0f), vizPalette5(u, clamp((tp.y + 0.10f) * 5.0f, 0.0f, 1.0f)), spread * 0.75f);
+        col = mix(col, glassTint, 0.62f) + caust * innerBeam * (0.88f + bass * 0.35f);
+        float facet = smoothstep(0.010f, 0.0f, abs(tp.x - tp.y * 0.35f)) * 0.15f;
         col += float3(0.85f, 0.96f, 1.0f) * facet;
     }
 
-    // 4. Razor-crisp optical crystal prism Fresnel outline + specular vertex glints
+    // 4. Razor-crisp optical crystal prism Fresnel outline
     float dEdge = abs(dTri);
-    col += vizNeonFilament(dEdge, px * 1.45f, px * 9.0f, float3(0.75f, 0.92f, 1.0f), float3(1.0f), 1.25f + beat * 0.35f);
+    col += vizNeonFilament(dEdge, pt * 0.72f, pt * 3.4f, float3(0.75f, 0.92f, 1.0f), float3(1.0f), 1.22f + beat * 0.30f);
 
-    // Floating micro-crystal glints orbiting softly
-    for (int i = 0; i < 10; ++i) {
+    // Subtle tiny orbiting micro-crystal glints cleanly inside [-0.44..+0.44]
+    for (int i = 0; i < 8; ++i) {
         float fi = float(i);
-        float a = fi * 0.628f + t * 0.22f * ((i % 2 == 0) ? 1.0f : -1.0f);
-        float rr = 0.25f + vizHash11(fi * 17.3f) * 0.18f;
-        float2 sp = prismC + float2(cos(a) * rr, sin(a) * rr * 1.15f);
-        float ds = length(p - sp);
-        float3 sc = vizPalette5(u, fi / 10.0f);
-        col += mix(sc, float3(1.0f), 0.5f) * exp(-ds / (px * 4.5f)) * (0.45f + 0.45f * sin(t * 3.0f + fi * 4.0f));
+        float a = fi * 0.785f + t * 0.22f * ((i % 2 == 0) ? 1.0f : -1.0f);
+        float rr = 0.26f + vizHash11(fi * 17.3f) * 0.15f;
+        float2 sp = prismC + float2(cos(a) * rr, sin(a) * rr * 1.12f);
+        float ds = length(pn - sp);
+        float3 sc = vizPalette5(u, fi / 8.0f);
+        col += mix(sc, float3(1.0f), 0.5f) * exp(-ds / (pt * 2.0f)) * (0.42f + 0.42f * sin(t * 2.8f + fi * 4.0f));
     }
 
     return col;
 }
 
 // ============================================================================
-// PRESET 17: PHÁO HOA BẦU TRỜI ĐÊM (Bass Fireworks — GPU Pyrotechnic Night Bay!)
-// Staggered ascending rockets + parabolic chrysanthemum spark bursts + bay water reflections
+// PRESET 17: PHÁO HOA BẦU TRỜI ĐÊM (Bass Fireworks — Crisp Night Bay!)
+// Compact pyrotechnic rockets + fine chrysanthemum arcs + bay water reflections
 // ============================================================================
-static inline float3 vizFireworkSky(float2 uv, float t, float bass, float aspect, float px, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 vizFireworkSky(float2 uv, float t, float bass, float aspect, float minDim, float ptY, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float3 accum = float3(0.0f);
     for (int s = 0; s < 6; ++s) {
         float fs = float(s);
@@ -1549,42 +1523,38 @@ static inline float3 vizFireworkSky(float2 uv, float t, float bass, float aspect
         float cycle = floor(rawT / period);
         float phase = fract(rawT / period);
 
-        float bx = 0.16f + vizHash11(fs * 19.3f + cycle * 7.1f) * 0.68f;
-        float by = 0.17f + vizHash11(fs * 31.1f + cycle * 13.3f) * 0.34f;
+        float bx = 0.18f + vizHash11(fs * 19.3f + cycle * 7.1f) * 0.64f;
+        float by = 0.20f + vizHash11(fs * 31.1f + cycle * 13.3f) * 0.30f;
         float3 shellCol = vizPalette5(u, fract(vizHash11(fs * 5.7f + cycle * 11.9f)));
         float bin = sampleFFT(audioTex, fract(fs * 0.17f));
 
-        // Phase 0..0.24: Luminous ascending rocket comet from bay horizon up to burst point
         if (phase < 0.24f) {
             float uAsc = phase / 0.24f;
             float ease = 1.0f - pow(1.0f - uAsc, 2.2f);
-            float ry = mix(0.76f, by, ease);
+            float ry = mix(0.74f, by, ease);
             float2 head = float2(bx * aspect, ry);
-            float2 tail = float2(bx * aspect, min(0.76f, ry + 0.055f));
+            float2 tail = float2(bx * aspect, min(0.74f, ry + 0.045f));
             float dRocket = vizSdSegment(float2(uv.x * aspect, uv.y), head, tail);
-            accum += vizNeonFilament(dRocket, px * 1.4f, px * 8.0f, float3(1.0f, 0.85f, 0.50f), float3(1.0f), 1.15f * (1.0f - uAsc * 0.25f));
+            accum += vizNeonFilament(dRocket, ptY * 0.60f, ptY * 2.8f, float3(1.0f, 0.85f, 0.50f), float3(1.0f), 1.08f * (1.0f - uAsc * 0.25f));
         } else {
-            // Phase 0.24..1.0: Parabolic gravity-arcing chrysanthemum star burst!
             float bt = (phase - 0.24f) / 0.76f;
-            float fade = pow(max(1.0f - bt, 0.0f), 1.55f);
+            float fade = pow(max(1.0f - bt, 0.0f), 1.65f);
             float2 center = float2(bx * aspect, by);
             float2 qp = float2(uv.x * aspect, uv.y) - center;
 
-            // Initial hot flash burst right on detonation
-            if (bt < 0.22f) {
-                float fl = 1.0f - bt / 0.22f;
-                accum += mix(shellCol, float3(1.0f, 0.96f, 0.85f), 0.7f) * exp(-length(qp) / (0.045f + bt * 0.18f)) * fl * 1.45f;
+            if (bt < 0.20f) {
+                float fl = 1.0f - bt / 0.20f;
+                accum += mix(shellCol, float3(1.0f, 0.96f, 0.85f), 0.7f) * exp(-length(qp) / ((0.055f + bt * 0.20f) * minDim)) * fl * 1.25f;
             }
 
-            // Fast bounding-box check around burst radius
-            if (length(qp) < 0.34f) {
+            if (length(qp) < 0.42f * minDim) {
                 const int kSparks = 28;
-                float burstR = (0.145f + bin * 0.065f) * (1.0f - exp(-bt * 4.2f));
-                float grav = bt * bt * 0.095f;
+                float burstR = (0.185f + bin * 0.075f) * minDim * (1.0f - exp(-bt * 4.2f));
+                float grav = bt * bt * 0.085f;
                 for (int k = 0; k < kSparks; ++k) {
                     float fk = float(k);
                     float ang = (fk / float(kSparks)) * kTau + vizHash11(fk * 13.1f + fs) * 0.18f;
-                    float spd = 0.65f + vizHash11(fk * 29.7f + cycle) * 0.45f;
+                    float spd = 0.65f + vizHash11(fk * 29.7f + cycle) * 0.42f;
                     float2 dir = float2(cos(ang), sin(ang));
                     float2 sparkPos = dir * (burstR * spd) + float2(0.0f, grav);
                     float2 trailPos = dir * (burstR * spd * 0.72f) + float2(0.0f, grav * 0.65f);
@@ -1592,7 +1562,7 @@ static inline float3 vizFireworkSky(float2 uv, float t, float bass, float aspect
                     float dHead = length(qp - sparkPos);
                     float twinkle = 0.65f + 0.35f * sin(t * 22.0f + fk * 9.0f);
                     float3 spCol = mix(shellCol, u.highlight.rgb, 0.35f + 0.45f * (1.0f - bt));
-                    accum += spCol * (exp(-dTrail / (px * 1.6f)) * 0.32f + exp(-dHead / (px * 3.0f)) * 1.15f) * fade * twinkle;
+                    accum += spCol * (exp(-dTrail / (ptY * 0.68f)) * 0.30f + exp(-dHead / (ptY * 1.35f)) * 1.15f) * fade * twinkle;
                 }
             }
         }
@@ -1600,340 +1570,318 @@ static inline float3 vizFireworkSky(float2 uv, float t, float bass, float aspect
     return accum;
 }
 
-static inline float3 viz17_bassFireworks(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz17_bassFireworks(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
     float aspect = u.viewportAndTime.w;
-    float bayY = 0.755f;
+    float minDim = min(aspect, 1.0f);
+    float bayY = 0.745f;
 
     float3 col = vizBackdrop(u, uv);
     if (uv.y < bayY) {
-        col += u.highlight.rgb * vizStarLayer(uv * float2(aspect, 1.0f), 18.0f, t, 0.87f) * 0.55f;
-        col += vizFireworkSky(uv, t, bass, aspect, px, u, audioTex);
-        // Distant refined harbor skyline silhouette with micro lit harbor lights
-        float hIdx = floor(uv.x * 34.0f);
-        float hRoof = bayY - (0.012f + vizHash11(hIdx * 17.3f) * 0.038f);
+        col += u.highlight.rgb * vizStarLayer(uv * float2(aspect, 1.0f), 18.0f, t, 0.87f) * 0.52f;
+        col += vizFireworkSky(uv, t, bass, aspect, minDim, ptY, u, audioTex);
+        float hIdx = floor(uv.x * 32.0f);
+        float hRoof = bayY - (0.010f + vizHash11(hIdx * 17.3f) * 0.032f);
         if (uv.y > hRoof) {
             col = u.bgBot.rgb * 0.72f;
-            float wLit = step(0.84f, vizHash21(floor(float2(uv.x * 130.0f, uv.y * 220.0f))));
-            col += float3(1.0f, 0.86f, 0.58f) * wLit * 0.38f;
+            float wLit = step(0.84f, vizHash21(floor(float2(uv.x * 125.0f, uv.y * 215.0f))));
+            col += float3(1.0f, 0.86f, 0.58f) * wLit * 0.36f;
         }
     } else {
-        // Shimmering night bay water mirroring the exploding fireworks!
         float dy = uv.y - bayY;
-        float ripple = sin(dy * 190.0f - t * 4.2f) * 0.012f;
+        float ripple = sin(dy * 190.0f - t * 4.0f) * 0.010f;
         float2 reflUV = float2(clamp(uv.x + ripple, 0.0f, 1.0f), clamp(bayY - dy * 1.85f, 0.05f, bayY));
-        col += vizFireworkSky(reflUV, t, bass, aspect, px * 1.5f, u, audioTex) * exp(-dy * 6.8f) * 0.52f;
-        col += u.stop3.rgb * exp(-dy * 140.0f) * 0.32f;
+        col += vizFireworkSky(reflUV, t, bass, aspect, minDim, ptY * 1.3f, u, audioTex) * exp(-dy * 7.2f) * 0.48f;
+        col += u.stop3.rgb * exp(-dy * 150.0f) * 0.28f;
     }
 
     return col;
 }
 
 // ============================================================================
-// PRESET 18: RADAR TÀU NGẦM (Sonar Radar — Tactical Phosphor Submarine Sonar!)
-// Precision range rings + exponential phosphor sweep decay + live audio echo blips
+// PRESET 18: RADAR TÀU NGẦM (Sonar Radar — Compact Tactical Phosphor Dial!)
+// Min-edge fitted 68%-width circular radar + razor range rings + exponential phosphor sweep
 // ============================================================================
-static inline float3 viz18_sonarRadar(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz18_sonarRadar(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float pt = vizPtN(u);
 
     float3 col = vizBackdrop(u, uv);
-    float r = length(p);
-    float ang = atan2(p.y, p.x);
-    float radarR = 0.335f;
+    float r = length(pn);
+    float ang = atan2(pn.y, pn.x);
+    float radarR = 0.340f; // 68% of portrait width -> generous OLED margins!
 
-    // Subtle interior phosphor CRT disc
     if (r < radarR) {
-        col += u.stop0.rgb * 0.045f * (1.0f - r / radarR);
+        col += u.stop0.rgb * 0.040f * (1.0f - r / radarR);
 
-        // 4 precision concentric range rings + degree hairline crosshairs
         for (int k = 1; k <= 4; ++k) {
             float rr = radarR * (float(k) / 4.0f);
             float dRing = abs(r - rr);
-            col += u.stop0.rgb * exp(-dRing / (px * 1.3f)) * (k == 4 ? 0.65f : 0.24f);
+            col += u.stop0.rgb * exp(-dRing / (pt * 0.55f)) * (k == 4 ? 0.62f : 0.22f);
         }
-        float crossH = exp(-abs(p.y) / (px * 1.1f)) * 0.18f;
-        float crossV = exp(-abs(p.x) / (px * 1.1f)) * 0.18f;
-        float diag1 = exp(-abs(p.x - p.y) * 0.7071f / (px * 1.1f)) * 0.09f;
-        float diag2 = exp(-abs(p.x + p.y) * 0.7071f / (px * 1.1f)) * 0.09f;
+        float crossH = exp(-abs(pn.y) / (pt * 0.50f)) * 0.16f;
+        float crossV = exp(-abs(pn.x) / (pt * 0.50f)) * 0.16f;
+        float diag1 = exp(-abs(pn.x - pn.y) * 0.7071f / (pt * 0.50f)) * 0.08f;
+        float diag2 = exp(-abs(pn.x + pn.y) * 0.7071f / (pt * 0.50f)) * 0.08f;
         col += u.stop0.rgb * (crossH + crossV + diag1 + diag2);
 
-        // Outer compass tick marks
         if (r > radarR * 0.92f) {
-            float tick = smoothstep(0.08f, 0.0f, abs(fract(ang / kTau * 36.0f + 0.5f) - 0.5f));
-            col += u.stop0.rgb * tick * 0.35f;
+            float tick = smoothstep(0.07f, 0.0f, abs(fract(ang / kTau * 36.0f + 0.5f) - 0.5f));
+            col += u.stop0.rgb * tick * 0.32f;
         }
 
-        // Rotating emerald phosphor radar sweep beam with authentic exponential angular decay!
-        float sweepAng = vizWrap(t * 1.45f, kTau) - kPi;
+        float sweepAng = vizWrap(t * 1.40f, kTau) - kPi;
         float delta = vizWrap(sweepAng - ang, kTau);
-        float sweepCone = exp(-delta * 2.65f) * smoothstep(radarR, radarR - 0.01f, r);
-        float leadingEdge = exp(-delta * 48.0f);
-        col += u.stop0.rgb * sweepCone * (0.48f + bass * 0.25f);
-        col += mix(u.stop0.rgb, u.highlight.rgb, 0.78f) * leadingEdge * 1.25f;
+        float sweepCone = exp(-delta * 2.85f) * smoothstep(radarR, radarR - 0.01f, r);
+        float leadingEdge = exp(-delta * 52.0f);
+        col += u.stop0.rgb * sweepCone * (0.44f + bass * 0.22f);
+        col += mix(u.stop0.rgb, u.highlight.rgb, 0.78f) * leadingEdge * 1.18f;
 
-        // Live audio-reactive circular echo waveform ring inside radar
         float angU = fract((ang + kPi) / kTau);
         float spec = sampleFFT(audioTex, angU * 0.85f);
-        float echoR = radarR * (0.28f + spec * 0.54f);
+        float echoR = radarR * (0.28f + spec * 0.52f);
         float dEcho = abs(r - echoR);
-        col += vizNeonFilament(dEcho, px * 1.1f, px * 6.5f, u.stop1.rgb, u.highlight.rgb, (0.38f + sweepCone * 0.95f) * (0.5f + spec));
+        col += vizNeonFilament(dEcho, pt * 0.52f, pt * 2.6f, u.stop1.rgb, u.highlight.rgb, (0.36f + sweepCone * 0.88f) * (0.5f + spec));
 
-        // 8 tactical target echo blips that flash crisp white-emerald when swept!
         for (int b = 0; b < 8; ++b) {
             float fb = float(b);
             float bAng = vizHash11(fb * 23.7f + 1.1f) * kTau - kPi;
             float bRad = radarR * (0.24f + vizHash11(fb * 41.3f + 2.9f) * 0.64f);
             float bDelta = vizWrap(sweepAng - bAng, kTau);
-            float bPersistence = exp(-bDelta * 1.45f);
+            float bPersistence = exp(-bDelta * 1.55f);
             float bEnergy = sampleFFT(audioTex, fb / 9.0f);
             float2 bp = float2(cos(bAng), sin(bAng)) * bRad;
-            float dBlip = length(p - bp);
-            col += mix(u.stop0.rgb, float3(1.0f), 0.55f * bPersistence) * exp(-dBlip / (px * (4.0f + bEnergy * 5.0f))) * bPersistence * (0.85f + bEnergy * 0.85f);
+            float dBlip = length(pn - bp);
+            col += mix(u.stop0.rgb, float3(1.0f), 0.55f * bPersistence) * exp(-dBlip / (pt * (1.8f + bEnergy * 2.2f))) * bPersistence * (0.82f + bEnergy * 0.75f);
         }
     }
 
-    // Precision outer instrument bezel ring & central origin dot
-    col += vizNeonFilament(abs(r - radarR), px * 1.6f, px * 9.0f, u.stop0.rgb, u.highlight.rgb, 0.92f);
-    col += float3(1.0f) * exp(-r / (px * 4.5f)) * 1.15f;
+    col += vizNeonFilament(abs(r - radarR), pt * 0.78f, pt * 3.4f, u.stop0.rgb, u.highlight.rgb, 0.90f);
+    col += float3(1.0f) * exp(-r / (pt * 2.0f)) * 1.10f;
 
     return col;
 }
 
 // ============================================================================
-// PRESET 19: CỘT ĐỐI XỨNG CYBER (Cyber Columns — Holographic Energy Wings!)
-// Glowing vertical plasma spine + 32 symmetrical mirrored beveled holographic wing blades
+// PRESET 19: CỘT ĐỐI XỨNG CYBER (Cyber Columns — Compact Holographic Wings!)
+// Sleek 28-blade centered mirrored holographic wings + razor vertical reactor spine
 // ============================================================================
-static inline float3 viz19_cyberColumns(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz19_cyberColumns(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float beat = u.fxParams.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
     float aspect = u.viewportAndTime.w;
+    float pX = (uv.x - 0.5f) * aspect;
 
     float3 col = vizBackdrop(u, uv);
 
-    // Subtle holographic telemetry grid
     float2 g = abs(fract(uv * float2(18.0f, 34.0f)) - 0.5f);
-    float grid = max(smoothstep(0.02f, 0.0f, g.x), smoothstep(0.02f, 0.0f, g.y));
-    col += u.stop1.rgb * grid * 0.032f;
+    float grid = max(smoothstep(0.018f, 0.0f, g.x), smoothstep(0.018f, 0.0f, g.y));
+    col += u.stop1.rgb * grid * 0.024f;
 
-    // 32 horizontal mirrored holographic wing blades extending symmetrically left & right
-    const float spanT = 0.18f;
-    const float spanB = 0.80f;
-    const float numBlades = 32.0f;
+    // Compact centered wing span [0.27..0.73] (46% height!)
+    const float spanT = 0.27f;
+    const float spanB = 0.73f;
+    const float numBlades = 28.0f;
     float normY = (uv.y - spanT) / (spanB - spanT);
     if (normY >= -0.02f && normY <= 1.02f) {
         float cellF = clamp(normY * numBlades, 0.0f, numBlades - 0.001f);
         float bIdx = floor(cellF);
         float bU = (bIdx + 0.5f) / numBlades;
-        float symY = abs(bU - 0.5f) * 2.0f; // 0 at center waist, 1 at tips
+        float symY = abs(bU - 0.5f) * 2.0f;
         float cellY = fract(cellF) - 0.5f;
 
         float spec = sampleFFT(audioTex, symY * 0.85f);
         float pk = max(samplePeak(audioTex, symY * 0.85f), spec);
-        float wingEnv = 0.35f + 0.65f * cos(symY * kPi * 0.45f);
-        float bladeLen = max(0.018f, (0.035f + spec * 0.34f) * wingEnv) * aspect;
-        float tipPos = max(bladeLen + 0.015f, (0.045f + pk * 0.34f) * wingEnv * aspect + 0.014f);
+        float wingEnv = 0.30f + 0.70f * cos(symY * kPi * 0.46f);
+        float bladeLen = max(0.014f, (0.024f + spec * 0.28f) * wingEnv) * aspect;
+        float tipPos = max(bladeLen + 0.010f * aspect, (0.032f + pk * 0.28f) * wingEnv * aspect + 0.010f * aspect);
 
         float cellH = (spanB - spanT) / numBlades;
         float localY = cellY * cellH;
-        float halfH = 0.28f * cellH;
-        float absX = abs(p.x);
+        float halfH = 0.25f * cellH;
+        float absX = abs(pX);
+        float gapX = 0.012f * aspect;
 
-        float3 bladeTint = vizPalette5(u, clamp(symY * 0.9f + absX * 0.8f, 0.0f, 1.0f));
-        float2 q = float2(absX - (0.016f + bladeLen * 0.5f), localY);
+        float3 bladeTint = vizPalette5(u, clamp(symY * 0.9f + (absX / max(aspect, 0.1f)) * 1.4f, 0.0f, 1.0f));
+        float2 q = float2(absX - (gapX + bladeLen * 0.5f), localY);
         float dBlade = vizSdRoundBox(q, float2(bladeLen * 0.5f, halfH), halfH * 0.88f);
-        float mask = smoothstep(px * 1.4f, -px * 0.5f, dBlade);
-        float gradX = clamp((absX - 0.016f) / max(bladeLen, 0.01f), 0.0f, 1.0f);
-        col += mix(bladeTint, u.highlight.rgb, 0.22f + gradX * 0.58f) * mask * (1.05f + spec * 0.55f);
-        col += bladeTint * exp(-max(dBlade, 0.0f) / (px * 10.0f)) * (0.24f + spec * 0.22f);
+        float mask = smoothstep(ptY * 0.55f, -ptY * 0.25f, dBlade);
+        float gradX = clamp((absX - gapX) / max(bladeLen, 0.008f), 0.0f, 1.0f);
+        col += mix(bladeTint, u.highlight.rgb, 0.20f + gradX * 0.58f) * mask * (1.02f + spec * 0.40f);
+        col += bladeTint * exp(-max(dBlade, 0.0f) / (ptY * 3.4f)) * (0.14f + spec * 0.14f);
 
-        // Floating mirrored holographic chevron tip cap
-        float2 qTip = float2(absX - (0.016f + tipPos), localY);
-        float dTip = vizSdRoundBox(qTip, float2(px * 2.8f, halfH * 0.95f), px * 1.5f);
-        col += mix(bladeTint, float3(1.0f), 0.72f) * smoothstep(px * 1.4f, -px * 0.4f, dTip) * 1.30f;
+        float2 qTip = float2(absX - (gapX + tipPos), localY);
+        float dTip = vizSdRoundBox(qTip, float2(ptY * 1.25f, halfH * 0.95f), ptY * 0.7f);
+        col += mix(bladeTint, float3(1.0f), 0.72f) * smoothstep(ptY * 0.5f, -ptY * 0.2f, dTip) * 1.22f;
     }
 
-    // Incandescent vertical central reactor spine
-    float spineMask = smoothstep(spanT - 0.04f, spanT + 0.02f, uv.y) * (1.0f - smoothstep(spanB - 0.02f, spanB + 0.04f, uv.y));
+    float spineMask = smoothstep(spanT - 0.03f, spanT + 0.02f, uv.y) * (1.0f - smoothstep(spanB - 0.02f, spanB + 0.03f, uv.y));
     float3 spineCol = vizPalette5(u, clamp(normY, 0.0f, 1.0f));
-    col += vizNeonFilament(abs(p.x), px * 1.5f, px * 11.0f, spineCol, u.highlight.rgb, (1.20f + bass * 0.45f + beat * 0.3f) * spineMask);
-    // Travelling pulse node along reactor spine
-    float pulseY = mix(spanT, spanB, 0.5f + 0.5f * sin(t * 2.2f));
-    col += float3(1.0f) * exp(-length(float2(p.x, uv.y - pulseY)) / 0.028f) * (0.75f + beat * 0.5f);
+    col += vizNeonFilament(abs(pX), ptY * 0.65f, ptY * 3.8f, spineCol, u.highlight.rgb, (1.12f + bass * 0.35f + beat * 0.25f) * spineMask);
+    float pulseY = mix(spanT, spanB, 0.5f + 0.5f * sin(t * 2.1f));
+    col += float3(1.0f) * exp(-length(float2(pX, uv.y - pulseY)) / 0.020f) * (0.68f + beat * 0.42f);
 
     return col;
 }
 
 // ============================================================================
-// PRESET 20: DẢI LỤA HARMONIC (Harmonic Silk — Iridescent 3D Silk Ribbons!)
-// 7 translucent gossamer thin-film silk waves with luminous caustic bright edges
+// PRESET 20: DẢI LỤA HARMONIC (Harmonic Silk — Gossamer Iridescent Ribbons!)
+// Compact centered thin-film silk waves with razor pearlescent bright edges
 // ============================================================================
 static inline float vizSilkCurve(float x, float idx, float t, float bass, float mid, texture1d<float> audioTex) {
     float env = sin(clamp(x, 0.0f, 1.0f) * kPi);
     float spec = sampleFFT(audioTex, clamp(x * 0.80f + idx * 0.03f, 0.02f, 0.96f));
-    float w = sampleWaveL(audioTex, x) * (0.042f + bass * 0.035f);
-    float f1 = sin(x * (4.2f + idx * 0.48f) - t * (1.25f + idx * 0.14f) + idx * 0.85f) * (0.075f + spec * 0.065f);
-    float f2 = cos(x * (8.5f + idx * 0.72f) + t * (1.75f - idx * 0.11f) + idx * 1.9f) * (0.030f + mid * 0.028f);
-    return 0.50f + (f1 + f2 + w) * (0.35f + 0.65f * env);
+    float w = sampleWaveL(audioTex, x) * (0.030f + bass * 0.024f);
+    float f1 = sin(x * (4.2f + idx * 0.48f) - t * (1.20f + idx * 0.13f) + idx * 0.85f) * (0.052f + spec * 0.044f);
+    float f2 = cos(x * (8.5f + idx * 0.72f) + t * (1.65f - idx * 0.11f) + idx * 1.9f) * (0.020f + mid * 0.018f);
+    return 0.50f + (f1 + f2 + w) * (0.30f + 0.70f * env);
 }
 
-static inline float3 viz20_harmonicSilk(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz20_harmonicSilk(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float ptY = vizPtY(u);
 
     float3 col = vizBackdrop(u, uv);
 
-    // Subtle dreamy pearl bokeh glow behind silk ribbons
-    float silkAura = exp(-pow((uv.y - 0.50f) / 0.24f, 2.0f));
-    col += mix(u.glowA.rgb, u.glowB.rgb, uv.x) * silkAura * (0.16f + bass * 0.12f);
+    float silkAura = exp(-pow((uv.y - 0.50f) / 0.16f, 2.0f));
+    col += mix(u.glowA.rgb, u.glowB.rgb, uv.x) * silkAura * (0.10f + bass * 0.08f);
 
-    // 7 overlapping iridescent thin-film silk ribbons
-    float eps = 0.003f;
-    for (int i = 0; i < 7; ++i) {
+    float eps = 0.0028f;
+    for (int i = 0; i < 6; ++i) {
         float fi = float(i);
         float yTop = vizSilkCurve(uv.x, fi, t, bass, mid, audioTex);
         float yTopR = vizSilkCurve(uv.x + eps, fi, t, bass, mid, audioTex);
-        float yBot = vizSilkCurve(uv.x, fi + 0.42f, t - 0.18f, bass * 0.9f, mid * 0.9f, audioTex);
+        float yBot = vizSilkCurve(uv.x, fi + 0.38f, t - 0.18f, bass * 0.9f, mid * 0.9f, audioTex);
         float slope = (yTopR - yTop) / eps;
         float distEdge = abs(uv.y - yTop) / sqrt(1.0f + slope * slope);
 
-        // Translucent silk fabric fill between top & bottom wave edge
         float yLo = min(yTop, yBot);
         float yHi = max(yTop, yBot);
-        float fabric = smoothstep(yLo - px * 2.0f, yLo + px * 3.0f, uv.y)
-                     * (1.0f - smoothstep(yHi - px * 3.0f, yHi + px * 2.0f, uv.y));
-        float3 irid = vizPalette5(u, fract(fi / 7.0f + uv.x * 0.35f + sin(t * 0.3f) * 0.1f));
-        col += irid * fabric * (0.13f + 0.06f * (1.0f - abs(uv.y - (yLo + yHi) * 0.5f) / max(yHi - yLo, 0.01f)));
+        float fabric = smoothstep(yLo - ptY * 0.8f, yLo + ptY * 1.2f, uv.y)
+                     * (1.0f - smoothstep(yHi - ptY * 1.2f, yHi + ptY * 0.8f, uv.y));
+        float3 irid = vizPalette5(u, fract(fi / 6.0f + uv.x * 0.35f + sin(t * 0.3f) * 0.1f));
+        col += irid * fabric * (0.11f + 0.05f * (1.0f - abs(uv.y - (yLo + yHi) * 0.5f) / max(yHi - yLo, 0.008f)));
 
-        // Razor-crisp pearlescent silk edge thread
-        col += vizNeonFilament(distEdge, px * 1.1f, px * 7.5f, irid, u.highlight.rgb, 0.62f + bass * 0.25f);
+        col += vizNeonFilament(distEdge, ptY * 0.48f, ptY * 2.6f, irid, u.highlight.rgb, 0.64f + bass * 0.22f);
     }
 
     return col;
 }
 
 // ============================================================================
-// PRESET 21: HỐ ĐEN VŨ TRỤ (Black Hole — Relativistic Gargantua Lensing!)
-// Pitch-black event horizon + razor photon sphere + Doppler-beamed accretion disk + lensed arches
+// PRESET 21: HỐ ĐEN VŨ TRỤ (Black Hole — Perfectly Fitted Gargantua Lensing!)
+// Min-edge fitted event horizon + razor photon sphere + relativistic Doppler accretion disk
 // ============================================================================
-static inline float3 viz21_blackHole(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz21_blackHole(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float mid = u.audioEnergy.y;
     float beat = u.fxParams.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float pt = vizPtN(u);
 
     float3 col = vizBackdrop(u, uv);
-    float2 q = vizRot(p, -0.14f); // cinematic Interstellar tilt!
+    float2 q = vizRot(pn, -0.14f);
     float r = length(q);
     float ang = atan2(q.y, q.x);
-    float ehR = 0.125f + bass * 0.008f;
+    float ehR = 0.128f + bass * 0.006f; // compact event horizon, outer disk reaches ~0.42 in pn (84% width, ZERO clipping!)
 
-    // Gravitationally deflected background starfield around event horizon
     float deflect = (ehR * ehR * 1.45f) / max(r * r, ehR * ehR * 0.7f);
     float2 lensedUV = q * (1.0f - min(deflect, 0.55f));
-    col += u.highlight.rgb * vizStarLayer(lensedUV + 2.3f, 18.0f, t, 0.87f) * smoothstep(ehR * 1.25f, ehR * 2.4f, r) * 0.65f;
+    col += u.highlight.rgb * vizStarLayer(lensedUV + 2.3f, 10.0f, t, 0.86f) * smoothstep(ehR * 1.25f, ehR * 2.4f, r) * 0.60f;
 
-    // 1. Gravitationally lensed UPPER & LOWER Einstein light arches bending over the black hole shadow!
-    float archBand = exp(-pow((r - ehR * 1.26f) / (0.042f + bass * 0.014f), 2.0f));
-    float archNoise = vizFBM(float2(ang * 4.0f - t * 1.4f, r * 18.0f));
-    float dopplerArch = 0.68f + 0.52f * smoothstep(0.25f, -0.25f, q.x); // relativistic beaming brighter on left!
-    float3 archCol = vizPalette5(u, clamp((r - ehR) * 3.8f + archNoise * 0.35f, 0.0f, 1.0f));
-    col += archCol * archBand * (0.55f + 0.65f * archNoise) * dopplerArch * (1.05f + bass * 0.45f);
+    // 1. Gravitationally lensed upper & lower Einstein light arches
+    float archBand = exp(-pow((r - ehR * 1.24f) / (0.036f + bass * 0.010f), 2.0f));
+    float archNoise = vizFBM(float2(ang * 4.0f - t * 1.35f, r * 18.0f));
+    float dopplerArch = 0.68f + 0.52f * smoothstep(0.24f, -0.24f, q.x);
+    float3 archCol = vizPalette5(u, clamp((r - ehR) * 4.2f + archNoise * 0.30f, 0.0f, 1.0f));
+    col += archCol * archBand * (0.52f + 0.58f * archNoise) * dopplerArch * (0.98f + bass * 0.38f);
 
-    // 2. Pitch-black gravitational event horizon shadow (masks stars & back of disk)
-    float shadowMask = smoothstep(ehR + px * 2.5f, ehR - px * 2.5f, r);
+    // 2. Pitch-black gravitational event horizon shadow
+    float shadowMask = smoothstep(ehR + pt * 0.9f, ehR - pt * 0.9f, r);
     col *= (1.0f - shadowMask * 0.99f);
 
-    // 3. Razor-bright incandescent Photon Sphere ring clinging to the event horizon!
-    float dPhoton = abs(r - ehR * 1.035f);
-    col += vizNeonFilament(dPhoton, px * 1.35f, px * 8.0f, u.stop1.rgb, float3(1.0f, 0.97f, 0.88f), 1.35f + beat * 0.55f);
+    // 3. Razor-bright incandescent Photon Sphere ring
+    float dPhoton = abs(r - ehR * 1.032f);
+    col += vizNeonFilament(dPhoton, pt * 0.62f, pt * 3.0f, u.stop1.rgb, float3(1.0f, 0.97f, 0.88f), 1.32f + beat * 0.42f);
 
-    // 4. Swirling turbulent equatorial accretion disk passing IN FRONT of the lower hemisphere
-    float2 diskP = float2(q.x, q.y * 5.6f);
+    // 4. Swirling turbulent equatorial accretion disk cleanly bounded inside 0.44 in pn!
+    float2 diskP = float2(q.x, q.y * 5.8f);
     float dR = length(diskP);
-    if (dR > ehR * 0.95f && dR < 0.48f) {
-        // Mask rear half behind shadow except front crossing band (q.y > -0.025)
-        float frontPass = smoothstep(-0.045f, 0.012f, q.y) + (1.0f - shadowMask);
+    if (dR > ehR * 0.94f && dR < 0.44f) {
+        float frontPass = smoothstep(-0.042f, 0.012f, q.y) + (1.0f - shadowMask);
         frontPass = min(frontPass, 1.0f);
         float dAng = atan2(diskP.y, diskP.x);
-        float swirl = vizFBM(float2(dR * 16.0f, dAng * 2.5f - t * 2.1f + 3.8f / max(dR, 0.08f)));
-        float fineRings = 0.62f + 0.38f * sin(dR * 115.0f - t * 3.5f + swirl * 4.0f);
-        float spec = sampleFFT(audioTex, clamp((dR - ehR) * 2.2f, 0.02f, 0.96f));
-        float diskEnv = smoothstep(ehR * 0.96f, ehR * 1.35f, dR) * exp(-(dR - ehR) * 6.2f)
-                      * exp(-pow(q.y / (0.024f + spec * 0.014f), 2.0f));
-        float doppler = 0.60f + 0.72f * smoothstep(0.32f, -0.32f, q.x);
-        float3 diskCol = vizPalette5(u, clamp((dR - ehR) * 2.8f, 0.0f, 1.0f));
-        float3 hotDisk = mix(diskCol, float3(1.0f, 0.97f, 0.88f), smoothstep(0.55f, 1.0f, swirl * fineRings) * 0.68f);
-        col += hotDisk * diskEnv * fineRings * (0.55f + 0.65f * swirl) * doppler * frontPass * (1.45f + bass * 0.65f + mid * 0.35f);
+        float swirl = vizFBM(float2(dR * 18.0f, dAng * 2.5f - t * 2.0f + 3.6f / max(dR, 0.08f)));
+        float fineRings = 0.62f + 0.38f * sin(dR * 125.0f - t * 3.4f + swirl * 4.0f);
+        float spec = sampleFFT(audioTex, clamp((dR - ehR) * 2.6f, 0.02f, 0.96f));
+        float diskEnv = smoothstep(ehR * 0.96f, ehR * 1.32f, dR) * exp(-(dR - ehR) * 7.8f)
+                      * exp(-pow(q.y / (0.020f + spec * 0.011f), 2.0f));
+        float doppler = 0.60f + 0.72f * smoothstep(0.30f, -0.30f, q.x);
+        float3 diskCol = vizPalette5(u, clamp((dR - ehR) * 3.4f, 0.0f, 1.0f));
+        float3 hotDisk = mix(diskCol, float3(1.0f, 0.97f, 0.88f), smoothstep(0.55f, 1.0f, swirl * fineRings) * 0.65f);
+        col += hotDisk * diskEnv * fineRings * (0.55f + 0.62f * swirl) * doppler * frontPass * (1.35f + bass * 0.50f + mid * 0.28f);
     }
 
     return col;
 }
 
 // ============================================================================
-// PRESET 22: QUỸ ĐẠO HÀNH TINH (Orbit Rings — 3D Celestial Orrery!)
-// Radiant star corona + 5 tilted 3D perspective elliptical orbits + illuminated 3D planets & rings
+// PRESET 22: QUỸ ĐẠO HÀNH TINH (Orbit Rings — Compact 3D Celestial Orrery!)
+// Min-edge fitted 5 tilted planetary ellipses (78% width) + shaded 3D planets & Saturn ring
 // ============================================================================
-static inline float3 viz22_orbitRings(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+static inline float3 viz22_orbitRings(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
     float t = u.viewportAndTime.z;
     float bass = u.audioEnergy.x;
     float beat = u.fxParams.x;
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
+    float pt = vizPtN(u);
 
     float3 col = vizBackdrop(u, uv);
-    col += u.highlight.rgb * vizStarLayer(p + 4.1f, 16.0f, t, 0.85f) * 0.62f;
+    col += u.highlight.rgb * vizStarLayer(pn + 4.1f, 9.5f, t, 0.86f) * 0.58f;
 
-    // Radiant central star with soft volumetric corona
-    float rC = length(p);
-    float starR = 0.052f + bass * 0.010f;
-    col += u.stop0.rgb * exp(-rC * 7.5f) * (0.55f + bass * 0.35f);
-    float starMask = smoothstep(starR + px * 2.0f, starR - px * 2.0f, rC);
-    col += mix(u.stop0.rgb, float3(1.0f, 0.98f, 0.90f), 0.78f) * starMask * (1.45f + beat * 0.45f);
+    float rC = length(pn);
+    float starR = 0.046f + bass * 0.008f;
+    col += u.stop0.rgb * exp(-rC * 9.5f) * (0.48f + bass * 0.28f);
+    float starMask = smoothstep(starR + pt * 0.8f, starR - pt * 0.8f, rC);
+    col += mix(u.stop0.rgb, float3(1.0f, 0.98f, 0.90f), 0.78f) * starMask * (1.38f + beat * 0.35f);
 
-    // 5 tilted 3D elliptical planetary tracks + shaded 3D spheres
     for (int i = 0; i < 5; ++i) {
         float fi = float(i);
         float tilt = -0.32f + fi * 0.16f + sin(t * 0.18f + fi) * 0.05f;
-        float2 q = vizRot(p, tilt);
-        float rx = 0.115f + fi * 0.056f;
+        float2 q = vizRot(pn, tilt);
+        float rx = 0.115f + fi * 0.068f; // outer orbit rx = 0.387 in pn -> 77% width, zero clipping!
         float ry = rx * (0.36f + 0.06f * sin(fi * 2.1f));
         float bin = sampleFFT(audioTex, fi / 5.5f + 0.05f);
 
-        // Exact normalized ellipse ring SDF approximation
         float2 ep = q / float2(rx, ry);
         float eLen = length(ep);
         float dOrbit = abs(eLen - 1.0f) * min(rx, ry);
         float3 oCol = vizPalette5(u, fi / 4.2f);
-        col += vizNeonFilament(dOrbit, px * 0.95f, px * 5.2f, oCol, u.highlight.rgb, 0.42f + bin * 0.38f);
+        col += vizNeonFilament(dOrbit, pt * 0.48f, pt * 2.2f, oCol, u.highlight.rgb, 0.44f + bin * 0.34f);
 
-        // Orbiting 3D planet along the ellipse
         float pAng = t * (0.85f / (1.0f + fi * 0.35f)) + fi * 1.45f;
         float2 plLocal = float2(cos(pAng) * rx, sin(pAng) * ry);
         float2 plWorld = vizRot(plLocal, -tilt);
-        float zDepth = sin(pAng); // +1 front, -1 back
-        float plR = (0.014f + 0.0045f * fmod(fi * 1.7f, 2.0f)) * (1.0f + zDepth * 0.18f) * (1.0f + bin * 0.22f);
+        float zDepth = sin(pAng);
+        float plR = (0.015f + 0.005f * fmod(fi * 1.7f, 2.0f)) * (1.0f + zDepth * 0.18f) * (1.0f + bin * 0.18f);
 
-        // Luminous orbital comet tail behind the planet
         for (int tr = 1; tr <= 4; ++tr) {
             float ta = pAng - float(tr) * 0.09f;
             float2 tpW = vizRot(float2(cos(ta) * rx, sin(ta) * ry), -tilt);
-            float dt = length(p - tpW);
-            col += oCol * exp(-dt / (plR * 1.1f)) * (0.35f / float(tr));
+            float dt = length(pn - tpW);
+            col += oCol * exp(-dt / (plR * 1.05f)) * (0.30f / float(tr));
         }
 
-        // Illuminated 3D sphere shading (lit by the central star!)
-        float2 dP = p - plWorld;
+        float2 dP = pn - plWorld;
         float lP = length(dP);
         if (lP < plR * 2.4f) {
-            float mP = smoothstep(plR + px, plR - px, lP);
+            float mP = smoothstep(plR + pt * 0.5f, plR - pt * 0.5f, lP);
             if (mP > 0.001f) {
                 float2 nXY = dP / max(plR, 1e-4f);
                 float nZ = sqrt(max(0.0f, 1.0f - dot(nXY, nXY)));
@@ -1941,18 +1889,17 @@ static inline float3 viz22_orbitRings(float2 uv, float2 p, constant VisualizerUn
                 float3 L = normalize(float3(-plWorld, 0.35f));
                 float diff = max(0.08f, dot(N, L));
                 float rim = pow(1.0f - nZ, 2.4f);
-                float3 plCol = oCol * (0.28f + 1.05f * diff) + mix(oCol, float3(1.0f), 0.7f) * rim * 0.65f;
+                float3 plCol = oCol * (0.28f + 1.02f * diff) + mix(oCol, float3(1.0f), 0.7f) * rim * 0.60f;
                 col = mix(col, plCol, mP);
             }
-            col += oCol * exp(-max(lP - plR, 0.0f) / (px * 7.5f)) * (0.32f + bin * 0.3f);
+            col += oCol * exp(-max(lP - plR, 0.0f) / (pt * 3.2f)) * (0.26f + bin * 0.25f);
         }
 
-        // Saturn-style glowing ring on outer planet #3!
         if (i == 3) {
             float2 rp = vizRot(dP, 0.38f);
             float rRing = length(float2(rp.x, rp.y * 3.4f));
             float satRing = smoothstep(plR * 1.35f, plR * 1.55f, rRing) * (1.0f - smoothstep(plR * 2.1f, plR * 2.3f, rRing));
-            col += mix(oCol, u.highlight.rgb, 0.45f) * satRing * 0.65f;
+            col += mix(oCol, u.highlight.rgb, 0.45f) * satRing * 0.62f;
         }
     }
 
@@ -1960,115 +1907,102 @@ static inline float3 viz22_orbitRings(float2 uv, float2 p, constant VisualizerUn
 }
 
 // ============================================================================
-// PRESET 23: ĐỒNG HỒ VU CỔ ĐIỂN (Classic VU — Backlit Vintage Studio Analog Meters!)
-// Dual champagne tungsten backlit glass VU dials + logarithmic dB arc + red zone + parallax needle
+// PRESET 23: ĐỒNG HỒ VU CỔ ĐIỂN (Classic VU — Compact Vintage Studio Meters!)
+// Min-edge fitted dual backlit amber tungsten VU dials + crisp dB arc + parallax needles
 // ============================================================================
 static inline float3 vizDrawSingleVU(
     float2 localP, float2 boxHalf, float vuLevel, float peakLevel,
-    float px, constant VisualizerUniforms &u
+    float pt, constant VisualizerUniforms &u
 ) {
     float3 res = float3(0.0f);
-    float dFrame = vizSdRoundBox(localP, boxHalf, 0.024f);
+    float dFrame = vizSdRoundBox(localP, boxHalf, 0.032f);
 
-    // Brushed champagne-brass vintage studio bezel
-    float bezelMask = smoothstep(px * 4.5f, 0.0f, abs(dFrame));
+    float bezelMask = smoothstep(pt * 2.2f, 0.0f, abs(dFrame));
     res += float3(0.52f, 0.42f, 0.26f) * bezelMask * 0.65f;
 
     if (dFrame < 0.0f) {
-        // Warm edge-lit tungsten parchment dial backlight (glows softly from top filament lamps!)
         float2 dialUV = (localP + boxHalf) / max(boxHalf * 2.0f, float2(0.01f));
         float lampL = exp(-length((dialUV - float2(0.24f, 0.08f)) * float2(1.4f, 1.8f)) * 2.6f);
         float lampR = exp(-length((dialUV - float2(0.76f, 0.08f)) * float2(1.4f, 1.8f)) * 2.6f);
         float vig = 1.0f - smoothstep(0.35f, 0.92f, length(dialUV - float2(0.5f, 0.55f)));
-        float3 parchment = mix(float3(0.28f, 0.20f, 0.09f), float3(0.95f, 0.78f, 0.44f), clamp(0.45f + (lampL + lampR) * 0.52f, 0.0f, 1.0f));
+        float3 parchment = mix(float3(0.26f, 0.19f, 0.08f), float3(0.92f, 0.75f, 0.42f), clamp(0.45f + (lampL + lampR) * 0.50f, 0.0f, 1.0f));
         parchment *= (0.72f + 0.28f * vig);
         res = parchment;
 
-        // Pivot sits below bottom center of dial face
         float2 pivot = float2(0.0f, boxHalf.y * 1.18f);
         float2 q = localP - pivot;
         float r = length(q);
-        float ang = atan2(q.x, -q.y); // 0 = straight up, -0.72 = left (-20dB), +0.72 = right (+3dB)
+        float ang = atan2(q.x, -q.y);
         float arcR = boxHalf.y * 1.62f;
 
-        // Curved logarithmic dB scale arc (-0.68 .. +0.68 rad) with crimson +0..+3 dB red zone!
         if (abs(ang) < 0.70f) {
             bool isRedZone = (ang > 0.22f);
             float3 ink = isRedZone ? float3(0.82f, 0.12f, 0.14f) : float3(0.10f, 0.08f, 0.06f);
             float dArc = abs(r - arcR);
-            float arcW = isRedZone ? (px * 2.8f) : (px * 1.4f);
-            float arcMask = smoothstep(arcW + px, arcW * 0.3f, dArc);
+            float arcW = isRedZone ? (pt * 1.4f) : (pt * 0.75f);
+            float arcMask = smoothstep(arcW + pt * 0.5f, arcW * 0.25f, dArc);
             res = mix(res, ink, arcMask * 0.92f);
 
-            // Precision major & minor scale tick marks along arc
             float tickSpace = 0.068f;
             float tickDist = abs(fract(ang / tickSpace + 0.5f) - 0.5f) * tickSpace * arcR;
             bool isMajor = (abs(fract(ang / (tickSpace * 2.0f) + 0.5f) - 0.5f) < 0.18f);
-            float tickLen = isMajor ? 0.022f : 0.012f;
+            float tickLen = isMajor ? 0.028f : 0.015f;
             float inTickR = step(arcR - tickLen * 0.25f, r) * step(r, arcR + tickLen);
-            float tickMask = smoothstep(px * 1.5f, px * 0.3f, tickDist) * inTickR;
+            float tickMask = smoothstep(pt * 0.8f, pt * 0.2f, tickDist) * inTickR;
             res = mix(res, ink, tickMask * 0.88f);
         }
 
-        // Peak LED indicator jewel in upper right corner
         float2 ledPos = float2(boxHalf.x * 0.74f, -boxHalf.y * 0.62f);
         float dLed = length(localP - ledPos);
         float ledOn = smoothstep(0.68f, 0.86f, peakLevel);
-        float3 ledC = mix(float3(0.22f, 0.06f, 0.06f), float3(1.65f, 0.18f, 0.22f), ledOn);
-        res = mix(res, ledC, smoothstep(0.012f, 0.009f, dLed));
-        res += float3(1.0f, 0.15f, 0.20f) * exp(-dLed / 0.025f) * ledOn * 0.55f;
+        float3 ledC = mix(float3(0.22f, 0.06f, 0.06f), float3(1.55f, 0.18f, 0.22f), ledOn);
+        res = mix(res, ledC, smoothstep(0.016f, 0.012f, dLed));
+        res += float3(1.0f, 0.15f, 0.20f) * exp(-dLed / 0.030f) * ledOn * 0.45f;
 
-        // Damped ballistic analog needle with realistic soft parallax drop shadow on dial face!
         float needleAng = mix(-0.66f, 0.66f, clamp(vuLevel, 0.0f, 1.0f));
         float2 nDir = float2(sin(needleAng), -cos(needleAng));
         float2 nBase = pivot + nDir * (boxHalf.y * 0.22f);
-        float2 nTip = pivot + nDir * (arcR + 0.024f);
+        float2 nTip = pivot + nDir * (arcR + 0.030f);
 
-        // Soft offset shadow on parchment
-        float dShadow = vizSdSegment(localP - float2(px * 4.0f, px * 4.5f), nBase, nTip);
-        res *= (1.0f - smoothstep(px * 4.5f, 0.0f, dShadow) * 0.28f);
+        float dShadow = vizSdSegment(localP - float2(pt * 2.0f, pt * 2.2f), nBase, nTip);
+        res *= (1.0f - smoothstep(pt * 2.2f, 0.0f, dShadow) * 0.28f);
 
-        // Crisp dark tapered studio needle with subtle warm-red tip
         float dNeedle = vizSdSegment(localP, nBase, nTip);
-        float needleMask = smoothstep(px * 2.1f, px * 0.5f, dNeedle);
+        float needleMask = smoothstep(pt * 1.15f, pt * 0.30f, dNeedle);
         float3 nCol = mix(float3(0.08f, 0.07f, 0.06f), float3(0.88f, 0.18f, 0.16f), smoothstep(arcR * 0.82f, arcR, r));
         res = mix(res, nCol, needleMask);
 
-        // Curved protective instrument glass reflection sheen
-        float glassArc = smoothstep(0.32f, 0.0f, dialUV.y + dialUV.x * 0.18f) * 0.14f;
+        float glassArc = smoothstep(0.32f, 0.0f, dialUV.y + dialUV.x * 0.18f) * 0.12f;
         res += float3(1.0f, 0.96f, 0.88f) * glassArc;
-        // Inner dark bezel recessed shadow
-        res *= smoothstep(0.0f, -0.018f, dFrame) * 0.35f + 0.65f;
+        res *= smoothstep(0.0f, -0.022f, dFrame) * 0.35f + 0.65f;
     }
     return res;
 }
 
-static inline float3 viz23_classicVU(float2 uv, float2 p, constant VisualizerUniforms &u, texture1d<float> audioTex) {
-    float px = 1.0f / max(u.viewportAndTime.y, 1.0f);
-    float aspect = u.viewportAndTime.w;
+static inline float3 viz23_classicVU(float2 uv, float2 pn, constant VisualizerUniforms &u, texture1d<float> audioTex) {
+    float pt = vizPtN(u);
     float vuL = clamp(u.touchAndVU.w, 0.0f, 1.0f);
     float vuR = clamp(u.extraState.x, 0.0f, 1.0f);
     float pkL = clamp(u.extraState.y, 0.0f, 1.0f);
     float pkR = clamp(u.extraState.z, 0.0f, 1.0f);
 
-    // Warm smoked studio walnut/anodized console faceplate
-    float grain = vizValueNoise(float2(uv.x * 8.0f, uv.y * 360.0f)) * 0.018f;
+    float grain = vizValueNoise(float2(uv.x * 8.0f, uv.y * 360.0f)) * 0.015f;
     float3 col = vizBackdrop(u, uv) + grain;
 
-    float2 boxHalf = float2(min(0.41f * aspect, 0.36f), 0.135f);
-    float2 topCenter = float2(0.0f, -0.165f);
-    float2 botCenter = float2(0.0f,  0.155f);
+    // Compact stacked twin VU meters (76% portrait width, 42% portrait height -> huge luxury dark console margins!)
+    float2 boxHalf = float2(0.38f, 0.185f);
+    float2 topCenter = float2(0.0f, -0.22f);
+    float2 botCenter = float2(0.0f,  0.22f);
 
-    float3 vuTop = vizDrawSingleVU(p - topCenter, boxHalf, vuL, pkL, px, u);
-    float3 vuBot = vizDrawSingleVU(p - botCenter, boxHalf, vuR, pkR, px, u);
+    float3 vuTop = vizDrawSingleVU(pn - topCenter, boxHalf, vuL, pkL, pt, u);
+    float3 vuBot = vizDrawSingleVU(pn - botCenter, boxHalf, vuR, pkR, pt, u);
 
-    float dTop = vizSdRoundBox(p - topCenter, boxHalf, 0.024f);
-    float dBot = vizSdRoundBox(p - botCenter, boxHalf, 0.024f);
-    if (dTop < px * 6.0f) col = mix(col, vuTop, smoothstep(px * 6.0f, 0.0f, dTop));
-    if (dBot < px * 6.0f) col = mix(col, vuBot, smoothstep(px * 6.0f, 0.0f, dBot));
+    float dTop = vizSdRoundBox(pn - topCenter, boxHalf, 0.032f);
+    float dBot = vizSdRoundBox(pn - botCenter, boxHalf, 0.032f);
+    if (dTop < pt * 3.0f) col = mix(col, vuTop, smoothstep(pt * 3.0f, 0.0f, dTop));
+    if (dBot < pt * 3.0f) col = mix(col, vuBot, smoothstep(pt * 3.0f, 0.0f, dBot));
 
-    // Warm tungsten spill onto surrounding faceplate
-    col += u.glowA.rgb * exp(-max(min(dTop, dBot), 0.0f) * 14.0f) * 0.14f;
+    col += u.glowA.rgb * exp(-max(min(dTop, dBot), 0.0f) * 14.0f) * 0.10f;
 
     return col;
 }
@@ -2083,36 +2017,39 @@ fragment float4 visualizerSceneFragment(
 ) {
     float2 uv = in.uv;
     float aspect = max(u.viewportAndTime.w, 0.1f);
+    float minDim = min(aspect, 1.0f);
     float2 p = float2((uv.x - 0.5f) * aspect, uv.y - 0.5f);
+    // Min-edge isotropic space: [-0.5, +0.5] ALWAYS spans the shorter screen edge (portrait width on iPhone!)
+    float2 pn = p / minDim;
     int preset = int(round(u.fxParams.z));
 
     float3 col = float3(0.0f);
     switch (preset) {
-        case 0:  col = viz00_audioTunnel(uv, p, u, audioTex); break;
-        case 1:  col = viz01_prismBars(uv, p, u, audioTex); break;
-        case 2:  col = viz02_mirrorHorizon(uv, p, u, audioTex); break;
-        case 3:  col = viz03_neonSkyline(uv, p, u, audioTex); break;
-        case 4:  col = viz04_liquidEQ(uv, p, u, audioTex); break;
-        case 5:  col = viz05_floatingCapsules(uv, p, u, audioTex); break;
-        case 6:  col = viz06_solarHalo(uv, p, u, audioTex); break;
-        case 7:  col = viz07_laserOscilloscope(uv, p, u, audioTex); break;
-        case 8:  col = viz08_lissajousCurve(uv, p, u, audioTex); break;
-        case 9:  col = viz09_dnaHelix(uv, p, u, audioTex); break;
-        case 10: col = viz10_auroraRibbon(uv, p, u, audioTex); break;
-        case 11: col = viz11_pulseRings(uv, p, u, audioTex); break;
-        case 12: col = viz12_nebulaParticles(uv, p, u, audioTex); break;
-        case 13: col = viz13_matrixLED(uv, p, u, audioTex); break;
-        case 14: col = viz14_vinylSpectrum(uv, p, u, audioTex); break;
-        case 15: col = viz15_duneWaves(uv, p, u, audioTex); break;
-        case 16: col = viz16_crystalShards(uv, p, u, audioTex); break;
-        case 17: col = viz17_bassFireworks(uv, p, u, audioTex); break;
-        case 18: col = viz18_sonarRadar(uv, p, u, audioTex); break;
-        case 19: col = viz19_cyberColumns(uv, p, u, audioTex); break;
-        case 20: col = viz20_harmonicSilk(uv, p, u, audioTex); break;
-        case 21: col = viz21_blackHole(uv, p, u, audioTex); break;
-        case 22: col = viz22_orbitRings(uv, p, u, audioTex); break;
-        case 23: col = viz23_classicVU(uv, p, u, audioTex); break;
-        default: col = viz00_audioTunnel(uv, p, u, audioTex); break;
+        case 0:  col = viz00_audioTunnel(uv, pn, u, audioTex); break;
+        case 1:  col = viz01_prismBars(uv, pn, u, audioTex); break;
+        case 2:  col = viz02_mirrorHorizon(uv, pn, u, audioTex); break;
+        case 3:  col = viz03_neonSkyline(uv, pn, u, audioTex); break;
+        case 4:  col = viz04_liquidEQ(uv, pn, u, audioTex); break;
+        case 5:  col = viz05_floatingCapsules(uv, pn, u, audioTex); break;
+        case 6:  col = viz06_solarHalo(uv, pn, u, audioTex); break;
+        case 7:  col = viz07_laserOscilloscope(uv, pn, u, audioTex); break;
+        case 8:  col = viz08_lissajousCurve(uv, pn, u, audioTex); break;
+        case 9:  col = viz09_dnaHelix(uv, pn, u, audioTex); break;
+        case 10: col = viz10_auroraRibbon(uv, pn, u, audioTex); break;
+        case 11: col = viz11_pulseRings(uv, pn, u, audioTex); break;
+        case 12: col = viz12_nebulaParticles(uv, pn, u, audioTex); break;
+        case 13: col = viz13_matrixLED(uv, pn, u, audioTex); break;
+        case 14: col = viz14_vinylSpectrum(uv, pn, u, audioTex); break;
+        case 15: col = viz15_duneWaves(uv, pn, u, audioTex); break;
+        case 16: col = viz16_crystalShards(uv, pn, u, audioTex); break;
+        case 17: col = viz17_bassFireworks(uv, pn, u, audioTex); break;
+        case 18: col = viz18_sonarRadar(uv, pn, u, audioTex); break;
+        case 19: col = viz19_cyberColumns(uv, pn, u, audioTex); break;
+        case 20: col = viz20_harmonicSilk(uv, pn, u, audioTex); break;
+        case 21: col = viz21_blackHole(uv, pn, u, audioTex); break;
+        case 22: col = viz22_orbitRings(uv, pn, u, audioTex); break;
+        case 23: col = viz23_classicVU(uv, pn, u, audioTex); break;
+        default: col = viz00_audioTunnel(uv, pn, u, audioTex); break;
     }
 
     return float4(max(col, float3(0.0f)), 1.0f);
@@ -2132,7 +2069,6 @@ fragment float4 visualizerBloomPrefilter(
 ) {
     float2 uv = in.uv;
     float2 hp = bp.texelAndThreshold.xy * bp.texelAndThreshold.w;
-    // 5-tap Dual-Kawase downsample with soft-knee HDR bright extraction
     float3 s0 = srcTex.sample(kVizLinearSampler, uv).rgb * 4.0f;
     float3 s1 = srcTex.sample(kVizLinearSampler, uv + float2(-hp.x, -hp.y)).rgb;
     float3 s2 = srcTex.sample(kVizLinearSampler, uv + float2( hp.x, -hp.y)).rgb;
@@ -2142,15 +2078,15 @@ fragment float4 visualizerBloomPrefilter(
 
     float lum = dot(avg, float3(0.2126f, 0.7152f, 0.0722f));
     float thresh = bp.texelAndThreshold.z;
-    float knee = 0.35f;
+    // Tight soft-knee (0.22) so ONLY genuine HDR cores bloom — backgrounds & dark lines stay razor crisp!
+    float knee = 0.22f;
     float soft = clamp(lum - thresh + knee, 0.0f, 2.0f * knee);
     soft = (soft * soft) / max(4.0f * knee, 1e-4f);
     float contrib = max(soft, lum - thresh) / max(lum, 1e-4f);
-    float3 bright = avg * clamp(contrib, 0.0f, 3.0f);
+    float3 bright = avg * clamp(contrib, 0.0f, 2.5f);
 
-    // Subtle chromatic saturation lift so neon blooms stay jewel-deep
     float bLum = dot(bright, float3(0.2126f, 0.7152f, 0.0722f));
-    bright = max(mix(float3(bLum), bright, 1.18f), float3(0.0f));
+    bright = max(mix(float3(bLum), bright, 1.16f), float3(0.0f));
     return float4(bright, 1.0f);
 }
 
@@ -2170,7 +2106,7 @@ fragment float4 visualizerKawaseDown(
 }
 
 // ============================================================================
-// PASS 3: DUAL-KAWASE 8-TAP TENT UPSAMPLE PYRAMID (SILKY CONTINUOUS BLOOM!)
+// PASS 3: ENERGY-CONSERVING DUAL-KAWASE 8-TAP TENT UPSAMPLE (ZERO HAZE BLOAT!)
 // ============================================================================
 fragment float4 visualizerKawaseUp(
     VizVertexOut in [[stage_in]],
@@ -2191,17 +2127,17 @@ fragment float4 visualizerKawaseUp(
     sum += lowTex.sample(kVizLinearSampler, uv + float2(-hp.x, -hp.y)).rgb * 2.0f;
     float3 blurred = sum / 12.0f;
     float3 detail = highTex.sample(kVizLinearSampler, uv).rgb;
-    return float4(detail * 0.55f + blurred * 0.65f, 1.0f);
+    // Strictly energy-conserving combine (0.44 + 0.48 = 0.92 <= 1.0): eliminates 1.73x muddy haze compounding!
+    return float4(detail * 0.44f + blurred * 0.48f, 1.0f);
 }
 
 // ============================================================================
 // PASS 4: FINAL ACES FILMIC COMPOSITE + TOUCH SHOCKWAVE + BLUE-NOISE DITHER
 // ============================================================================
 static inline float3 vizACESFilmic(float3 x) {
-    // Narkowicz ACES Filmic curve with delicate incandescent white highlight roll-off
     float maxCh = max(x.r, max(x.g, x.b));
-    if (maxCh > 1.05f) {
-        float lift = clamp((maxCh - 1.05f) * 0.35f, 0.0f, 0.68f);
+    if (maxCh > 1.65f) {
+        float lift = clamp((maxCh - 1.65f) * 0.16f, 0.0f, 0.36f);
         x = mix(x, float3(maxCh), lift);
     }
     const float a = 2.51f;
@@ -2223,21 +2159,23 @@ fragment float4 visualizerCompositeFragment(
     float3 scene = sceneTex.sample(kVizLinearSampler, uv).rgb;
     float3 bloom = bloomTex.sample(kVizLinearSampler, uv).rgb;
 
-    float bloomGain = clamp(u.fxParams.y, 0.0f, 1.5f) * (0.58f + u.fxParams.x * 0.14f);
+    // Restrained crisp optical bloom gain (preserves jewel contrast and needle-thin filaments!)
+    float bloomGain = clamp(u.fxParams.y, 0.0f, 1.5f) * (0.28f + u.fxParams.x * 0.08f);
     float3 hdr = scene + bloom * bloomGain;
 
     // Interactive Touch Resonance Shockwave (fluid iridescent energy wave on tap/drag)
     float tStr = clamp(u.touchAndVU.z, 0.0f, 1.0f);
     if (tStr > 0.005f) {
         float2 tUV = u.touchAndVU.xy;
-        float2 dT = float2((uv.x - tUV.x) * aspect, uv.y - tUV.y);
+        float minDim = min(aspect, 1.0f);
+        float2 dT = float2((uv.x - tUV.x) * aspect, uv.y - tUV.y) / minDim;
         float dist = length(dT);
-        float waveR = (1.0f - tStr) * 0.38f + 0.03f;
+        float waveR = (1.0f - tStr) * 0.42f + 0.03f;
         float ring = exp(-pow(abs(dist - waveR) / 0.024f, 2.0f));
         float razor = exp(-pow(abs(dist - waveR) / 0.005f, 2.0f));
         float coreAura = exp(-pow(dist / 0.12f, 2.0f));
-        hdr += u.glowA.rgb * (ring * 0.52f + coreAura * 0.24f) * tStr
-             + mix(u.highlight.rgb, float3(1.0f), 0.7f) * razor * 0.65f * tStr;
+        hdr += u.glowA.rgb * (ring * 0.45f + coreAura * 0.20f) * tStr
+             + mix(u.highlight.rgb, float3(1.0f), 0.7f) * razor * 0.55f * tStr;
     }
 
     // Subtle photographic OLED border vignette

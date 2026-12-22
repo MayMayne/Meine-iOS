@@ -401,15 +401,15 @@ final class AudioVisualizerMetalPipelineHub: @unchecked Sendable {
             }
         }
 
-        // PASS 2A: Bright-Pass Prefilter + Downsample 1/2
+        // PASS 2A: High-Threshold Bright-Pass Prefilter + Downsample 1/2 (Only true incandescent cores bloom!)
         do {
             let dst = targets.bloomDown[0]
             var bp = VisualizerBloomPassParams(
                 texelAndThreshold: SIMD4<Float>(
                     1.0 / max(Float(sceneTex.width), 1.0),
                     1.0 / max(Float(sceneTex.height), 1.0),
-                    0.52,
-                    1.25
+                    0.88,
+                    1.00
                 )
             )
             let rp = MTLRenderPassDescriptor()
@@ -434,7 +434,7 @@ final class AudioVisualizerMetalPipelineHub: @unchecked Sendable {
                     1.0 / max(Float(src.width), 1.0),
                     1.0 / max(Float(src.height), 1.0),
                     0.0,
-                    1.15
+                    1.00
                 )
             )
             let rp = MTLRenderPassDescriptor()
@@ -463,7 +463,7 @@ final class AudioVisualizerMetalPipelineHub: @unchecked Sendable {
                     1.0 / max(Float(lowSrc.width), 1.0),
                     1.0 / max(Float(lowSrc.height), 1.0),
                     0.0,
-                    1.05
+                    0.95
                 )
             )
             let rp = MTLRenderPassDescriptor()
@@ -728,7 +728,7 @@ struct AudioVisualizerMetalView: UIViewRepresentable {
             )
             var uniforms = VisualizerMetalMath.makeUniforms(
                 viewportPixels: CGSize(width: renderW, height: renderH),
-                dpiScale: Float(max(view.contentScaleFactor, 1.0)),
+                dpiScale: Float(max(view.contentScaleFactor * scaleCap, 1.0)),
                 preset: preset,
                 colors: colors,
                 state: runtime,

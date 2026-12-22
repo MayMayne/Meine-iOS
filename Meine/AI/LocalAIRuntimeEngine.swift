@@ -267,28 +267,50 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         "XI": 11, "XII": 12, "XIII": 13, "XIV": 14, "XV": 15, "XVI": 16, "XVII": 17, "XVIII": 18, "XIX": 19, "XX": 20
     ]
 
-    /// High-frequency Vietnamese grammatical function words that `espeak-ng -v vi` marks with secondary stress (`ˌ`)
-    /// instead of primary stress (`ˈ`), producing natural flowing rhythm rather than robotic staccato syllables.
-    private static let functionWords: Set<String> = [
-        "là", "của", "và", "đã", "sẽ", "bị", "được", "không", "có", "một",
-        "những", "các", "trong", "với", "cho", "để", "từ", "này", "đó", "thì",
-        "mà", "như", "rồi", "cũng", "vẫn", "lại", "rất", "quá", "mọi", "từng",
-        "ở", "đến", "về", "ra", "vào", "lên", "xuống", "qua", "theo", "bởi",
-        "vì", "nếu", "tuy", "nhưng", "hoặc", "hay", "còn", "đang", "vừa", "mới",
-        "khi", "lúc", "sau", "trước", "nên", "vậy", "thế", "nhỉ", "nhé", "ạ"
+    /// True unstressed Vietnamese particles that `espeak-ng -v vi` genuinely marks with secondary stress (`ˌ`).
+    /// Content/adverb words (`quá`, `rất`, `trong`, `lại`, `rồi`, `một`, `này`, `đó`, ...) MUST retain primary stress (`ˈ`)
+    /// so neural duration predictors never compress or swallow them!
+    static let functionWords: Set<String> = [
+        "là", "không", "đã", "nhưng", "chưa", "như"
     ]
+
+    /// Expressive prosody multipliers derived from sentence-final punctuation (`!`, `?`, `...`, `.`, `,`).
+    struct ExpressiveClauseProsody: Sendable {
+        var speedMultiplier: Double   // applied to speed (or inverse lengthScale)
+        var noiseScaleDelta: Double   // vocal expressiveness / energy variation
+        var noiseWDelta: Double       // rhythm / duration dynamism
+    }
+
+    static func expressiveProsody(for clause: String) -> ExpressiveClauseProsody {
+        let t = clause.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasSuffix("...") || t.hasSuffix("…") {
+            return ExpressiveClauseProsody(speedMultiplier: 0.94, noiseScaleDelta: -0.04, noiseWDelta: 0.04)
+        }
+        if t.hasSuffix("!") {
+            return ExpressiveClauseProsody(speedMultiplier: 1.04, noiseScaleDelta: 0.07, noiseWDelta: 0.05)
+        }
+        if t.hasSuffix("?") {
+            return ExpressiveClauseProsody(speedMultiplier: 1.01, noiseScaleDelta: 0.04, noiseWDelta: 0.07)
+        }
+        return ExpressiveClauseProsody(speedMultiplier: 1.0, noiseScaleDelta: 0.0, noiseWDelta: 0.0)
+    }
 
     func normalizeVietnameseText(_ raw: String) -> String {
         var s = Self.expandVietnameseAcronyms(raw.precomposedStringWithCanonicalMapping)
             .replacingOccurrences(of: "\u{00A0}", with: " ")
-            .replacingOccurrences(of: "…", with: ".")
-            .replacingOccurrences(of: "...", with: ".")
+            .replacingOccurrences(of: "…", with: "...")
             .replacingOccurrences(of: "—", with: ", ")
             .replacingOccurrences(of: "–", with: " - ")
             .replacingOccurrences(of: "°C", with: " độ xê ")
             .replacingOccurrences(of: "°c", with: " độ xê ")
             .replacingOccurrences(of: "km/h", with: " ki lô mét trên giờ ")
             .replacingOccurrences(of: " & ", with: " và ")
+            .replacingOccurrences(of: "[cười]", with: " ① ", options: .caseInsensitive)
+            .replacingOccurrences(of: "[chuckle]", with: " ① ", options: .caseInsensitive)
+            .replacingOccurrences(of: "[thở dài]", with: " ② ", options: .caseInsensitive)
+            .replacingOccurrences(of: "[sigh]", with: " ② ", options: .caseInsensitive)
+            .replacingOccurrences(of: "[hắng giọng]", with: " ③ ", options: .caseInsensitive)
+            .replacingOccurrences(of: "[clear throat]", with: " ③ ", options: .caseInsensitive)
 
         // Roman numerals after chapter/volume nouns: "Chương IV" -> "Chương bốn"
         if let romRx = try? NSRegularExpression(pattern: #"(?i)\b(chương|tập|phần|quyển|hồi|mục)\s+([IVX]{1,5})\b"#) {
@@ -376,6 +398,17 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Ensures every clause ends with clear punctuation so neural duration predictors cleanly articulate
+    /// the final Vietnamese syllable instead of cutting off or swallowing it (matching official VieNeu `punc_norm`).
+    private static func ensureClauseTerminalPunctuation(_ text: String, fallback: Character) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last else { return trimmed }
+        if ",.!?;:…".contains(last) {
+            return trimmed
+        }
+        return trimmed + String(fallback)
+    }
+
     func splitIntoSynthesisClauses(
         _ raw: String,
         maxChars: Int = 145,
@@ -389,53 +422,65 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         var results: [(clause: String, pauseMs: Int)] = []
         var buffer = ""
 
-        func flushBuffer(pauseMs: Int) {
+        func flushBuffer(pauseMs: Int, terminalFallback: Character = ".") {
             let t = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
             buffer = ""
             guard !t.isEmpty else { return }
             let activeLimit = results.isEmpty ? safeFirstMax : safeMax
             if t.count <= activeLimit {
-                results.append((t, pauseMs))
+                results.append((Self.ensureClauseTerminalPunctuation(t, fallback: terminalFallback), pauseMs))
                 return
             }
-            // Word-wrap long clauses cleanly (respecting Clause 0 <= safeFirstMax and subsequent <= safeMax)
+            // Word-wrap long clauses cleanly and append trailing `,` to intermediate wraps so the final syllable is never clipped!
             let words = t.split(separator: " ")
             var sub = ""
             for w in words {
                 let currentLimit = results.isEmpty ? safeFirstMax : safeMax
                 if !sub.isEmpty && sub.count + 1 + w.count > currentLimit {
-                    results.append((sub, 90))
+                    results.append((Self.ensureClauseTerminalPunctuation(sub, fallback: ","), 110))
                     sub = String(w)
                 } else {
                     sub = sub.isEmpty ? String(w) : "\(sub) \(w)"
                 }
             }
             if !sub.isEmpty {
-                results.append((sub, pauseMs))
+                results.append((Self.ensureClauseTerminalPunctuation(sub, fallback: terminalFallback), pauseMs))
             }
         }
 
         let chars = Array(cleaned)
-        for i in chars.indices {
+        var i = 0
+        while i < chars.count {
             let ch = chars[i]
+            // Preserve multi-dot ellipsis "..." as an expressive reflective boundary (420ms pause!)
+            if ch == "." && i + 2 < chars.count && chars[i + 1] == "." && chars[i + 2] == "." {
+                buffer.append("...")
+                i += 3
+                while i < chars.count && chars[i] == "." { i += 1 }
+                flushBuffer(pauseMs: 420)
+                continue
+            }
             buffer.append(ch)
             let isFirstClause = results.isEmpty
             let minCommaBreak = isFirstClause ? 28 : 48
-            if ch == "." || ch == "!" || ch == "?" || ch == "\n" {
-                flushBuffer(pauseMs: 280)
+            if ch == "!" || ch == "?" {
+                flushBuffer(pauseMs: 340)
+            } else if ch == "." || ch == "\n" {
+                flushBuffer(pauseMs: 300)
             } else if ch == ";" || ch == ":" {
                 if !isFirstClause || buffer.count >= 28 {
-                    flushBuffer(pauseMs: 200)
+                    flushBuffer(pauseMs: 230, terminalFallback: ",")
                 }
             } else if ch == "," && buffer.count >= minCommaBreak {
-                flushBuffer(pauseMs: 140)
+                flushBuffer(pauseMs: 155, terminalFallback: ",")
             } else if ch == "-" && isFirstClause && buffer.count >= 28
                         && i > 0 && chars[i - 1] == " "
                         && i + 1 < chars.count && chars[i + 1] == " " {
-                flushBuffer(pauseMs: 140)
+                flushBuffer(pauseMs: 165, terminalFallback: ",")
             }
+            i += 1
         }
-        flushBuffer(pauseMs: 0)
+        flushBuffer(pauseMs: 0, terminalFallback: ".")
         return results
     }
 
@@ -458,11 +503,14 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         }
 
         for ch in normalized {
-            if ch.isLetter {
-                currentWord.append(ch)
-            } else if ",.!?;:-".contains(ch) {
+            if ch == "①" || ch == "②" || ch == "③" {
                 flushWord()
-                let mappedPunct: String = (ch == ";" || ch == ":") ? "," : String(ch)
+                tokens.append(String(ch))
+            } else if ch.isLetter {
+                currentWord.append(ch)
+            } else if ",.!?;:-…".contains(ch) {
+                flushWord()
+                let mappedPunct: String = (ch == ";" || ch == ":") ? "," : (ch == "…" ? "." : String(ch))
                 if tokens.last != mappedPunct {
                     tokens.append(mappedPunct)
                 }
@@ -843,9 +891,10 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
           buf[i] = y;
         }
 
-        // 2. Clean energy-guided leading/trailing silence trim preserving 24ms breathing margin
+        // 2. Gentle energy-guided leading/trailing silence trim preserving 65ms breathing margin
+        //    (low 0.0018 RMS threshold preserves soft Vietnamese initial consonants h/kh/ph/th/s and final tails!)
         const win = Math.max(64, Math.floor(sr * 0.015));
-        const margin = Math.floor(sr * 0.024);
+        const margin = Math.floor(sr * 0.065);
         let startIdx = 0;
         let endIdx = rawN;
         if (rawN > win * 4) {
@@ -858,7 +907,7 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
               e += v * v;
             }
             const rmsW = Math.sqrt(e / win);
-            if (rmsW > 0.0065) {
+            if (rmsW > 0.0018) {
               if (firstActive === -1) firstActive = pos;
               lastActive = pos + win;
             }
@@ -894,8 +943,8 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
 
         // 4. Raised-cosine (Hann) edge fades + smooth soft-knee true-peak limiter (zero digital clipping!)
         const pcm = new Int16Array(n);
-        const fadeIn = Math.min(Math.max(fadeSamples || Math.floor(sr * 0.010), 64), Math.floor(n / 4));
-        const fadeOut = Math.min(Math.max(Math.floor(sr * 0.016), fadeIn), Math.floor(n / 4));
+        const fadeIn = Math.min(Math.max(fadeSamples || Math.floor(sr * 0.006), 48), Math.floor(n / 6));
+        const fadeOut = Math.min(Math.max(Math.floor(sr * 0.012), fadeIn), Math.floor(n / 6));
         const knee = 0.84;
         const head = 0.11; // soft ceiling 0.95 (-0.45 dBFS)
 
@@ -2582,45 +2631,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: sampleRate)
 
         case .meineClone(let pack):
-            if let standalonePaths = await LocalAIModelManager.ensureStandaloneONNXIfAvailable(for: pack),
-               let voiceCfg = try? loadPiperVoiceConfig(jsonURL: standalonePaths.json, cacheKey: "meine:\(pack.id)") {
-                var combinedPCM = Data()
-                let safePackID = pack.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pack.id
-                let modelURL = "\(LocalONNXSchemeHandler.scheme)://voices/\(safePackID)/model.onnx"
-                for (idx, item) in clauses.enumerated() {
-                    try Task.checkCancellation()
-                    let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
-                    let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
-                    guard ids.count > 3 else { continue }
-                    let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
-                    let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
-                        "runTTSVN",
-                        payload: [
-                            "voiceID": pack.id,
-                            "modelURL": modelURL,
-                            "sampleRate": voiceCfg.sampleRate,
-                            "ids": ids,
-                            "noiseScale": voiceCfg.noiseScale,
-                            "lengthScale": voiceCfg.lengthScale / clampedSpeed,
-                            "noiseW": voiceCfg.noiseW
-                        ],
-                        priority: jobPriority
-                    )
-                    if let b64 = resp["pcm16Base64"] as? String,
-                       let pcmChunk = Data(base64Encoded: b64) {
-                        combinedPCM.append(pcmChunk)
-                        if idx < clauses.count - 1 && item.pauseMs > 0 {
-                            let silenceSamples = (voiceCfg.sampleRate * item.pauseMs) / 1_000
-                            combinedPCM.append(Data(count: silenceSamples * 2))
-                        }
-                    }
-                }
-                guard !combinedPCM.isEmpty else {
-                    throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Meine (\(pack.displayName)) không tạo ra dữ liệu âm thanh.")
-                }
-                return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: voiceCfg.sampleRate)
-            }
-
+            // PRIMARY STUDIO PATH: When VieNeu-TTS v3 Nano (24kHz Flow-Matching) is installed and exact Kaldi
+            // `vieneu_voice.json` exists, prefer it FIRST — delivers 24kHz authentic voice signature, rich natural emotion, and zero buzz.
             let vieNeuReady = await MainActor.run {
                 LocalAIModelManager.shared.installedPackIDs.contains("vieneu-tts-v3-nano")
             }
@@ -2632,6 +2644,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                     let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
                     let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
                     guard ids.count > 2 else { continue }
+                    let prosody = VietnameseIPAEngine.expressiveProsody(for: item.clause)
+                    let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                     let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                         "runVieNeu",
@@ -2639,7 +2653,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "voicePackID": pack.id,
                             "voice": pack.displayName,
                             "ids": ids,
-                            "speed": clampedSpeed,
+                            "speed": clauseSpeed,
                             "steps": 14,
                             "cfg": 3.0,
                             "sway": 0.0,
@@ -2659,6 +2673,50 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 if !combinedPCM.isEmpty {
                     return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: sampleRate)
                 }
+            }
+
+            // STANDALONE STUDIO v3 PATH: Dedicated on-device VITS ONNX model (`meine_nang.onnx` / `meine_mua.onnx`)
+            if let standalonePaths = await LocalAIModelManager.ensureStandaloneONNXIfAvailable(for: pack),
+               let voiceCfg = try? loadPiperVoiceConfig(jsonURL: standalonePaths.json, cacheKey: "meine:\(pack.id)") {
+                var combinedPCM = Data()
+                let safePackID = pack.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pack.id
+                let modelURL = "\(LocalONNXSchemeHandler.scheme)://voices/\(safePackID)/model.onnx"
+                for (idx, item) in clauses.enumerated() {
+                    try Task.checkCancellation()
+                    let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                    let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
+                    guard ids.count > 3 else { continue }
+                    let prosody = VietnameseIPAEngine.expressiveProsody(for: item.clause)
+                    let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
+                    let clauseNoiseScale = max(0.45, min(0.85, voiceCfg.noiseScale + prosody.noiseScaleDelta))
+                    let clauseNoiseW = max(0.55, min(0.95, voiceCfg.noiseW + prosody.noiseWDelta))
+                    let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                    let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
+                        "runTTSVN",
+                        payload: [
+                            "voiceID": pack.id,
+                            "modelURL": modelURL,
+                            "sampleRate": voiceCfg.sampleRate,
+                            "ids": ids,
+                            "noiseScale": clauseNoiseScale,
+                            "lengthScale": clauseLengthScale,
+                            "noiseW": clauseNoiseW
+                        ],
+                        priority: jobPriority
+                    )
+                    if let b64 = resp["pcm16Base64"] as? String,
+                       let pcmChunk = Data(base64Encoded: b64) {
+                        combinedPCM.append(pcmChunk)
+                        if idx < clauses.count - 1 && item.pauseMs > 0 {
+                            let silenceSamples = (voiceCfg.sampleRate * item.pauseMs) / 1_000
+                            combinedPCM.append(Data(count: silenceSamples * 2))
+                        }
+                    }
+                }
+                guard !combinedPCM.isEmpty else {
+                    throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Meine (\(pack.displayName)) không tạo ra dữ liệu âm thanh.")
+                }
+                return Self.wrapPCM16MonoInWAV(pcmData: combinedPCM, sampleRate: voiceCfg.sampleRate)
             }
 
             let signature = referenceVoiceSignature(for: pack)
@@ -2958,38 +3016,35 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         continuation.finish()
 
                     case .meineClone(let pack):
-                        if let standalonePaths = await LocalAIModelManager.ensureStandaloneONNXIfAvailable(for: pack),
-                           let voiceCfg = try? self.loadPiperVoiceConfig(jsonURL: standalonePaths.json, cacheKey: "meine:\(pack.id)") {
-                            let sampleRate = voiceCfg.sampleRate
-                            let safePackID = pack.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pack.id
-                            let modelURL = "\(LocalONNXSchemeHandler.scheme)://voices/\(safePackID)/model.onnx"
-                            var prepared: [(ids: [Int], pauseMs: Int)] = []
-                            prepared.reserveCapacity(rawClauses.count)
-                            for item in rawClauses {
+                        // PRIMARY STUDIO PATH: Prefer VieNeu-TTS v3 Nano (24kHz Flow-Matching) whenever installed!
+                        let vieNeuReady = await MainActor.run {
+                            LocalAIModelManager.shared.installedPackIDs.contains("vieneu-tts-v3-nano")
+                        }
+                        if vieNeuReady, await LocalAIModelManager.ensureVieNeuEmbeddingIfAvailable(for: pack) != nil {
+                            let sampleRate = 24_000
+                            let prepared: [(ids: [Int], pauseMs: Int, clause: String)] = rawClauses.compactMap { item in
                                 let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
-                                let ids = VietnameseIPAEngine.shared.encodeForTTSVN(
-                                    ipa: ipa,
-                                    phonemeIDMap: voiceCfg.phonemeIDMap
-                                )
-                                if ids.count > 3 {
-                                    prepared.append((ids, item.pauseMs))
-                                }
+                                let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
+                                return ids.count > 2 ? (ids: ids, pauseMs: item.pauseMs, clause: item.clause) : nil
                             }
                             if !prepared.isEmpty {
                                 let total = prepared.count
                                 for (idx, entry) in prepared.enumerated() {
                                     try Task.checkCancellation()
+                                    let prosody = VietnameseIPAEngine.expressiveProsody(for: entry.clause)
+                                    let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                                     let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
-                                        "runTTSVN",
+                                        "runVieNeu",
                                         payload: [
-                                            "voiceID": pack.id,
-                                            "modelURL": modelURL,
-                                            "sampleRate": voiceCfg.sampleRate,
+                                            "voicePackID": pack.id,
+                                            "voice": pack.displayName,
                                             "ids": entry.ids,
-                                            "noiseScale": voiceCfg.noiseScale,
-                                            "lengthScale": voiceCfg.lengthScale / clampedSpeed,
-                                            "noiseW": voiceCfg.noiseW
+                                            "speed": clauseSpeed,
+                                            "steps": 14,
+                                            "cfg": 3.0,
+                                            "sway": 0.0,
+                                            "seedOffset": idx * 97
                                         ],
                                         priority: jobPriority
                                     )
@@ -3018,32 +3073,43 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             }
                         }
 
-                        let vieNeuReady = await MainActor.run {
-                            LocalAIModelManager.shared.installedPackIDs.contains("vieneu-tts-v3-nano")
-                        }
-                        if vieNeuReady, await LocalAIModelManager.ensureVieNeuEmbeddingIfAvailable(for: pack) != nil {
-                            let sampleRate = 24_000
-                            let prepared: [(ids: [Int], pauseMs: Int)] = rawClauses.compactMap { item in
+                        // STANDALONE STUDIO v3 PATH: Dedicated on-device VITS ONNX model (`meine_nang.onnx` / `meine_mua.onnx`)
+                        if let standalonePaths = await LocalAIModelManager.ensureStandaloneONNXIfAvailable(for: pack),
+                           let voiceCfg = try? self.loadPiperVoiceConfig(jsonURL: standalonePaths.json, cacheKey: "meine:\(pack.id)") {
+                            let sampleRate = voiceCfg.sampleRate
+                            let safePackID = pack.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pack.id
+                            let modelURL = "\(LocalONNXSchemeHandler.scheme)://voices/\(safePackID)/model.onnx"
+                            var prepared: [(ids: [Int], pauseMs: Int, clause: String)] = []
+                            prepared.reserveCapacity(rawClauses.count)
+                            for item in rawClauses {
                                 let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
-                                let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
-                                return ids.count > 2 ? (ids: ids, pauseMs: item.pauseMs) : nil
+                                let ids = VietnameseIPAEngine.shared.encodeForTTSVN(
+                                    ipa: ipa,
+                                    phonemeIDMap: voiceCfg.phonemeIDMap
+                                )
+                                if ids.count > 3 {
+                                    prepared.append((ids, item.pauseMs, item.clause))
+                                }
                             }
                             if !prepared.isEmpty {
                                 let total = prepared.count
                                 for (idx, entry) in prepared.enumerated() {
                                     try Task.checkCancellation()
+                                    let prosody = VietnameseIPAEngine.expressiveProsody(for: entry.clause)
+                                    let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
+                                    let clauseNoiseScale = max(0.45, min(0.85, voiceCfg.noiseScale + prosody.noiseScaleDelta))
+                                    let clauseNoiseW = max(0.55, min(0.95, voiceCfg.noiseW + prosody.noiseWDelta))
                                     let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
-                                        "runVieNeu",
+                                        "runTTSVN",
                                         payload: [
-                                            "voicePackID": pack.id,
-                                            "voice": pack.displayName,
+                                            "voiceID": pack.id,
+                                            "modelURL": modelURL,
+                                            "sampleRate": voiceCfg.sampleRate,
                                             "ids": entry.ids,
-                                            "speed": clampedSpeed,
-                                            "steps": 14,
-                                            "cfg": 3.0,
-                                            "sway": 0.0,
-                                            "seedOffset": idx * 97
+                                            "noiseScale": clauseNoiseScale,
+                                            "lengthScale": clauseLengthScale,
+                                            "noiseW": clauseNoiseW
                                         ],
                                         priority: jobPriority
                                     )
