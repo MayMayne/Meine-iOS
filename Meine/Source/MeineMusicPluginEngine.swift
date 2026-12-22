@@ -6175,7 +6175,7 @@ enum MeineNativeMusicEngine {
     private static let hardRejectVersionTagRegexes: [NSRegularExpression] = [
         "instrumental", "karaoke", "off vocal", "mashup", "medley", "remix", "sped up", "speed up",
         "slowed", "nightcore", "vinahouse", "cover", "remake", "lofi", "lo-fi", "short #", "short version",
-        "r&b version", "metal", "rock version", "live"
+        "r&b version", "metal", "rock version"
     ].compactMap { noise in
         try? NSRegularExpression(pattern: "(?:^|[^\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: noise) + "(?:$|[^\\p{L}\\p{N}])", options: [.caseInsensitive])
     }
@@ -6671,9 +6671,14 @@ enum MeineNativeMusicEngine {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty || c.isEmpty { return 0 }
 
-        // Diacritic consistency multiplier when BOTH sides have Vietnamese accents (blocks "Mưa" == "Mua" / "Mùa"!)
+        // Diacritic consistency multiplier:
+        // - When BOTH sides have Vietnamese accents, require accented-token consistency (blocks "Mưa" vs "Mùa").
+        // - When a single-word accented Vietnamese target ("Mưa") meets an unaccented single-word candidate ("Mua"),
+        //   block the collision because stripping accents flips the word's meaning completely.
         var diacriticFactor = 1.0
-        if containsVietnameseDiacritics(tRaw) && containsVietnameseDiacritics(cRaw) {
+        let tHasVi = containsVietnameseDiacritics(tRaw)
+        let cHasVi = containsVietnameseDiacritics(cRaw)
+        if tHasVi && cHasVi {
             let ta = normalizeAccentedTokens(tRaw)
             let ca = normalizeAccentedTokens(cRaw)
             if !ta.isEmpty && !ca.isEmpty {
@@ -6687,6 +6692,12 @@ enum MeineNativeMusicEngine {
                         diacriticFactor = 0.82
                     }
                 }
+            }
+        } else if tHasVi && !cHasVi {
+            let tWords = normalizeTokens(t)
+            let cWords = normalizeTokens(c)
+            if tWords.count == 1 && cWords.count == 1 {
+                diacriticFactor = 0.55
             }
         }
 
@@ -6838,12 +6849,16 @@ enum MeineNativeMusicEngine {
 
         if let td = targetDuration, let cd = candidateDuration, td > 15, cd > 15 {
             let diff = abs(td - cd)
-            // Strict ±22s gate (was ±45s which let wrong songs & extended/short versions collide!)
-            guard diff <= 22.0 else { return nil }
+            // Confidence-adaptive duration gate:
+            // - Exact title + exact artist (e.g. YouTube MV with 30–45s cinematic intro): allow up to ±45s with graduated penalty.
+            // - Partial/fuzzy matches: enforce strict ±22s gate so wrong songs never collide!
+            let maxAllowedDiff: Double = (tScore >= 0.96 && aScore >= 0.92) ? 45.0 : 22.0
+            guard diff <= maxAllowedDiff else { return nil }
             if diff <= 3.5 { score += 26.0 - diff * 2.5 }
             else if diff <= 9.0 { score += 12.0 - (diff - 3.5) * 1.1 }
             else if diff <= 15.0 { score -= (diff - 9.0) * 1.8 }
-            else { score -= 11.0 + (diff - 15.0) * 1.6 }
+            else if diff <= 22.0 { score -= 11.0 + (diff - 15.0) * 1.6 }
+            else { score -= 22.0 + (diff - 22.0) * 0.45 }
         }
 
         for rx in Self.trackNoiseWordRegexes {
