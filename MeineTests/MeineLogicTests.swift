@@ -15838,11 +15838,11 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(ipaClause.contains("14:30"), "Clock times must expand to spoken Vietnamese")
         XCTAssertFalse(ipaClause.contains("°C"), "Temperature symbols must expand to độ C")
 
-        // 6. Giọng Meine v3 Studio release URLs & Studio 5 257h BigVGAN-Snake pack catalog routing
+        // 6. Giọng Meine v4 Studio release URLs & Studio 5 257h BigVGAN-Snake pack catalog routing
         let nang = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-tiktok-vi" })
         let mua = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-nomadland-vi" })
-        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v3") == true)
-        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v3") == true)
+        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v4") == true)
+        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v4") == true)
         XCTAssertTrue(nang?.onnxModelURL?.hasSuffix("/meine_nang.onnx") == true)
         XCTAssertTrue(mua?.onnxModelURL?.hasSuffix("/meine_mua.onnx") == true)
 
@@ -15989,8 +15989,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertGreaterThan(questionProsody.noiseWDelta, 0.0)
         XCTAssertLessThan(ellipsisProsody.speedMultiplier, 1.0)
 
-        XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v3"))
-        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v3-studio")
+        XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v4"))
+        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v4-studio")
         XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v3-kaldi")
 
         // 3. Compact, Crisp, Restrained-Bloom Metal GPU Visualizers (24 Presets, 8 Palettes)
@@ -16001,5 +16001,195 @@ final class MeineLogicTests: XCTestCase {
             XCTAssertLessThanOrEqual(preset.gpuBloomStrength, 0.90, "\(preset.rawValue) bloom too blown-out")
         }
     }
+
+    func testV6613MangaTypesettingContextMemoryLyricsEditorAndDNSFallback() throws {
+        // 1. Manga Comic-Only Font Distribution (Zero UI sans-serif / book serif leaks!)
+        let nonComicForbidden: Set<String> = ["BeVietnamPro-Bold", "BeVietnamPro-Black", "Lora-Italic", "PlayfairDisplay-Regular", "PatrickHand-Regular"]
+        for sig in MangaSourceFontSignature.allCases {
+            let fontRec = CustomFontManager.defaultFont(forSourceSignature: sig)
+            XCTAssertNotNil(fontRec, "Every manga signature \(sig.rawValue) must resolve to a bundled comic font")
+            if let ps = fontRec?.postScriptName {
+                XCTAssertFalse(nonComicForbidden.contains(ps), "Signature \(sig.rawValue) must not use non-comic font \(ps)")
+                XCTAssertTrue(ps.hasPrefix("UEE-") || ps.hasPrefix("SJ"), "Signature \(sig.rawValue) should use bundled comic font, got \(ps)")
+            }
+        }
+
+        // 2. Meaningless Interjections & Pure SFX Filtering (Never Translate or Overlay!)
+        for junk in ["mm", "mmm...", "uog", "hmm", "aaaa", "agh", "ahh!", "Hh.", "uh...", "ngh", "んっ", "あっ", "음", "嗯", "ざ", "キャハハ"] {
+            XCTAssertTrue(
+                MangaDialogueDetectorV2.isMeaninglessVocalizationOrInterjection(junk),
+                "Meaningless vocalization/SFX '\(junk)' must be skipped"
+            )
+        }
+        let sampleBox = CGRect(x: 0.2, y: 0.2, width: 0.14, height: 0.08)
+        XCTAssertTrue(
+            MangaDialogueDetectorV2.isProbableSFX(
+                text: "VDA",
+                lineRects: [sampleBox],
+                containerRect: sampleBox,
+                isEnclosedBalloon: false,
+                pageWidth: 1000,
+                aspect: 1.45
+            ),
+            "Stray 3-letter floating OCR noise 'VDA' must be skipped"
+        )
+        XCTAssertTrue(
+            MangaDialogueDetectorV2.isProbableSFX(
+                text: "Hh.",
+                lineRects: [sampleBox],
+                containerRect: sampleBox,
+                isEnclosedBalloon: true,
+                pageWidth: 1000,
+                aspect: 1.45
+            ),
+            "Meaningless breath 'Hh.' must be skipped even inside an enclosed bubble"
+        )
+        for realSpeech in ["What?", "Really?", "Wait!", "Cái gì?", "はい！", "뭐", "응", "Tôi xem anime..."] {
+            XCTAssertFalse(
+                MangaDialogueDetectorV2.isMeaninglessVocalizationOrInterjection(realSpeech),
+                "Real dialogue '\(realSpeech)' must NOT be discarded"
+            )
+        }
+        let skippedStyle = MangaBubbleStyleClassifier.classify(
+            originalText: "Hh.",
+            translatedText: "Hh.",
+            shape: .oval,
+            bgLuminance: 0.98,
+            bgConfidence: 0.95,
+            relativeScale: 1.0
+        )
+        XCTAssertTrue(skippedStyle.skipOverlay)
+        let sfxStyle = MangaBubbleStyleClassifier.classify(
+            originalText: "キャハハ",
+            translatedText: "Rê",
+            shape: .floating,
+            bgLuminance: 0.95,
+            bgConfidence: 0.80,
+            relativeScale: 1.0
+        )
+        XCTAssertTrue(sfxStyle.skipOverlay)
+
+        let parsedSkip = MangaTranslatorV2.parseTaggedNumberedResponse("[1|dialogue] Xin chào!\n[2|skip] SKIP", expectedCount: 2)
+        XCTAssertEqual(parsedSkip[1]?.text, "Xin chào!")
+        XCTAssertEqual(parsedSkip[2]?.role, .sfx)
+
+        // ALL-CAPS regular dialogue normalization on mixed-case comic font
+        let normalizedFit = MangaCoreTextTypesetterV2.fitAndBalance(
+            text: "CÁI GÌ ĐANG DIỄN RA?",
+            boxSize: CGSize(width: 140, height: 80),
+            postScriptName: "UEE-CCPulpFictionMedium",
+            role: .dialogue,
+            emphasis: .normal,
+            alignment: .center,
+            fontScale: 1.0,
+            isAllCapsFont: false,
+            shape: .oval
+        )
+        XCTAssertEqual(normalizedFit.displayText.replacingOccurrences(of: "\n", with: " "), "Cái gì đang diễn ra?")
+
+        // 3. Toggleable Persistent AI Story Context Memory (Manga + Novels)
+        var mangaCfg = MangaTranslationSettings()
+        XCTAssertTrue(mangaCfg.autoStoryContextMemory)
+        mangaCfg.autoStoryContextMemory = false
+        let mangaDecoded = try JSONDecoder().decode(MangaTranslationSettings.self, from: JSONEncoder().encode(mangaCfg))
+        XCTAssertFalse(mangaDecoded.autoStoryContextMemory)
+
+        var novelCfg = NovelReaderDefaults()
+        XCTAssertTrue(novelCfg.autoStoryContextMemory)
+        novelCfg.autoStoryContextMemory = false
+        let novelDecoded = try JSONDecoder().decode(NovelReaderDefaults.self, from: JSONEncoder().encode(novelCfg))
+        XCTAssertFalse(novelDecoded.autoStoryContextMemory)
+
+        let rawJSON = """
+        ```json
+        {
+          "genre": "Học đường hài hước",
+          "synopsis": "Midori mới chuyển trường và làm quen với Jori trong lớp học.",
+          "pronoun_rules": "Midori gọi Jori là cậu, xưng tớ",
+          "characters": [
+            {"orig": "Midori", "vi": "Midori", "pronoun": "nữ, xưng tớ/cậu"},
+            {"orig": "Jori", "vi": "Jori", "pronoun": "nam, otaku"}
+          ]
+        }
+        ```
+        """
+        let delta = StoryContextMemoryEngine.parseExtractionJSON(rawJSON)
+        XCTAssertNotNil(delta)
+        let baseCtx = StoryAIContext(
+            storyID: "manga-test-1",
+            glossary: ["Midori": "Midori"],
+            glossaryEntries: [GlossaryEntry(original: "Midori", translated: "Midori", pronoun: "")],
+            genrePrompt: "",
+            pronounRules: "",
+            storySynopsis: ""
+        )
+        let merged = StoryContextMemoryEngine.mergeExtractedDelta(into: baseCtx, delta: delta!)
+        XCTAssertEqual(merged.genrePrompt, "Học đường hài hước")
+        XCTAssertTrue(merged.storySynopsis.contains("Midori mới chuyển trường"))
+        XCTAssertTrue(merged.pronounRules.contains("Midori gọi Jori"))
+        XCTAssertEqual(merged.glossaryEntries.count, 2, "Duplicate 'Midori' must merge instead of duplicating")
+        XCTAssertEqual(merged.glossaryEntries.first(where: { $0.original == "Midori" })?.pronoun, "nữ, xưng tớ/cậu")
+
+        // 4. DNS-Off Automatic Lyrics DoH Fallback & Timing Offset Precision
+        XCTAssertTrue(MeineLyricsDoHTransport.shouldFallbackToDoH(for: URLError(.cannotFindHost)))
+        XCTAssertTrue(MeineLyricsDoHTransport.shouldFallbackToDoH(for: URLError(.timedOut)))
+        XCTAssertFalse(MeineLyricsDoHTransport.shouldFallbackToDoH(for: CancellationError()))
+
+        var testReq = URLRequest(url: URL(string: "https://lrclib.net/api/get?track_name=Test")!)
+        testReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        let wire = MeineLyricsDoHTransport.serializeHTTP11Request(testReq, url: testReq.url!, host: "lrclib.net", port: nil)
+        let wireStr = String(data: wire, encoding: .utf8) ?? ""
+        XCTAssertTrue(wireStr.hasPrefix("GET /api/get?track_name=Test HTTP/1.1\r\n"))
+        XCTAssertTrue(wireStr.contains("Host: lrclib.net\r\n"))
+        XCTAssertTrue(wireStr.contains("Connection: close\r\n"))
+
+        let chunkedRaw = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".utf8)
+        let parsedResp = try MeineLyricsDoHTransport.parseHTTP11Response(chunkedRaw)
+        XCTAssertEqual(parsedResp.statusCode, 200)
+        XCTAssertEqual(String(data: parsedResp.body, encoding: .utf8), "hello world")
+
+        MeineLyricsDoHTransport.shared.clearBlockedHostCache()
+        XCTAssertFalse(MeineLyricsDoHTransport.shared.isKnownBlockedHost("lrclib.net"))
+        MeineLyricsDoHTransport.shared.markBlockedHost("lrclib.net")
+        XCTAssertTrue(MeineLyricsDoHTransport.shared.isKnownBlockedHost("lrclib.net"))
+        MeineLyricsDoHTransport.shared.clearBlockedHostCache()
+        XCTAssertFalse(MeineLyricsDoHTransport.shared.isKnownBlockedHost("lrclib.net"))
+
+        // Tight duration-matched synced lyrics must outrank a 20s-mismatched word-synced MV-intro track
+        let tightSynced = MeineResolvedLyricCandidate(
+            id: "tight-simpmusic",
+            provider: "SimpMusic",
+            label: "Exact Duration Line Sync",
+            formatRaw: "lrc",
+            text: "[00:12.00]Câu đầu đúng nhịp\n[00:25.00]Câu hai đúng nhịp",
+            isWordSynced: false,
+            hasTranslation: false,
+            priority: 80,
+            matchScore: 122.0
+        )
+        let mismatchedWordSynced = MeineResolvedLyricCandidate(
+            id: "offset-word",
+            provider: "NetEase",
+            label: "Studio Offset Word Sync",
+            formatRaw: "lrc",
+            text: "[00:02.00]<00:02.00>Câu <00:02.50>đầu <00:03.00>lệch\n[00:15.00]<00:15.00>Câu <00:15.50>hai",
+            isWordSynced: true,
+            hasTranslation: false,
+            priority: 95,
+            matchScore: 89.0
+        )
+        let timingRanked = MeineMusicUpstreamEngine.dedupeAndRankLyricsCandidates(
+            [mismatchedWordSynced, tightSynced],
+            duration: 210,
+            enforceTiming: true
+        )
+        XCTAssertEqual(timingRanked.first?.id, "tight-simpmusic", "Exact-duration synced lyrics must outrank heavily duration-mismatched word-synced lyrics")
+
+        // LyricifyLines [offset:+500] shifts timestamps 0.5s earlier consistently with LRC spec
+        let lyricifyLines = LyricParser.parseLyricifyLines("[type:LyricifyLines]\n[offset:+500]\n[10000,14000]Hello world")
+        XCTAssertEqual(lyricifyLines.count, 1)
+        XCTAssertEqual(lyricifyLines[0].time, 9.5, accuracy: 0.01)
+    }
 }
+
 

@@ -608,6 +608,37 @@ enum MeineNetwork {
         }
     }
 
+    /// Lyrics-scoped HTTPS transport: uses normal `apiSession` first and automatically falls back to
+    /// an isolated per-connection DoH (`1.1.1.1` / `8.8.8.8`) socket when global in-app DNS is OFF and
+    /// an ISP DNS block/timeout drops a lyrics API host (e.g. `lrclib.net`, `lyricsplus.binimum.org`, `simpmusic.org`).
+    static func fetchLyricsData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let globalDNSOn = MeineNetworkRoutingManager.shared.config.dnsEnabled
+        let host = request.url?.host?.lowercased() ?? ""
+        if !globalDNSOn,
+           request.url?.scheme?.lowercased() == "https",
+           !host.isEmpty,
+           MeineLyricsDoHTransport.shared.isKnownBlockedHost(host) {
+            if let dohResult = try? await MeineLyricsDoHTransport.shared.fetch(request: request) {
+                return dohResult
+            }
+        }
+        do {
+            return try await apiSession.data(for: request)
+        } catch {
+            if !globalDNSOn,
+               request.url?.scheme?.lowercased() == "https",
+               MeineLyricsDoHTransport.shouldFallbackToDoH(for: error) {
+                if let dohResult = try? await MeineLyricsDoHTransport.shared.fetch(request: request) {
+                    if !host.isEmpty {
+                        MeineLyricsDoHTransport.shared.markBlockedHost(host)
+                    }
+                    return dohResult
+                }
+            }
+            throw error
+        }
+    }
+
     /// Isolated cover image session (`urlCache = nil` because `ThumbnailDiskCache` handles disk caching without double SQLite writes).
     static var imageSession: URLSession {
         sessionLock.withLock {

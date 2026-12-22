@@ -3895,26 +3895,49 @@ final class AppModel {
                 .filter { !$0.isEmpty }
             let input = segments.isEmpty ? [job.originalText] : segments
             do {
+                let rememberContext = novelReaderDefaults.autoStoryContextMemory
+                let activeCtx = rememberContext ? context(for: job.storyID) : StoryAIContext.empty(storyID: job.storyID)
                 let translated: [String]
+                let usedAI: Bool
                 switch job.engineModeRaw {
                 case "quickTrans":
                     let mode = QuickTransMode(rawValue: novelReaderDefaults.qtModeRaw) ?? .pure
                     translated = try await QuickTransEngine.shared.translateWithMode(
                         segments: input,
-                        context: context(for: job.storyID),
+                        context: activeCtx,
                         mode: mode,
                         freedomPercent: novelReaderDefaults.qtAIFreedomPercent
                     )
+                    usedAI = mode.usesAI && !(mode == .aiFreedom && novelReaderDefaults.qtAIFreedomPercent <= 0)
                 case "googleWeb":
                     translated = try await NonAITranslator.translateGoogleWeb(input)
+                    usedAI = false
                 case "deepLFree":
                     translated = try await NonAITranslator.translateDeepLFree(input, apiKey: aiConfig.deepLApiKey)
+                    usedAI = false
                 default:
-                    translated = try await AIGatewayClient.shared.translate(segments: input, context: context(for: job.storyID))
+                    translated = try await AIGatewayClient.shared.translate(segments: input, context: activeCtx)
+                    usedAI = true
                 }
                 let joined = translated.joined(separator: "\n\n")
                 if !joined.isEmpty {
                     markChapterTranslated(chapterID: job.chapterID, cacheKey: key, text: joined)
+                    if usedAI && rememberContext {
+                        let currentCtx = context(for: job.storyID)
+                        let freshCfg = await ensureFreshActiveAIConfig()
+                        if let enriched = await StoryContextMemoryEngine.shared.scanAndUpdate(
+                            storyID: job.storyID,
+                            seriesTitle: job.storyID,
+                            chapterLabel: job.chapterID,
+                            originalExcerpts: input,
+                            translatedExcerpts: translated,
+                            existingContext: currentCtx,
+                            aiConfig: freshCfg,
+                            isManga: false
+                        ) {
+                            updateContext(enriched)
+                        }
+                    }
                 }
                 pendingBackgroundTranslations.removeAll { $0.storyID == job.storyID && $0.chapterID == job.chapterID }
                 persistSoon()

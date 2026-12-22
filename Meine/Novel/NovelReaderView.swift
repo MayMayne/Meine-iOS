@@ -226,32 +226,6 @@ struct NovelReaderView: View {
                     }
                     .allowsHitTesting(false)
                 }
-                if autoScroll && !chromeVisible {
-                    let isLightPaper = app.theme.hsbInk != .light
-                    VStack {
-                        Spacer()
-                        Button {
-                            HapticTap.light()
-                            autoScroll = false
-                        } label: {
-                            Label("Đang tự cuộn · Dừng", systemImage: "pause.circle.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(app.theme.hsbInkColor)
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 44)
-                                .meinePlayerGlass(
-                                    in: app.theme.uiTemplate.pillShape(),
-                                    cornerRadius: 999,
-                                    tone: .pill,
-                                    interactive: true,
-                                    tint: isLightPaper ? .white : nil
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.bottom, 22)
-                    }
-                    .transition(.opacity)
-                }
                 if chromeVisible && !chapters.isEmpty {
                     VStack {
                         Spacer()
@@ -2200,6 +2174,15 @@ struct NovelReaderView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Tự quét & nhớ ngữ cảnh truyện AI", isOn: Binding(
+                        get: { app.novelReaderDefaults.autoStoryContextMemory },
+                        set: {
+                            app.novelReaderDefaults.autoStoryContextMemory = $0
+                            app.persistSoon()
+                        }
+                    ))
+                    .tint(app.theme.filledAccentColor)
+
                     HStack {
                         Text("Bối cảnh truyện")
                             .font(.subheadline.weight(.semibold))
@@ -3904,11 +3887,13 @@ struct NovelReaderView: View {
         // Capture Character Anchor Lock before replacing text
         let anchorParagraph = paragraphIndex
         let oldOffset = CharacterAnchorLock.offsetFor(paragraphIndex: anchorParagraph, in: paragraphs)
-        let ctx = app.context(for: item.id)
-        let previousContext = extractPreviousChapterContext(before: targetIdx)
+        let rememberContext = app.novelReaderDefaults.autoStoryContextMemory
+        let ctx = rememberContext ? app.context(for: item.id) : StoryAIContext.empty(storyID: item.id)
+        let previousContext = rememberContext ? extractPreviousChapterContext(before: targetIdx) : nil
 
         do {
             let translated: [String]
+            let usedAI: Bool
             switch translateMode {
             case .aiGateway:
                 _ = await app.ensureFreshActiveAIConfig()
@@ -3917,8 +3902,10 @@ struct NovelReaderView: View {
                     context: ctx,
                     previousContext: previousContext
                 )
+                usedAI = true
             case .quickTrans:
-                if qtMode.usesAI && !(qtMode == .aiFreedom && qtFreedomPercent <= 0) {
+                let qtNeedsAI = qtMode.usesAI && !(qtMode == .aiFreedom && qtFreedomPercent <= 0)
+                if qtNeedsAI {
                     _ = await app.ensureFreshActiveAIConfig()
                 }
                 translated = try await QuickTransEngine.shared.translateWithMode(
@@ -3928,10 +3915,13 @@ struct NovelReaderView: View {
                     freedomPercent: qtFreedomPercent,
                     previousContext: previousContext
                 )
+                usedAI = qtNeedsAI
             case .googleWeb:
                 translated = try await NonAITranslator.translateGoogleWeb(segments)
+                usedAI = false
             case .deepLFree:
                 translated = try await NonAITranslator.translateDeepLFree(segments, apiKey: app.aiConfig.deepLApiKey)
+                usedAI = false
             case .appleOffline:
                 appleText = segments.prefix(6).joined(separator: "\n\n")
                 showAppleSheet = true
@@ -3941,6 +3931,34 @@ struct NovelReaderView: View {
             guard !Task.isCancelled else { return false }
             let joined = translated.joined(separator: "\n\n")
             guard !joined.isEmpty, bodies.indices.contains(targetIdx) else { return true }
+
+            // Incremental AI Story Context Memory: scan translated chapter in background to enrich characters, pronouns & synopsis for subsequent chapters
+            if usedAI && rememberContext {
+                let storyID = item.id
+                let seriesTitle = item.title
+                let chapLabel = chapters.indices.contains(targetIdx) ? chapters[targetIdx].title : "Chương \(targetIdx + 1)"
+                let aiCfg = app.aiConfig
+                let appRef = app
+                let origCopy = segments
+                let transCopy = translated
+                Task.detached(priority: .utility) {
+                    let currentCtx = await MainActor.run { appRef.context(for: storyID) }
+                    if let enriched = await StoryContextMemoryEngine.shared.scanAndUpdate(
+                        storyID: storyID,
+                        seriesTitle: seriesTitle,
+                        chapterLabel: chapLabel,
+                        originalExcerpts: origCopy,
+                        translatedExcerpts: transCopy,
+                        existingContext: currentCtx,
+                        aiConfig: aiCfg,
+                        isManga: false
+                    ) {
+                        await MainActor.run {
+                            appRef.updateContext(enriched)
+                        }
+                    }
+                }
+            }
 
             // Scoped per-chapter cross-dissolve replacement (never dims sibling chapters in Wattpad scroll!)
             if loadedChapterIndices.contains(targetIdx) && !reduceMotion {

@@ -1,6 +1,7 @@
 import CFNetwork
 import Foundation
 import Network
+import Security
 import SwiftUI
 import UIKit
 import WebKit
@@ -637,9 +638,12 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
             lock.withLock { _didApplyEncryptedDNS = false }
         }
 
-        // 2) Clear dead-host cache so previously blocked hosts retry cleanly.
+        // 2) Clear dead-host cache & lyrics caches so previously blocked hosts retry cleanly.
         if clearDeadHosts {
             SharedDeadHostCache.shared.clearAll()
+            MeineLyricsDoHTransport.shared.clearBlockedHostCache()
+            MeineNativeMusicEngine.LyricsEndpointCircuitBreaker.shared.resetAll()
+            Task { await LRCLIBCache.shared.clearAll() }
         }
 
         // 3) Rebuild MeineNetwork + registered engine URLSessions with updated ProxyConfiguration.
@@ -1342,3 +1346,364 @@ struct NetworkRoutingSettingsView: View {
         )
     }
 }
+
+// MARK: - Isolated Per-Connection DoH HTTPS Fallback for Lyrics APIs (Active Only When Global DNS is OFF)
+
+final class MeineLyricsDoHTransport: @unchecked Sendable {
+    static let shared = MeineLyricsDoHTransport()
+
+    private let lock = NSLock()
+    private var blockedHostExpiry: [String: Date] = [:]
+    private let blockedTTL: TimeInterval = 600
+    private let queue = DispatchQueue(label: "app.meine.lyrics.doh", qos: .userInitiated, attributes: .concurrent)
+
+    private let dohPrivacyContext: NWParameters.PrivacyContext
+
+    private init() {
+        let ctx = NWParameters.PrivacyContext(description: "app.meine.lyrics.doh")
+        if let cfURL = URL(string: "https://cloudflare-dns.com/dns-query"),
+           let httpsPort = NWEndpoint.Port(rawValue: 443) {
+            let addrs = ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"].map {
+                NWEndpoint.hostPort(host: NWEndpoint.Host($0), port: httpsPort)
+            }
+            ctx.requireEncryptedNameResolution(true, fallbackResolver: .https(cfURL, serverAddresses: addrs))
+        }
+        self.dohPrivacyContext = ctx
+    }
+
+    func isKnownBlockedHost(_ host: String, now: Date = Date()) -> Bool {
+        let key = host.lowercased()
+        return lock.withLock {
+            guard let exp = blockedHostExpiry[key] else { return false }
+            if now >= exp {
+                blockedHostExpiry.removeValue(forKey: key)
+                return false
+            }
+            return true
+        }
+    }
+
+    func markBlockedHost(_ host: String, now: Date = Date()) {
+        let key = host.lowercased()
+        guard !key.isEmpty else { return }
+        lock.withLock {
+            blockedHostExpiry[key] = now.addingTimeInterval(blockedTTL)
+        }
+    }
+
+    func clearBlockedHostCache() {
+        lock.withLock {
+            blockedHostExpiry.removeAll()
+        }
+    }
+
+    static func shouldFallbackToDoH(for error: Error) -> Bool {
+        if error is CancellationError { return false }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorCannotFindHost,
+                 NSURLErrorDNSLookupFailed,
+                 NSURLErrorCannotConnectToHost,
+                 NSURLErrorTimedOut,
+                 NSURLErrorNetworkConnectionLost,
+                 NSURLErrorSecureConnectionFailed,
+                 NSURLErrorServerCertificateUntrusted,
+                 NSURLErrorCannotLoadFromNetwork:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    func fetch(request: URLRequest, redirectsRemaining: Int = 2) async throws -> (Data, URLResponse) {
+        guard let url = request.url,
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty else {
+            throw URLError(.badURL)
+        }
+        let portNum = UInt16(url.port ?? 443)
+        guard let nwPort = NWEndpoint.Port(rawValue: portNum) else {
+            throw URLError(.badURL)
+        }
+
+        let wireData = Self.serializeHTTP11Request(request, url: url, host: host, port: url.port)
+        let timeoutSec = min(max(request.timeoutInterval, 3.5), 8.0)
+
+        let rawResponse = try await performSingleHTTPSExchange(
+            host: host,
+            port: nwPort,
+            wireRequest: wireData,
+            timeoutSeconds: timeoutSec
+        )
+        let (statusCode, headers, body) = try Self.parseHTTP11Response(rawResponse)
+
+        // Follow up to 2 HTTPS redirects cleanly
+        if redirectsRemaining > 0,
+           [301, 302, 303, 307, 308].contains(statusCode),
+           let loc = headers.first(where: { $0.key.caseInsensitiveCompare("Location") == .orderedSame })?.value,
+           let nextURL = URL(string: loc, relativeTo: url)?.absoluteURL,
+           nextURL.scheme?.lowercased() == "https" {
+            var nextReq = URLRequest(url: nextURL)
+            nextReq.httpMethod = (statusCode == 303) ? "GET" : (request.httpMethod ?? "GET")
+            nextReq.timeoutInterval = request.timeoutInterval
+            if let ua = request.value(forHTTPHeaderField: "User-Agent") {
+                nextReq.setValue(ua, forHTTPHeaderField: "User-Agent")
+            }
+            if let acc = request.value(forHTTPHeaderField: "Accept") {
+                nextReq.setValue(acc, forHTTPHeaderField: "Accept")
+            }
+            return try await fetch(request: nextReq, redirectsRemaining: redirectsRemaining - 1)
+        }
+
+        guard let httpResp = HTTPURLResponse(
+            url: url,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers
+        ) else {
+            throw URLError(.badServerResponse)
+        }
+        return (body, httpResp)
+    }
+
+    private final class ExchangeState: @unchecked Sendable {
+        let lock = NSLock()
+        var finished = false
+        var earlyResult: Result<Data, Error>?
+        var buffer = Data()
+        var continuation: CheckedContinuation<Data, Error>?
+        var timeoutWork: DispatchWorkItem?
+
+        func attachContinuation(_ cont: CheckedContinuation<Data, Error>) -> Bool {
+            let early: Result<Data, Error>? = lock.withLock {
+                if finished {
+                    return earlyResult ?? .failure(CancellationError())
+                }
+                continuation = cont
+                return nil
+            }
+            if let early {
+                cont.resume(with: early)
+                return false
+            }
+            return true
+        }
+
+        func finish(with result: Result<Data, Error>, connection: NWConnection) {
+            let cont: CheckedContinuation<Data, Error>? = lock.withLock {
+                guard !finished else { return nil }
+                finished = true
+                earlyResult = result
+                timeoutWork?.cancel()
+                timeoutWork = nil
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            cont?.resume(with: result)
+        }
+    }
+
+    private static func receiveNext(connection: NWConnection, state: ExchangeState) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
+            if let data, !data.isEmpty {
+                let overflow: Bool = state.lock.withLock {
+                    state.buffer.append(data)
+                    return state.buffer.count > 4 * 1024 * 1024
+                }
+                if overflow {
+                    state.finish(with: .failure(URLError(.dataLengthExceedsMaximum)), connection: connection)
+                    return
+                }
+            }
+            if isComplete {
+                let finalData = state.lock.withLock { state.buffer }
+                state.finish(with: .success(finalData), connection: connection)
+                return
+            }
+            if let error {
+                let existing = state.lock.withLock { state.buffer }
+                if !existing.isEmpty {
+                    state.finish(with: .success(existing), connection: connection)
+                } else {
+                    state.finish(with: .failure(error), connection: connection)
+                }
+                return
+            }
+            Self.receiveNext(connection: connection, state: state)
+        }
+    }
+
+    private func performSingleHTTPSExchange(
+        host: String,
+        port: NWEndpoint.Port,
+        wireRequest: Data,
+        timeoutSeconds: TimeInterval
+    ) async throws -> Data {
+        let tlsOpts = NWProtocolTLS.Options()
+        sec_protocol_options_set_tls_server_name(tlsOpts.securityProtocolOptions, host)
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.connectionTimeout = max(3, Int(timeoutSeconds.rounded()))
+        let params = NWParameters(tls: tlsOpts, tcp: tcpOpts)
+        params.setPrivacyContext(dohPrivacyContext)
+
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+        let state = ExchangeState()
+        let workQueue = queue
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+                guard state.attachContinuation(cont) else { return }
+                let timeoutItem = DispatchWorkItem {
+                    state.finish(with: .failure(URLError(.timedOut)), connection: connection)
+                }
+                state.lock.withLock { state.timeoutWork = timeoutItem }
+                workQueue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+
+                connection.stateUpdateHandler = { connState in
+                    switch connState {
+                    case .ready:
+                        connection.send(content: wireRequest, completion: .contentProcessed { sendErr in
+                            if let sendErr {
+                                state.finish(with: .failure(sendErr), connection: connection)
+                            } else {
+                                Self.receiveNext(connection: connection, state: state)
+                            }
+                        })
+                    case .failed(let err):
+                        state.finish(with: .failure(err), connection: connection)
+                    case .waiting(let err):
+                        let desc = err.localizedDescription.lowercased()
+                        if desc.contains("dns") || desc.contains("nodename") {
+                            state.finish(with: .failure(err), connection: connection)
+                        }
+                    default:
+                        break
+                    }
+                }
+                connection.start(queue: workQueue)
+            }
+        } onCancel: {
+            state.finish(with: .failure(CancellationError()), connection: connection)
+        }
+    }
+
+    static func serializeHTTP11Request(_ request: URLRequest, url: URL, host: String, port: Int?) -> Data {
+        let method = (request.httpMethod ?? "GET").uppercased()
+        let pathPart = url.percentEncodedPathIfAvailable
+        let target: String = {
+            if let q = url.query, !q.isEmpty {
+                return "\(pathPart)?\(q)"
+            }
+            return pathPart
+        }()
+        let hostHeader = (port != nil && port != 443) ? "\(host):\(port!)" : host
+        var lines: [String] = [
+            "\(method) \(target) HTTP/1.1",
+            "Host: \(hostHeader)",
+            "Accept-Encoding: identity",
+            "Connection: close"
+        ]
+        var hasUA = false
+        var hasAccept = false
+        if let hdrs = request.allHTTPHeaderFields {
+            for (k, v) in hdrs {
+                let lk = k.lowercased()
+                if lk == "host" || lk == "connection" || lk == "accept-encoding" || lk == "content-length" {
+                    continue
+                }
+                if lk == "user-agent" { hasUA = true }
+                if lk == "accept" { hasAccept = true }
+                let safeV = v.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+                lines.append("\(k): \(safeV)")
+            }
+        }
+        if !hasUA { lines.append("User-Agent: Meine/6.6.13 (iOS)") }
+        if !hasAccept { lines.append("Accept: */*") }
+        let body = request.httpBody ?? Data()
+        if !body.isEmpty {
+            lines.append("Content-Length: \(body.count)")
+        }
+        var data = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        if !body.isEmpty {
+            data.append(body)
+        }
+        return data
+    }
+
+    static func parseHTTP11Response(_ raw: Data) throws -> (statusCode: Int, headers: [String: String], body: Data) {
+        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let splitRange = raw.range(of: sep) else {
+            throw URLError(.badServerResponse)
+        }
+        let headerData = raw.subdata(in: raw.startIndex..<splitRange.lowerBound)
+        let rawBody = raw.subdata(in: splitRange.upperBound..<raw.endIndex)
+        guard let headerText = String(data: headerData, encoding: .isoLatin1) ?? String(data: headerData, encoding: .utf8) else {
+            throw URLError(.badServerResponse)
+        }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first else {
+            throw URLError(.badServerResponse)
+        }
+        let parts = statusLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard parts.count >= 2, let code = Int(parts[1]) else {
+            throw URLError(.badServerResponse)
+        }
+        var headers: [String: String] = [:]
+        var isChunked = false
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let k = line[..<colon].trimmingCharacters(in: .whitespaces)
+            let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty {
+                headers[k] = v
+                if k.caseInsensitiveCompare("Transfer-Encoding") == .orderedSame && v.lowercased().contains("chunked") {
+                    isChunked = true
+                }
+            }
+        }
+        let finalBody = isChunked ? decodeChunkedBody(rawBody) : rawBody
+        return (code, headers, finalBody)
+    }
+
+    static func decodeChunkedBody(_ data: Data) -> Data {
+        let crlf = Data([0x0D, 0x0A])
+        var out = Data()
+        var idx = data.startIndex
+        while idx < data.endIndex {
+            guard let lineEnd = data.range(of: crlf, in: idx..<data.endIndex) else { break }
+            let sizeLine = String(data: data.subdata(in: idx..<lineEnd.lowerBound), encoding: .ascii) ?? ""
+            let hexToken = sizeLine.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard let chunkSize = Int(hexToken, radix: 16) else { break }
+            idx = lineEnd.upperBound
+            if chunkSize == 0 { break }
+            guard let chunkEnd = data.index(idx, offsetBy: chunkSize, limitedBy: data.endIndex) else {
+                out.append(data.subdata(in: idx..<data.endIndex))
+                break
+            }
+            out.append(data.subdata(in: idx..<chunkEnd))
+            idx = chunkEnd
+            if let nextCRLF = data.index(idx, offsetBy: 2, limitedBy: data.endIndex),
+               data[idx..<nextCRLF] == crlf {
+                idx = nextCRLF
+            }
+        }
+        return out
+    }
+}
+
+private extension URL {
+    var percentEncodedPathIfAvailable: String {
+        if let comps = URLComponents(url: self, resolvingAgainstBaseURL: false) {
+            let p = comps.percentEncodedPath
+            return p.isEmpty ? "/" : p
+        }
+        return path.isEmpty ? "/" : path
+    }
+}
+

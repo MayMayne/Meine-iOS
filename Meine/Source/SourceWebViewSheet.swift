@@ -2136,55 +2136,6 @@ struct SourceWebViewSheet: View {
                             }
                             .buttonStyle(.plain)
                         }
-
-                        if controller.isAutoScrolling {
-                            HStack(spacing: 4) {
-                                Button {
-                                    HapticTap.selection()
-                                    controller.adjustAutoScrollSpeed(by: -14)
-                                } label: {
-                                    Image(systemName: "minus")
-                                        .font(.caption.weight(.bold))
-                                        .frame(width: 44, height: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Giảm tốc độ tự cuộn")
-
-                                Button {
-                                    HapticTap.light()
-                                    controller.setAutoScroll(false)
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "pause.fill")
-                                            .font(.caption2.weight(.bold))
-                                        Text("\(Int(controller.autoScrollSpeed)) pt/s")
-                                            .font(.caption.monospacedDigit().weight(.semibold))
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Dừng tự cuộn")
-
-                                Button {
-                                    HapticTap.selection()
-                                    controller.adjustAutoScrollSpeed(by: 14)
-                                } label: {
-                                    Image(systemName: "plus")
-                                        .font(.caption.weight(.bold))
-                                        .frame(width: 44, height: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Tăng tốc độ tự cuộn")
-                            }
-                            .foregroundStyle(.primary)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
-                            .shadow(color: .black.opacity(0.14), radius: 10, y: 5)
-                        }
                     }
                     .padding(.bottom, 12)
                 }

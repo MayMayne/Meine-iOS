@@ -997,9 +997,10 @@ enum MangaBubbleClusterer {
                     }
                 }
 
-                // Enclosed-vs-unsegmented guard: never merge a floating/outside block into an enclosed balloon
-                // UNLESS its center lies strictly inside the balloon's interior bounds with matching background luma & no barrier,
-                // OR the "enclosed" block is just a tight hugging halo false positive stacked right next to a floating line.
+                // Enclosed-vs-unsegmented bridge:
+                // If an unsegmented short line (e.g. "What?", "Umm...", "SO", "Really") sits strictly INSIDE
+                // an enclosed balloon's interior with matching background luma and NO dark border between them,
+                // merge it directly into that balloon so a single bubble NEVER splits into two colliding boxes!
                 var allowHaloFloatBridge = false
                 if (aComp != nil) != (bComp != nil) {
                     let enclosedBounds = (aComp != nil ? aSeg?.interiorBoundsNorm : bSeg?.interiorBoundsNorm)
@@ -1008,9 +1009,17 @@ enum MangaBubbleClusterer {
                     let otherCenter = CGPoint(x: otherNorm.midX, y: otherNorm.midY)
                     let insideInterior = enclosedBounds?.contains(otherCenter) ?? false
                     if insideInterior {
-                        if let lumA = localCornerBgLum(a), let lumB = localCornerBgLum(b), abs(lumA - lumB) >= 0.16 {
+                        if let lumA = localCornerBgLum(a), let lumB = localCornerBgLum(b), abs(lumA - lumB) >= 0.18 {
                             continue
                         }
+                        if let buf = buffer, buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize) {
+                            continue
+                        }
+                        let merged = clusterBounds[find(i)].union(clusterBounds[find(j)])
+                        if merged.width <= imgW * 0.78 && merged.height <= imgW * 1.15 {
+                            union(i, j)
+                        }
+                        continue
                     } else {
                         let looksLikeTinyHalo = enclosedBounds.map { eb in
                             let ebArea = max(1e-7, eb.width * eb.height)
@@ -2562,8 +2571,8 @@ enum MangaBubbleColorSampler {
             }
 
             // Clamp center drift to <= 12% of original OCR rect so translated text stays anchored cleanly
-            let maxDriftX = max(r.width * 0.12, 0.008)
-            let maxDriftY = max(r.height * 0.12, 0.008)
+            let maxDriftX = max(r.width * 0.05, 0.004)
+            let maxDriftY = max(r.height * 0.05, 0.004)
             let dx = expanded.midX - r.midX
             let dy = expanded.midY - r.midY
             if abs(dx) > maxDriftX || abs(dy) > maxDriftY {
@@ -2588,8 +2597,28 @@ enum MangaBubbleColorSampler {
                 }
             }
 
+            // Keep horizontal text tightly anchored to original ocrRect (at most +18% width) while vertical CJK still gets horizontal room
+            let cappedW = cluster.isVertical ? min(r.width * 3.2, 0.34) : (r.width * 1.18)
+            let cappedH = cluster.isVertical ? (r.height * 1.10) : (r.height * 1.16)
+            if expanded.width > cappedW || expanded.height > cappedH {
+                let nw = min(expanded.width, cappedW)
+                let nh = min(expanded.height, cappedH)
+                expanded = CGRect(
+                    x: r.midX - nw * 0.5,
+                    y: r.midY - nh * 0.5,
+                    width: nw,
+                    height: nh
+                )
+                if let interior = cluster.interiorBounds {
+                    let reclipped = expanded.intersection(interior)
+                    if !reclipped.isNull && reclipped.width >= r.width * 0.72 && reclipped.height >= r.height * 0.72 {
+                        expanded = reclipped
+                    }
+                }
+            }
+
             let minAcceptW: CGFloat = (shape == .oval || shape == .cloud) ? 0.72 : 0.85
-            let maxExpandW: CGFloat = cluster.isVertical ? min(r.width * 4.5, 0.38) : (r.width * 2.8)
+            let maxExpandW: CGFloat = cappedW
             let origArea = max(0.00001, r.width * r.height)
             let expArea = expanded.width * expanded.height
             let areaAcceptable = wasWallClipped || (expArea >= origArea * 0.92)
@@ -2743,10 +2772,12 @@ enum MangaBubbleStyleClassifier {
         let trans = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowerOrig = orig.lowercased()
 
-        // Skip scanlation watermarks / URLs / isolated noise
+        // Skip scanlation watermarks / URLs / isolated noise / meaningless interjections (mm, uog, hmm, aaaa, agh, ahh, hh...) / AI SKIP
         if lowerOrig.contains("http://") || lowerOrig.contains("https://") || lowerOrig.contains(".com")
-            || lowerOrig.contains(".net") || lowerOrig.contains("discord.gg") || lowerOrig.contains("truyenvn") {
-            return ClassifiedStyle(role: .dialogue, emphasis: .normal, alignment: .center, outline: .none, skipOverlay: true)
+            || lowerOrig.contains(".net") || lowerOrig.contains("discord.gg") || lowerOrig.contains("truyenvn")
+            || trans.uppercased() == "SKIP" || trans == "[SKIP]" || trans.isEmpty
+            || MangaDialogueDetectorV2.isMeaninglessVocalizationOrInterjection(orig) {
+            return ClassifiedStyle(role: .sfx, emphasis: .normal, alignment: .center, outline: .none, skipOverlay: true)
         }
 
         // System / RPG / Game status box
@@ -2764,18 +2795,21 @@ enum MangaBubbleStyleClassifier {
             )
         }
 
-        // Floating SFX / Onomatopoeia (only genuine pure-Katakana or explicit Latin sound effects — never hide floating dialogue!)
-        let isKatakanaSFX = !orig.isEmpty && orig.count <= 10 && orig.unicodeScalars.allSatisfy { s in
+        // Pure SFX / Onomatopoeia: leave original SFX untouched on artwork (skipOverlay: true!)
+        let isKatakanaSFX = !orig.isEmpty && orig.count <= 12 && orig.unicodeScalars.allSatisfy { s in
             (0x30A0...0x30FF).contains(s.value) || "ーっッ!！?？・ ".unicodeScalars.contains(s)
         }
-        let latinSFX: Set<String> = ["BAM", "BAM!", "BOOM", "BOOM!", "CRASH", "CRASH!", "THUD", "SNAP", "WHOOSH", "SPLASH", "POW", "POW!", "SFX"]
+        let latinSFX: Set<String> = [
+            "BAM", "BAM!", "BOOM", "BOOM!", "CRASH", "CRASH!", "THUD", "SNAP", "WHOOSH", "SPLASH",
+            "POW", "POW!", "SFX", "WHAM", "SMASH", "CRACK", "CLANG", "ZAP", "FWSH", "SWISH", "SLASH", "VDA"
+        ]
         if isKatakanaSFX || (shape == .floating && latinSFX.contains(orig.uppercased())) {
             return ClassifiedStyle(
                 role: .sfx,
                 emphasis: .boldUppercase,
                 alignment: .center,
                 outline: .comicStroke,
-                skipOverlay: false
+                skipOverlay: true
             )
         }
 
@@ -3991,7 +4025,7 @@ actor MangaBubbleTranslationEngine {
                             bgConfidence: item.appearance.confidence,
                             relativeScale: item.cluster.relativeScale
                         )
-                    if styled.skipOverlay { continue }
+                    if styled.skipOverlay || aiRoleByOrigIdx[idx] == .sfx || fixedTrans.uppercased() == "SKIP" { continue }
                     let finalRole: MangaFontRole = aiRoleByOrigIdx[idx] ?? styled.role
                     let resolvedFontID: String? = {
                         if let fid = aiFontByOrigIdx[idx], validCustomFontIDs.contains(fid) {
@@ -4242,11 +4276,12 @@ actor MangaBubbleTranslationEngine {
         - Chọn đại từ xưng hô phù hợp thể loại và quan hệ (không dùng "Tôi/Bạn" máy móc trong tiên hiệp/kiếm hiệp, không dùng "Ta/Ngươi" gượng gạo trong đời thường/tình cảm hiện đại).
         - Tự sửa lỗi OCR nhẹ, ký tự rác hoặc chữ bị tách rời. Chuyển chữ OCR tiếng Anh VIẾT HOA TOÀN BỘ sang kiểu viết câu tự nhiên (trừ khi gào thét, tên chiêu thức hoặc tiêu đề).
         - Mỗi bong bóng viết gọn trên MỘT DÒNG duy nhất (không tự chèn ký tự xuống dòng), giữ độ dài gần gợi ý ~Nkt (số ký tự), phân biệt (khung) thoại trong bóng với (nền) chữ nổi/dẫn chuyện ngoài nền.
-        - KHÔNG dịch hoặc bịa tiếng động SFX thuần túy (trừ khi mang nghĩa lời nói); nếu là SFX thuần túy hãy gắn role `sfx`.
+        - KHÔNG dịch tiếng động SFX thuần túy (vd: ざ, キャハハ, ドキ, VDA, BAM...) và KHÔNG dịch các từ tượng thanh/rên/thở vô nghĩa đơn lẻ (vd: mm, uog, hmm, aaaa, agh, ahh, hh, uh, ngh, ん, あっ, 음, 嗯...); khi gặp hãy trả về `[N|skip] SKIP` để giữ nguyên bản gốc trên tranh.
         \(rulesText)\(fontHintText)\(historyText)
-        CHỈ trả về đúng định dạng `[N|role] bản dịch` (role: dialogue|shout|thought|narration|whisper|handwritten|cute|system|horror|sfx), không lặp lại gợi ý (khung)/(nền)/~Nkt, không giải thích thêm. Ví dụ:
+        CHỈ trả về đúng định dạng `[N|role] bản dịch` (role: dialogue|shout|thought|narration|whisper|handwritten|cute|system|horror|skip), không lặp lại gợi ý (khung)/(nền)/~Nkt, không giải thích thêm. Ví dụ:
         [1|dialogue] Đợi đã, chuyện này không giống những gì cậu nói!
         [2|narration] Tại Đế Võ Đại Lục lưu truyền một truyền thuyết cổ xưa.
+        [3|skip] SKIP
         """
         let user = texts.enumerated().map { idx, txt in
             let hint = (idx < bubbleHints.count && !bubbleHints[idx].isEmpty) ? " \(bubbleHints[idx])" : ""
@@ -4379,6 +4414,7 @@ actor MangaBubbleTranslationEngine {
                         )
                     ))
                 }
+                let shouldSkip = styled.skipOverlay || role == .sfx || fixedTrans.uppercased() == "SKIP"
                 waveOut.append(TurboWaveItemResult(
                     pageArrayIdx: wb.pageArrayIdx,
                     bubbleIdx: wb.bubbleIdx,
@@ -4389,7 +4425,7 @@ actor MangaBubbleTranslationEngine {
                         emphasis: finalEmphasis,
                         alignment: styled.alignment,
                         outline: styled.outline,
-                        skipOverlay: styled.skipOverlay
+                        skipOverlay: shouldSkip
                     )
                 ))
             }
@@ -4995,7 +5031,7 @@ actor MangaBubbleTranslationEngine {
         contextDigest: String = "none"
     ) -> String {
         let ocrMode = MangaOCREngineMode.current.rawValue
-        return StableHash.sha256Hex(of: "mb14|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(ocrMode)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
+        return StableHash.sha256Hex(of: "mb15|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(ocrMode)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
     }
 
     /// Detects the dominant manga script (Japanese/Korean/Chinese/Latin/Russian) from OCR blocks to lock single-script Vision OCR on subsequent pages.
@@ -5408,9 +5444,9 @@ struct MangaBubbleOverlayView: View {
                     return AnyShapeStyle(colors.fillTop)
                 }()
                 let ocr = bubble.ocrRect
-                let coverPad = max(2.0, pad)
-                let ocrW = max(16, ocr.width * w + coverPad * 2)
-                let ocrH = max(14, ocr.height * h + coverPad * 2)
+                // Strict zero-overflow pre-patch cover (never spills outside curved or spiky balloon outlines!)
+                let ocrW = max(14, ocr.width * w)
+                let ocrH = max(12, ocr.height * h)
                 let ocrCX = min(max(ocrW * 0.5, ocr.midX * w), max(ocrW * 0.5, w - ocrW * 0.5))
                 let ocrCY = min(max(ocrH * 0.5, ocr.midY * h), max(ocrH * 0.5, h - ocrH * 0.5))
 
@@ -5419,11 +5455,12 @@ struct MangaBubbleOverlayView: View {
                     case .oval, .cloud:
                         Ellipse().fill(fillStyle)
                     case .rectBox:
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(fillStyle)
+                        RoundedRectangle(cornerRadius: 2.0, style: .continuous).fill(fillStyle)
                     case .roundedRect:
-                        RoundedRectangle(cornerRadius: min(min(ocrW, ocrH) * 0.24, 14.0), style: .continuous).fill(fillStyle)
+                        RoundedRectangle(cornerRadius: min(min(ocrW, ocrH) * 0.22, 12.0), style: .continuous).fill(fillStyle)
                     case .spiky:
-                        RoundedRectangle(cornerRadius: min(min(ocrW, ocrH) * 0.30, 16.0), style: .continuous).fill(fillStyle)
+                        // Spiky balloons have dense inward rays — keep fallback strictly tight inside text core!
+                        Ellipse().fill(fillStyle).scaleEffect(0.92)
                     case .floating:
                         EmptyView()
                     }
@@ -5459,25 +5496,17 @@ struct MangaBubbleOverlayView: View {
             return bubble.emphasis
         }()
 
-        let textW = max(32, bubble.textRect.width * w)
-        let textH = max(18, bubble.textRect.height * h)
-        let effectiveEnclosed = !isFloating
-        let targetMidX: CGFloat = {
-            if let ocx = bubble.opticalCenterX, effectiveEnclosed {
-                let minAllowed = bubble.textRect.minX + bubble.textRect.width * 0.30
-                let maxAllowed = bubble.textRect.maxX - bubble.textRect.width * 0.30
-                return (bubble.textRect.midX * 0.75) + (min(max(CGFloat(ocx), minAllowed), maxAllowed) * 0.25)
-            }
-            return bubble.textRect.midX
-        }()
-        let targetMidY: CGFloat = {
-            if let ocy = bubble.opticalCenterY, effectiveEnclosed {
-                let minAllowed = bubble.textRect.minY + bubble.textRect.height * 0.30
-                let maxAllowed = bubble.textRect.maxY - bubble.textRect.height * 0.30
-                return (bubble.textRect.midY * 0.75) + (min(max(CGFloat(ocy), minAllowed), maxAllowed) * 0.25)
-            }
-            return bubble.textRect.midY
-        }()
+        // Strict In-Place Overlay ("ĐÈ LÊN"): anchor text directly over the original OCR box (`ocrRect`)
+        // with zero optical-center drift, expanding only within the wall-clipped `textRect` interior when needed.
+        let anchorRect: CGRect = isFloating ? bubble.ocrRect : bubble.textRect
+        let textW = max(28, anchorRect.width * w)
+        let textH = max(16, anchorRect.height * h)
+        let targetMidX: CGFloat = isFloating
+            ? bubble.ocrRect.midX
+            : (bubble.ocrRect.midX * 0.85 + bubble.textRect.midX * 0.15)
+        let targetMidY: CGFloat = isFloating
+            ? bubble.ocrRect.midY
+            : (bubble.ocrRect.midY * 0.85 + bubble.textRect.midY * 0.15)
         let textCenterX = min(max(textW * 0.5, targetMidX * w), max(textW * 0.5, w - textW * 0.5))
         let textCenterY = min(max(textH * 0.5, targetMidY * h), max(textH * 0.5, h - textH * 0.5))
 

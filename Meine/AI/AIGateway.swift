@@ -3049,3 +3049,234 @@ enum BackgroundTranslateScheduler {
         }
     }
 }
+
+// MARK: - Automatic Incremental AI Story Context Memory (Manga + Novels, Toggleable per Reader)
+
+struct ExtractedStoryContextDelta: Codable, Equatable, Sendable {
+    struct CharacterEntry: Codable, Equatable, Sendable {
+        var orig: String
+        var vi: String
+        var pronoun: String?
+    }
+
+    var genre: String?
+    var synopsis: String?
+    var pronounRules: String?
+    var characters: [CharacterEntry]?
+
+    enum CodingKeys: String, CodingKey {
+        case genre
+        case synopsis
+        case pronounRules = "pronoun_rules"
+        case characters
+    }
+}
+
+actor StoryContextMemoryEngine {
+    static let shared = StoryContextMemoryEngine()
+
+    private var scannedSignatureTimestamps: [String: Date] = [:]
+    private let minScanCooldown: TimeInterval = 45
+
+    /// Parses compact JSON context delta returned by an AI model (tolerates markdown fences & surrounding prose).
+    nonisolated static func parseExtractionJSON(_ raw: String) -> ExtractedStoryContextDelta? {
+        let stripped = raw
+            .replacingOccurrences(of: "```json", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: "```", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let firstBrace = stripped.firstIndex(of: "{"),
+              let lastBrace = stripped.lastIndex(of: "}"),
+              firstBrace < lastBrace else {
+            return nil
+        }
+        let slice = String(stripped[firstBrace...lastBrace])
+        guard let data = slice.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(ExtractedStoryContextDelta.self, from: data)
+    }
+
+    /// Deterministically merges newly scanned story context into an existing per-series `StoryAIContext`
+    /// without clobbering user-authored entries, keeping glossary deduplicated and synopsis bounded.
+    nonisolated static func mergeExtractedDelta(
+        into base: StoryAIContext,
+        delta: ExtractedStoryContextDelta
+    ) -> StoryAIContext {
+        var out = base
+
+        // 1) Genre (only fill if empty so user-chosen preset stays intact)
+        if out.genrePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let g = delta.genre?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !g.isEmpty {
+            out.genrePrompt = String(g.prefix(180))
+        }
+
+        // 2) Rolling story synopsis (append concise new developments, bounded to 900 chars)
+        if let rawSyn = delta.synopsis?.trimmingCharacters(in: .whitespacesAndNewlines),
+           rawSyn.count >= 12 {
+            let curSyn = out.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines)
+            if curSyn.isEmpty {
+                out.storySynopsis = String(rawSyn.prefix(900))
+            } else if !curSyn.lowercased().contains(rawSyn.prefix(48).lowercased()) {
+                let merged = curSyn + " " + rawSyn
+                if merged.count <= 900 {
+                    out.storySynopsis = merged
+                } else {
+                    // Preserve opening premise (~260 chars) + latest rolling developments (~620 chars)
+                    let head = String(curSyn.prefix(260))
+                    let tailBudget = 620
+                    let tail = String(merged.suffix(tailBudget))
+                    out.storySynopsis = head + " … " + tail
+                }
+            }
+        }
+
+        // 3) Pronoun & relationship rules (deduplicate clauses, bounded to 560 chars)
+        if let rawPron = delta.pronounRules?.trimmingCharacters(in: .whitespacesAndNewlines),
+           rawPron.count >= 6 {
+            let existingLines = out.pronounRules
+                .components(separatedBy: CharacterSet(charactersIn: "\n;"))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            var seen = Set(existingLines.map { $0.lowercased() })
+            var combined = existingLines
+            let incoming = rawPron
+                .components(separatedBy: CharacterSet(charactersIn: "\n;"))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            for rule in incoming {
+                let key = rule.lowercased()
+                if seen.insert(key).inserted {
+                    combined.append(rule)
+                }
+            }
+            let joined = combined.joined(separator: "; ")
+            out.pronounRules = String(joined.prefix(560))
+        }
+
+        // 4) Characters, factions, places & terms (case-insensitive dedup; enrich missing pronoun; cap at 120)
+        if let chars = delta.characters, !chars.isEmpty {
+            var entries = out.allGlossaryEntries
+            var indexByOrig: [String: Int] = [:]
+            for (idx, e) in entries.enumerated() {
+                indexByOrig[e.original.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = idx
+            }
+            for item in chars {
+                let orig = item.orig.trimmingCharacters(in: .whitespacesAndNewlines)
+                let vi = item.vi.trimmingCharacters(in: .whitespacesAndNewlines)
+                let pron = (item.pronoun ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !orig.isEmpty, !vi.isEmpty, orig.count <= 48, vi.count <= 48 else { continue }
+                let key = orig.lowercased()
+                if let existingIdx = indexByOrig[key] {
+                    if entries[existingIdx].pronoun.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !pron.isEmpty {
+                        entries[existingIdx].pronoun = String(pron.prefix(48))
+                    }
+                } else if entries.count < 120 {
+                    indexByOrig[key] = entries.count
+                    entries.append(GlossaryEntry(original: orig, translated: vi, pronoun: String(pron.prefix(48))))
+                }
+            }
+            out.glossaryEntries = entries
+            var dict: [String: String] = [:]
+            dict.reserveCapacity(entries.count)
+            for e in entries {
+                dict[e.original] = e.translated
+            }
+            out.glossary = dict
+        }
+
+        return out
+    }
+
+    /// Scans newly translated Manga dialogue or Novel chapter excerpts in the background and returns
+    /// an enriched `StoryAIContext` to persist for future chapters of the same series.
+    func scanAndUpdate(
+        storyID: String,
+        seriesTitle: String,
+        chapterLabel: String?,
+        originalExcerpts: [String],
+        translatedExcerpts: [String],
+        existingContext: StoryAIContext,
+        aiConfig: AIGatewayConfig?,
+        isManga: Bool
+    ) async -> StoryAIContext? {
+        guard let cfg = aiConfig, cfg.provider != .localOnDevice else { return nil }
+        let cleanOrig = originalExcerpts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 }
+        let cleanTrans = translatedExcerpts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 }
+        guard !cleanTrans.isEmpty else { return nil }
+
+        // Skip tiny fragments (< 60 translated chars) so a single blank/SFX page never triggers an API call
+        let totalChars = cleanTrans.reduce(0) { $0 + $1.count }
+        guard totalChars >= 60 else { return nil }
+
+        let sigBase = "\(storyID)|\(chapterLabel ?? "")|\(cleanTrans.prefix(6).joined(separator: "|"))"
+        let sig = StableHash.sha256Hex(of: sigBase)
+        let now = Date()
+        if let last = scannedSignatureTimestamps[sig], now.timeIntervalSince(last) < minScanCooldown {
+            return nil
+        }
+        scannedSignatureTimestamps[sig] = now
+        if scannedSignatureTimestamps.count > 160 {
+            scannedSignatureTimestamps = scannedSignatureTimestamps.filter { now.timeIntervalSince($0.value) < 1800 }
+        }
+
+        let pairedSample: String = {
+            if isManga {
+                let pairs = zip(cleanOrig.prefix(28), cleanTrans.prefix(28))
+                    .map { "\($0.0) => \($0.1)" }
+                    .joined(separator: "\n")
+                return String(pairs.prefix(2600))
+            } else {
+                // Take opening + middle + closing excerpts of the chapter so all newly introduced names & plot beats are captured
+                let head = cleanTrans.prefix(6).joined(separator: "\n")
+                let midIdx = cleanTrans.count / 2
+                let mid = cleanTrans.count > 12 ? cleanTrans[midIdx..<min(cleanTrans.count, midIdx + 4)].joined(separator: "\n") : ""
+                let tail = cleanTrans.count > 8 ? cleanTrans.suffix(5).joined(separator: "\n") : ""
+                let joined = [head, mid, tail].filter { !$0.isEmpty }.joined(separator: "\n---\n")
+                let origHead = cleanOrig.prefix(6).joined(separator: "\n")
+                return "Bản gốc (trích):\n\(String(origHead.prefix(900)))\n\nBản dịch:\n\(String(joined.prefix(2400)))"
+            }
+        }()
+
+        let existingSummary = existingContext.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingNames = existingContext.allGlossaryEntries.prefix(35).map { "\($0.original)=\($0.translated)" }.joined(separator: ", ")
+        let existingPronouns = existingContext.pronounRules.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let system = """
+        Bạn là trợ lý ghi nhớ ngữ cảnh truyện xuyên suốt cho biên dịch viên. Nhiệm vụ: đọc đoạn vừa dịch của bộ "\(seriesTitle)" (\(chapterLabel ?? "chương hiện tại")) và trích xuất NHỮNG THÔNG TIN MỚI QUAN TRỌNG để dịch các chương tiếp theo đồng nhất.
+        Chỉ trả về JSON hợp lệ duy nhất đúng cấu trúc:
+        {"genre":"thể loại ngắn nếu chưa rõ","synopsis":"1-2 câu tóm tắt diễn biến mới nhất","pronoun_rules":"quy tắc xưng hô mới giữa các nhân vật (vd: A gọi B là đàn anh, xưng em)","characters":[{"orig":"tên gốc hoặc thuật ngữ gốc","vi":"tên dịch thống nhất","pronoun":"vai/giới tính/cách xưng hô"}]}
+        Quy tắc:
+        - CHỈ trích xuất tên riêng nhân vật, địa danh, tổ chức, chiêu thức quan trọng; bỏ qua từ thông thường và tiếng động.
+        - Tối đa 8 mục trong "characters" mỗi lần quét. Nếu không có gì mới, để mảng rỗng [] hoặc chuỗi rỗng "".
+        - Không thêm giải thích ngoài JSON.
+        """
+        let user = """
+        Ngữ cảnh đã nhớ trước đó:
+        - Tóm tắt cũ: \(existingSummary.isEmpty ? "(chưa có)" : String(existingSummary.prefix(420)))
+        - Xưng hô cũ: \(existingPronouns.isEmpty ? "(chưa có)" : String(existingPronouns.prefix(240)))
+        - Tên đã nhớ: \(existingNames.isEmpty ? "(chưa có)" : existingNames)
+
+        Nội dung mới vừa dịch:
+        \(pairedSample)
+        """
+
+        guard let raw = try? await AIGatewayClient.shared.completePrompt(
+            system: system,
+            user: user,
+            using: cfg,
+            jsonMode: true,
+            timeoutSeconds: 25,
+            temperature: 0.2
+        ),
+        let delta = Self.parseExtractionJSON(raw) else {
+            return nil
+        }
+
+        let updated = Self.mergeExtractedDelta(into: existingContext, delta: delta)
+        return updated == existingContext ? nil : updated
+    }
+}
+

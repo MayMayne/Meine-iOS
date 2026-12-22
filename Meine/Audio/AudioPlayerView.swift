@@ -32,6 +32,7 @@ private enum AudioPlayerModal: String, Identifiable {
     case spokenVoiceFX
     case spokenChaptersBookmarks
     case offlineMediaConverter
+    case lyricsEditor
 
     var id: String { rawValue }
 }
@@ -220,8 +221,6 @@ struct AudioPlayerView: View {
     @State private var studioInitialLineID: Int? = nil
     @State private var showKaraokePopover = false
     @State private var showVisualizerFullScreen = false
-    @State private var showLyricsEditorSheet = false
-    @State private var pendingOpenLyricsEditor = false
     @State private var aiDemucsSeparating = false
     @State private var aiDemucsProgress: Double = 0
     @State private var aiDemucsActiveTrackID: String? = nil
@@ -345,19 +344,6 @@ struct AudioPlayerView: View {
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .enableInteractivePopBack()
-        .sheet(isPresented: $showLyricsEditorSheet) {
-            LyricsEditorSheet(
-                trackTitle: embeddedTitle ?? current.title,
-                trackArtist: embeddedArtist ?? current.artist ?? current.subtitle,
-                trackID: lyricsPersistenceTrackID(for: current, sourceID: currentSourceID),
-                localAudioURL: resolvedLocalAudioFileURL(for: current, sourceID: currentSourceID),
-                initialText: currentEditableLyricsRawText,
-                currentTimeProvider: { engine.currentLiveSeconds(at: Date()) },
-                onApplyLyrics: { rawText, parsed in
-                    applyEditedLyrics(rawText: rawText, parsed: parsed)
-                }
-            )
-        }
     }
 
     @ViewBuilder
@@ -1027,6 +1013,21 @@ struct AudioPlayerView: View {
                 .presentationDragIndicator(.visible)
                 .meineSheetPresentation()
             )
+        case .lyricsEditor:
+            return AnyView(
+                LyricsEditorSheet(
+                    trackTitle: embeddedTitle ?? current.title,
+                    trackArtist: embeddedArtist ?? current.artist ?? current.subtitle,
+                    trackID: lyricsPersistenceTrackID(for: current, sourceID: currentSourceID),
+                    localAudioURL: resolvedLocalAudioFileURL(for: current, sourceID: currentSourceID),
+                    initialText: currentEditableLyricsRawText,
+                    embeddedInNavigationStack: false,
+                    currentTimeProvider: { engine.currentLiveSeconds(at: Date()) },
+                    onApplyLyrics: { rawText, parsed in
+                        applyEditedLyrics(rawText: rawText, parsed: parsed)
+                    }
+                )
+            )
         }
     }
 
@@ -1059,11 +1060,6 @@ struct AudioPlayerView: View {
     }
 
     private func flushPendingModal() {
-        if pendingOpenLyricsEditor {
-            pendingOpenLyricsEditor = false
-            showLyricsEditorSheet = true
-            return
-        }
         guard let next = pendingModal else { return }
         pendingModal = nil
         activeModal = next
@@ -1079,12 +1075,7 @@ struct AudioPlayerView: View {
     }
 
     private func openLyricsEditor() {
-        if activeModal == nil {
-            showLyricsEditorSheet = true
-        } else {
-            pendingOpenLyricsEditor = true
-            activeModal = nil
-        }
+        transitionModal(to: .lyricsEditor)
     }
 
     private func playbackPollLoop() async {

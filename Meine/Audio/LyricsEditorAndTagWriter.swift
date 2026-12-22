@@ -1234,14 +1234,16 @@ struct ExportableLRCDocument: FileDocument {
 
 // MARK: - SwiftUI Lyrics Editor & Embedded Tag Writer Sheet
 
+@MainActor
 struct LyricsEditorSheet: View {
     var trackTitle: String
     var trackArtist: String? = nil
     var trackID: String
     var localAudioURL: URL? = nil
     var initialText: String
-    var currentTimeProvider: () -> Double
-    var onApplyLyrics: (_ rawText: String, _ parsed: LyricParseResult) -> Void
+    var embeddedInNavigationStack: Bool = false
+    var currentTimeProvider: @MainActor () -> Double
+    var onApplyLyrics: @MainActor (_ rawText: String, _ parsed: LyricParseResult) -> Void
 
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
@@ -1259,16 +1261,16 @@ struct LyricsEditorSheet: View {
     @State private var statusBanner: String? = nil
     @State private var errorBanner: String? = nil
     @State private var showLRCExporter: Bool = false
-
-    private var parsedPreview: LyricParseResult {
-        LyricParser.parseWithMode(editorText)
-    }
+    @State private var previewLineCount: Int = 0
+    @State private var previewSyncLabel: String = "Thường"
+    @State private var didLoadInitialText: Bool = false
 
     private var rawLines: [String] {
-        editorText
+        let lines = editorText
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .components(separatedBy: "\n")
+        return lines
     }
 
     private var detectedEmbedContainer: AudioEmbeddedLyricsWriter.SupportedContainer? {
@@ -1283,86 +1285,82 @@ struct LyricsEditorSheet: View {
         return (cleaned.isEmpty ? "lyrics" : cleaned) + ".lrc"
     }
 
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                headerSummaryBar
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-                    .padding(.bottom, 8)
+    private var editorContent: some View {
+        VStack(spacing: 0) {
+            headerSummaryBar
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
 
-                if let statusBanner {
-                    feedbackPill(text: statusBanner, isError: false)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
-                }
-                if let errorBanner {
-                    feedbackPill(text: errorBanner, isError: true)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
-                }
-
-                // Quick timestamp editing toolbar
-                editingToolbar
-                    .padding(.bottom, 8)
-
-                // Main editor or tap-to-sync list
-                if editorMode == .rawText {
-                    TextEditor(text: $editorText)
-                        .font(.system(.callout, design: .monospaced))
-                        .scrollContentBackground(.hidden)
-                        .padding(12)
-                        .background(
-                            app.theme.surfaceCardFill,
-                            in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
-                                .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7)
-                        )
-                        .padding(.horizontal, 16)
-                } else {
-                    tapToSyncList
-                        .padding(.horizontal, 16)
-                }
-
-                actionFooter
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 14)
-            }
-            .navigationTitle("Trình sửa lời & Ghi thẻ")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Picker("Chế độ", selection: $editorMode) {
-                        ForEach(EditorMode.allCases) { m in
-                            Text(m.rawValue).tag(m)
-                        }
+            if embeddedInNavigationStack {
+                Picker("Chế độ", selection: $editorMode) {
+                    ForEach(EditorMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 196)
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
             }
-            .fileExporter(
-                isPresented: $showLRCExporter,
-                document: ExportableLRCDocument(text: editorText),
-                contentType: .plainText,
-                defaultFilename: defaultExportFilename
-            ) { result in
-                switch result {
-                case .success(let savedURL):
-                    showStatus("Đã xuất tệp \(savedURL.lastPathComponent)")
-                case .failure(let err):
-                    showError("Xuất tệp .lrc thất bại: \(err.localizedDescription)")
-                }
+
+            if let statusBanner {
+                feedbackPill(text: statusBanner, isError: false)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+            if let errorBanner {
+                feedbackPill(text: errorBanner, isError: true)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+
+            // Quick timestamp editing toolbar
+            editingToolbar
+                .padding(.bottom, 8)
+
+            // Main editor or tap-to-sync list
+            if editorMode == .rawText {
+                TextEditor(text: $editorText)
+                    .font(.system(.callout, design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    .padding(12)
+                    .background(
+                        app.theme.surfaceCardFill,
+                        in: RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: app.theme.cardCornerRadius, style: .continuous)
+                            .strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7)
+                    )
+                    .padding(.horizontal, 16)
+            } else {
+                tapToSyncList
+                    .padding(.horizontal, 16)
+            }
+
+            actionFooter
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 14)
+        }
+        .navigationTitle("Biên tập Lyrics")
+        .navigationBarTitleDisplayMode(.inline)
+        .fileExporter(
+            isPresented: $showLRCExporter,
+            document: ExportableLRCDocument(text: editorText),
+            contentType: .plainText,
+            defaultFilename: defaultExportFilename
+        ) { result in
+            switch result {
+            case .success(let savedURL):
+                showStatus("Đã xuất tệp \(savedURL.lastPathComponent)")
+            case .failure(let err):
+                showError("Xuất tệp .lrc thất bại: \(err.localizedDescription)")
             }
         }
-        .presentationDetents([.large])
         .onAppear {
+            guard !didLoadInitialText else { return }
+            didLoadInitialText = true
             if editorText.isEmpty {
                 if let saved = UserSavedLyricsStore.load(trackID: trackID, trackURL: localAudioURL) {
                     editorText = saved
@@ -1370,6 +1368,54 @@ struct LyricsEditorSheet: View {
                     editorText = initialText
                 }
             }
+            refreshPreviewStats(for: editorText)
+        }
+        .task(id: editorText) {
+            let snapshot = editorText
+            try? await Task.sleep(nanoseconds: 110_000_000)
+            guard !Task.isCancelled else { return }
+            let parsed = await Task.detached(priority: .utility) {
+                LyricParser.parseWithMode(snapshot)
+            }.value
+            guard !Task.isCancelled else { return }
+            previewLineCount = parsed.lines.count
+            previewSyncLabel = parsed.syncMode.label
+            let lineCount = max(1, rawLines.count)
+            if selectedLineIndex >= lineCount {
+                selectedLineIndex = max(0, lineCount - 1)
+            }
+        }
+    }
+
+    private func refreshPreviewStats(for text: String) {
+        let parsed = LyricParser.parseWithMode(text)
+        previewLineCount = parsed.lines.count
+        previewSyncLabel = parsed.syncMode.label
+    }
+
+    @ViewBuilder
+    var body: some View {
+        if embeddedInNavigationStack {
+            editorContent
+        } else {
+            NavigationStack {
+                editorContent
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Đóng") { dismiss() }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Picker("Chế độ", selection: $editorMode) {
+                                ForEach(EditorMode.allCases) { m in
+                                    Text(m.rawValue).tag(m)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 196)
+                        }
+                    }
+            }
+            .presentationDetents([.large])
         }
     }
 
@@ -1389,8 +1435,7 @@ struct LyricsEditorSheet: View {
                 }
             }
             Spacer(minLength: 8)
-            let parsed = parsedPreview
-            Text("\(parsed.lines.count) dòng · \(parsed.syncMode.label)")
+            Text("\(previewLineCount) dòng · \(previewSyncLabel)")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(app.theme.filledAccentColor)
                 .padding(.horizontal, 10)

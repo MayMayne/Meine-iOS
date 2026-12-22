@@ -186,7 +186,7 @@ enum CustomFontManager {
             displayName: "Mike Kunkel Comic",
             role: .dialogue,
             packTag: "UEE",
-            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .regular),
+            visualProfile: FontVisualProfile(strokeStyle: .handwritten, weight: .bold, isAllCaps: true),
             postScriptName: "UEE-CCMikeKunkel-Regular"
         ),
         BundledComicFontSpec(
@@ -836,12 +836,17 @@ enum CustomFontManager {
     static func defaultFont(forSourceSignature sig: MangaSourceFontSignature) -> CustomFontRecord? {
         let preferredPS: String? = {
             switch sig {
-            case .floatingDisplay: return "BeVietnamPro-Black"
-            case .dialogueBold: return "BeVietnamPro-Bold"
-            case .dialogueItalic: return "Lora-Italic"
-            case .floatingLight: return "PatrickHand-Regular"
-            case .narrationSerif: return "PlayfairDisplay-Regular"
-            default: return nil
+            case .dialogueHand: return "UEE-CCPulpFictionMedium"
+            case .dialogueBold: return "UEE-CCMikeKunkel-Regular"
+            case .dialogueItalic: return "UEE-FlecheW00-Medium"
+            case .narrationSerif: return "UEE-FlecheW00-Medium"
+            case .thoughtLight: return "SJ-CasinoHand"
+            case .shoutBrush: return "UEE-BDCartoonShout"
+            case .horrorRough: return "UEE-CCEvilDoings-Italic"
+            case .cuteHand: return "SJRedpawsRegular"
+            case .systemPixel: return "UEE-DisposableDroidBB"
+            case .floatingDisplay: return "UEE-Bangers-Regular"
+            case .floatingLight: return "SJ-CasinoHand"
             }
         }()
         if let preferredPS, let hit = bundledRecord(postScriptName: preferredPS) {
@@ -1308,36 +1313,11 @@ enum CustomFontManager {
         emphasis: MangaTextEmphasis = .normal,
         role: MangaFontRole = .dialogue
     ) -> Font {
-        let clamped = max(4.5, min(size, 52.0))
-        if let ps = postScriptName, !ps.isEmpty, let ui = resolveCustomUIFont(postScriptName: ps, size: clamped) {
-            var traits = ui.fontDescriptor.symbolicTraits
-            var changed = false
-            if emphasis == .italic {
-                traits.insert(.traitItalic)
-                changed = true
-            } else if emphasis == .bold || emphasis == .boldUppercase {
-                traits.insert(.traitBold)
-                changed = true
-            }
-            if changed, let desc = ui.fontDescriptor.withSymbolicTraits(traits) {
-                return Font(UIFont(descriptor: desc, size: clamped))
-            }
-            return Font(ui)
-        }
-        let design: Font.Design = {
-            switch role {
-            case .system: return .monospaced
-            case .narration, .horror: return .serif
-            case .cute, .dialogue, .thought: return .rounded
-            case .shout, .sfx: return .default
-            }
-        }()
-        let weight: Font.Weight = (emphasis == .bold || emphasis == .boldUppercase || role == .shout || role == .sfx) ? .heavy : .semibold
-        let base = Font.system(size: clamped, weight: weight, design: design)
-        return emphasis == .italic ? base.italic() : base
+        Font(comicUIFont(postScriptName: postScriptName, size: size, emphasis: emphasis, role: role))
     }
 
     /// Exact `UIFont` counterpart used by CoreText binary-search speech bubble typesetting.
+    /// Guarantees a verified Vietnamese comic font is returned rather than silently degrading to Apple San Francisco.
     static func comicUIFont(
         postScriptName: String?,
         size: CGFloat,
@@ -1345,7 +1325,14 @@ enum CustomFontManager {
         role: MangaFontRole = .dialogue
     ) -> UIFont {
         let clamped = max(4.5, min(size, 52.0))
-        if let ps = postScriptName, !ps.isEmpty, let custom = resolveCustomUIFont(postScriptName: ps, size: clamped) {
+        let resolvedPS: String? = {
+            if let ps = postScriptName, !ps.isEmpty { return ps }
+            return defaultBundledComicFont(for: role)?.postScriptName ?? "UEE-CCPulpFictionMedium"
+        }()
+        if let ps = resolvedPS,
+           let custom = resolveCustomUIFont(postScriptName: ps, size: clamped)
+            ?? resolveCustomUIFont(postScriptName: defaultBundledComicFont(for: role)?.postScriptName ?? "UEE-CCPulpFictionMedium", size: clamped)
+            ?? resolveCustomUIFont(postScriptName: "UEE-CCPulpFictionMedium", size: clamped) {
             var traits = custom.fontDescriptor.symbolicTraits
             var changed = false
             if emphasis == .italic {
@@ -1356,7 +1343,11 @@ enum CustomFontManager {
                 changed = true
             }
             if changed, let desc = custom.fontDescriptor.withSymbolicTraits(traits) {
-                return UIFont(descriptor: desc, size: clamped)
+                let candidate = UIFont(descriptor: desc, size: clamped)
+                // Only accept trait-mutated font if CoreText kept the same comic family (never silent SF Pro substitution!)
+                if candidate.familyName.caseInsensitiveCompare(custom.familyName) == .orderedSame {
+                    return candidate
+                }
             }
             return custom
         }

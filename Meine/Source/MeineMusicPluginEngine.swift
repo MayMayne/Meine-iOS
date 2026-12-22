@@ -3691,7 +3691,7 @@ enum MeineNativeMusicEngine {
         var req = URLRequest(url: url)
         req.timeoutInterval = 4.5
         req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
             LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lrccx")
             return []
@@ -3815,7 +3815,7 @@ enum MeineNativeMusicEngine {
         var req = URLRequest(url: url)
         req.timeoutInterval = 4.8
         req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
             LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lrccx")
             return []
@@ -3883,7 +3883,7 @@ enum MeineNativeMusicEngine {
         var req = URLRequest(url: url)
         req.timeoutInterval = 4.2
         req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
             LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lyricsovh")
             return nil
@@ -3934,7 +3934,7 @@ enum MeineNativeMusicEngine {
             guard let searchURL = comps.url else { return nil }
             var sReq = URLRequest(url: searchURL)
             sReq.timeoutInterval = 4.0
-            guard let (sData, sResp) = try? await MeineNetwork.apiSession.data(for: sReq),
+            guard let (sData, sResp) = try? await MeineNetwork.fetchLyricsData(for: sReq),
                   (200..<300).contains((sResp as? HTTPURLResponse)?.statusCode ?? 0),
                   let results = JSONValue.decodeFast(from: sData)?["results"]?.array,
                   !results.isEmpty else { return nil }
@@ -3972,7 +3972,7 @@ enum MeineNativeMusicEngine {
             var req = URLRequest(url: pURL)
             req.timeoutInterval = 4.2
             req.setValue("MeineiOS/5.56", forHTTPHeaderField: "User-Agent")
-            guard let (d, r) = try? await MeineNetwork.apiSession.data(for: req),
+            guard let (d, r) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = r as? HTTPURLResponse else {
                 if attempt == 1 {
                     LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "paxsenix")
@@ -4257,7 +4257,7 @@ enum MeineNativeMusicEngine {
             var req = URLRequest(url: url)
             req.timeoutInterval = 4.0
             req.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+            guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = resp as? HTTPURLResponse else {
                 LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: ep.key)
                 continue
@@ -4336,7 +4336,7 @@ enum MeineNativeMusicEngine {
             var req = URLRequest(url: url)
             req.timeoutInterval = 4.0
             req.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+            guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = resp as? HTTPURLResponse else {
                 LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "portato")
                 continue
@@ -4400,7 +4400,7 @@ enum MeineNativeMusicEngine {
         var req = URLRequest(url: url)
         req.timeoutInterval = 3.5
         req.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
             LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "legato")
             return nil
@@ -4473,7 +4473,7 @@ enum MeineNativeMusicEngine {
             req.timeoutInterval = 4.8
             req.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+            guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = resp as? HTTPURLResponse else {
                 LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lyricsplus")
                 return nil
@@ -4554,7 +4554,7 @@ enum MeineNativeMusicEngine {
             req.timeoutInterval = 4.5
             req.setValue("SimpMusicLyrics/1.0", forHTTPHeaderField: "User-Agent")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+            guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = resp as? HTTPURLResponse else {
                 await SimpMusicThrottle.shared.release(hitRateLimit: false)
                 return nil
@@ -4664,7 +4664,7 @@ enum MeineNativeMusicEngine {
         sReq.timeoutInterval = 4.5
         sReq.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
         sReq.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (sData, sResp) = try? await MeineNetwork.apiSession.data(for: sReq),
+        guard let (sData, sResp) = try? await MeineNetwork.fetchLyricsData(for: sReq),
               let sHTTP = sResp as? HTTPURLResponse else {
             LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "amll")
             return nil
@@ -4703,7 +4703,7 @@ enum MeineNativeMusicEngine {
         var gReq = URLRequest(url: gURL)
         gReq.timeoutInterval = 4.5
         gReq.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
-        guard let (gData, gResp) = try? await MeineNetwork.apiSession.data(for: gReq),
+        guard let (gData, gResp) = try? await MeineNetwork.fetchLyricsData(for: gReq),
               let gHTTP = gResp as? HTTPURLResponse,
               (200..<300).contains(gHTTP.statusCode) else { return nil }
         let rawTTML: String? = {
@@ -4755,7 +4755,7 @@ enum MeineNativeMusicEngine {
         req.timeoutInterval = 4.5
         req.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
             LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "unison")
             return nil
@@ -4822,7 +4822,7 @@ enum MeineNativeMusicEngine {
             req.timeoutInterval = 5.0
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
             req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-            guard let (_, resp) = try? await MeineNetwork.apiSession.data(for: req),
+            guard let (_, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = resp as? HTTPURLResponse else {
                 return nil
             }
@@ -4962,7 +4962,7 @@ enum MeineNativeMusicEngine {
                 req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
                 req.setValue(cookie, forHTTPHeaderField: "Cookie")
                 req.setValue("application/json", forHTTPHeaderField: "Accept")
-                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
                       let http = resp as? HTTPURLResponse else {
                     if attempt == 1 {
                         LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "zingmp3")
@@ -5093,7 +5093,7 @@ enum MeineNativeMusicEngine {
                             lReq.timeoutInterval = 4.5
                             lReq.setValue("https://zingmp3.vn/", forHTTPHeaderField: "Referer")
                             lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-                            if let (lData, lResp) = try? await MeineNetwork.apiSession.data(for: lReq),
+                            if let (lData, lResp) = try? await MeineNetwork.fetchLyricsData(for: lReq),
                                (200..<300).contains((lResp as? HTTPURLResponse)?.statusCode ?? 0),
                                let raw = TextEncodingDecoder.decode(lData)?.trimmingCharacters(in: .whitespacesAndNewlines),
                                !raw.isEmpty {
@@ -5135,7 +5135,7 @@ enum MeineNativeMusicEngine {
         acReq.timeoutInterval = 4.5
         acReq.setValue("https://zingmp3.vn/", forHTTPHeaderField: "Referer")
         acReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        guard let (acData, acResp) = try? await MeineNetwork.apiSession.data(for: acReq),
+        guard let (acData, acResp) = try? await MeineNetwork.fetchLyricsData(for: acReq),
               (200..<300).contains((acResp as? HTTPURLResponse)?.statusCode ?? 0),
               let acItems = JSONValue.decodeFast(from: acData)?["data"]?["items"]?.array else { return [] }
 
@@ -5174,7 +5174,7 @@ enum MeineNativeMusicEngine {
         lReq.timeoutInterval = 4.5
         lReq.setValue("https://zingmp3.vn/", forHTTPHeaderField: "Referer")
         lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        guard let (lData, lResp) = try? await MeineNetwork.apiSession.data(for: lReq),
+        guard let (lData, lResp) = try? await MeineNetwork.fetchLyricsData(for: lReq),
               (200..<300).contains((lResp as? HTTPURLResponse)?.statusCode ?? 0),
               let raw = TextEncodingDecoder.decode(lData)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else { return [] }
@@ -5277,7 +5277,7 @@ enum MeineNativeMusicEngine {
             req.setValue("https://www.nhaccuatui.com/", forHTTPHeaderField: "Referer")
             let bodyObj: [String: Any] = ["keyword": keyword, "pageindex": 1, "pagesize": 8]
             req.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+            guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = resp as? HTTPURLResponse else {
                 LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "nhaccuatui")
                 return []
@@ -5356,7 +5356,7 @@ enum MeineNativeMusicEngine {
                     dReq.setValue("application/json", forHTTPHeaderField: "Accept")
                     dReq.setValue("https://www.nhaccuatui.com", forHTTPHeaderField: "Origin")
                     dReq.setValue("https://www.nhaccuatui.com/", forHTTPHeaderField: "Referer")
-                    guard let (dData, dResp) = try? await MeineNetwork.apiSession.data(for: dReq),
+                    guard let (dData, dResp) = try? await MeineNetwork.fetchLyricsData(for: dReq),
                           (200..<300).contains((dResp as? HTTPURLResponse)?.statusCode ?? 0),
                           let dataObj = JSONValue.decodeFast(from: dData)?["data"]?.object else {
                         return nil
@@ -5374,7 +5374,7 @@ enum MeineNativeMusicEngine {
                         lReq.timeoutInterval = 4.5
                         lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
                         lReq.setValue("https://www.nhaccuatui.com/", forHTTPHeaderField: "Referer")
-                        guard let (lData, lResp) = try? await MeineNetwork.apiSession.data(for: lReq),
+                        guard let (lData, lResp) = try? await MeineNetwork.fetchLyricsData(for: lReq),
                               (200..<300).contains((lResp as? HTTPURLResponse)?.statusCode ?? 0),
                               let raw = TextEncodingDecoder.decode(lData)?.trimmingCharacters(in: .whitespacesAndNewlines),
                               !raw.isEmpty else { return nil }
@@ -5446,7 +5446,7 @@ enum MeineNativeMusicEngine {
         guard let dzURL = dzComps.url else { return nil }
         var dzReq = URLRequest(url: dzURL)
         dzReq.timeoutInterval = 4.0
-        guard let (dzData, dzResp) = try? await MeineNetwork.apiSession.data(for: dzReq),
+        guard let (dzData, dzResp) = try? await MeineNetwork.fetchLyricsData(for: dzReq),
               (200..<300).contains((dzResp as? HTTPURLResponse)?.statusCode ?? 0),
               let rows = JSONValue.decodeFast(from: dzData)?["data"]?.array,
               !rows.isEmpty else { return nil }
@@ -5473,7 +5473,7 @@ enum MeineNativeMusicEngine {
               let trackURL = URL(string: "https://api.deezer.com/track/\(best.id)") else { return nil }
         var trReq = URLRequest(url: trackURL)
         trReq.timeoutInterval = 4.0
-        guard let (trData, trResp) = try? await MeineNetwork.apiSession.data(for: trReq),
+        guard let (trData, trResp) = try? await MeineNetwork.fetchLyricsData(for: trReq),
               (200..<300).contains((trResp as? HTTPURLResponse)?.statusCode ?? 0),
               let isrc = JSONValue.decodeFast(from: trData)?["isrc"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
               !isrc.isEmpty else { return nil }
@@ -5490,7 +5490,7 @@ enum MeineNativeMusicEngine {
         lReq.timeoutInterval = 4.5
         lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         lReq.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (lData, lResp) = try? await MeineNetwork.apiSession.data(for: lReq),
+        guard let (lData, lResp) = try? await MeineNetwork.fetchLyricsData(for: lReq),
               let lHTTP = lResp as? HTTPURLResponse else {
             LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lyricify")
             return nil
@@ -5537,7 +5537,7 @@ enum MeineNativeMusicEngine {
         req.timeoutInterval = 5.5
         req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let root = JSONValue.decodeFast(from: data)?.object else { return [] }
 
@@ -5749,7 +5749,7 @@ enum MeineNativeMusicEngine {
             req.timeoutInterval = 5.0
             req.setValue("Meine/6.66 (iOS)", forHTTPHeaderField: "User-Agent")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+            guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = resp as? HTTPURLResponse else {
                 return ([], false)
             }
@@ -5824,7 +5824,7 @@ enum MeineNativeMusicEngine {
                     var dlReq = URLRequest(url: fetchURL)
                     dlReq.timeoutInterval = 5.0
                     dlReq.setValue("Meine/6.66 (iOS)", forHTTPHeaderField: "User-Agent")
-                    guard let (dlData, dlResp) = try? await MeineNetwork.apiSession.data(for: dlReq),
+                    guard let (dlData, dlResp) = try? await MeineNetwork.fetchLyricsData(for: dlReq),
                           (200..<300).contains((dlResp as? HTTPURLResponse)?.statusCode ?? 0),
                           let text = TextEncodingDecoder.decode(dlData)?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !text.isEmpty else { return nil }
@@ -5872,7 +5872,7 @@ enum MeineNativeMusicEngine {
             req.timeoutInterval = 4.5
             MeineFastCDN.applyFastTransport(to: &req)
             do {
-                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                let (data, resp) = try await MeineNetwork.fetchLyricsData(for: req)
                 guard let http = resp as? HTTPURLResponse else { return nil }
                 SharedDeadHostCache.shared.recordHealthyHost(url.host)
                 LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "kugou")
@@ -6019,7 +6019,7 @@ enum MeineNativeMusicEngine {
         var req = URLRequest(url: url)
         req.timeoutInterval = 3.2
         req.setValue("MeineiOS/6.66", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
             LyricsEndpointCircuitBreaker.shared.recordTransportFailure(for: "lrcmux")
             return nil
@@ -6196,7 +6196,7 @@ enum MeineNativeMusicEngine {
         req.timeoutInterval = 4.5
         MeineFastCDN.applyFastTransport(to: &req)
         do {
-            let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+            let (data, resp) = try await MeineNetwork.fetchLyricsData(for: req)
             guard let http = resp as? HTTPURLResponse else { return nil }
             SharedDeadHostCache.shared.recordHealthyHost(req.url?.host)
             LyricsEndpointCircuitBreaker.shared.recordHTTPStatus(http.statusCode, for: "qqmusic")
@@ -7483,6 +7483,12 @@ enum MeineMusicUpstreamEngine {
             let lhsHigh = lhs.candidate.matchScore >= 82.0
             let rhsHigh = rhs.candidate.matchScore >= 82.0
             if lhsHigh != rhsHigh { return lhsHigh }
+            // When both candidates are synced and one has a massive duration/metadata advantage (>= 18 pts,
+            // e.g. exact-duration YouTube/LRCLIB sync vs 15-39s MV-intro-mismatched studio word-sync),
+            // prefer the tightly timed match so lyrics stay locked to the actual audio!
+            if lhs.tier > 0 && rhs.tier > 0 && abs(lhs.candidate.matchScore - rhs.candidate.matchScore) >= 18.0 {
+                return lhs.candidate.matchScore > rhs.candidate.matchScore
+            }
             if lhs.tier != rhs.tier { return lhs.tier > rhs.tier }
             if abs(lhs.candidate.matchScore - rhs.candidate.matchScore) >= 6.0 {
                 return lhs.candidate.matchScore > rhs.candidate.matchScore

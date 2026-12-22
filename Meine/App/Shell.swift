@@ -230,31 +230,29 @@ private struct ToolsLyricsEditorDestination: View {
                 trackID: pickedLocalURL?.lastPathComponent ?? active?.id ?? "standalone",
                 localAudioURL: effectiveURL,
                 initialText: initialLyrics,
+                embeddedInNavigationStack: true,
                 currentTimeProvider: {
-                    MainActor.assumeIsolated { app.audioEngine.effectiveAudioSeconds }
+                    app.audioEngine.effectiveAudioSeconds
                 },
                 onApplyLyrics: { _, parsed in
-                    MainActor.assumeIsolated {
-                        if let active, pickedLocalURL == nil {
-                            app.activeLyrics.update(
-                                trackID: active.id,
-                                title: active.title,
-                                artist: active.artist ?? active.subtitle,
-                                lines: parsed.lines,
-                                syncMode: parsed.syncMode,
-                                format: parsed.format,
-                                aiTranslations: [:],
-                                showAITranslation: app.activeLyrics.showAITranslation,
-                                timeOffset: app.activeLyrics.timeOffset
-                            )
-                        }
-                        app.showHUD("Đã áp dụng lời bài hát")
+                    if let active, pickedLocalURL == nil {
+                        app.activeLyrics.update(
+                            trackID: active.id,
+                            title: active.title,
+                            artist: active.artist ?? active.subtitle,
+                            lines: parsed.lines,
+                            syncMode: parsed.syncMode,
+                            format: parsed.format,
+                            aiTranslations: [:],
+                            showAITranslation: app.activeLyrics.showAITranslation,
+                            timeOffset: app.activeLyrics.timeOffset
+                        )
                     }
+                    app.showHUD("Đã áp dụng lời bài hát")
                 }
             )
             .id(pickedLocalURL?.path ?? active?.id ?? "standalone")
         }
-        .toolbar(.hidden, for: .navigationBar)
         .hidesMeineTabBar()
         .sheet(isPresented: $showAudioPicker) {
             MeineMediaFilePickerSheet(kind: .audio, allowsMultiple: false, initiallySelected: []) { urls in

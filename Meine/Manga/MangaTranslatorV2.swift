@@ -223,7 +223,7 @@ enum MangaTranslatorV2 {
             case "horror", "scary", "creepy", "dark": return .horror
             case "cute", "chibi", "handwritten", "note", "aside": return .cute
             case "system", "ui", "status", "tech": return .system
-            case "sfx", "sound": return .sfx
+            case "sfx", "sound", "skip", "ignore", "none", "onomatopoeia": return .sfx
             default: return nil
             }
         }
@@ -461,6 +461,136 @@ enum ColabMangaOCRBridge {
 // MARK: - Two-Tier Dialogue-Only Vision Detector (Furigana Strip + Multi-Signal SFX Exclusion + Native Crop Re-OCR)
 
 enum MangaDialogueDetectorV2 {
+    /// Detects pure meaningless vocalizations, grunts, breaths, and filler sounds (`mm`, `uog`, `hmm`, `aaaa`, `agh`, `ahh`, `hh`, `ん`, `あっ`, `음`, `嗯`...)
+    /// that should NEVER be translated or overwritten — even when they sit alone inside a small speech bubble!
+    static func isMeaninglessVocalizationOrInterjection(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        // Strip punctuation / ellipsis / tilde / dashes / heart / musical symbols
+        let punctChars = CharacterSet.punctuationCharacters
+            .union(.symbols)
+            .union(.whitespacesAndNewlines)
+        let strippedTokens = trimmed
+            .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-—–~〜….,!?！？、。「」『』()（）[]【】")))
+            .map { tok -> String in
+                String(tok.unicodeScalars.filter { !punctChars.contains($0) })
+            }
+            .filter { !$0.isEmpty }
+        guard !strippedTokens.isEmpty else { return true }
+        // Multi-word meaningful sentences (> 3 tokens) are real dialogue, not bare grunts
+        if strippedTokens.count > 3 { return false }
+
+        let latinExact: Set<String> = [
+            "h", "hh", "hhh", "hm", "hmm", "hmp", "hmph", "mph", "m", "mm", "mmm", "mh", "mhm", "mhn",
+            "nh", "nnh", "ng", "ngh", "nngh", "guh", "ggh", "ugh", "uog", "uoog", "ug", "ugg", "uh", "uhh",
+            "um", "umm", "er", "erm", "eh", "ehh", "ah", "ahh", "aah", "agh", "aggh", "argh", "aaargh",
+            "oh", "ohh", "ooh", "oooh", "ow", "oww", "oof", "eep", "eek", "tsk", "tch", "ch", "tchk",
+            "pf", "pff", "pfft", "pft", "puh", "puah", "bah", "gah", "grr", "brr", "shh", "sh", "zzz",
+            "huff", "puff", "gasp", "pant", "gulp", "glug", "sob", "sniff", "snort", "cough", "achoo",
+            "ha", "hah", "haha", "hahaha", "he", "heh", "hehe", "hihi", "fufu", "ehehe", "ufufu", "kuku",
+            "kya", "kyaa", "gya", "gyaa", "wah", "waah", "bwah", "nya", "nyaa", "meh", "bleh", "whew", "phew",
+            "nom", "chomp", "munch", "muah", "chu", "ahem", "yawn", "sigh", "hmmph", "hngh", "hn", "hnn"
+        ]
+        let cjkExact: Set<String> = [
+            // Japanese vocalizations & laugh/breath/SFX
+            "ん", "んっ", "んー", "んん", "あっ", "あー", "ああ", "あああ", "あぁ", "うっ", "うー", "うぅ", "うう",
+            "うぉ", "うわ", "えっ", "えー", "おっ", "おー", "くっ", "ぐっ", "ぐぅ", "はっ", "はぁ", "はは", "ははは",
+            "ふっ", "ふぅ", "ふふ", "へっ", "へへ", "むっ", "ちっ", "ぎゃ", "ぎゃあ", "きゃ", "きゃあ", "キャ", "キャー",
+            "キャハ", "キャハハ", "ケラケラ", "ゲラゲラ", "クス", "クスクス", "ニコ", "ニヤ", "チラ", "ジロ", "ギロ",
+            "ざ", "ざっ", "ざわ", "ドキ", "ドキドキ", "ドクン", "バクバク", "ゴゴ", "ゴゴゴ", "シーン", "ピタ",
+            "ドン", "バン", "バキ", "ボコ", "ガタ", "ガチャ", "カチ", "パチ", "パタ", "ヒソ", "ボソ", "ハァ", "フッ", "ムッ",
+            // Korean vocalizations & SFX
+            "음", "으", "으음", "으악", "으윽", "윽", "아", "아아", "아악", "앗", "헉", "헛", "흥", "흐", "흐음",
+            "후", "하", "하아", "하하", "크", "큭", "크흑", "흡", "어", "어어", "히", "히히", "우", "우와",
+            // Chinese vocalizations & SFX
+            "嗯", "嗯嗯", "唔", "唔唔", "啊", "啊啊", "呃", "哦", "哼", "嘶", "呼", "哈", "哈哈", "呜", "呜呜", "哇", "咦", "唉", "哎", "诶"
+        ]
+
+        func isSingleVocalizationToken(_ rawTok: String) -> Bool {
+            let lower = rawTok.lowercased()
+            if latinExact.contains(lower) || cjkExact.contains(rawTok) {
+                return true
+            }
+            // Collapse repeated consecutive characters ("aaaaa" -> "a", "hmmmm" -> "hm", "uuoogggh" -> "uogh")
+            var collapsed = ""
+            var prev: Character? = nil
+            for c in lower {
+                if c != prev {
+                    collapsed.append(c)
+                    prev = c
+                }
+            }
+            if latinExact.contains(collapsed) || cjkExact.contains(collapsed) {
+                return true
+            }
+            // Pure elongated Latin scream/grunt ("aaaa", "hhhh", "mmmm", "uoooggh", "aaagghh", "eeehhh")
+            let isPureASCIILetters = lower.unicodeScalars.allSatisfy { (0x61...0x7A).contains($0.value) }
+            if isPureASCIILetters {
+                let uniqueSet = Set(collapsed)
+                if uniqueSet.count == 1 && lower.count >= 2 && "ahmnguoefrzs".contains(collapsed.first!) {
+                    return true
+                }
+                let gruntAlphabet = Set("ahmnguoegrkfptw")
+                if collapsed.count <= 4 && lower.count >= 3 && collapsed.allSatisfy({ gruntAlphabet.contains($0) }) {
+                    // Reject real short English words!
+                    let realShortWords: Set<String> = [
+                        "am", "an", "at", "go", "he", "me", "no", "of", "ok", "on", "or", "so", "to", "up", "we",
+                        "age", "ago", "are", "arm", "art", "ate", "ear", "eat", "egg", "end", "far", "fat", "few",
+                        "for", "fun", "fur", "get", "got", "gun", "gut", "had", "hat", "her", "him", "hot", "how",
+                        "hug", "hut", "man", "map", "mat", "men", "met", "mom", "mug", "nap", "net", "new", "not",
+                        "now", "nut", "oat", "off", "one", "our", "out", "owe", "own", "pan", "pat", "paw", "pea",
+                        "pen", "pet", "put", "rag", "ram", "ran", "rat", "raw", "red", "rot", "row", "rug", "run",
+                        "tag", "tan", "tap", "tar", "tea", "ten", "the", "toe", "ton", "too", "top", "tow", "two",
+                        "war", "wet", "who", "won", "woo", "wow", "you", "name", "home", "here", "more", "none",
+                        "gone", "game", "gate", "hate", "heat", "hear", "near", "fear", "from", "form", "four",
+                        "free", "tree", "true", "turn", "warm", "warn", "wear", "went", "were", "what", "when",
+                        "whom", "woke", "wore", "work", "worm", "worn", "hope", "note", "tone", "mean", "meat",
+                        "meet", "moon", "noon", "room", "root", "foot", "food", "good", "mood", "poor", "door",
+                        "pour", "tour", "hour", "know", "knew", "knot", "knee", "keep", "keen", "kind", "king",
+                        "make", "take", "wake", "fake", "fate", "mate", "rate", "late", "mane", "mare", "mark",
+                        "mart", "mask", "math", "move", "open", "over", "page", "pain", "pair", "pale", "palm",
+                        "part", "path", "peak", "pear", "peep", "peer", "perk", "plan", "poem", "poet", "poke",
+                        "pole", "pond", "pool", "pork", "port", "pose", "post", "pure", "rage", "rain", "rake",
+                        "rang", "rank", "rare", "read", "real", "reap", "rear", "rent", "rest", "roam", "roar",
+                        "robe", "rock", "rode", "role", "roof", "rope", "rose", "rude", "ruin", "rule", "rush",
+                        "safe", "same", "sane", "sang", "sank", "save", "seam", "seat", "seem", "seen", "self",
+                        "send", "sent", "ship", "shoe", "shop", "shot", "show", "shut", "side", "sign", "sing",
+                        "sink", "site", "size", "skin", "skip", "slam", "slap", "slim", "slip", "slow", "snap",
+                        "snow", "soak", "soap", "soar", "sock", "sofa", "soft", "soil", "sold", "sole", "some",
+                        "song", "soon", "sore", "sort", "soul", "soup", "sour", "span", "spin", "spit", "spot",
+                        "star", "stay", "stem", "step", "stew", "stir", "stop", "such", "suit", "sure", "swan",
+                        "swap", "swim", "tail", "tale", "talk", "tall", "tame", "tank", "tape", "task", "team",
+                        "tear", "tell", "temp", "tend", "tent", "term", "test", "text", "than", "that", "them",
+                        "then", "they", "thin", "this", "thou", "thus", "tick", "tide", "tidy", "tied", "tier",
+                        "tile", "till", "tilt", "time", "tiny", "tire", "toad", "told", "toll", "tomb", "took",
+                        "tool", "tops", "tore", "torn", "toss", "town", "tram", "trap", "tray", "trim", "trio",
+                        "trip", "trot", "tube", "tuck", "tuna", "tune", "turf", "twig", "twin", "type", "ugly",
+                        "undo", "unit", "unto", "upon", "urge", "used", "user", "vain", "vale", "vane", "vary",
+                        "vase", "vast", "veil", "vein", "vent", "verb", "very", "vest", "veto", "vial", "vice",
+                        "view", "vine", "visa", "void", "volt", "vote", "wade", "wage", "wail", "wait", "walk",
+                        "wall", "wand", "want", "ward", "ware", "warp", "wart", "wary", "wash", "wasp", "wave",
+                        "wavy", "waxy", "weak", "wean", "weed", "week", "weep", "weld", "well", "welt", "west",
+                        "whim", "whip", "whir", "wide", "wife", "wild", "will", "wilt", "wily", "wimp", "wind",
+                        "wine", "wing", "wink", "wipe", "wire", "wiry", "wise", "wish", "wisp", "with", "wits",
+                        "wolf", "womb", "wood", "wool", "word", "wrap", "wren", "writ", "yard", "yarn", "yeah",
+                        "year", "yell", "yelp", "yoga", "yoke", "yolk", "your", "zeal", "zero", "zest", "zinc",
+                        "zone", "zoom", "wait", "stop", "help", "yeah", "nope", "okay", "sure", "fine", "damn",
+                        "hell", "crap", "shut", "ouch", "whoa", "woah"
+                    ]
+                    if !realShortWords.contains(lower) && !realShortWords.contains(collapsed) {
+                        // Contains repeated vocalization letters or classic grunt pattern (e.g., "aaggh", "uoog", "hhmm", "nngh")
+                        if lower.count != collapsed.count || collapsed.hasSuffix("gh") || collapsed.hasSuffix("h") {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+
+        return strippedTokens.allSatisfy(isSingleVocalizationToken)
+    }
+
     static func isProbableSFX(
         text: String,
         lineRects: [CGRect],
@@ -471,46 +601,89 @@ enum MangaDialogueDetectorV2 {
     ) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
-        // Enclosed speech/thought/narration balloons are dialogue — never discard!
+
+        // Always skip pure meaningless vocalizations/grunts (mm, uog, hmm, aaaa, agh, ahh, hh, ...) — even in small balloons!
+        if isMeaninglessVocalizationOrInterjection(trimmed) {
+            return true
+        }
+
+        // Enclosed speech/thought/narration balloons with actual words are dialogue — never discard!
         if isEnclosedBalloon == true {
             return false
         }
 
-        // 1. Explicit katakana/onomatopoeia SFX patterns outside enclosed balloons
+        // 1. Explicit katakana / hiragana onomatopoeia SFX patterns outside enclosed balloons
         let scalars = trimmed.unicodeScalars
-        var kanaOnlyCount = 0
+        var katakanaCount = 0
+        var hiraganaCount = 0
         var nonSpaceCount = 0
         var hasKanji = false
         var hasHangul = false
         var hasSentencePunct = false
+        var asciiLetterCount = 0
+        var asciiVowelCount = 0
         for s in scalars {
             if CharacterSet.whitespacesAndNewlines.contains(s) { continue }
             nonSpaceCount += 1
             if (0x30A0...0x30FF).contains(s.value) || s.value == 0x30FC {
-                kanaOnlyCount += 1
+                katakanaCount += 1
+            } else if (0x3040...0x309F).contains(s.value) {
+                hiraganaCount += 1
             } else if (0x4E00...0x9FFF).contains(s.value) {
                 hasKanji = true
             } else if (0xAC00...0xD7A3).contains(s.value) || (0x1100...0x11FF).contains(s.value) || (0x3130...0x318F).contains(s.value) {
                 hasHangul = true
             } else if "。、？！?!.,…〜".unicodeScalars.contains(s) {
                 hasSentencePunct = true
+            } else if (0x41...0x5A).contains(s.value) || (0x61...0x7A).contains(s.value) {
+                asciiLetterCount += 1
+                let lc = UnicodeScalar(s.value | 0x20)
+                if let lc, "aeiouy".unicodeScalars.contains(lc) {
+                    asciiVowelCount += 1
+                }
             }
         }
         if nonSpaceCount == 0 { return true }
+        let kanaOnlyCount = katakanaCount + hiraganaCount
 
-        // Floating pure-katakana sound effects (e.g., ドカーン, ゴゴゴ, バン, ザッ, パチッ) over artwork
-        if !hasKanji && !hasHangul && kanaOnlyCount == nonSpaceCount && nonSpaceCount <= 10 {
+        // Floating pure-katakana sound effects (e.g., ドカーン, ゴゴゴ, バン, ザッ, パチッ, キャハハ) over artwork
+        if !hasKanji && !hasHangul && katakanaCount == nonSpaceCount && nonSpaceCount <= 12 {
             return true
         }
-        if !hasKanji && !hasHangul && kanaOnlyCount >= max(2, nonSpaceCount - 2) && nonSpaceCount <= 10 && !hasSentencePunct {
+        if !hasKanji && !hasHangul && katakanaCount >= max(2, nonSpaceCount - 2) && nonSpaceCount <= 12 && !hasSentencePunct {
+            return true
+        }
+        // Floating short pure-hiragana / mixed-kana SFX over artwork (e.g., ざ, ざっ, ちら, どきどき, こそこそ, うけっ)
+        if !hasKanji && !hasHangul && kanaOnlyCount == nonSpaceCount && nonSpaceCount <= 6 && !hasSentencePunct {
             return true
         }
 
-        // Single stray decorative symbol or SFX Latin stamp over artwork (e.g., BAM, CRASH, THUD, SFX)
+        // Single stray decorative symbol or SFX Latin stamp over artwork (e.g., BAM, CRASH, THUD, SFX, VDA, KRA, BZZ)
         let upper = trimmed.uppercased()
-        let latinSFX: Set<String> = ["BAM", "BAM!", "BOOM", "BOOM!", "CRASH", "CRASH!", "THUD", "SNAP", "WHOOSH", "SPLASH", "POW", "POW!", "SFX"]
+        let latinSFX: Set<String> = [
+            "BAM", "BAM!", "BOOM", "BOOM!", "CRASH", "CRASH!", "THUD", "SNAP", "WHOOSH", "SPLASH",
+            "POW", "POW!", "SFX", "WHAM", "SMASH", "CRACK", "CLANG", "CLANK", "CLACK", "CLICK",
+            "ZAP", "ZIP", "ZOOM", "FWSH", "SWISH", "SWOOSH", "SHING", "SLASH", "STAB", "THWACK",
+            "THUMP", "BUMP", "BONK", "BOING", "DING", "RING", "BUZZ", "HISS", "ROAR", "GROWL",
+            "RUSTLE", "CREAK", "SQUEAK", "DRIP", "DROP", "PLOP", "FWOOSH", "WHOOOSH", "BA-DUMP",
+            "BADUMP", "DOKI", "MENACING", "RUMBLE", "SHAKE", "TREMBLE", "GLARE", "STARE", "FLINCH"
+        ]
         if latinSFX.contains(upper) {
             return true
+        }
+        // Floating stray 2-4 char ALL-CAPS non-word/OCR-artifact stamp over artwork (e.g. "VDA", "KRR", "SHK", "BZZ")
+        let isAllCapsASCII = asciiLetterCount == nonSpaceCount && trimmed == upper && nonSpaceCount >= 2 && nonSpaceCount <= 4
+        if isAllCapsASCII && !hasSentencePunct {
+            let validShortCaps: Set<String> = [
+                "OK", "NO", "YES", "HI", "HEY", "BYE", "WHY", "WHO", "HOW", "WHAT", "WAIT", "STOP", "HELP",
+                "RUN", "DIE", "NOW", "GO", "ME", "YOU", "HIM", "HER", "THEM", "US", "ALL", "END", "FIN",
+                "DAD", "MOM", "BRO", "SIS", "SIR", "GOD", "ONE", "TWO", "OUT", "OFF", "GET", "LET", "SEE",
+                "ARE", "WAS", "NOT", "BUT", "AND", "FOR", "TOO", "BIG", "BAD", "HOT", "OLD", "NEW", "OWN",
+                "SO", "EVEN", "JUST", "HERE", "REAL", "TRUE", "FINE", "SURE", "YEAH", "NOPE", "DAMN", "HELL"
+            ]
+            if asciiVowelCount == 0 || (!validShortCaps.contains(upper) && nonSpaceCount <= 3) {
+                return true
+            }
         }
         // Single-character Kanji ("何", "誰"), Hangul ("뭐", "응", "네", "왜"), and expressive punctuation ("?", "!") are real dialogue!
         let expressiveSingle: Set<String> = ["?", "!", "？", "！"]
@@ -2508,234 +2681,180 @@ enum MangaCleanerV2 {
             }
 
             var outputMask = [Bool](repeating: false, count: totalPx)
-            var useMode2Fill = (style != .tightTextFit) && isEnclosedBalloon
 
-            if useMode2Fill {
+            if isEnclosedBalloon {
                 let ocrBox = localBox(unionNorm, expand: 0)
                 let ocrArea = max(1, (ocrBox.x1 - ocrBox.x0 + 1) * (ocrBox.y1 - ocrBox.y0 + 1))
+                let effPageW = Double(imgW) * downScale
+                let resScale = max(1.0, min(2.2, effPageW / 900.0))
+                let expandPx = max(2, min(5, Int(ceil(paddingPx * resScale))))
 
-                var bfsWall = rawWall
+                // 1) Identify ONLY the TRUE outer balloon perimeter connected to the crop exterior FIRST!
+                // Protecting `outerWall` + 1px inward `wallGuard` makes white bleed past borders or spiky rays impossible.
+                var exterior = [Bool](repeating: false, count: totalPx)
+                var extQ: [Int] = []
+                extQ.reserveCapacity(totalPx / 3)
+                var coreText = [Bool](repeating: false, count: totalPx)
                 for lr in activeLines {
-                    let lb = localBox(lr, expand: 2)
+                    let lb = localBox(lr, expand: 0)
                     for y in lb.y0...lb.y1 {
                         for x in lb.x0...lb.x1 {
-                            bfsWall[y * pw + x] = false
+                            coreText[y * pw + x] = true
                         }
                     }
                 }
-                let insetX = max(2, (ocrBox.x1 - ocrBox.x0) / 10)
-                let insetY = max(2, (ocrBox.y1 - ocrBox.y0) / 10)
-                if ocrBox.x0 + insetX < ocrBox.x1 - insetX && ocrBox.y0 + insetY < ocrBox.y1 - insetY {
-                    for y in (ocrBox.y0 + insetY)...(ocrBox.y1 - insetY) {
-                        for x in (ocrBox.x0 + insetX)...(ocrBox.x1 - insetX) {
-                            bfsWall[y * pw + x] = false
-                        }
-                    }
-                }
-
-                var closedWall = bfsWall
-                for y in 1..<(ph - 1) {
-                    for x in 1..<(pw - 1) where bfsWall[y * pw + x] {
+                for x in 0..<pw {
+                    for y in [0, ph - 1] {
                         let idx = y * pw + x
-                        closedWall[idx - 1] = true
-                        closedWall[idx + 1] = true
-                        closedWall[idx - pw] = true
-                        closedWall[idx + pw] = true
+                        if !exterior[idx] && !rawWall[idx] && !coreText[idx] {
+                            exterior[idx] = true
+                            extQ.append(idx)
+                        }
+                    }
+                }
+                for y in 0..<ph {
+                    for x in [0, pw - 1] {
+                        let idx = y * pw + x
+                        if !exterior[idx] && !rawWall[idx] && !coreText[idx] {
+                            exterior[idx] = true
+                            extQ.append(idx)
+                        }
+                    }
+                }
+                var extHead = 0
+                while extHead < extQ.count {
+                    let cur = extQ[extHead]
+                    extHead += 1
+                    let cx = cur % pw
+                    let cy = cur / pw
+                    let nbs = [
+                        cx > 0 ? cur - 1 : -1,
+                        cx + 1 < pw ? cur + 1 : -1,
+                        cy > 0 ? cur - pw : -1,
+                        cy + 1 < ph ? cur + pw : -1
+                    ]
+                    for n in nbs where n >= 0 && !exterior[n] && !rawWall[n] && !coreText[n] {
+                        exterior[n] = true
+                        extQ.append(n)
                     }
                 }
 
-                var visited = [Bool](repeating: false, count: totalPx)
-                var queue: [Int] = []
-                queue.reserveCapacity(ocrArea * 2)
+                // Trace all ink connected to crop border / exterior as protected `outerWall`
+                var outerWall = [Bool](repeating: false, count: totalPx)
+                var wallQ: [Int] = []
+                wallQ.reserveCapacity((pw + ph) * 4)
+                for y in 0..<ph {
+                    for x in 0..<pw {
+                        let idx = y * pw + x
+                        guard rawWall[idx] else { continue }
+                        let touchesExterior = (x == 0 || y == 0 || x == pw - 1 || y == ph - 1)
+                            || (x > 0 && exterior[idx - 1])
+                            || (x + 1 < pw && exterior[idx + 1])
+                            || (y > 0 && exterior[idx - pw])
+                            || (y + 1 < ph && exterior[idx + pw])
+                        if touchesExterior {
+                            outerWall[idx] = true
+                            wallQ.append(idx)
+                        }
+                    }
+                }
+                var wHead = 0
+                while wHead < wallQ.count {
+                    let cur = wallQ[wHead]
+                    wHead += 1
+                    let cx = cur % pw
+                    let cy = cur / pw
+                    let nbs = [
+                        cx > 0 ? cur - 1 : -1,
+                        cx + 1 < pw ? cur + 1 : -1,
+                        cy > 0 ? cur - pw : -1,
+                        cy + 1 < ph ? cur + pw : -1
+                    ]
+                    for n in nbs where n >= 0 && rawWall[n] && !outerWall[n] && !coreText[n] {
+                        outerWall[n] = true
+                        wallQ.append(n)
+                    }
+                }
 
+                // 1px inward wallGuard preserves crisp anti-aliased inner bubble strokes & spiky ray tips!
+                var wallGuard = outerWall
+                for y in 1..<(ph - 1) {
+                    for x in 1..<(pw - 1) where outerWall[y * pw + x] {
+                        let idx = y * pw + x
+                        wallGuard[idx - 1] = true
+                        wallGuard[idx + 1] = true
+                        wallGuard[idx - pw] = true
+                        wallGuard[idx + pw] = true
+                    }
+                }
+
+                // 2) Flood the strictly wall-guarded balloon interior starting from `activeLines`.
+                // Because `outerWall` & `wallGuard` are strictly impenetrable and interior glyph ink is NOT in `outerWall`,
+                // this finds the ENTIRE clean interior cavity (including OCR-missed words like "...EVEN" or "SO"!) without ever leaking past the border!
+                var interior = [Bool](repeating: false, count: totalPx)
+                var intQ: [Int] = []
+                intQ.reserveCapacity(ocrArea * 2)
                 for lr in activeLines {
                     let lb = localBox(lr, expand: 1)
-                    let step = max(1, min(lb.x1 - lb.x0, lb.y1 - lb.y0) / 3)
-                    var y = lb.y0
-                    while y <= lb.y1 {
-                        var x = lb.x0
-                        while x <= lb.x1 {
+                    for y in lb.y0...lb.y1 {
+                        for x in lb.x0...lb.x1 {
                             let idx = y * pw + x
-                            if !visited[idx] && !closedWall[idx] {
-                                visited[idx] = true
-                                queue.append(idx)
+                            if !interior[idx] && !wallGuard[idx] && !exterior[idx] {
+                                interior[idx] = true
+                                intQ.append(idx)
                             }
-                            x += step
                         }
-                        y += step
                     }
                 }
-
-                var qHead = 0
+                var iHead = 0
                 var borderTouch = 0
                 var leaked = false
-                let maxFill = min(totalPx, Int(Double(ocrArea) * 5.2))
-                while qHead < queue.count {
-                    let cur = queue[qHead]
-                    qHead += 1
+                let maxFill = min(totalPx, Int(Double(ocrArea) * 4.4))
+                while iHead < intQ.count {
+                    let cur = intQ[iHead]
+                    iHead += 1
                     let cx = cur % pw
                     let cy = cur / pw
                     if cx == 0 || cy == 0 || cx == pw - 1 || cy == ph - 1 {
                         borderTouch += 1
                     }
-                    if queue.count > maxFill || borderTouch > (pw + ph) / 3 {
+                    if intQ.count > maxFill || borderTouch > max(6, (pw + ph) / 6) {
                         leaked = true
                         break
                     }
                     if cx > 0 {
                         let n = cur - 1
-                        if !visited[n] && !closedWall[n] { visited[n] = true; queue.append(n) }
+                        if !interior[n] && !wallGuard[n] && !exterior[n] { interior[n] = true; intQ.append(n) }
                     }
                     if cx + 1 < pw {
                         let n = cur + 1
-                        if !visited[n] && !closedWall[n] { visited[n] = true; queue.append(n) }
+                        if !interior[n] && !wallGuard[n] && !exterior[n] { interior[n] = true; intQ.append(n) }
                     }
                     if cy > 0 {
                         let n = cur - pw
-                        if !visited[n] && !closedWall[n] { visited[n] = true; queue.append(n) }
+                        if !interior[n] && !wallGuard[n] && !exterior[n] { interior[n] = true; intQ.append(n) }
                     }
                     if cy + 1 < ph {
                         let n = cur + pw
-                        if !visited[n] && !closedWall[n] { visited[n] = true; queue.append(n) }
+                        if !interior[n] && !wallGuard[n] && !exterior[n] { interior[n] = true; intQ.append(n) }
                     }
                 }
 
-                if leaked || queue.isEmpty {
-                    useMode2Fill = false
-                } else {
-                    outputMask = visited
-                    for y in 1..<(ph - 1) {
-                        for x in 1..<(pw - 1) {
-                            let idx = y * pw + x
-                            if visited[idx] && (closedWall[idx - 1] || closedWall[idx + 1] || closedWall[idx - pw] || closedWall[idx + pw]) {
-                                outputMask[idx] = false
-                            }
-                        }
-                    }
-                    for lr in activeLines {
-                        let lb = localBox(lr, expand: 2)
-                        for y in lb.y0...lb.y1 {
-                            for x in lb.x0...lb.x1 {
-                                outputMask[y * pw + x] = true
-                            }
-                        }
-                    }
-                    let hasGrad = style != .cleanWhite && bg2R != nil && bg2G != nil && bg2B != nil
-                    for i in 0..<totalPx where outputMask[i] {
-                        let off = i * 4
-                        if hasGrad, let r2 = bg2R, let g2 = bg2G, let b2 = bg2B {
-                            let t = Double(i / pw) / Double(max(1, ph - 1))
-                            pixels[off] = UInt8(min(255, max(0, Int(((cleanBgR + (r2 - cleanBgR) * t) * 255.0).rounded()))))
-                            pixels[off + 1] = UInt8(min(255, max(0, Int(((cleanBgG + (g2 - cleanBgG) * t) * 255.0).rounded()))))
-                            pixels[off + 2] = UInt8(min(255, max(0, Int(((cleanBgB + (b2 - cleanBgB) * t) * 255.0).rounded()))))
-                        } else {
-                            pixels[off] = paperCol.r
-                            pixels[off + 1] = paperCol.g
-                            pixels[off + 2] = paperCol.b
-                        }
-                        pixels[off + 3] = 255
-                    }
-                }
-            }
-
-            if !useMode2Fill {
-                // Scale padding strictly in downscaled patch coordinates (not raw 4K `imgW`!)
-                let effPageW = Double(imgW) * downScale
-                let resScale = max(1.0, min(2.2, effPageW / 900.0))
-                let expandPx = max(2, min(6, Int(ceil(paddingPx * resScale))))
-
-                if isEnclosedBalloon {
-                    // Identify ONLY the TRUE outer balloon perimeter connected to the crop exterior
-                    var exterior = [Bool](repeating: false, count: totalPx)
-                    var extQ: [Int] = []
-                    extQ.reserveCapacity(totalPx / 3)
-                    let textExclusionBox = localBox(unionNorm, expand: max(1, expandPx / 2))
-                    for x in 0..<pw {
-                        for y in [0, ph - 1] {
-                            let idx = y * pw + x
-                            if !exterior[idx] && !rawWall[idx] {
-                                exterior[idx] = true
-                                extQ.append(idx)
-                            }
-                        }
-                    }
-                    for y in 0..<ph {
-                        for x in [0, pw - 1] {
-                            let idx = y * pw + x
-                            if !exterior[idx] && !rawWall[idx] {
-                                exterior[idx] = true
-                                extQ.append(idx)
-                            }
-                        }
-                    }
-                    var extHead = 0
-                    while extHead < extQ.count {
-                        let cur = extQ[extHead]
-                        extHead += 1
-                        let cx = cur % pw
-                        let cy = cur / pw
-                        let nbs = [
-                            cx > 0 ? cur - 1 : -1,
-                            cx + 1 < pw ? cur + 1 : -1,
-                            cy > 0 ? cur - pw : -1,
-                            cy + 1 < ph ? cur + pw : -1
-                        ]
-                        for n in nbs where n >= 0 && !exterior[n] && !rawWall[n] {
-                            let nx = n % pw
-                            let ny = n / pw
-                            if nx >= textExclusionBox.x0 && nx <= textExclusionBox.x1 && ny >= textExclusionBox.y0 && ny <= textExclusionBox.y1 {
-                                continue
-                            }
-                            exterior[n] = true
-                            extQ.append(n)
-                        }
-                    }
-                    var outerWall = [Bool](repeating: false, count: totalPx)
-                    var wallQ: [Int] = []
-                    wallQ.reserveCapacity((pw + ph) * 4)
+                let useCleanInterior = !leaked && !intQ.isEmpty && (style != .tightTextFit || intQ.count <= Int(Double(ocrArea) * 2.8))
+                if useCleanInterior {
+                    // Clean the entire strictly enclosed balloon interior (erases 100% of original text + missed short words, 0% border bleed!)
+                    outputMask = interior
+                    // Also erase any faint glyph stroke directly inside coreText that wasn't part of outerWall
                     for y in 0..<ph {
                         for x in 0..<pw {
                             let idx = y * pw + x
-                            guard rawWall[idx] else { continue }
-                            let touchesExterior = (x == 0 || y == 0 || x == pw - 1 || y == ph - 1)
-                                || (x > 0 && exterior[idx - 1])
-                                || (x + 1 < pw && exterior[idx + 1])
-                                || (y > 0 && exterior[idx - pw])
-                                || (y + 1 < ph && exterior[idx + pw])
-                            if touchesExterior {
-                                outerWall[idx] = true
-                                wallQ.append(idx)
+                            if coreText[idx] && !outerWall[idx] && !exterior[idx] {
+                                outputMask[idx] = true
                             }
                         }
                     }
-                    var coreText = [Bool](repeating: false, count: totalPx)
-                    for lr in activeLines {
-                        let lb = localBox(lr, expand: 1)
-                        for y in lb.y0...lb.y1 {
-                            for x in lb.x0...lb.x1 {
-                                coreText[y * pw + x] = true
-                            }
-                        }
-                    }
-                    var wHead = 0
-                    while wHead < wallQ.count {
-                        let cur = wallQ[wHead]
-                        wHead += 1
-                        let cx = cur % pw
-                        let cy = cur / pw
-                        let nbs = [
-                            cx > 0 ? cur - 1 : -1,
-                            cx + 1 < pw ? cur + 1 : -1,
-                            cy > 0 ? cur - pw : -1,
-                            cy + 1 < ph ? cur + pw : -1
-                        ]
-                        for n in nbs where n >= 0 && rawWall[n] && !outerWall[n] && !coreText[n] {
-                            outerWall[n] = true
-                            wallQ.append(n)
-                        }
-                    }
-
-                    // Paint ONLY each individual line box (+ padding) clipped by outerWall — NEVER stamp the whole outer union box across UI/artwork!
+                } else {
+                    // Open-border / tight-text fallback: paint ONLY wall-guarded per-line boxes + 3px descender stroke continuation
                     var edgeStrokeQ: [(idx: Int, dist: Int)] = []
                     for lr in activeLines {
                         let lb = localBox(lr, expand: expandPx)
@@ -2745,7 +2864,7 @@ enum MangaCleanerV2 {
                         for y in lb.y0...lb.y1 {
                             for x in lb.x0...lb.x1 {
                                 let idx = y * pw + x
-                                if outerWall[idx] { continue }
+                                if wallGuard[idx] || exterior[idx] { continue }
                                 let dx = max(0.0, max(Double(lb.x0) + cornerR - Double(x), Double(x) - (Double(lb.x1) - cornerR)))
                                 let dy = max(0.0, max(Double(lb.y0) + cornerR - Double(y), Double(y) - (Double(lb.y1) - cornerR)))
                                 if cornerR > 1 && (dx * dx + dy * dy) > cornerR * cornerR { continue }
@@ -2756,7 +2875,17 @@ enum MangaCleanerV2 {
                             }
                         }
                     }
-                    // Bounded <= 3px stroke continuation from ink touching a line-box edge cleans protruding descenders/diacritics without wiping artwork!
+                    // Also erase interior dark glyph components fully enclosed within `ocrBox + 4px` (catches missed words inside open bubbles without crossing walls!)
+                    let innerSearch = localBox(unionNorm, expand: expandPx + 2)
+                    for y in innerSearch.y0...innerSearch.y1 {
+                        for x in innerSearch.x0...innerSearch.x1 {
+                            let idx = y * pw + x
+                            if !outputMask[idx] && !wallGuard[idx] && !exterior[idx] && abs(luma[idx] - paperLum) > 0.18 {
+                                outputMask[idx] = true
+                                edgeStrokeQ.append((idx, 0))
+                            }
+                        }
+                    }
                     var esHead = 0
                     while esHead < edgeStrokeQ.count {
                         let (cur, d) = edgeStrokeQ[esHead]
@@ -2770,30 +2899,36 @@ enum MangaCleanerV2 {
                             cy > 0 ? cur - pw : -1,
                             cy + 1 < ph ? cur + pw : -1
                         ]
-                        for n in nbs where n >= 0 && !outputMask[n] && !outerWall[n] {
-                            if abs(luma[n] - paperLum) > 0.14 {
+                        for n in nbs where n >= 0 && !outputMask[n] && !wallGuard[n] && !exterior[n] {
+                            if abs(luma[n] - paperLum) > 0.13 {
                                 outputMask[n] = true
                                 edgeStrokeQ.append((n, d + 1))
                             }
                         }
                     }
+                }
 
-                    let hasGrad = style != .cleanWhite && bg2R != nil && bg2G != nil && bg2B != nil
-                    for i in 0..<totalPx where outputMask[i] {
-                        let off = i * 4
-                        if hasGrad, let r2 = bg2R, let g2 = bg2G, let b2 = bg2B {
-                            let t = Double(i / pw) / Double(max(1, ph - 1))
-                            pixels[off] = UInt8(min(255, max(0, Int(((cleanBgR + (r2 - cleanBgR) * t) * 255.0).rounded()))))
-                            pixels[off + 1] = UInt8(min(255, max(0, Int(((cleanBgG + (g2 - cleanBgG) * t) * 255.0).rounded()))))
-                            pixels[off + 2] = UInt8(min(255, max(0, Int(((cleanBgB + (b2 - cleanBgB) * t) * 255.0).rounded()))))
-                        } else {
-                            pixels[off] = paperCol.r
-                            pixels[off + 1] = paperCol.g
-                            pixels[off + 2] = paperCol.b
-                        }
-                        pixels[off + 3] = 255
+                let hasGrad = style != .cleanWhite && bg2R != nil && bg2G != nil && bg2B != nil
+                for i in 0..<totalPx where outputMask[i] {
+                    let off = i * 4
+                    if hasGrad, let r2 = bg2R, let g2 = bg2G, let b2 = bg2B {
+                        let t = Double(i / pw) / Double(max(1, ph - 1))
+                        pixels[off] = UInt8(min(255, max(0, Int(((cleanBgR + (r2 - cleanBgR) * t) * 255.0).rounded()))))
+                        pixels[off + 1] = UInt8(min(255, max(0, Int(((cleanBgG + (g2 - cleanBgG) * t) * 255.0).rounded()))))
+                        pixels[off + 2] = UInt8(min(255, max(0, Int(((cleanBgB + (b2 - cleanBgB) * t) * 255.0).rounded()))))
+                    } else {
+                        pixels[off] = paperCol.r
+                        pixels[off + 1] = paperCol.g
+                        pixels[off + 2] = paperCol.b
                     }
-                } else {
+                    pixels[off + 3] = 255
+                }
+            } else {
+                // Scale padding strictly in downscaled patch coordinates (not raw 4K `imgW`!)
+                let effPageW = Double(imgW) * downScale
+                let resScale = max(1.0, min(2.2, effPageW / 900.0))
+                let expandPx = max(2, min(6, Int(ceil(paddingPx * resScale))))
+                if true {
                     // Floating text over artwork:
                     // 1) Sample reference background strictly from EXTERIOR ring (4..10px OUTSIDE all lineRects — never inside white glyph halos!)
                     var inAnyLine = [Bool](repeating: false, count: totalPx)
@@ -3370,25 +3505,26 @@ enum MangaCoreTextTypesetterV2 {
         return out
     }
 
-    /// Computes the tailored target font size for a single bubble relative to the page baseline, original OCR scale, and speech role.
+    /// Computes a consistent target font size closely matching the original manga lettering scale & page baseline
+    /// so short bubbles never jump to giant sizes while adjacent dialogue stays tiny.
     static func desiredFontSize(
         for bubble: TranslatedBubble,
         pageBase: CGFloat
     ) -> CGFloat {
-        let rel = CGFloat(min(1.36, max(0.82, bubble.originalRelativeScale ?? 1.0)))
+        let rel = CGFloat(min(1.16, max(0.88, bubble.originalRelativeScale ?? 1.0)))
         let roleMul: CGFloat = {
             switch bubble.role {
-            case .shout: return 1.18
-            case .horror: return 1.06
+            case .shout: return 1.14
+            case .horror: return 1.05
             case .narration: return 0.96
-            case .thought: return 0.96
+            case .thought: return 0.95
             case .cute: return 0.96
             case .system: return 0.94
             case .dialogue: return 1.0
-            case .sfx: return 1.12
+            case .sfx: return 1.08
             }
         }()
-        return min(24.0, max(9.5, pageBase * rel * roleMul))
+        return min(20.5, max(9.5, pageBase * rel * roleMul))
     }
 
     /// Builds a CoreText framing CGPath matching the true speech balloon geometry (oval/cloud/spiky taper top & bottom edges!).
@@ -3490,15 +3626,41 @@ enum MangaCoreTextTypesetterV2 {
         let lockedBucket = lockedFontSize.map { Int(($0 * 10).rounded()) } ?? -1
         let maxWKey = maxBoxSize.map { Int(ceil($0.width)) } ?? 0
         let maxHKey = maxBoxSize.map { Int(ceil($0.height)) } ?? 0
-        let fitKey = "v666|\(Int(ceil(boxSize.width)))x\(Int(ceil(boxSize.height)))|\(maxWKey)x\(maxHKey)|\(postScriptName ?? "sys")|\(role.rawValue)|\(emphasis.rawValue)|\(alignment.rawValue)|\(Int((fontScale * 100).rounded()))|\(forceCaps ? 1 : 0)|\(shape.rawValue)|\(outlineStyle.rawValue)|\(targetBucket)|\(lockedBucket)|\(trimmed)" as NSString
+        let fitKey = "v6613|\(Int(ceil(boxSize.width)))x\(Int(ceil(boxSize.height)))|\(maxWKey)x\(maxHKey)|\(postScriptName ?? "sys")|\(role.rawValue)|\(emphasis.rawValue)|\(alignment.rawValue)|\(Int((fontScale * 100).rounded()))|\(forceCaps ? 1 : 0)|\(shape.rawValue)|\(outlineStyle.rawValue)|\(targetBucket)|\(lockedBucket)|\(trimmed)" as NSString
         if let hit = fitCache.object(forKey: fitKey) {
             return hit.value
         }
 
-        let processed = forceCaps ? trimmed.uppercased(with: Locale(identifier: "vi_VN")) : trimmed
+        let processed: String = {
+            if forceCaps {
+                return trimmed.uppercased(with: Locale(identifier: "vi_VN"))
+            }
+            // Normalize accidental ALL-CAPS output (e.g., Google Translate preserving ALL-CAPS English manga)
+            // into natural Vietnamese sentence case on regular mixed-case comic fonts!
+            if role != .shout && role != .sfx && trimmed.count >= 4 {
+                let letters = trimmed.filter(\.isLetter)
+                if letters.count >= 4 && letters.allSatisfy(\.isUppercase) {
+                    let lower = trimmed.lowercased(with: Locale(identifier: "vi_VN"))
+                    var chars = Array(lower)
+                    var capitalizeNext = true
+                    for i in 0..<chars.count {
+                        let c = chars[i]
+                        if capitalizeNext && c.isLetter {
+                            let up = String(c).uppercased(with: Locale(identifier: "vi_VN"))
+                            if let first = up.first { chars[i] = first }
+                            capitalizeNext = false
+                        } else if c == "." || c == "!" || c == "?" || c == "…" {
+                            capitalizeNext = true
+                        }
+                    }
+                    return String(chars)
+                }
+            }
+            return trimmed
+        }()
         let procNS = processed as NSString
         let scale = CGFloat(min(max(fontScale, 0.72), 1.35))
-        let maxCap: CGFloat = (role == .shout) ? 26.0 : 22.0
+        let maxCap: CGFloat = (role == .shout) ? 23.0 : 20.0
 
         func solveFit(for candidateBox: CGSize, useRectPath: Bool, tight: Bool, allowMidWord: Bool) -> (ok: Bool, size: CGFloat, measured: CGSize, geom: LayoutGeometry) {
             let effectiveShape: MangaBubbleShape = (shape == .floating) ? .floating : (useRectPath ? .rectBox : shape)
@@ -3507,9 +3669,9 @@ enum MangaCoreTextTypesetterV2 {
                 if let lockedFontSize, lockedFontSize >= 4.5 {
                     return min(maxCap, lockedFontSize)
                 }
-                let boxBound = min(maxCap, min(geom.innerW * 0.45, geom.innerH * 0.78) * scale)
+                let boxBound = min(maxCap, min(geom.innerW * 0.42, geom.innerH * 0.72) * scale)
                 if let targetFontSize, targetFontSize > 4.5 {
-                    let gentleMax = targetFontSize * (role == .shout ? 1.22 : 1.14)
+                    let gentleMax = targetFontSize * (role == .shout ? 1.15 : 1.08)
                     return max(4.5, min(boxBound, min(maxCap, gentleMax)))
                 }
                 return max(4.5, boxBound)
@@ -3576,7 +3738,7 @@ enum MangaCoreTextTypesetterV2 {
             return (true, bestSize, bestMeasured, geom)
         }
 
-        // Progressive fallback ladder guarantees 0% blank bubbles and 0% mid-sentence truncation:
+        // Progressive fallback ladder strictly anchored inside `boxSize` (zero outward drift past cleaned text area!):
         // 1) Normal shape & comfortable line height
         var chosenBox = boxSize
         var chosenRectFallback = false
@@ -3600,10 +3762,10 @@ enum MangaCoreTextTypesetterV2 {
                 chosenTight = true
             }
         }
-        // 4) Bounded +15% box expansion (clamped inside page bounds if provided)
+        // 4) Strict in-place wrap fallback (at most +4% micro-slack so text stays strictly overlaid without spilling borders!)
         if !solved.ok {
-            let expandedW = min(maxBoxSize?.width ?? (boxSize.width * 1.18), boxSize.width * 1.15)
-            let expandedH = min(maxBoxSize?.height ?? (boxSize.height * 1.18), boxSize.height * 1.15)
+            let expandedW = min(maxBoxSize?.width ?? (boxSize.width * 1.04), boxSize.width * 1.04)
+            let expandedH = min(maxBoxSize?.height ?? (boxSize.height * 1.04), boxSize.height * 1.04)
             let expandedBox = CGSize(width: max(boxSize.width, expandedW), height: max(boxSize.height, expandedH))
             let s4 = solveFit(for: expandedBox, useRectPath: shape != .floating, tight: true, allowMidWord: true)
             chosenBox = expandedBox
@@ -3680,7 +3842,23 @@ enum MangaCoreTextTypesetterV2 {
         let ctCheck = uiFont as CTFont
         let isTextAllUpper = text == text.uppercased(with: Locale(identifier: "vi_VN"))
         if !MangaTranslatorV2.supportsFullVietnamese(ctCheck, uppercaseOnly: isTextAllUpper) {
-            uiFont = UIFont.systemFont(ofSize: max(4.5, fontSize), weight: (emphasis == .bold || emphasis == .boldUppercase || role == .shout) ? .bold : .medium)
+            // Fall back to a guaranteed 100%-Vietnamese bundled comic font — NEVER silent Apple San Francisco!
+            let safeComicPS: String = {
+                switch role {
+                case .thought: return "SJ-CasinoHand"
+                case .narration: return "UEE-FlecheW00-Medium"
+                case .shout, .sfx: return "UEE-BDCartoonShout"
+                case .cute: return "SJRedpawsRegular"
+                case .system: return "UEE-DisposableDroidBB"
+                default: return "UEE-CCPulpFictionMedium"
+                }
+            }()
+            uiFont = CustomFontManager.comicUIFont(
+                postScriptName: safeComicPS,
+                size: fontSize,
+                emphasis: emphasis,
+                role: role
+            )
         }
 
         // Normalize tall font metrics (e.g. Fleche 1.70x lineHeight/em) while keeping PulpFiction (1.12x) & CasinoHand (1.00x) crisp!

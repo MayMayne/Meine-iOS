@@ -275,7 +275,9 @@ struct MangaReaderView: View {
     }
 
     private var activeMangaContext: StoryAIContext {
-        app.context(for: activeMangaContextKey)
+        app.mangaTranslationSettings.autoStoryContextMemory
+            ? app.context(for: activeMangaContextKey)
+            : StoryAIContext.empty(storyID: activeMangaContextKey)
     }
 
     private var resolvedTargetLanguage: MangaTargetLanguage {
@@ -296,94 +298,8 @@ struct MangaReaderView: View {
                 stage(in: size, insets: insets)
                     .coordinateSpace(name: "mangaStage")
 
-                if (autoscroll || fastScrollActive) && !chromeVisible {
-                    let activeCyan = Color(hex: app.theme.darkFilledAccentHex)
-                    let pillShape = app.theme.uiTemplate.pillShape()
-                    VStack {
-                        Spacer()
-                        HStack(spacing: 2) {
-                            if !fastScrollActive {
-                                Button {
-                                    HapticTap.selection()
-                                    if mode == .webtoon {
-                                        scrollSpeed = max(16, scrollSpeed - 12)
-                                    } else {
-                                        pagedFlipSeconds = min(25, pagedFlipSeconds + 1)
-                                    }
-                                } label: {
-                                    Image(systemName: "minus")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 44, height: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(mode == .webtoon ? "Giảm tốc độ cuộn" : "Tăng thời gian lật trang")
-                            }
-
-                            Button {
-                                HapticTap.light()
-                                fastScrollActive = false
-                                autoscroll = false
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: fastScrollActive ? "bolt.fill" : "pause.fill")
-                                        .foregroundStyle(activeCyan)
-                                    if fastScrollActive {
-                                        Text("Cuộn nhanh · Dừng")
-                                            .foregroundStyle(.white)
-                                    } else if mode == .webtoon {
-                                        Text("\(Int(scrollSpeed)) pt/s")
-                                            .monospacedDigit()
-                                            .foregroundStyle(.white)
-                                    } else {
-                                        Text("\(Int(pagedFlipSeconds))s/trang")
-                                            .monospacedDigit()
-                                            .foregroundStyle(.white)
-                                    }
-                                    if stopMinutes != nil && remainingSeconds > 0 {
-                                        Text("· \(TimeCodes.format(Double(remainingSeconds)))")
-                                            .monospacedDigit()
-                                            .foregroundStyle(.white.opacity(0.78))
-                                    }
-                                }
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .padding(.horizontal, fastScrollActive ? 16 : 8)
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Tạm dừng tự động cuộn")
-
-                            if !fastScrollActive {
-                                Button {
-                                    HapticTap.selection()
-                                    if mode == .webtoon {
-                                        scrollSpeed = min(200, scrollSpeed + 12)
-                                    } else {
-                                        pagedFlipSeconds = max(2, pagedFlipSeconds - 1)
-                                    }
-                                } label: {
-                                    Image(systemName: "plus")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 44, height: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(mode == .webtoon ? "Tăng tốc độ cuộn" : "Giảm thời gian lật trang")
-                            }
-                        }
-                        .meinePlayerGlass(in: pillShape, cornerRadius: 999, tone: .pill, interactive: true)
-                        .overlay(pillShape.strokeBorder(activeCyan.opacity(0.45), lineWidth: 0.75))
-                        .padding(.bottom, max(insets.bottom, 12) + 8)
-                    }
-                    .transition(.opacity)
-                }
-
-                // Floating Hold-to-Peek Original pill when Bubble Translation is active & HUD is hidden
-                if bubbleTranslateEnabled && !chromeVisible {
+                // Floating Hold-to-Peek Original pill when Bubble Translation is active & HUD is hidden (hidden during auto-scroll for a spotless page)
+                if bubbleTranslateEnabled && !chromeVisible && !autoscroll && !fastScrollActive {
                     VStack {
                         Spacer()
                         HStack {
@@ -457,7 +373,7 @@ struct MangaReaderView: View {
                 if chromeVisible {
                     chrome(safeInsets: insets)
                         .transition(.opacity)
-                } else {
+                } else if !autoscroll && !fastScrollActive {
                     MangaMinimalPageBadge(
                         tracker: pageTracker,
                         mode: mode,
@@ -2579,6 +2495,36 @@ struct MangaReaderView: View {
                 )
             }
 
+            Toggle("Tự quét & nhớ ngữ cảnh truyện AI", isOn: Binding(
+                get: { model.mangaTranslationSettings.autoStoryContextMemory },
+                set: {
+                    model.mangaTranslationSettings.autoStoryContextMemory = $0
+                    model.persistSoon()
+                    refreshCachedContextDigest()
+                }
+            ))
+            .tint(app.theme.filledAccentColor)
+
+            if model.mangaTranslationSettings.autoStoryContextMemory {
+                let storedCtx = app.context(for: activeMangaContextKey)
+                let charCount = storedCtx.allGlossaryEntries.count
+                let hasSynopsis = !storedCtx.storySynopsis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                HStack(spacing: 8) {
+                    Text(charCount > 0 || hasSynopsis ? "Đã nhớ \(charCount) tên\(hasSynopsis ? " · có tóm tắt" : "")" : "Tự quét nhân vật & xưng hô khi dịch AI")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Xem") {
+                        HapticTap.light()
+                        activeModal = .glossary
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(app.theme.filledAccentColor)
+                    .buttonStyle(.plain)
+                }
+            }
+
             Toggle("Dịch trước 2 trang tiếp theo", isOn: Binding(
                 get: { model.mangaTranslationSettings.lookaheadEnabled },
                 set: { model.mangaTranslationSettings.lookaheadEnabled = $0; model.persistSoon() }
@@ -2967,7 +2913,7 @@ struct MangaReaderView: View {
     private func refreshCachedContextDigest() {
         let key = activeMangaContextKey
         cachedContextDigestKey = key
-        cachedContextDigest = MangaBubbleTranslationEngine.contextDigest(for: app.context(for: key))
+        cachedContextDigest = MangaBubbleTranslationEngine.contextDigest(for: activeMangaContext)
     }
 
     /// Loads the initially visible page FIRST (whether Page 0, resumed Page 17, or last page),
@@ -3472,6 +3418,54 @@ struct MangaReaderView: View {
             }
             uiState.revision &+= 1
             self.turboTask = nil
+
+            // Auto Story Context Memory: scan translated chapter dialogue in background and enrich series context for next chapters
+            if backend == .aiGateway && appModel.mangaTranslationSettings.autoStoryContextMemory {
+                let storyKey = ctx.storyID
+                let chapLabel = chap.title
+                let scanAICfg = await appModel.ensureFreshActiveAIConfig()
+                let sampleCount = min(totalCount, 12)
+                Task.detached(priority: .utility) {
+                    var origLines: [String] = []
+                    var transLines: [String] = []
+                    let modelID = scanAICfg.model
+                    for pIdx in 0..<sampleCount {
+                        let pKey = await cache.pageCacheKey(at: pIdx)
+                        if let pageBubbles = await MangaBubbleTranslationEngine.shared.cachedBubbles(
+                            pageKey: pKey,
+                            targetLang: lang.code,
+                            backend: backend,
+                            ocrSpeed: speed,
+                            sourceLanguage: srcLang,
+                            autoCrop: crop,
+                            modelID: modelID,
+                            storyContext: ctx
+                        ) {
+                            for b in pageBubbles where b.role != .sfx {
+                                origLines.append(b.originalText)
+                                transLines.append(b.translatedText)
+                            }
+                        }
+                        if transLines.count >= 28 { break }
+                    }
+                    guard !transLines.isEmpty else { return }
+                    let latestCtx = await MainActor.run { appModel.context(for: storyKey) }
+                    if let enriched = await StoryContextMemoryEngine.shared.scanAndUpdate(
+                        storyID: storyKey,
+                        seriesTitle: title,
+                        chapterLabel: chapLabel,
+                        originalExcerpts: origLines,
+                        translatedExcerpts: transLines,
+                        existingContext: latestCtx,
+                        aiConfig: scanAICfg,
+                        isManga: true
+                    ) {
+                        await MainActor.run {
+                            appModel.updateContext(enriched)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3953,6 +3947,7 @@ private struct MangaCachedPageView: View {
     var refreshAIConfig: (@MainActor @Sendable () async -> AIGatewayConfig)? = nil
     var onLongPressBubble: ((TranslatedBubble) -> Void)? = nil
 
+    @Environment(AppModel.self) private var app
     @AppStorage(MangaOCREngineMode.userDefaultsKey) private var ocrEngineModeRaw: String = MangaOCREngineMode.autoHybrid.rawValue
     @State private var decodedPage: DecodedMangaPage?
     @State private var aspectHint: CGFloat = 1.42
@@ -4189,6 +4184,34 @@ private struct MangaCachedPageView: View {
             )
             guard !Task.isCancelled else { return }
             bubbles = translated
+            if translateBackend == .aiGateway,
+               translationSettings.autoStoryContextMemory,
+               translated.count >= 3 {
+                let storyKey = storyContext.storyID
+                let sTitle = seriesTitle
+                let chapTag = "\(chapterID)#p\(index + 1)"
+                let origLines = translated.filter { $0.role != .sfx }.map(\.originalText)
+                let transLines = translated.filter { $0.role != .sfx }.map(\.translatedText)
+                let appRef = app
+                let cfgCopy = effectiveAIConfig
+                Task.detached(priority: .utility) {
+                    let latestCtx = await MainActor.run { appRef.context(for: storyKey) }
+                    if let enriched = await StoryContextMemoryEngine.shared.scanAndUpdate(
+                        storyID: storyKey,
+                        seriesTitle: sTitle,
+                        chapterLabel: chapTag,
+                        originalExcerpts: origLines,
+                        translatedExcerpts: transLines,
+                        existingContext: latestCtx,
+                        aiConfig: cfgCopy,
+                        isManga: true
+                    ) {
+                        await MainActor.run {
+                            appRef.updateContext(enriched)
+                        }
+                    }
+                }
+            }
         } catch {
             guard !Task.isCancelled else { return }
             onTranslateError("Dịch trang \(index + 1): \(error.localizedDescription)")

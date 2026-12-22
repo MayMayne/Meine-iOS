@@ -1709,6 +1709,7 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
     var singleOverrideFontPSName: String? = nil
     var fontSizeScale: Double = 1.0
     var colabOCRServerURL: String = ""
+    var autoStoryContextMemory: Bool = true
 
     init(
         enabled: Bool = false,
@@ -1725,7 +1726,8 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
         sourceFontMap: [String: String] = [:],
         singleOverrideFontPSName: String? = nil,
         fontSizeScale: Double = 1.0,
-        colabOCRServerURL: String = ""
+        colabOCRServerURL: String = "",
+        autoStoryContextMemory: Bool = true
     ) {
         self.enabled = enabled
         self.backendRaw = backendRaw
@@ -1742,12 +1744,14 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
         self.singleOverrideFontPSName = singleOverrideFontPSName
         self.fontSizeScale = fontSizeScale
         self.colabOCRServerURL = colabOCRServerURL
+        self.autoStoryContextMemory = autoStoryContextMemory
     }
 
     enum CodingKeys: String, CodingKey {
         case enabled, backendRaw, ocrSpeedRaw, sourceLanguage, targetLanguageCode
         case lookaheadEnabled, showSFX, maskStyle, maskBorderPaddingPx
         case autoSelectRoleFonts, roleFontMap, sourceFontMap, singleOverrideFontPSName, fontSizeScale, colabOCRServerURL
+        case autoStoryContextMemory
     }
 
     init(from decoder: Decoder) throws {
@@ -1767,6 +1771,7 @@ struct MangaTranslationSettings: Codable, Equatable, Sendable {
         singleOverrideFontPSName = try c.decodeIfPresent(String.self, forKey: .singleOverrideFontPSName)
         fontSizeScale = try c.decodeIfPresent(Double.self, forKey: .fontSizeScale) ?? 1.0
         colabOCRServerURL = try c.decodeIfPresent(String.self, forKey: .colabOCRServerURL) ?? ""
+        autoStoryContextMemory = try c.decodeIfPresent(Bool.self, forKey: .autoStoryContextMemory) ?? true
     }
 
     func assignedFontPSName(for role: MangaFontRole) -> String? {
@@ -2761,6 +2766,7 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
     var ttsDialogueModulation: Bool = true
     var ttsMixMusic: Bool = false
     var ttsUseGateway: Bool = false
+    var autoStoryContextMemory: Bool = true
 
     init(
         fontScale: Double = 19.0,
@@ -2777,7 +2783,8 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         ttsPitch: Double = 1.0,
         ttsDialogueModulation: Bool = true,
         ttsMixMusic: Bool = false,
-        ttsUseGateway: Bool = false
+        ttsUseGateway: Bool = false,
+        autoStoryContextMemory: Bool = true
     ) {
         let normalizedFont = fontScale <= 3.0 ? fontScale * 19.0 : fontScale
         self.fontScale = min(max(normalizedFont, 14.0), 30.0)
@@ -2795,6 +2802,7 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         self.ttsDialogueModulation = ttsDialogueModulation
         self.ttsMixMusic = ttsMixMusic
         self.ttsUseGateway = ttsUseGateway
+        self.autoStoryContextMemory = autoStoryContextMemory
     }
 
     enum CodingKeys: String, CodingKey {
@@ -2802,6 +2810,7 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         case horizontalMargin, verticalMargin
         case translateEngineRaw, translateModeRaw, qtModeRaw, qtAIFreedomPercent
         case ttsSpeed, ttsPitch, ttsDialogueModulation, ttsMixMusic, ttsUseGateway
+        case autoStoryContextMemory
     }
 
     init(from decoder: Decoder) throws {
@@ -2825,6 +2834,7 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         ttsDialogueModulation = try c.decodeIfPresent(Bool.self, forKey: .ttsDialogueModulation) ?? true
         ttsMixMusic = try c.decodeIfPresent(Bool.self, forKey: .ttsMixMusic) ?? false
         ttsUseGateway = try c.decodeIfPresent(Bool.self, forKey: .ttsUseGateway) ?? false
+        autoStoryContextMemory = try c.decodeIfPresent(Bool.self, forKey: .autoStoryContextMemory) ?? true
     }
 
     func encode(to encoder: Encoder) throws {
@@ -2844,6 +2854,7 @@ struct NovelReaderDefaults: Codable, Equatable, Sendable {
         try c.encode(ttsDialogueModulation, forKey: .ttsDialogueModulation)
         try c.encode(ttsMixMusic, forKey: .ttsMixMusic)
         try c.encode(ttsUseGateway, forKey: .ttsUseGateway)
+        try c.encode(autoStoryContextMemory, forKey: .autoStoryContextMemory)
     }
 }
 

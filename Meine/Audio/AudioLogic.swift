@@ -3174,8 +3174,8 @@ enum LyricParser {
             }
             let body = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespaces)
             guard !body.isEmpty else { continue }
-            let startSec = max(0, startMs / 1000.0 + offsetSeconds)
-            let endSec: Double? = endMs > startMs ? max(startSec, endMs / 1000.0 + offsetSeconds) : nil
+            let startSec = max(0, startMs / 1000.0 - offsetSeconds)
+            let endSec: Double? = endMs > startMs ? max(startSec, endMs / 1000.0 - offsetSeconds) : nil
             lines.append(LyricLine(id: lines.count, time: startSec, endTime: endSec, text: body, words: []))
         }
 
@@ -5412,6 +5412,11 @@ actor LRCLIBCache {
         multiCache[key] = MultiEntry(hits: hits, expiresAt: Date().addingTimeInterval(ttl))
     }
 
+    func clearAll() {
+        cache.removeAll(keepingCapacity: false)
+        multiCache.removeAll(keepingCapacity: false)
+    }
+
     private func pruneIfNeeded() {
         let now = Date()
         if cache.count > 200 {
@@ -5601,7 +5606,7 @@ enum LyricsAPIResolver {
             req.setValue("Meine/6.6.12 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
             MeineFastCDN.applyFastTransport(to: &req)
             do {
-                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                let (data, resp) = try await MeineNetwork.fetchLyricsData(for: req)
                 guard let http = resp as? HTTPURLResponse else { return (nil, false, true) }
                 if (200..<300).contains(http.statusCode),
                    let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -5654,7 +5659,7 @@ enum LyricsAPIResolver {
             req.setValue("Meine/6.6.12 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
             MeineFastCDN.applyFastTransport(to: &req)
             do {
-                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                let (data, resp) = try await MeineNetwork.fetchLyricsData(for: req)
                 guard let http = resp as? HTTPURLResponse else { return ([], false, true) }
                 if (200..<300).contains(http.statusCode),
                    let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]], !arr.isEmpty {
@@ -5770,7 +5775,7 @@ enum LyricsAPIResolver {
                 req.setValue("MeineiOS/5.8 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
                 MeineFastCDN.applyFastTransport(to: &req)
                 do {
-                    let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                    let (data, resp) = try await MeineNetwork.fetchLyricsData(for: req)
                     if let http = resp as? HTTPURLResponse {
                         if (200..<300).contains(http.statusCode) {
                             if let found = extractLyrics(from: data) {
@@ -5801,7 +5806,7 @@ enum LyricsAPIResolver {
             req.setValue("MeineiOS/5.35 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
             MeineFastCDN.applyFastTransport(to: &req)
             do {
-                let (data, resp) = try await MeineNetwork.apiSession.data(for: req)
+                let (data, resp) = try await MeineNetwork.fetchLyricsData(for: req)
                 if let http = resp as? HTTPURLResponse {
                     if (200..<300).contains(http.statusCode) {
                         if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]], !arr.isEmpty {
@@ -5872,7 +5877,7 @@ enum LyricsAPIResolver {
         req.timeoutInterval = 8
         req.setValue("MeineiOS/5.53 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
         MeineFastCDN.applyFastTransport(to: &req)
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return []
