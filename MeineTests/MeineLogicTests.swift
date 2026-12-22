@@ -15858,7 +15858,7 @@ final class MeineLogicTests: XCTestCase {
     func testV6612CompactVisualizersExpressiveTTSAndStrictLyrics() {
         // 1. Strict Music Lyrics Matching — zero wrong-song / wrong-artist / wrong-version / wrong-language collisions
         XCTAssertNil(
-            MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+            MeineNativeMusicEngine.strictLyricsTrackMatchScore(
                 targetTitle: "Mưa",
                 targetArtist: "Thùy Chi",
                 targetDuration: 245,
@@ -15869,7 +15869,7 @@ final class MeineLogicTests: XCTestCase {
             "Short title 'Mưa' must never match a longer unrelated title 'Mưa Rơi Lặng Thầm'"
         )
         XCTAssertNil(
-            MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+            MeineNativeMusicEngine.strictLyricsTrackMatchScore(
                 targetTitle: "Mưa",
                 targetArtist: "Thùy Chi",
                 targetDuration: 245,
@@ -15880,7 +15880,7 @@ final class MeineLogicTests: XCTestCase {
             "Distinct Vietnamese diacritics ('Mưa' vs 'Mua') must not collide"
         )
         XCTAssertNil(
-            MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+            MeineNativeMusicEngine.strictLyricsTrackMatchScore(
                 targetTitle: "Hương",
                 targetArtist: "Min",
                 targetDuration: 210,
@@ -15892,7 +15892,7 @@ final class MeineLogicTests: XCTestCase {
         )
         for badVersion in ["Em Gái Mưa (Instrumental)", "Em Gái Mưa (Karaoke)", "Em Gái Mưa Remix", "Em Gái Mưa (Cover)"] {
             XCTAssertNil(
-                MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+                MeineNativeMusicEngine.strictLyricsTrackMatchScore(
                     targetTitle: "Em Gái Mưa",
                     targetArtist: "Hương Tràm",
                     targetDuration: 295,
@@ -15903,7 +15903,7 @@ final class MeineLogicTests: XCTestCase {
                 "Unrequested variant '\(badVersion)' must be hard-rejected"
             )
         }
-        let dashScore = MeineMusicPluginEngine.strictLyricsTrackMatchScore(
+        let dashScore = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
             targetTitle: "Sơn Tùng M-TP - Lạc Trôi",
             targetArtist: "",
             targetDuration: 233,
@@ -15919,7 +15919,7 @@ final class MeineLogicTests: XCTestCase {
             formatHint: .lrc
         ).lines
         XCTAssertFalse(
-            MeineMusicPluginEngine.isLyricsLanguageCompatible(
+            MeineNativeMusicEngine.isLyricsLanguageCompatible(
                 targetTitle: "Em Gái Mưa",
                 targetArtist: "Hương Tràm",
                 parsedLines: englishLines,
@@ -15950,7 +15950,7 @@ final class MeineLogicTests: XCTestCase {
             priority: 110,
             matchScore: 68.0
         )
-        let ranked = MeineMusicPluginEngine.dedupeAndRankLyricsCandidates(
+        let ranked = MeineMusicUpstreamEngine.dedupeAndRankLyricsCandidates(
             [unverifiedWrongWordSynced, verifiedLineSynced],
             duration: 210,
             enforceTiming: true
