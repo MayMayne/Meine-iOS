@@ -1511,7 +1511,7 @@ private final class WebDAVServerEngine: @unchecked Sendable {
         let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
         let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
         let c = cal.dateComponents([.weekday, .day, .month, .year, .hour, .minute, .second], from: date)
         let wd = weekdays[max(0, min(6, (c.weekday ?? 1) - 1))]
         let mo = months[max(0, min(11, (c.month ?? 1) - 1))]
@@ -1520,7 +1520,7 @@ private final class WebDAVServerEngine: @unchecked Sendable {
 
     private static func formatISO8601Date(_ date: Date) -> String {
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
         let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         return String(format: "%04d-%02d-%02dT%02d:%02d:%02dZ", c.year ?? 2025, c.month ?? 1, c.day ?? 1, c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
     }

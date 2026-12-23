@@ -1423,7 +1423,7 @@ private struct CompatViewportWidthKey: PreferenceKey {
 extension View {
     @ViewBuilder
     func compatOnWidthChange(_ action: @escaping (CGFloat) -> Void) -> some View {
-        if #available(iOS 16.0, *) {
+        if #available(iOS 18.0, *) {
             self.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { _, newWidth in
                 action(newWidth)
             }

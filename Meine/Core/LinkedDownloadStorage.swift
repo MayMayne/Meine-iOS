@@ -610,7 +610,7 @@ enum AWSSigV4Signer {
     /// 100% thread-safe UTC ISO-8601 formatter using value-type Calendar (zero shared mutable DateFormatter).
     private static func utcDateStrings(for date: Date) -> (amzDate: String, dateStamp: String) {
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
         let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         let y = comps.year ?? 1970
         let m = comps.month ?? 1

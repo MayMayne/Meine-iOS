@@ -2224,6 +2224,53 @@ struct OfflineVideoToolsView: View {
     }
 
     var body: some View {
+        mainScrollContent
+            .compatScrollContentBackground(.hidden)
+            .background(Color.clear)
+            .meineTransparentNavigation()
+            .navigationTitle("Studio Video")
+            .navigationBarTitleDisplayMode(.inline)
+            .hidesMeineTabBar()
+            .toolbar {
+                dismissToolbarContent
+            }
+            .sheet(item: $activeSheet) { sheet in
+                sheetDestinationView(for: sheet)
+            }
+            .compatOnChange(of: singlePhotoPickerItem) { _, newItem in
+                handleSinglePhotoSelection(newItem)
+            }
+            .compatOnChange(of: mergePhotoPickerItems) { _, newItems in
+                handleMergePhotoSelections(newItems)
+            }
+            .compatOnChange(of: selectedTool) { _, newTool in
+                handleToolSelectionChange(newTool)
+            }
+            .task {
+                if let initial = initialVideoURL, sourceURL == nil {
+                    await loadSingleSource(url: initial)
+                    await appendMergeURLs([initial])
+                }
+            }
+            .onDisappear {
+                processingTask?.cancel()
+                livePhotoPreviewTask?.cancel()
+            }
+    }
+
+    @ToolbarContentBuilder
+    private var dismissToolbarContent: some ToolbarContent {
+        if showsDismissButton {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Đóng") {
+                    processingTask?.cancel()
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private var mainScrollContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 toolSelectorStrip
@@ -2255,89 +2302,68 @@ struct OfflineVideoToolsView: View {
             .padding(.top, 12)
             .padding(.bottom, 36)
         }
-        .compatScrollContentBackground(.hidden)
-        .background(Color.clear)
-        .meineTransparentNavigation()
-        .navigationTitle("Studio Video")
-        .navigationBarTitleDisplayMode(.inline)
-        .hidesMeineTabBar()
-        .toolbar {
-            if showsDismissButton {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") {
-                        processingTask?.cancel()
-                        dismiss()
-                    }
+    }
+
+    @ViewBuilder
+    private func sheetDestinationView(for sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .pickSingleFile:
+            DocumentPicker(contentTypes: videoDocumentTypes, asCopy: true) { pickedURL in
+                Task { await loadSingleSource(url: pickedURL) }
+            }
+        case .pickSingleMeine:
+            MeineMediaFilePickerSheet(kind: .video, allowsMultiple: false, initiallySelected: []) { urls in
+                if let u = urls.first { Task { await loadSingleSource(url: u) } }
+            }
+        case .pickMergeFiles:
+            MultiDocumentPicker(contentTypes: videoDocumentTypes, asCopy: true) { urls in
+                Task { await appendMergeURLs(urls) }
+            }
+        case .pickMergeMeine:
+            MeineMediaFilePickerSheet(kind: .video, allowsMultiple: true, initiallySelected: Set(mergeURLs)) { urls in
+                Task { await appendMergeURLs(urls) }
+            }
+        case .share(let shareURL):
+            ShareSheet(items: [shareURL])
+        }
+    }
+
+    private func handleSinglePhotoSelection(_ newItem: CompatPhotosPickerItem?) {
+        guard let newItem else { return }
+        Task {
+            if let pickedURL = try? await newItem.loadMovieFileURL() {
+                await loadSingleSource(url: pickedURL)
+            } else {
+                errorMessage = "Không thể nạp video từ Thư viện Ảnh."
+            }
+            singlePhotoPickerItem = nil
+        }
+    }
+
+    private func handleMergePhotoSelections(_ newItems: [CompatPhotosPickerItem]) {
+        guard !newItems.isEmpty else { return }
+        let snapshot = newItems
+        mergePhotoPickerItems = []
+        Task {
+            var urls: [URL] = []
+            for item in snapshot {
+                if let pickedURL = try? await item.loadMovieFileURL() {
+                    urls.append(pickedURL)
                 }
+            }
+            if !urls.isEmpty {
+                await appendMergeURLs(urls)
             }
         }
-        .sheet(item: $activeSheet) { sheet in
-            switch sheet {
-            case .pickSingleFile:
-                DocumentPicker(contentTypes: videoDocumentTypes, asCopy: true) { pickedURL in
-                    Task { await loadSingleSource(url: pickedURL) }
-                }
-            case .pickSingleMeine:
-                MeineMediaFilePickerSheet(kind: .video, allowsMultiple: false, initiallySelected: []) { urls in
-                    if let u = urls.first { Task { await loadSingleSource(url: u) } }
-                }
-            case .pickMergeFiles:
-                MultiDocumentPicker(contentTypes: videoDocumentTypes, asCopy: true) { urls in
-                    Task { await appendMergeURLs(urls) }
-                }
-            case .pickMergeMeine:
-                MeineMediaFilePickerSheet(kind: .video, allowsMultiple: true, initiallySelected: Set(mergeURLs)) { urls in
-                    Task { await appendMergeURLs(urls) }
-                }
-            case .share(let shareURL):
-                ShareSheet(items: [shareURL])
-            }
+    }
+
+    private func handleToolSelectionChange(_ newTool: OfflineVideoToolKind) {
+        errorMessage = nil
+        if newTool == .extractSubtitle, let url = sourceURL, embeddedTracks.isEmpty {
+            Task { await scanEmbeddedSubtitles(url: url) }
         }
-        .compatOnChange(of: singlePhotoPickerItem) { _, newItem in
-            guard let newItem else { return }
-            Task {
-                if let pickedURL = try? await newItem.loadMovieFileURL() {
-                    await loadSingleSource(url: pickedURL)
-                } else {
-                    errorMessage = "Không thể nạp video từ Thư viện Ảnh."
-                }
-                singlePhotoPickerItem = nil
-            }
-        }
-        .compatOnChange(of: mergePhotoPickerItems) { _, newItems in
-            guard !newItems.isEmpty else { return }
-            let snapshot = newItems
-            mergePhotoPickerItems = []
-            Task {
-                var urls: [URL] = []
-                for item in snapshot {
-                    if let pickedURL = try? await item.loadMovieFileURL() {
-                        urls.append(pickedURL)
-                    }
-                }
-                if !urls.isEmpty {
-                    await appendMergeURLs(urls)
-                }
-            }
-        }
-        .compatOnChange(of: selectedTool) { _, newTool in
-            errorMessage = nil
-            if newTool == .extractSubtitle, let url = sourceURL, embeddedTracks.isEmpty {
-                Task { await scanEmbeddedSubtitles(url: url) }
-            }
-            if newTool == .livePhoto, let url = sourceURL, livePhotoPreviewImage == nil {
-                scheduleLivePhotoPreview(url: url, seconds: livePhotoKeyframeSec)
-            }
-        }
-        .task {
-            if let initial = initialVideoURL, sourceURL == nil {
-                await loadSingleSource(url: initial)
-                await appendMergeURLs([initial])
-            }
-        }
-        .onDisappear {
-            processingTask?.cancel()
-            livePhotoPreviewTask?.cancel()
+        if newTool == .livePhoto, let url = sourceURL, livePhotoPreviewImage == nil {
+            scheduleLivePhotoPreview(url: url, seconds: livePhotoKeyframeSec)
         }
     }
 
