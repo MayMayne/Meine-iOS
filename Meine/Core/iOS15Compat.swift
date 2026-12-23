@@ -43,8 +43,18 @@ extension Task where Success == Never, Failure == Never {
         try await Task.sleep(nanoseconds: ns)
     }
 
+    static func compatSleep(milliseconds: Int) async throws {
+        let ns = UInt64(max(0, milliseconds)) * 1_000_000
+        try await Task.sleep(nanoseconds: ns)
+    }
+
     static func compatSleep(seconds: Double) async throws {
         let ns = UInt64(max(0, seconds) * 1_000_000_000.0)
+        try await Task.sleep(nanoseconds: ns)
+    }
+
+    static func compatSleep(seconds: Int) async throws {
+        let ns = UInt64(max(0, seconds)) * 1_000_000_000
         try await Task.sleep(nanoseconds: ns)
     }
 }

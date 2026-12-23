@@ -592,6 +592,7 @@ struct AudioVisualizerMetalView: UIViewRepresentable {
         context.coordinator.configure(view: uiView, from: self)
     }
 
+    @available(iOS 16.0, *)
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: MTKView, context: Context) -> CGSize? {
         let w = proposal.width ?? 320
         let h = proposal.height ?? 240

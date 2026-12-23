@@ -14256,18 +14256,22 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(mgr.shouldRouteThroughProxy(host: "192.168.1.5", config: cfg))
         XCTAssertFalse(mgr.shouldRouteThroughProxy(host: "cloudflare-dns.com", config: cfg))
 
-        let proxies = mgr.activeProxyConfigurations(for: cfg, password: "secret")
-        XCTAssertEqual(proxies.count, 1)
-        XCTAssertTrue(proxies[0].matchDomains.contains("123av.com"))
-        XCTAssertFalse(proxies[0].matchDomains.contains("localhost"))
-        XCTAssertFalse(proxies[0].matchDomains.contains(""))
+        if #available(iOS 17.0, *) {
+            let proxies = mgr.activeProxyConfigurations(for: cfg, password: "secret")
+            XCTAssertEqual(proxies.count, 1)
+            XCTAssertTrue(proxies[0].matchDomains.contains("123av.com"))
+            XCTAssertFalse(proxies[0].matchDomains.contains("localhost"))
+            XCTAssertFalse(proxies[0].matchDomains.contains(""))
+        }
         XCTAssertTrue(mgr.excludedDomains(for: cfg).contains("localhost"))
         XCTAssertTrue(mgr.excludedDomains(for: cfg).contains("cloudflare-dns.com"))
 
         cfg.proxyScope = .allSources
         XCTAssertTrue(mgr.shouldRouteThroughProxy(host: "kkphim.com", config: cfg))
         XCTAssertFalse(mgr.shouldRouteThroughProxy(host: "127.0.0.1", config: cfg))
-        XCTAssertTrue(mgr.activeProxyConfigurations(for: cfg).first?.matchDomains.isEmpty == true)
+        if #available(iOS 17.0, *) {
+            XCTAssertTrue(mgr.activeProxyConfigurations(for: cfg).first?.matchDomains.isEmpty == true)
+        }
 
         // 4) Cloudflare Worker relay URL rewriting & token injection
         var wCfg = MeineNetworkRoutingConfig()

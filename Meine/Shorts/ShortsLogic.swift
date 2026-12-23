@@ -1402,10 +1402,19 @@ final class ShortsPlayerPool: ObservableObject {
                                 continuation.resume(returning: nil)
                             }
                         }
-                        gen.generateCGImageAsynchronously(for: targetTime) { cg, _, _ in
-                            watchdog.cancel()
-                            if once.claim() {
-                                continuation.resume(returning: cg)
+                        if #available(iOS 16.0, *) {
+                            gen.generateCGImageAsynchronously(for: targetTime) { cg, _, _ in
+                                watchdog.cancel()
+                                if once.claim() {
+                                    continuation.resume(returning: cg)
+                                }
+                            }
+                        } else {
+                            gen.generateCGImagesAsynchronously(forTimes: [NSValue(time: targetTime)]) { _, cg, _, _, _ in
+                                watchdog.cancel()
+                                if once.claim() {
+                                    continuation.resume(returning: cg)
+                                }
                             }
                         }
                     }

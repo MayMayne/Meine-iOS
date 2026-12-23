@@ -14709,10 +14709,19 @@ final class CinemaPlaybackHost: ObservableObject {
                                 cont.resume(returning: nil)
                             }
                         }
-                        gen.generateCGImageAsynchronously(for: time) { cg, _, _ in
-                            watchdog.cancel()
-                            if once.claim() {
-                                cont.resume(returning: cg)
+                        if #available(iOS 16.0, *) {
+                            gen.generateCGImageAsynchronously(for: time) { cg, _, _ in
+                                watchdog.cancel()
+                                if once.claim() {
+                                    cont.resume(returning: cg)
+                                }
+                            }
+                        } else {
+                            gen.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, cg, _, _, _ in
+                                watchdog.cancel()
+                                if once.claim() {
+                                    cont.resume(returning: cg)
+                                }
                             }
                         }
                     }

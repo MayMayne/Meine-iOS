@@ -28,6 +28,7 @@ struct AirPlayRoutePickerButton: UIViewRepresentable {
         uiView.activeTintColor = activeTintColor
     }
 
+    @available(iOS 16.0, *)
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: AVRoutePickerView, context: Context) -> CGSize? {
         CGSize(width: 22, height: 22)
     }

@@ -538,6 +538,7 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
         return excluded
     }
 
+    @available(iOS 17.0, *)
     func activeProxyConfigurations(for overrideCfg: MeineNetworkRoutingConfig? = nil, password overridePassword: String? = nil) -> [ProxyConfiguration] {
         let (cfg, pw) = lock.withLock { (overrideCfg ?? _config, overridePassword ?? _proxyPassword) }
         guard cfg.proxyEnabled, cfg.proxyProtocol != .workerRelay, cfg.isProxyConfigurationValid else {
@@ -574,8 +575,40 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
         return [proxy]
     }
 
+    private func legacyConnectionProxyDictionary(for overrideCfg: MeineNetworkRoutingConfig? = nil) -> [AnyHashable: Any]? {
+        let cfg = lock.withLock { overrideCfg ?? _config }
+        guard cfg.proxyEnabled, cfg.proxyProtocol != .workerRelay, cfg.isProxyConfigurationValid else {
+            return nil
+        }
+        let host = cfg.cleanedProxyHost
+        let port = cfg.proxyPort
+        switch cfg.proxyProtocol {
+        case .socks5:
+            return [
+                "SOCKSEnable": 1,
+                "SOCKSProxy": host,
+                "SOCKSPort": port
+            ]
+        case .http, .https:
+            return [
+                "HTTPEnable": 1,
+                "HTTPProxy": host,
+                "HTTPPort": port,
+                "HTTPSEnable": 1,
+                "HTTPSProxy": host,
+                "HTTPSPort": port
+            ]
+        case .workerRelay:
+            return nil
+        }
+    }
+
     func applyProxy(to sessionConfig: URLSessionConfiguration) {
-        sessionConfig.proxyConfigurations = activeProxyConfigurations()
+        if #available(iOS 17.0, *) {
+            sessionConfig.proxyConfigurations = activeProxyConfigurations()
+        } else {
+            sessionConfig.connectionProxyDictionary = legacyConnectionProxyDictionary()
+        }
     }
 
     /// Rewrites `request.url` to go through the user's configured Cloudflare Worker relay when active
@@ -652,14 +685,23 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
             handler()
         }
 
-        // 4) Sync WKWebsiteDataStore.default().proxyConfigurations and notify SwiftUI.
-        let proxyConfigs = activeProxyConfigurations(for: cfg)
-        Task { @MainActor in
-            WKWebsiteDataStore.default().proxyConfigurations = proxyConfigs
-            if clearDeadHosts {
-                ParkJSRuntimeHost.shared.clearTransientResponseCache()
+        // 4) Sync WKWebsiteDataStore.default().proxyConfigurations (iOS 17+) and notify SwiftUI.
+        if #available(iOS 17.0, *) {
+            let proxyConfigs = activeProxyConfigurations(for: cfg)
+            Task { @MainActor in
+                WKWebsiteDataStore.default().proxyConfigurations = proxyConfigs
+                if clearDeadHosts {
+                    ParkJSRuntimeHost.shared.clearTransientResponseCache()
+                }
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
             }
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+        } else {
+            Task { @MainActor in
+                if clearDeadHosts {
+                    ParkJSRuntimeHost.shared.clearTransientResponseCache()
+                }
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+            }
         }
     }
 
@@ -772,7 +814,11 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
             var testCfg = cfg
             testCfg.proxyScope = .allSources
             testCfg.allowFailover = false
-            sessionCfg.proxyConfigurations = activeProxyConfigurations(for: testCfg)
+            if #available(iOS 17.0, *) {
+                sessionCfg.proxyConfigurations = activeProxyConfigurations(for: testCfg)
+            } else {
+                sessionCfg.connectionProxyDictionary = legacyConnectionProxyDictionary(for: testCfg)
+            }
         }
 
         let session = URLSession(configuration: sessionCfg)
