@@ -1534,8 +1534,11 @@ final class OfflineDownloadManager {
                             let entryName = String(format: "%04d.jpg", idx + 1)
                             return (idx, entryName, cached)
                         }
-                        guard let resolved = await HentaiParkUpstreamEngine.resolveLazyComicPageURL(rawPage, retry: 0)
-                            ?? (await HentaiParkUpstreamEngine.resolveLazyComicPageURL(rawPage, retry: 1)) else {
+                        var resolved = await HentaiParkUpstreamEngine.resolveLazyComicPageURL(rawPage, retry: 0)
+                        if resolved == nil {
+                            resolved = await HentaiParkUpstreamEngine.resolveLazyComicPageURL(rawPage, retry: 1)
+                        }
+                        guard let resolved else {
                             return nil
                         }
                         resolvedRawPage = resolved
