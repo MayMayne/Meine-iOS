@@ -320,10 +320,16 @@ private struct MeineWidgetArtworkView: View {
 
     var body: some View {
         if hasArtworkFile, let data = MeineWidgetAppGroup.loadArtworkData(), let uiImage = UIImage(data: data) {
-            Image(uiImage: uiImage)
-                .resizable()
-                .widgetAccentedRenderingMode(.fullColor)
-                .scaledToFill()
+            if #available(iOS 18.0, *) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .widgetAccentedRenderingMode(.fullColor)
+                    .scaledToFill()
+            } else {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+            }
         } else {
             LinearGradient(
                 colors: [accent.opacity(0.9), secondary.opacity(0.75)],
@@ -415,7 +421,7 @@ private struct MeineWidgetProgressStrip: View {
     var trackTint: Color = .white.opacity(0.24)
 
     var body: some View {
-        if snapshot.isPlaying && snapshot.durationSeconds > 1 {
+        if #available(iOS 16.0, *), snapshot.isPlaying && snapshot.durationSeconds > 1 {
             let elapsed = snapshot.estimatedElapsed(at: date)
             let start = date.addingTimeInterval(-elapsed)
             let end = start.addingTimeInterval(snapshot.durationSeconds)
@@ -1145,28 +1151,37 @@ struct MeineLockScreenMusicWidget: Widget {
 }
 
 @main
-struct MeineWidgetBundle: WidgetBundle {
-    var body: some Widget {
+struct MeineWidgetBundleEntry {
+    static func main() {
         #if canImport(AppIntents)
         if #available(iOS 17.0, *) {
-            MeineDiscPlayerWidget()
-            MeineRetroDeckWidget()
-            MeineNowPlayingCardWidget()
-            MeineSyncedLyricsWidget()
-            MeineLockScreenMusicWidget()
-        } else {
-            MeineDiscPlayerLegacyWidget()
-            MeineRetroDeckLegacyWidget()
-            MeineNowPlayingCardLegacyWidget()
-            MeineSyncedLyricsLegacyWidget()
-            MeineLockScreenMusicWidget()
+            MeineWidgetBundle17.main()
+            return
         }
-        #else
+        #endif
+        MeineWidgetBundle15.main()
+    }
+}
+
+#if canImport(AppIntents)
+@available(iOS 17.0, *)
+struct MeineWidgetBundle17: WidgetBundle {
+    var body: some Widget {
+        MeineDiscPlayerWidget()
+        MeineRetroDeckWidget()
+        MeineNowPlayingCardWidget()
+        MeineSyncedLyricsWidget()
+        MeineLockScreenMusicWidget()
+    }
+}
+#endif
+
+struct MeineWidgetBundle15: WidgetBundle {
+    var body: some Widget {
         MeineDiscPlayerLegacyWidget()
         MeineRetroDeckLegacyWidget()
         MeineNowPlayingCardLegacyWidget()
         MeineSyncedLyricsLegacyWidget()
         MeineLockScreenMusicWidget()
-        #endif
     }
 }
