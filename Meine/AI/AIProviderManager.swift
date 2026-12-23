@@ -1,3 +1,4 @@
+import Combine
 import AuthenticationServices
 import CryptoKit
 import Foundation
@@ -1493,8 +1494,7 @@ struct OAuthSignInResult: Equatable, Sendable {
 }
 
 @MainActor
-@Observable
-final class PreparedOAuthSession: Identifiable {
+final class PreparedOAuthSession: Identifiable, ObservableObject {
     enum State: Equatable {
         case waitingForLogin
         case exchanging
@@ -1517,8 +1517,8 @@ final class PreparedOAuthSession: Identifiable {
     let isGoogleFlow: Bool
     let loopbackServer: LocalLoopbackOAuthServer?
 
-    var state: State = .waitingForLogin
-    var didCompleteExchange = false
+    @Published var state: State = .waitingForLogin
+    @Published var didCompleteExchange = false
 
     init(
         instance: AIProviderInstance,
@@ -2571,7 +2571,7 @@ struct ManageProvidersView: View {
         }
     }
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var activeSheet: ManageProvidersSheet?
     @State private var deepLKeyDraft = ""
     @State private var pendingNewProvider: AIProviderInstance?
@@ -2582,16 +2582,30 @@ struct ManageProvidersView: View {
         .openAI, .anthropic, .xAI, .githubCopilot, .openRouter, .antigravity
     ]
 
+    private var llmProviders: [AIProviderInstance] {
+        app.aiProviders.filter { $0.vendor != .localOnDevice && !$0.vendor.isTTSOnly }
+    }
+
+    private var cloudVoiceProviders: [AIProviderInstance] {
+        app.aiProviders.filter { $0.vendor.isTTSOnly && $0.vendor != .localOnDevice }
+    }
+
     var body: some View {
-        @Bindable var app = app
+        @CompatBindable var app = app
+        let localMgr = LocalAIModelManager.shared
         List {
-            Section {
+            // Section 1: Open Minis Model Groups / Default Role Slots
+            Section("Vai trò mặc định") {
                 if app.textCapableAIProviders.isEmpty {
-                    Label("Chưa có AI dịch — kết nối nhanh bên dưới hoặc thêm API Key", systemImage: "sparkles")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Button {
+                        HapticTap.light()
+                        activeSheet = .addProvider
+                    } label: {
+                        Label("Thêm nhà cung cấp AI để dịch", systemImage: "plus.circle")
+                            .foregroundStyle(app.theme.filledAccentColor)
+                    }
                 } else {
-                    Picker("AI dịch mặc định", selection: Binding(
+                    Picker("Dịch thuật", selection: Binding(
                         get: {
                             app.textCapableAIProviders.first(where: { $0.id == app.activeAIProviderID })?.id
                                 ?? app.textCapableAIProviders.first?.id
@@ -2606,7 +2620,7 @@ struct ManageProvidersView: View {
 
                     if let activeTextProv = app.textCapableAIProviders.first(where: { $0.id == app.activeAIProviderID }) ?? app.textCapableAIProviders.first,
                        activeTextProv.textModels.count > 1 {
-                        Picker("Model dịch đang dùng", selection: Binding(
+                        Picker("Mô hình dịch", selection: Binding(
                             get: { activeTextProv.effectiveTextModel },
                             set: { nextModel in
                                 var updated = activeTextProv
@@ -2622,39 +2636,20 @@ struct ManageProvidersView: View {
                     }
                 }
 
-                if app.ttsCapableAIProviders.isEmpty {
-                    Label("Chưa có AI TTS — thêm model giọng đọc hoặc dùng giọng Offline", systemImage: "waveform")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Picker("AI giọng đọc (TTS) mặc định", selection: Binding(
+                if !app.ttsCapableAIProviders.isEmpty {
+                    Picker("Giọng đọc AI (TTS)", selection: Binding(
                         get: { app.activeTTSProviderInstance?.id ?? app.ttsCapableAIProviders.first?.id ?? "" },
                         set: { app.selectActiveTTSProvider($0) }
                     )) {
                         ForEach(app.ttsCapableAIProviders) { prov in
-                            Text("\(prov.label) · \(prov.effectiveSpeechModel)").tag(prov.id)
+                            Text(prov.label).tag(prov.id)
                         }
                     }
 
                     if let activeTTS = app.activeTTSProviderInstance {
-                        if activeTTS.vendor != .localOnDevice && activeTTS.speechModels.count > 1 {
-                            Picker("Model giọng đọc AI", selection: Binding(
-                                get: { activeTTS.effectiveSpeechModel },
-                                set: { nextSpeech in
-                                    var updated = activeTTS
-                                    updated.selectedSpeechModel = nextSpeech
-                                    app.upsertAIProvider(updated, setActiveIfFirst: false)
-                                }
-                            )) {
-                                let uniqueSpeechModels = Array(NSOrderedSet(array: activeTTS.speechModels).compactMap { $0 as? String })
-                                ForEach(uniqueSpeechModels, id: \.self) { m in
-                                    Text(m).tag(m)
-                                }
-                            }
-                        }
                         let voicePresets = AIVoicePreset.presets(forInstance: activeTTS)
                         if !voicePresets.isEmpty {
-                            Picker("Giọng AI mặc định", selection: Binding(
+                            Picker("Giọng đang chọn", selection: Binding(
                                 get: {
                                     voicePresets.contains(where: { $0.id.caseInsensitiveCompare(activeTTS.ttsVoiceID) == .orderedSame })
                                         ? (voicePresets.first(where: { $0.id.caseInsensitiveCompare(activeTTS.ttsVoiceID) == .orderedSame })?.id ?? activeTTS.ttsVoiceID)
@@ -2663,6 +2658,7 @@ struct ManageProvidersView: View {
                                 set: { nextVoice in
                                     if activeTTS.vendor == .localOnDevice {
                                         LocalAIModelManager.shared.preferredLocalTTSVoice = nextVoice
+                                        app.novelAIVoiceOverride = nextVoice
                                         app.persistSoon()
                                     } else {
                                         var updated = activeTTS
@@ -2672,7 +2668,7 @@ struct ManageProvidersView: View {
                                 }
                             )) {
                                 ForEach(voicePresets) { v in
-                                    Text("\(v.name) · \(v.subtitle)").tag(v.id)
+                                    Text(v.name).tag(v.id)
                                 }
                             }
                         }
@@ -2680,94 +2676,163 @@ struct ManageProvidersView: View {
                 }
 
                 let offlineVoices = AppModel.availableOfflineVoices()
-                Picker("Giọng Offline (iOS)", selection: $app.offlineTTSVoiceID) {
+                Picker("Giọng Apple (Dự phòng)", selection: $app.offlineTTSVoiceID) {
                     Text("Tự động (Tiếng Việt)").tag("")
                     ForEach(offlineVoices, id: \.identifier) { voice in
                         Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
                     }
                 }
-
-                Toggle("Tiếp tục dịch khi tắt màn hình", isOn: $app.allowBackgroundTranslate)
-                    .tint(app.theme.filledAccentColor)
-                    .onChange(of: app.allowBackgroundTranslate) { _, on in
-                        app.persistSoon()
-                        BackgroundTranslateScheduler.syncPolicy(enabled: on)
-                        app.showHUD(on ? "Đã bật dịch chạy ngầm" : "Đã tắt dịch chạy ngầm")
-                    }
-            } header: {
-                Text("Mặc định đang dùng")
             }
 
-            Section {
-                LazyVGrid(
-                    columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                    spacing: 10
-                ) {
-                    ForEach(quickOAuthVendors) { vendor in
-                        quickConnectCard(for: vendor)
+            // Section 2: Open Minis Voice Services (Giọng Meine Studio + Local Offline Models + Cloud TTS)
+            Section("Dịch vụ Giọng nói") {
+                NavigationLink {
+                    MeineStudioVoicesDetailView()
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(hex: "#059669"))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: "waveform")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Giọng Meine Studio")
+                                .font(.body.weight(.medium))
+                            Text("Nắng · Mưa · ducisreal (\(localMgr.installedVoicePackIDs.count)/\(LocalAIModelCatalog.downloadableVoicePacks.count) đã tải)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Circle()
+                            .fill(localMgr.hasAnyInstalledVoicePack ? app.theme.successColor : Color.secondary.opacity(0.35))
+                            .frame(width: 8, height: 8)
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                NavigationLink {
+                    LocalAIModelsView()
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(hex: "#2563EB"))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: "cpu.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Mô hình AI Cục bộ (Offline)")
+                                .font(.body.weight(.medium))
+                            Text("TTSVN · VieNeu · STT · Tách lời · OCR (\(localMgr.installedPackIDs.count) gói)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                ForEach(cloudVoiceProviders) { instance in
+                    NavigationLink {
+                        AIProviderDetailView(instanceID: instance.id)
+                    } label: {
+                        ProviderInstanceRow(
+                            instance: instance,
+                            isConfigured: configuredIDs.contains(instance.id),
+                            isActiveText: false,
+                            isActiveTTS: app.activeTTSProviderID == instance.id
+                        )
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            app.deleteAIProvider(instance.id)
+                            refreshConfiguredCache()
+                        } label: {
+                            Label("Xóa", systemImage: "trash")
+                        }
                     }
                 }
-                .padding(.vertical, 4)
-                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                .listRowBackground(Color.clear)
-            } header: {
-                Text("Kết nối nhanh OAuth")
             }
 
+            // Section 3: Open Minis Cloud / LAN AI Providers
             Section("Nhà cung cấp AI") {
-                if app.aiProviders.isEmpty {
+                ForEach(llmProviders) { instance in
+                    NavigationLink {
+                        AIProviderDetailView(instanceID: instance.id)
+                    } label: {
+                        ProviderInstanceRow(
+                            instance: instance,
+                            isConfigured: configuredIDs.contains(instance.id),
+                            isActiveText: app.activeAIProviderID == instance.id,
+                            isActiveTTS: app.activeTTSProviderID == instance.id
+                        )
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        if instance.hasTextCapability {
+                            Button {
+                                HapticTap.selection()
+                                app.selectActiveAIProvider(instance.id)
+                            } label: {
+                                Label("Dùng dịch", systemImage: "character.bubble")
+                            }
+                            .tint(app.theme.filledAccentColor)
+                        }
+                        if instance.hasSpeechCapability {
+                            Button {
+                                HapticTap.selection()
+                                app.selectActiveTTSProvider(instance.id)
+                            } label: {
+                                Label("Dùng đọc", systemImage: "waveform")
+                            }
+                            .tint(app.theme.successColor)
+                        }
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            app.deleteAIProvider(instance.id)
+                            refreshConfiguredCache()
+                        } label: {
+                            Label("Xóa", systemImage: "trash")
+                        }
+                    }
+                }
+
+                Menu {
+                    ForEach(quickOAuthVendors) { vendor in
+                        Button {
+                            HapticTap.medium()
+                            handleQuickConnectTap(for: vendor)
+                        } label: {
+                            Label(quickCardTitle(for: vendor), systemImage: vendor.symbol)
+                        }
+                    }
+                    Divider()
                     Button {
                         HapticTap.light()
                         activeSheet = .addProvider
                     } label: {
-                        Label("Thêm nhà cung cấp khác (API Key / LAN / TTS)", systemImage: "plus.circle.fill")
-                            .foregroundStyle(app.theme.filledAccentColor)
+                        Label("API Key / Ollama / Tùy chỉnh…", systemImage: "key.fill")
                     }
-                } else {
-                    ForEach(app.aiProviders) { instance in
-                        NavigationLink {
-                            AIProviderDetailView(instanceID: instance.id)
-                        } label: {
-                            ProviderInstanceRow(
-                                instance: instance,
-                                isConfigured: configuredIDs.contains(instance.id),
-                                isActiveText: app.activeAIProviderID == instance.id,
-                                isActiveTTS: app.activeTTSProviderID == instance.id
-                            )
-                        }
-                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                            if instance.hasTextCapability {
-                                Button {
-                                    HapticTap.selection()
-                                    app.selectActiveAIProvider(instance.id)
-                                } label: {
-                                    Label("Dùng để dịch", systemImage: "character.bubble")
-                                }
-                                .tint(app.theme.filledAccentColor)
-                            }
-                            if instance.hasSpeechCapability {
-                                Button {
-                                    HapticTap.selection()
-                                    app.selectActiveTTSProvider(instance.id)
-                                } label: {
-                                    Label("Dùng để đọc", systemImage: "waveform")
-                                }
-                                .tint(app.theme.successColor)
-                            }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                app.deleteAIProvider(instance.id)
-                                refreshConfiguredCache()
-                            } label: {
-                                Label("Xóa", systemImage: "trash")
-                            }
-                        }
-                    }
+                } label: {
+                    Label("Thêm nhà cung cấp AI", systemImage: "plus.circle.fill")
+                        .foregroundStyle(app.theme.filledAccentColor)
                 }
             }
 
-            Section("Dịch không dùng AI") {
+            // Section 4: Background & DeepL
+            Section("Tùy chọn bổ sung") {
+                Toggle("Tiếp tục dịch khi tắt màn hình", isOn: $app.allowBackgroundTranslate)
+                    .tint(app.theme.filledAccentColor)
+                    .compatOnChange(of: app.allowBackgroundTranslate) { _, on in
+                        app.persistSoon()
+                        BackgroundTranslateScheduler.syncPolicy(enabled: on)
+                    }
+
                 SecureField("DeepL API Key (tùy chọn)", text: $deepLKeyDraft)
                     .textContentType(.oneTimeCode)
                     .textInputAutocapitalization(.never)
@@ -2796,7 +2861,7 @@ struct ManageProvidersView: View {
             deepLKeyDraft = app.aiConfig.deepLApiKey
             refreshConfiguredCache()
         }
-        .onChange(of: app.aiProviders) { _, _ in
+        .compatOnChange(of: app.aiProviders) { _, _ in
             refreshConfiguredCache()
         }
         .sheet(item: $activeSheet, onDismiss: {
@@ -2838,7 +2903,7 @@ struct ManageProvidersView: View {
                 }
             }
         }
-        .navigationDestination(item: $newlyAddedProvider) { inst in
+        .compatNavigationDestination(item: $newlyAddedProvider) { inst in
             AIProviderDetailView(
                 instanceID: inst.id,
                 autoStartOAuth: inst.canAutoLaunchWebOAuth,
@@ -3068,7 +3133,7 @@ struct ManageProvidersView: View {
 }
 
 private struct ProviderInstanceRow: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     var instance: AIProviderInstance
     var isConfigured: Bool
     var isActiveText: Bool
@@ -3148,7 +3213,7 @@ private struct ProviderInstanceRow: View {
 }
 
 struct AddAIProviderSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     var onAdded: ((AIProviderInstance) -> Void)? = nil
 
@@ -3165,7 +3230,7 @@ struct AddAIProviderSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section("Đăng nhập tài khoản OAuth") {
                     ForEach(oauthAccountVendors) { vendor in
@@ -3259,7 +3324,7 @@ private struct OAuthLoginSheet: View {
     var onSwitchToDeviceCode: (() -> Void)? = nil
     var onSuccess: (OAuthSignInResult) -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -3273,7 +3338,7 @@ private struct OAuthLoginSheet: View {
     @State private var safariItem: SafariURLItem?
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     headerCard
@@ -3284,7 +3349,7 @@ private struct OAuthLoginSheet: View {
                             Text("Loopback tự động").tag(false)
                         }
                         .pickerStyle(.segmented)
-                        .onChange(of: useClaudeCopyCodeFlow) { _, _ in
+                        .compatOnChange(of: useClaudeCopyCodeFlow) { _, _ in
                             Task { await prepareSession() }
                         }
                     }
@@ -3333,14 +3398,14 @@ private struct OAuthLoginSheet: View {
             .task {
                 await prepareSession()
             }
-            .onChange(of: scenePhase) { _, newPhase in
+            .compatOnChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     Task {
                         await session?.loopbackServer?.restartIfNeeded()
                     }
                 }
             }
-            .onChange(of: session?.state) { _, newState in
+            .compatOnChange(of: session?.state) { _, newState in
                 guard case .succeeded(let result) = newState else { return }
                 safariItem = nil
                 HapticTap.success()
@@ -3352,7 +3417,7 @@ private struct OAuthLoginSheet: View {
                     .ignoresSafeArea()
             }
         }
-        .presentationDetents([.large])
+        .compatPresentationDetents([.large])
     }
 
     private var headerCard: some View {
@@ -3638,7 +3703,7 @@ struct AIProviderDetailView: View {
     let instanceID: String
     var autoStartOAuth: Bool = false
     var ephemeralDraft: AIProviderInstance? = nil
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -3705,7 +3770,7 @@ struct AIProviderDetailView: View {
                     }
                     .pickerStyle(.menu)
                     .tint(app.theme.filledAccentColor)
-                    .onChange(of: draft.authMode) { _, _ in
+                    .compatOnChange(of: draft.authMode) { _, _ in
                         refreshSecretPreview()
                     }
                 }
@@ -4098,7 +4163,7 @@ struct AIProviderDetailView: View {
                 statusBanner = nil
             }
         }
-        .onChange(of: scenePhase) { _, newPhase in
+        .compatOnChange(of: scenePhase) { _, newPhase in
             if newPhase == .active && awaitingExternalPortalReturn {
                 awaitingExternalPortalReturn = false
                 captureClipboardKeyIfValid(forcePaste: false)
@@ -4392,7 +4457,7 @@ private struct DeviceCodeLoginSheet: View {
     var instance: AIProviderInstance
     var onSuccess: (AIProviderSecret, Date?, String?) -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -4405,7 +4470,7 @@ private struct DeviceCodeLoginSheet: View {
     @State private var didComplete = false
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
                     if let auth {
@@ -4416,7 +4481,7 @@ private struct DeviceCodeLoginSheet: View {
 
                         Text(auth.userCode)
                             .font(.system(.largeTitle, design: .monospaced).weight(.bold))
-                            .tracking(4)
+                            .compatTracking(4)
                             .minimumScaleFactor(0.75)
                             .lineLimit(1)
                             .padding(.horizontal, 24)
@@ -4522,7 +4587,7 @@ private struct DeviceCodeLoginSheet: View {
                 pollTask?.cancel()
             }
             .task { await startDeviceFlow() }
-            .onChange(of: scenePhase) { _, newPhase in
+            .compatOnChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active, let current = auth, !didComplete {
                     Task { await pollOnceImmediate(for: current) }
                 }
@@ -4532,7 +4597,7 @@ private struct DeviceCodeLoginSheet: View {
                     .ignoresSafeArea()
             }
         }
-        .presentationDetents([.large])
+        .compatPresentationDetents([.large])
     }
 
     private func handlePollOutcome(_ outcome: AIDeviceFlowClient.PollOutcome) async -> Bool {
@@ -4685,4 +4750,134 @@ struct InAppSafariView: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }
+
+// MARK: - Open Minis-Style Voice Detail Screen (Giọng Meine Studio: Nắng · Mưa · ducisreal)
+
+struct MeineStudioVoicesDetailView: View {
+    @EnvironmentObject private var app: AppModel
+    @ObservedObject private var manager = LocalAIModelManager.shared
+
+    var body: some View {
+        List {
+            Section("Giọng Meine Studio (Offline)") {
+                ForEach(manager.allAvailableVoicePacks) { vp in
+                    let isInstalled = manager.installedVoicePackIDs.contains(vp.id)
+                    let progress = manager.activeVoicePackDownloads[vp.id]
+                    let token = LocalAIModelCatalog.meineVoiceToken(for: vp.id)
+                    let isSelected = (manager.selectedCustomVoicePackID == vp.id
+                        || manager.preferredLocalTTSVoice.caseInsensitiveCompare(token) == .orderedSame)
+                        && isInstalled
+                    let isPreviewing = manager.previewingVoicePackID == vp.id
+
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(isSelected ? app.theme.filledAccentColor : app.theme.chipUnselectedFill)
+                                .frame(width: 38, height: 38)
+                            Image(systemName: vp.gender == "male" ? "person.wave.2.fill" : "waveform")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(isSelected ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(vp.displayName)
+                                    .font(.body.weight(.semibold))
+                                if isSelected {
+                                    Text("Đang dùng")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(app.theme.successColor)
+                                }
+                            }
+                            Text(vp.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if let progress {
+                                ProgressView(value: progress)
+                                    .tint(app.theme.filledAccentColor)
+                                    .padding(.top, 2)
+                            }
+                        }
+
+                        Spacer()
+
+                        if progress != nil {
+                            Button {
+                                HapticTap.light()
+                                manager.cancelVoicePackDownload(id: vp.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        } else if isInstalled {
+                            HStack(spacing: 8) {
+                                Button {
+                                    HapticTap.light()
+                                    manager.playVoicePackPreview(id: vp.id)
+                                } label: {
+                                    Image(systemName: isPreviewing ? "stop.circle.fill" : "play.circle.fill")
+                                        .font(.title2)
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                }
+                                .buttonStyle(.plain)
+
+                                if !isSelected {
+                                    Button("Dùng") {
+                                        HapticTap.selection()
+                                        manager.selectedCustomVoicePackID = vp.id
+                                        manager.preferredLocalTTSVoice = token
+                                        app.activeTTSProviderID = AppModel.builtInLocalMeineVoicesProviderID
+                                        app.novelAIVoiceOverride = token
+                                        app.cinemaDefaults.subtitleDubbingAIVoiceOverride = token
+                                        app.novelReaderDefaults.ttsUseGateway = true
+                                        app.cinemaDefaults.subtitleDubbingUseAI = true
+                                        app.persistSoon()
+                                        app.showHUD("Đã bật giọng \(vp.displayName)")
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(app.theme.filledAccentColor)
+                                    .controlSize(.small)
+                                }
+                            }
+                        } else {
+                            Button("Tải (\(vp.formattedSize))") {
+                                HapticTap.light()
+                                manager.downloadVoicePack(vp)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .swipeActions(edge: .trailing) {
+                        if isInstalled {
+                            Button(role: .destructive) {
+                                manager.deleteVoicePack(id: vp.id)
+                            } label: {
+                                Label("Xóa", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section {
+                NavigationLink {
+                    LocalAIModelsView()
+                } label: {
+                    Label("Tải thêm giọng khác & Mô hình cục bộ", systemImage: "cpu")
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Giọng Meine Studio")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 

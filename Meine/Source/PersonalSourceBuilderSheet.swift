@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 // MARK: - Personal Multi-Type Source Builder (Mix API, Web, Cloud, PikPak, Plugins, IPTV & Local in 1 Source)
 
 struct PersonalSourceBuilderSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     /// When non-nil, appends new categories/upstreams directly into this existing source instead of creating a new one.
@@ -105,7 +105,7 @@ struct PersonalSourceBuilderSheet: View {
     private let categorySuggestions = ["Phim", "Anime", "Short", "Truyện tranh", "Tiểu thuyết", "Nhạc", "Truyền hình", "Cloud"]
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             Form {
                 if existingSourceID == nil {
                     identitySection
@@ -165,7 +165,7 @@ struct PersonalSourceBuilderSheet: View {
                     Button(existingSourceID == nil ? "Tạo nguồn" : "Lưu (\(draftUpstreams.count))") {
                         savePersonalSource()
                     }
-                    .fontWeight(.bold)
+                    .compatFontWeight(.bold)
                     .disabled(existingSourceID != nil && draftUpstreams.isEmpty)
                 }
             }
@@ -179,7 +179,7 @@ struct PersonalSourceBuilderSheet: View {
                         activePluginSheet = nil
                         if shouldClose { dismiss() }
                     }
-                    .environment(app)
+                    .injectMeineEnvironment(app)
                 case .meineMusic(let repo):
                     MeineMusicRepoBrowserSheet(
                         repo: repo,
@@ -188,7 +188,7 @@ struct PersonalSourceBuilderSheet: View {
                         activePluginSheet = nil
                         if shouldClose { dismiss() }
                     }
-                    .environment(app)
+                    .injectMeineEnvironment(app)
                 case .keiyoushi(let repo):
                     KeiyoushiRepoBrowserSheet(
                         repo: repo,
@@ -197,7 +197,7 @@ struct PersonalSourceBuilderSheet: View {
                         activePluginSheet = nil
                         if shouldClose { dismiss() }
                     }
-                    .environment(app)
+                    .injectMeineEnvironment(app)
                 case .vbook(let repo):
                     VBookRepoBrowserSheet(repo: repo) { manifest, _ in
                         if let existingSourceID {
@@ -211,7 +211,7 @@ struct PersonalSourceBuilderSheet: View {
                             activePluginSheet = nil
                         }
                     }
-                    .environment(app)
+                    .injectMeineEnvironment(app)
                 }
             }
         }

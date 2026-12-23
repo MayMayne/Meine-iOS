@@ -1245,7 +1245,7 @@ struct LyricsEditorSheet: View {
     var currentTimeProvider: @MainActor () -> Double
     var onApplyLyrics: @MainActor (_ rawText: String, _ parsed: LyricParseResult) -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     private enum EditorMode: String, CaseIterable, Identifiable {
@@ -1322,7 +1322,7 @@ struct LyricsEditorSheet: View {
             if editorMode == .rawText {
                 TextEditor(text: $editorText)
                     .font(.system(.callout, design: .monospaced))
-                    .scrollContentBackground(.hidden)
+                    .compatScrollContentBackground(.hidden)
                     .padding(12)
                     .background(
                         app.theme.surfaceCardFill,
@@ -1398,7 +1398,7 @@ struct LyricsEditorSheet: View {
         if embeddedInNavigationStack {
             editorContent
         } else {
-            NavigationStack {
+            CompatNavigationStack {
                 editorContent
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -1415,7 +1415,7 @@ struct LyricsEditorSheet: View {
                         }
                     }
             }
-            .presentationDetents([.large])
+            .compatPresentationDetents([.large])
         }
     }
 

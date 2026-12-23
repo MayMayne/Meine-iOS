@@ -454,7 +454,7 @@ enum MeineSourceMarkdownGuide {
 // MARK: - Unified Source Creator Sheet (Local Templates + Dynamic API Mapper + .md Guide + Quick Import)
 
 struct SourceImportSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -632,7 +632,7 @@ struct SourceImportSheet: View {
     ]
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 0) {
                 Picker("Phương pháp nguồn", selection: $selectedTab) {
                     ForEach(CreatorTab.allCases) { tab in
@@ -791,7 +791,7 @@ struct SourceImportSheet: View {
                         importPickedMediaFiles(urls)
                     }
                 case .guide:
-                    NavigationStack {
+                    CompatNavigationStack {
                         markdownGuideBody
                             .navigationTitle("Hướng dẫn cấu trúc nguồn")
                             .navigationBarTitleDisplayMode(.inline)
@@ -1763,8 +1763,8 @@ struct SourceImportSheet: View {
                             }
 
                             if apiMethod == "POST" {
-                                TextField("POST Body Template (VD: {\"q\":\"{query}\",\"page\":{page}})", text: $apiBodyTemplate, axis: .vertical)
-                                    .lineLimit(2...4)
+                                CompatMultilineTextField("POST Body Template (VD: {\"q\":\"{query}\",\"page\":{page}})", text: $apiBodyTemplate)
+                                    .compatLineLimit(2...4)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .font(.system(.caption, design: .monospaced))
@@ -1834,8 +1834,8 @@ struct SourceImportSheet: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(app.theme.secondaryInkColor)
                         .padding(.top, 4)
-                    TextField("Authorization: Bearer …", text: $apiHeadersText, axis: .vertical)
-                        .lineLimit(2...4)
+                    CompatMultilineTextField("Authorization: Bearer …", text: $apiHeadersText)
+                        .compatLineLimit(2...4)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.caption, design: .monospaced))
@@ -2327,12 +2327,8 @@ struct SourceImportSheet: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            TextField(
-                                "Dán 1 hoặc nhiều liên kết / cả đoạn văn chứa link nguồn…",
-                                text: $urlText,
-                                axis: .vertical
-                            )
-                            .lineLimit(1...5)
+                            CompatMultilineTextField("Dán 1 hoặc nhiều liên kết / cả đoạn văn chứa link nguồn…", text: $urlText)
+                            .compatLineLimit(1...5)
                             .padding(11)
                             .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
                             .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
@@ -2452,7 +2448,7 @@ struct SourceImportSheet: View {
                     }
                     .padding(16)
                 }
-                .scrollDismissesKeyboard(.interactively)
+                .compatScrollDismissesKeyboardInteractively()
             }
         }
     }
@@ -2608,7 +2604,7 @@ struct SourceImportSheet: View {
             }
             .padding(16)
         }
-        .scrollDismissesKeyboard(.interactively)
+        .compatScrollDismissesKeyboardInteractively()
     }
 
     // MARK: - Tab 3: IPTV M3U/M3U8, Xtream Codes API & Direct Player Links / Podcast RSS
@@ -2639,7 +2635,7 @@ struct SourceImportSheet: View {
                 }
                 .padding(16)
             }
-            .scrollDismissesKeyboard(.interactively)
+            .compatScrollDismissesKeyboardInteractively()
         }
     }
 
@@ -3061,7 +3057,7 @@ struct SourceImportSheet: View {
                                 .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
-                                .onChange(of: cloudURL) { _, _ in
+                                .compatOnChange(of: cloudURL) { _, _ in
                                     cloudTestSummary = nil
                                     cloudPreviewItems = []
                                 }
@@ -3121,7 +3117,7 @@ struct SourceImportSheet: View {
                                         .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.7))
                                         .textInputAutocapitalization(.never)
                                         .autocorrectionDisabled()
-                                        .onChange(of: cloudSubpath) { _, _ in
+                                        .compatOnChange(of: cloudSubpath) { _, _ in
                                             cloudPreviewItems = []
                                         }
                                 }
@@ -3178,7 +3174,7 @@ struct SourceImportSheet: View {
                     }
                     .padding(16)
                 }
-                .scrollDismissesKeyboard(.interactively)
+                .compatScrollDismissesKeyboardInteractively()
             }
         }
     }
@@ -4215,7 +4211,7 @@ struct KeiyoushiRepoBrowserSheet: View {
     var targetMergeSourceID: SourceID? = nil
     var onFinished: (Bool) -> Void = { _ in }
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     private static let showNSFWDefaultsKey = "meine.keiyoushiBrowser.showNSFW"
@@ -4457,7 +4453,7 @@ struct KeiyoushiRepoBrowserSheet: View {
         let hiddenLangNSFW = hiddenNSFWCountInSelectedLang
         let allVisibleSelected = !rows.isEmpty && rows.allSatisfy { selectedKeys.contains($0.id) }
         let mergeTarget = resolvedMergeTarget
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 // Filter bar
                 Section {
@@ -4502,7 +4498,7 @@ struct KeiyoushiRepoBrowserSheet: View {
                             Spacer()
                             Button("Hiện tất cả") {
                                 HapticTap.selection()
-                                withAnimation(.spring(duration: 0.25)) {
+                                withAnimation(.compatSpring(duration: 0.25)) {
                                     includeNSFW = true
                                 }
                                 UserDefaults.standard.set(true, forKey: Self.showNSFWDefaultsKey)
@@ -4668,7 +4664,7 @@ struct KeiyoushiRepoBrowserSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .contentMargins(.bottom, 36, for: .scrollContent)
+            .compatContentMargins(.bottom, 36)
             .searchable(
                 text: $searchText,
                 placement: .navigationBarDrawer(displayMode: .always),
@@ -4701,7 +4697,7 @@ struct VBookRepoBrowserSheet: View {
     let repo: VBookRepoIndex
     var onImportManifest: (SourceManifest, Bool) -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     enum CategoryFilter: String, CaseIterable, Identifiable {
@@ -4850,7 +4846,7 @@ struct VBookRepoBrowserSheet: View {
     var body: some View {
         let rows = filteredEntries
         let allVisibleSelected = !rows.isEmpty && rows.allSatisfy { selectedIDs.contains($0.id) }
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -5003,7 +4999,7 @@ struct VBookRepoBrowserSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .contentMargins(.bottom, 36, for: .scrollContent)
+            .compatContentMargins(.bottom, 36)
             .searchable(
                 text: $searchText,
                 placement: .navigationBarDrawer(displayMode: .always),
@@ -5029,7 +5025,7 @@ struct SourceInstallPickerSheet: View {
     let manifest: SourceManifest
     var onConfirm: (SourceManifest) -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedUpstreamIDs: Set<String> = []
@@ -5056,7 +5052,7 @@ struct SourceInstallPickerSheet: View {
         let selectedVisibleCount = visible.filter { selectedUpstreamIDs.contains($0.id) }.count
         let allSelected = !visible.isEmpty && selectedVisibleCount == visible.count
 
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section {
                     HStack(spacing: 12) {
@@ -5079,7 +5075,7 @@ struct SourceInstallPickerSheet: View {
                     if manifest.hasNSFWUpstreams {
                         Toggle("Hiện mục 18+ (NSFW)", isOn: $showNSFW)
                             .tint(app.theme.filledAccentColor)
-                            .onChange(of: showNSFW) { _, nowShowing in
+                            .compatOnChange(of: showNSFW) { _, nowShowing in
                                 if !nowShowing {
                                     let nsfwIDs = Set(manifest.upstreams.filter(\.isNSFW).map(\.id))
                                     selectedUpstreamIDs.subtract(nsfwIDs)
@@ -5275,7 +5271,7 @@ struct HentaiParkRepoBrowserSheet: View {
     var targetMergeSourceID: SourceID? = nil
     var onFinished: (Bool) -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     enum CategoryFilter: String, CaseIterable, Identifiable {
@@ -5385,7 +5381,7 @@ struct HentaiParkRepoBrowserSheet: View {
 
     var body: some View {
         let rows = filteredEntries
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section {
                     HStack(spacing: 8) {
@@ -5566,7 +5562,7 @@ struct VaxRepoBrowserSheet: View {
     var targetMergeSourceID: SourceID? = nil
     var onFinished: (Bool) -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     enum SubFilter: String, CaseIterable, Identifiable {
@@ -5718,7 +5714,7 @@ struct VaxRepoBrowserSheet: View {
 
     var body: some View {
         let rows = filteredEntries
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section {
                     HStack(spacing: 8) {
@@ -5908,7 +5904,7 @@ struct MeineMusicRepoBrowserSheet: View {
     var targetMergeSourceID: SourceID? = nil
     var onFinished: (Bool) -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedTab: MeineMusicTab = .recommended
@@ -5996,7 +5992,7 @@ struct MeineMusicRepoBrowserSheet: View {
     var body: some View {
         let rows = filteredEntries
         let recommendedList = repo.recommendedPlugins
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 if !recommendedList.isEmpty && searchText.isEmpty && selectedTab == .recommended {
                     Section {

@@ -337,7 +337,7 @@ struct JSONViewerToolView: View {
         var id: String { rawValue }
     }
 
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @State private var rawText: String = JSONViewerEngine.sampleJSON
     @State private var fileName: String = "sample.json"
     @State private var viewMode: ViewMode = .tree
@@ -447,10 +447,10 @@ struct JSONViewerToolView: View {
                 }
             }
         }
-        .onChange(of: rawText) { _, _ in
+        .compatOnChange(of: rawText) { _, _ in
             reparse(resetExpansion: false)
         }
-        .onChange(of: sortKeys) { _, _ in
+        .compatOnChange(of: sortKeys) { _, _ in
             reparse(resetExpansion: false)
         }
         .sheet(isPresented: $showFileImporter) {
@@ -772,7 +772,7 @@ struct JSONViewerToolView: View {
 
             TextEditor(text: $rawText)
                 .font(.system(.footnote, design: .monospaced))
-                .scrollContentBackground(.hidden)
+                .compatScrollContentBackground(.hidden)
                 .padding(10)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
@@ -1745,7 +1745,7 @@ struct MarkdownKaTeXViewerView: View {
         var id: String { rawValue }
     }
 
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.colorScheme) private var colorScheme
     @State private var markdownText: String = OfflineMarkdownKaTeXHTMLBuilder.sampleMarkdown
     @State private var fileName: String = "notes.md"
@@ -1910,7 +1910,7 @@ struct MarkdownKaTeXViewerView: View {
     private var markdownEditorBox: some View {
         TextEditor(text: $markdownText)
             .font(.system(.footnote, design: .monospaced))
-            .scrollContentBackground(.hidden)
+            .compatScrollContentBackground(.hidden)
             .padding(10)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
@@ -2343,7 +2343,7 @@ struct SQLiteBrowserToolView: View {
         var id: String { rawValue }
     }
 
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @State private var session: SQLiteReadOnlySession?
     @State private var tables: [SQLiteTableInfo] = []
     @State private var selectedTable: SQLiteTableInfo?
@@ -2408,7 +2408,7 @@ struct SQLiteBrowserToolView: View {
                 }
             }
         }
-        .onChange(of: tableSearch) { _, _ in
+        .compatOnChange(of: tableSearch) { _, _ in
             currentPage = 0
             reloadTablePage()
         }
@@ -2422,7 +2422,7 @@ struct SQLiteBrowserToolView: View {
             }
         }
         .sheet(item: $schemaSheetTable) { table in
-            NavigationStack {
+            CompatNavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Cấu trúc cột (\(table.columns.count))")
@@ -2480,7 +2480,7 @@ struct SQLiteBrowserToolView: View {
             }
         }
         .sheet(item: $rowDetailPayload) { detail in
-            NavigationStack {
+            CompatNavigationStack {
                 List {
                     ForEach(Array(detail.columns.enumerated()), id: \.offset) { idx, col in
                         VStack(alignment: .leading, spacing: 4) {
@@ -2771,7 +2771,7 @@ struct SQLiteBrowserToolView: View {
                 TextEditor(text: $sqlText)
                     .font(.system(.caption, design: .monospaced))
                     .frame(height: 108)
-                    .scrollContentBackground(.hidden)
+                    .compatScrollContentBackground(.hidden)
                     .padding(8)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(

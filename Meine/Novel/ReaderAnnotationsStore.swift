@@ -1,5 +1,5 @@
 import Foundation
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -218,17 +218,16 @@ enum ReaderAnnotationExportFormat: String, CaseIterable, Identifiable, Sendable 
 // MARK: - Observable Store with Debounced Atomic Persistence
 
 @MainActor
-@Observable
-final class ReaderAnnotationsStore {
+final class ReaderAnnotationsStore: ObservableObject {
     static let shared = ReaderAnnotationsStore()
 
-    private(set) var annotations: [ReaderAnnotation] = []
-    private(set) var bookmarks: [ReaderBookmark] = []
-    private(set) var revision: Int = 0
+    @Published private(set) var annotations: [ReaderAnnotation] = []
+    @Published private(set) var bookmarks: [ReaderBookmark] = []
+    @Published private(set) var revision: Int = 0
 
-    @ObservationIgnored private let storageURL: URL
-    @ObservationIgnored private var pendingSaveTask: Task<Void, Never>?
-    @ObservationIgnored private let debounceNanoseconds: UInt64 = 350_000_000
+    private let storageURL: URL
+    private var pendingSaveTask: Task<Void, Never>?
+    private let debounceNanoseconds: UInt64 = 350_000_000
 
     private struct DiskPayload: Codable, Sendable {
         var version: Int
@@ -864,7 +863,7 @@ struct ReaderAnnotationEditorSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     excerptPreviewCard
@@ -886,7 +885,7 @@ struct ReaderAnnotationEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Lưu") { saveAndDismiss() }
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                 }
             }
             .onAppear {
@@ -895,8 +894,8 @@ struct ReaderAnnotationEditorSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationDragIndicator(.visible)
     }
 
     private var excerptPreviewCard: some View {
@@ -1034,7 +1033,7 @@ struct ReaderAnnotationEditorSheet: View {
                 TextEditor(text: $noteText)
                     .font(.subheadline)
                     .focused($noteFocused)
-                    .scrollContentBackground(.hidden)
+                    .compatScrollContentBackground(.hidden)
                     .frame(minHeight: 112)
                     .padding(6)
             }
@@ -1177,12 +1176,12 @@ struct ReaderAnnotationsManagerSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 0) {
                 filterBar
                 Divider()
                 if filteredAnnotations.isEmpty {
-                    ContentUnavailableView(
+                    CompatContentUnavailableView(
                         allWorkAnnotations.isEmpty ? "Chưa có đánh dấu nào" : "Không tìm thấy kết quả",
                         systemImage: allWorkAnnotations.isEmpty ? "highlighter" : "magnifyingglass",
                         description: Text(
@@ -1278,8 +1277,8 @@ struct ReaderAnnotationsManagerSheet: View {
                 )
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationDragIndicator(.visible)
     }
 
     private var filterBar: some View {
@@ -1378,7 +1377,7 @@ struct ReaderAnnotationsManagerSheet: View {
     private var exportMenu: some View {
         Menu {
             if let mdURL = markdownExportURL {
-                ShareLink(
+                CompatShareLink(
                     item: mdURL,
                     subject: Text("\(workTitle) — Ghi chú Markdown"),
                     message: Text("Xuất từ Meine")
@@ -1386,7 +1385,7 @@ struct ReaderAnnotationsManagerSheet: View {
                     Label(ReaderAnnotationExportFormat.markdown.title, systemImage: ReaderAnnotationExportFormat.markdown.symbol)
                 }
             } else {
-                ShareLink(
+                CompatShareLink(
                     item: store.exportMarkdown(for: workKey, title: workTitle),
                     subject: Text("\(workTitle) — Ghi chú Markdown")
                 ) {
@@ -1395,14 +1394,14 @@ struct ReaderAnnotationsManagerSheet: View {
             }
 
             if let txtURL = plainTextExportURL {
-                ShareLink(
+                CompatShareLink(
                     item: txtURL,
                     subject: Text("\(workTitle) — Ghi chú TXT")
                 ) {
                     Label(ReaderAnnotationExportFormat.plainText.title, systemImage: ReaderAnnotationExportFormat.plainText.symbol)
                 }
             } else {
-                ShareLink(
+                CompatShareLink(
                     item: store.exportPlainText(for: workKey, title: workTitle),
                     subject: Text("\(workTitle) — Ghi chú TXT")
                 ) {
@@ -1411,7 +1410,7 @@ struct ReaderAnnotationsManagerSheet: View {
             }
 
             if let jsonURL = jsonExportURL {
-                ShareLink(
+                CompatShareLink(
                     item: jsonURL,
                     subject: Text("\(workTitle) — Ghi chú JSON")
                 ) {
@@ -1501,10 +1500,10 @@ struct ReaderBookmarksManagerSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             Group {
                 if savedBookmarks.isEmpty {
-                    ContentUnavailableView(
+                    CompatContentUnavailableView(
                         "Chưa có dấu trang",
                         systemImage: "bookmark",
                         description: Text("Lưu lại trang hoặc đoạn đang đọc để quay lại nhanh bất cứ lúc nào.")
@@ -1609,8 +1608,8 @@ struct ReaderBookmarksManagerSheet: View {
                 Text("Đặt tên ngắn gọn để dễ tìm lại đoạn này sau.")
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationDragIndicator(.visible)
     }
 
     private func bookmarkRow(_ bookmark: ReaderBookmark) -> some View {

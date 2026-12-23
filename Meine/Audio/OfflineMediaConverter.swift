@@ -1172,24 +1172,7 @@ enum OfflineAudioProcessor {
     }
 }
 
-// MARK: - PhotosPicker Transferables & FileExporter Wrapper
-
-private struct ConverterPickedVideoFile: Transferable {
-    let url: URL
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .movie) { movie in
-            SentTransferredFile(movie.url)
-        } importing: { received in
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("meine_conv_picks", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
-            let dest = dir.appendingPathComponent("vid_\(UUID().uuidString).\(ext)")
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.copyItem(at: received.file, to: dest)
-            return Self(url: dest)
-        }
-    }
-}
+// Video picking uses iOS 15+ CompatPhotosPickerItem.loadMovieFileURL() directly.
 
 private struct ConverterExportFileDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.data, .audio, .movie, .image, .pdf] }
@@ -1317,7 +1300,7 @@ private struct InteractiveWaveformTrimmerView: View {
 // MARK: - OfflineMediaConverterView (3 Tabs: Cắt & Ghép · Tốc độ & Chuẩn hóa · Chuyển định dạng)
 
 struct OfflineMediaConverterView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
 
     enum ConverterTab: String, CaseIterable, Identifiable {
         case trimMerge = "Cắt & Ghép"
@@ -1393,7 +1376,7 @@ struct OfflineMediaConverterView: View {
     @State private var targetImageFormat: OfflineImageExportFormat = .jpeg
     @State private var imageQuality: Double = 0.88
     @State private var convertOutputName: String = ""
-    @State private var pickedPhotoItem: PhotosPickerItem? = nil
+    @State private var pickedPhotoItem: CompatPhotosPickerItem? = nil
 
     // Shared processing & result state
     @State private var isProcessing: Bool = false
@@ -1503,7 +1486,7 @@ struct OfflineMediaConverterView: View {
                 showError("Lưu vào Tệp thất bại: \(err.localizedDescription)")
             }
         }
-        .onChange(of: pickedPhotoItem) { _, item in
+        .compatOnChange(of: pickedPhotoItem) { _, item in
             guard let item else { return }
             Task { await importFromPhotosPicker(item) }
         }
@@ -1561,7 +1544,7 @@ struct OfflineMediaConverterView: View {
                         Text("Bắt đầu: \(formatPreciseTime(trimStart))")
                         Spacer()
                         Text("Đoạn chọn: \(formatPreciseTime(max(0, trimEnd - trimStart)))")
-                            .fontWeight(.semibold)
+                            .compatFontWeight(.semibold)
                             .foregroundStyle(app.theme.filledAccentColor)
                         Spacer()
                         Text("Kết thúc: \(formatPreciseTime(trimEnd))")
@@ -1846,7 +1829,7 @@ struct OfflineMediaConverterView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .onChange(of: mediaCategory) { _, _ in
+            .compatOnChange(of: mediaCategory) { _, _ in
                 convertSourceURL = nil
                 convertSourceSizeBytes = 0
                 convertOutputName = ""
@@ -1890,7 +1873,7 @@ struct OfflineMediaConverterView: View {
                     .buttonStyle(MeineButtonStyle(.secondary, compact: true))
 
                     if mediaCategory == .image || mediaCategory == .video {
-                        PhotosPicker(
+                        CompatPhotosPicker(
                             selection: $pickedPhotoItem,
                             matching: mediaCategory == .image ? .images : .videos
                         ) {
@@ -2076,7 +2059,7 @@ struct OfflineMediaConverterView: View {
         convertSourceSizeBytes = fileSize(of: url)
     }
 
-    private func importFromPhotosPicker(_ item: PhotosPickerItem) async {
+    private func importFromPhotosPicker(_ item: CompatPhotosPickerItem) async {
         defer { pickedPhotoItem = nil }
         do {
             if mediaCategory == .image {
@@ -2088,8 +2071,8 @@ struct OfflineMediaConverterView: View {
                     convertOutputName = "Meine_Image"
                 }
             } else if mediaCategory == .video {
-                if let picked = try await item.loadTransferable(type: ConverterPickedVideoFile.self) {
-                    loadConvertSource(url: picked.url)
+                if let pickedURL = try await item.loadMovieFileURL() {
+                    loadConvertSource(url: pickedURL)
                     convertOutputName = "Meine_Video"
                 }
             }

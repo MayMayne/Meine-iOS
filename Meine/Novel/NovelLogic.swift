@@ -1,7 +1,7 @@
 import AVFoundation
 import CryptoKit
 import Foundation
-import Observation
+import Combine
 import UIKit
 
 // MARK: - Heuristic Regex Chapter & Volume Splitter (Section 5.1 Tier 2)
@@ -1280,11 +1280,10 @@ private final class NovelAmbientRTBox: @unchecked Sendable {
 }
 
 @MainActor
-@Observable
-final class NovelAmbientSoundEngine {
-    var activeSound: NovelAmbientSound = .off
-    var volume: Double = 0.35
-    var isRunning = false
+final class NovelAmbientSoundEngine: ObservableObject {
+    @Published var activeSound: NovelAmbientSound = .off
+    @Published var volume: Double = 0.35
+    @Published var isRunning = false
 
     private let rtBox = NovelAmbientRTBox()
     private var engine: AVAudioEngine?

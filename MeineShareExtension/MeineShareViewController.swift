@@ -83,7 +83,7 @@ private struct MeineShareRootView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             Form {
                 Section("Nội dung nhận được (\(previews.count))") {
                     if previews.isEmpty {
@@ -172,7 +172,7 @@ private struct MeineShareRootView: View {
                     Button(destination == .linkedServer ? "Tải lên" : "Lưu vào Meine") {
                         Task { await submitShare() }
                     }
-                    .fontWeight(.semibold)
+                    .font(.body.weight(.semibold))
                     .disabled(isProcessing || previews.isEmpty || (destination == .linkedServer && servers.isEmpty))
                 }
             }
@@ -180,6 +180,7 @@ private struct MeineShareRootView: View {
                 loadContext()
             }
         }
+        .navigationViewStyle(.stack)
     }
 
     private func loadContext() {

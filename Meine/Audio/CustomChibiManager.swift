@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import Observation
+import Combine
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -34,17 +34,16 @@ struct CustomChibiProfile: Codable, Identifiable, Hashable, Sendable {
 }
 
 @MainActor
-@Observable
-final class CustomChibiManager {
+final class CustomChibiManager: ObservableObject {
     static let shared = CustomChibiManager()
 
     private static let maxCachedPacks = 8
 
-    private(set) var profiles: [CustomChibiProfile] = []
-    private(set) var cacheRevision: UInt64 = 0
-    @ObservationIgnored private var frameImageCache: [String: [UIImage]] = [:]
-    @ObservationIgnored private var cacheOrder: [String] = []
-    @ObservationIgnored private var warmingProfileIDs: Set<String> = []
+    @Published private(set) var profiles: [CustomChibiProfile] = []
+    @Published private(set) var cacheRevision: UInt64 = 0
+    private var frameImageCache: [String: [UIImage]] = [:]
+    private var cacheOrder: [String] = []
+    private var warmingProfileIDs: Set<String> = []
 
     private init() {
         loadManifest()

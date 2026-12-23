@@ -852,13 +852,13 @@ struct AudioTimelineScrubber: View {
                     .foregroundStyle(secondaryInk)
             }
         }
-        .onChange(of: gestureActive) { _, active in
+        .compatOnChange(of: gestureActive) { _, active in
             // Auto-recover if iOS cancels an active drag (incoming call, edge swipe, alert) so scrubber & lyrics never freeze!
             if !active && isDragging {
                 resetScrubState()
             }
         }
-        .onChange(of: trackID) { _, _ in
+        .compatOnChange(of: trackID) { _, _ in
             resetScrubState()
         }
         .onDisappear {
@@ -920,7 +920,7 @@ struct AnimatedTemplateIconStrip: View {
             .background(stageInk.opacity(0.10), in: Capsule())
             .overlay(Capsule().strokeBorder(stageInk.opacity(0.14), lineWidth: 0.6))
             .frame(maxWidth: 262, maxHeight: 44)
-            .onChange(of: selected) { _, next in
+            .compatOnChange(of: selected) { _, next in
                 proxy.scrollTo(next, anchor: .center)
             }
         }

@@ -67,7 +67,7 @@ private struct CreativeSourcePreset: Identifiable {
 }
 
 struct SourceDesignStudioSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     var source: SourceManifest
@@ -182,7 +182,7 @@ struct SourceDesignStudioSheet: View {
     ]
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             Form {
                 Section {
                     SheetFeedbackBanner()
@@ -485,7 +485,7 @@ struct SourceDesignStudioSheet: View {
                         applyDesign()
                         dismiss()
                     }
-                    .fontWeight(.semibold)
+                    .compatFontWeight(.semibold)
                 }
             }
             .onAppear(perform: loadCurrent)
@@ -530,7 +530,7 @@ struct SourceDesignStudioSheet: View {
                     Button {
                         guard sections.indices.contains(index), index > 0 else { return }
                         HapticTap.selection()
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(.compatSnappy(duration: 0.22)) {
                             sections.swapAt(index, index - 1)
                         }
                     } label: {
@@ -547,7 +547,7 @@ struct SourceDesignStudioSheet: View {
                     Button {
                         guard sections.indices.contains(index), index + 1 < sections.count else { return }
                         HapticTap.selection()
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(.compatSnappy(duration: 0.22)) {
                             sections.swapAt(index, index + 1)
                         }
                     } label: {
@@ -916,7 +916,7 @@ struct SourceDesignStudioSheet: View {
 // MARK: - Merged Hub Template & Source Picker Sheet
 
 struct MergedHubConfigSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     @State private var draftSelectedIDs: Set<String> = []
@@ -932,7 +932,7 @@ struct MergedHubConfigSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section("Kiểu hiển thị gộp") {
                     ForEach(MergedHomeTemplate.allCases) { tpl in
@@ -1124,7 +1124,7 @@ struct MergedHubConfigSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .compatPresentationDetents([.medium, .large])
     }
 
     private func toggleSourceInMerge(_ rawID: String) {

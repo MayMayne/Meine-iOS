@@ -14968,7 +14968,7 @@ final class MeineLogicTests: XCTestCase {
 
         // Mount full RootTabView -> HomeView inside a real UIWindow & force synchronous SwiftUI body + TypeDecoder layout!
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        let host = UIHostingController(rootView: RootTabView().environment(app))
+        let host = UIHostingController(rootView: RootTabView().injectMeineEnvironment(app))
         window.rootViewController = host
         window.makeKeyAndVisible()
         host.view.frame = window.bounds
@@ -15838,13 +15838,16 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(ipaClause.contains("14:30"), "Clock times must expand to spoken Vietnamese")
         XCTAssertFalse(ipaClause.contains("°C"), "Temperature symbols must expand to độ C")
 
-        // 6. Giọng Meine v6 Broadcaster release URLs & Studio 5 257h BigVGAN-Snake pack catalog routing
+        // 6. Giọng Meine v7 Podcast Studio release URLs (Nắng, Mưa, ducisreal) & Studio 5 catalog routing
         let nang = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-tiktok-vi" })
         let mua = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-nomadland-vi" })
-        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v6") == true)
-        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v6") == true)
+        let duc = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-ducisreal-vi" })
+        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v7") == true)
+        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v7") == true)
+        XCTAssertTrue(duc?.onnxModelURL?.contains("meine-tts-voices-v7") == true)
         XCTAssertTrue(nang?.onnxModelURL?.hasSuffix("/meine_nang.onnx") == true)
         XCTAssertTrue(mua?.onnxModelURL?.hasSuffix("/meine_mua.onnx") == true)
+        XCTAssertTrue(duc?.onnxModelURL?.hasSuffix("/meine_ducisreal.onnx") == true)
 
         let studioPack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "piper-vi-studio-5" })
         XCTAssertNotNil(studioPack)
@@ -15989,8 +15992,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertGreaterThan(questionProsody.noiseWDelta, 0.0)
         XCTAssertLessThan(ellipsisProsody.speedMultiplier, 1.0)
 
-        XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v6"))
-        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v6-broadcaster")
+        XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v7"))
+        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v7-podcast")
         XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v3-kaldi")
 
         // 3. Compact, Crisp, Restrained-Bloom Metal GPU Visualizers (24 Presets, 8 Palettes)
@@ -16262,9 +16265,9 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertGreaterThanOrEqual(richClauses.count, 4)
         XCTAssertTrue(richClauses[0].isHeading, "Chapter title must be flagged as heading")
-        XCTAssertEqual(richClauses[0].pauseMs, 640, "Chapter heading followed by single newline should pause 640ms")
+        XCTAssertEqual(richClauses[0].pauseMs, 380, "Chapter heading followed by single newline should pause 380ms (natural podcast cadence)")
         XCTAssertEqual(richClauses[1].clause, "Trời đã sẩm tối, những giọt mưa bắt đầu rơi.", "Short/medium sentence with comma must stay fluid and unbroken")
-        XCTAssertEqual(richClauses[1].pauseMs, 680, "Blank line paragraph break (\\n\\n) must pause 680ms")
+        XCTAssertEqual(richClauses[1].pauseMs, 320, "Blank line paragraph break (\\n\\n) must pause 320ms (eliminating long dead-air stalls)")
         XCTAssertTrue(richClauses.contains(where: { $0.isDialogue && $0.clause.contains("tiếng gió không?") }), "Quoted speech must be tagged as dialogue")
         XCTAssertEqual(richClauses.last?.pauseMs, 680, "Final clause must honor requested trailingParagraphPauseMs")
 
@@ -16274,7 +16277,7 @@ final class MeineLogicTests: XCTestCase {
             trailingParagraphPauseMs: 0
         )
         XCTAssertEqual(singleNewlineClauses.count, 2)
-        XCTAssertEqual(singleNewlineClauses[0].pauseMs, 480, "Single line break (\\n) must pause 480ms")
+        XCTAssertEqual(singleNewlineClauses[0].pauseMs, 275, "Single line break (\\n) must pause 275ms")
 
         let headingProsody = VietnameseIPAEngine.expressiveProsody(for: "Chương mười hai.", isDialogue: false, isHeading: true)
         let dialogueProsody = VietnameseIPAEngine.expressiveProsody(for: "Đi thôi nào!", isDialogue: true, isHeading: false)
@@ -16400,6 +16403,68 @@ final class MeineLogicTests: XCTestCase {
         let rmsBefore = sqrt(quietTailBefore.reduce(0.0) { $0 + Double($1 * $1) } / Double(quietTailBefore.count))
         let rmsAfter = sqrt(quietTailAfter.reduce(0.0) { $0 + Double($1 * $1) } / Double(quietTailAfter.count))
         XCTAssertLessThan(rmsAfter, rmsBefore * 0.35, "Expander must strongly attenuate quiet inter-syllable hiss (-10+ dB)")
+    }
+
+    @MainActor
+    func testV670NovelBGM3VoicesMangaTypesetAndTranslationHub() {
+        // 1. 11-Genre Instrumental Novel BGM Catalog (3 tracks per genre = 33 CC0 tracks)
+        XCTAssertEqual(NovelBGMGenre.allCases.count, 11)
+        let expectedGenreTitles: Set<String> = [
+            "Lãng mạn", "Hài hước", "Tình cảm", "Buồn", "Trinh thám",
+            "Giật gân", "Bí Ẩn", "Kinh dị", "Sâu lắng", "Nhẹ nhàng", "Tươi sáng"
+        ]
+        XCTAssertEqual(Set(NovelBGMGenre.allCases.map(\.title)), expectedGenreTitles)
+        XCTAssertEqual(NovelBGMCatalog.tracks.count, 33)
+        for genre in NovelBGMGenre.allCases {
+            let tracks = NovelBGMCatalog.tracks(for: genre)
+            XCTAssertEqual(tracks.count, 3, "Genre \(genre.title) must have 3 instrumental BGM tracks")
+            for tr in tracks {
+                XCTAssertTrue(tr.remoteURL.absoluteString.contains("meine-novel-bgm-v1"), "Track \(tr.id) must reference meine-novel-bgm-v1 release")
+            }
+        }
+
+        // 2. 3 Standalone Meine Studio v7 Voices (Nắng, Mưa, ducisreal) + Calibrated Paragraph Pause
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "ducisreal"), "voice-ducisreal-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Nắng"), "voice-tiktok-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Mưa"), "voice-nomadland-vi")
+        let sampleParas = ["Chương 1: Khởi đầu", "Cơn gió nhẹ thổi qua hiên nhà.", "Đoạn cuối cùng."]
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: sampleParas), 390)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 1, in: sampleParas), 310)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 2, in: sampleParas), 0)
+
+        // 3. Surgical Manga Typography Unification, De-Hyphenation & Floating SFX Filtering
+        let handFont = CustomFontManager.defaultFont(forSourceSignature: .dialogueHand)
+        let boldFont = CustomFontManager.defaultFont(forSourceSignature: .dialogueBold)
+        let italicFont = CustomFontManager.defaultFont(forSourceSignature: .dialogueItalic)
+        XCTAssertEqual(handFont?.postScriptName, "UEE-CCPulpFictionMedium")
+        XCTAssertEqual(boldFont?.postScriptName, "UEE-CCPulpFictionMedium")
+        XCTAssertEqual(italicFont?.postScriptName, "UEE-CCPulpFictionMedium")
+
+        XCTAssertEqual(
+            MangaTranslatorV2.joinLinesDeHyphenated(["EMBAR-", "RASSING"], isVertical: false),
+            "EMBARRASSING"
+        )
+        XCTAssertTrue(MangaTranslatorV2.isMeaninglessVocalizationOrInterjection("くるっ"))
+        XCTAssertTrue(MangaTranslatorV2.isMeaninglessVocalizationOrInterjection("カァァ"))
+        XCTAssertTrue(MangaTranslatorV2.isMeaninglessVocalizationOrInterjection("ジズズ"))
+        XCTAssertFalse(MangaTranslatorV2.isMeaninglessVocalizationOrInterjection("Xin chào cậu!"))
+
+        // 4. Ổ Dịch Thuật Root Tab & SRT/LRC Background Translation Parser
+        XCTAssertEqual(MeineRootTab.tools.title, "Ổ dịch thuật")
+        XCTAssertEqual(TranslationMediaKind.allCases.count, 4)
+        XCTAssertEqual(TranslationHubManager.formatSRTTimestamp(3661.25), "01:01:01,250")
+        let sampleSRT = """
+        1
+        00:00:01,000 --> 00:00:03,500
+        Hello world!
+
+        2
+        00:00:04,000 --> 00:00:06,200
+        Second subtitle line.
+        """
+        let parsedSRT = TranslationHubManager.parseSRTOrLRCUnits(sampleSRT)
+        XCTAssertEqual(parsedSRT.lines, ["Hello world!", "Second subtitle line."])
+        XCTAssertEqual(parsedSRT.timestamps?.count, 2)
     }
 }
 

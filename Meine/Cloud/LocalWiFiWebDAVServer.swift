@@ -3,7 +3,7 @@ import CoreImage.CIFilterBuiltins
 import Darwin
 import Foundation
 import Network
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -75,8 +75,7 @@ private struct WebDAVRuntimeConfig: Sendable {
 // MARK: - LocalWiFiWebDAVServer (@MainActor @Observable)
 
 @MainActor
-@Observable
-final class LocalWiFiWebDAVServer {
+final class LocalWiFiWebDAVServer: ObservableObject {
     static let shared = LocalWiFiWebDAVServer()
 
     private static let portDefaultsKey = "meine.wifi.dav.port"
@@ -88,7 +87,7 @@ final class LocalWiFiWebDAVServer {
     private static let passwordKeychainAccount = "meine.wifi.dav.password"
 
     // Configurable settings
-    var port: Int {
+    @Published var port: Int {
         didSet {
             let clamped = min(65_535, max(1024, port))
             if clamped != port { port = clamped; return }
@@ -96,32 +95,32 @@ final class LocalWiFiWebDAVServer {
         }
     }
 
-    var rootFolder: WiFiServerRootFolder {
+    @Published var rootFolder: WiFiServerRootFolder {
         didSet {
             UserDefaults.standard.set(rootFolder.rawValue, forKey: Self.rootDefaultsKey)
             syncLiveConfigToEngine()
         }
     }
 
-    var customRootURL: URL? {
+    @Published var customRootURL: URL? = nil {
         didSet { syncLiveConfigToEngine() }
     }
 
-    var requireAuth: Bool {
+    @Published var requireAuth: Bool {
         didSet {
             UserDefaults.standard.set(requireAuth, forKey: Self.authEnabledDefaultsKey)
             syncLiveConfigToEngine()
         }
     }
 
-    var authUsername: String {
+    @Published var authUsername: String {
         didSet {
             UserDefaults.standard.set(authUsername, forKey: Self.authUserDefaultsKey)
             syncLiveConfigToEngine()
         }
     }
 
-    var authPassword: String {
+    @Published var authPassword: String {
         didSet {
             if authPassword.isEmpty {
                 KeychainStore.remove(account: Self.passwordKeychainAccount)
@@ -132,14 +131,14 @@ final class LocalWiFiWebDAVServer {
         }
     }
 
-    var isReadOnly: Bool {
+    @Published var isReadOnly: Bool {
         didSet {
             UserDefaults.standard.set(isReadOnly, forKey: Self.readOnlyDefaultsKey)
             syncLiveConfigToEngine()
         }
     }
 
-    var moveDeletedToTrash: Bool {
+    @Published var moveDeletedToTrash: Bool {
         didSet {
             UserDefaults.standard.set(moveDeletedToTrash, forKey: Self.trashDeleteDefaultsKey)
             syncLiveConfigToEngine()
@@ -147,19 +146,19 @@ final class LocalWiFiWebDAVServer {
     }
 
     // Live runtime state
-    private(set) var isRunning: Bool = false
-    private(set) var boundPort: UInt16 = 0
-    private(set) var localIPAddress: String? = nil
-    private(set) var activeConnectionCount: Int = 0
-    private(set) var totalBytesServed: Int64 = 0
-    private(set) var totalBytesReceived: Int64 = 0
-    private(set) var statusError: String? = nil
-    private(set) var activityLog: [WiFiTransferLogEntry] = []
+    @Published private(set) var isRunning: Bool = false
+    @Published private(set) var boundPort: UInt16 = 0
+    @Published private(set) var localIPAddress: String? = nil
+    @Published private(set) var activeConnectionCount: Int = 0
+    @Published private(set) var totalBytesServed: Int64 = 0
+    @Published private(set) var totalBytesReceived: Int64 = 0
+    @Published private(set) var statusError: String? = nil
+    @Published private(set) var activityLog: [WiFiTransferLogEntry] = []
 
-    @ObservationIgnored private var engine: WebDAVServerEngine?
-    @ObservationIgnored private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-    @ObservationIgnored private var bgObserver: NSObjectProtocol?
-    @ObservationIgnored private var fgObserver: NSObjectProtocol?
+    private var engine: WebDAVServerEngine?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var bgObserver: NSObjectProtocol?
+    private var fgObserver: NSObjectProtocol?
 
     var effectiveRootURL: URL {
         customRootURL ?? rootFolder.resolvedURL()
@@ -174,19 +173,19 @@ final class LocalWiFiWebDAVServer {
     init() {
         let defaults = UserDefaults.standard
         let savedPort = defaults.integer(forKey: Self.portDefaultsKey)
-        self.port = (1024...65_535).contains(savedPort) ? savedPort : 8080
-        self.rootFolder = defaults.string(forKey: Self.rootDefaultsKey).flatMap(WiFiServerRootFolder.init(rawValue:)) ?? .documents
-        self.requireAuth = defaults.bool(forKey: Self.authEnabledDefaultsKey)
-        self.authUsername = defaults.string(forKey: Self.authUserDefaultsKey) ?? "meine"
+        self._port = Published(initialValue: (1024...65_535).contains(savedPort) ? savedPort : 8080)
+        self._rootFolder = Published(initialValue: defaults.string(forKey: Self.rootDefaultsKey).flatMap(WiFiServerRootFolder.init(rawValue:)) ?? .documents)
+        self._requireAuth = Published(initialValue: defaults.bool(forKey: Self.authEnabledDefaultsKey))
+        self._authUsername = Published(initialValue: defaults.string(forKey: Self.authUserDefaultsKey) ?? "meine")
         if let pwData = KeychainStore.get(account: Self.passwordKeychainAccount),
            let pw = String(data: pwData, encoding: .utf8) {
-            self.authPassword = pw
+            self._authPassword = Published(initialValue: pw)
         } else {
-            self.authPassword = ""
+            self._authPassword = Published(initialValue: "")
         }
-        self.isReadOnly = defaults.bool(forKey: Self.readOnlyDefaultsKey)
-        self.moveDeletedToTrash = defaults.object(forKey: Self.trashDeleteDefaultsKey) as? Bool ?? true
-        self.localIPAddress = Self.discoverLANIPv4()
+        self._isReadOnly = Published(initialValue: defaults.bool(forKey: Self.readOnlyDefaultsKey))
+        self._moveDeletedToTrash = Published(initialValue: defaults.object(forKey: Self.trashDeleteDefaultsKey) as? Bool ?? true)
+        self._localIPAddress = Published(initialValue: Self.discoverLANIPv4())
 
         registerBackgroundLifecycleObservers()
     }
@@ -1831,8 +1830,8 @@ private final class WebDAVServerEngine: @unchecked Sendable {
 // MARK: - WiFiWebDAVServerView (.hidesMeineTabBar())
 
 struct WiFiWebDAVServerView: View {
-    @Environment(AppModel.self) private var app
-    @State private var server = LocalWiFiWebDAVServer.shared
+    @EnvironmentObject private var app: AppModel
+    @ObservedObject private var server = LocalWiFiWebDAVServer.shared
     @State private var portInput: String = "8080"
     @State private var copiedURL = false
     @State private var isStarting = false
@@ -1858,7 +1857,7 @@ struct WiFiWebDAVServerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Truyền Wi-Fi & WebDAV")
@@ -1871,7 +1870,7 @@ struct WiFiWebDAVServerView: View {
                 qrImage = LocalWiFiWebDAVServer.generateQRCodeImage(for: urlStr)
             }
         }
-        .onChange(of: server.serverURLString) { _, next in
+        .compatOnChange(of: server.serverURLString) { _, next in
             qrImage = next.flatMap { LocalWiFiWebDAVServer.generateQRCodeImage(for: $0) }
         }
     }
@@ -2011,7 +2010,7 @@ struct WiFiWebDAVServerView: View {
                 .buttonStyle(.plain)
 
                 if let url = URL(string: urlString) {
-                    ShareLink(item: url) {
+                    CompatShareLink(item: url) {
                         Label("Chia sẻ", systemImage: "square.and.arrow.up")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(app.theme.inkColor)
@@ -2044,7 +2043,7 @@ struct WiFiWebDAVServerView: View {
     // MARK: - Settings Cards
 
     private var serverSettingsCard: some View {
-        @Bindable var bindableServer = server
+        @CompatBindable var bindableServer = server
         return VStack(alignment: .leading, spacing: 12) {
             Text("Cấu hình thư mục & cổng")
                 .font(.caption.weight(.bold))
@@ -2086,7 +2085,7 @@ struct WiFiWebDAVServerView: View {
                     .padding(.vertical, 6)
                     .background(app.theme.elevatedSurfaceColor, in: app.theme.controlShape())
                     .overlay(app.theme.controlShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: 0.75))
-                    .onChange(of: portInput) { _, val in
+                    .compatOnChange(of: portInput) { _, val in
                         if let parsed = Int(val), (1024...65_535).contains(parsed) {
                             server.port = parsed
                         }
@@ -2098,7 +2097,7 @@ struct WiFiWebDAVServerView: View {
     }
 
     private var securitySettingsCard: some View {
-        @Bindable var bindableServer = server
+        @CompatBindable var bindableServer = server
         return VStack(alignment: .leading, spacing: 12) {
             Text("Bảo mật & Quyền ghi")
                 .font(.caption.weight(.bold))

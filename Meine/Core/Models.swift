@@ -2895,7 +2895,7 @@ enum MeineRootTab: String, Codable, CaseIterable, Identifiable, Hashable, Sendab
         case .home: return "Nguồn"
         case .vault: return "Thư viện"
         case .recents: return "Tiến trình"
-        case .tools: return "Công cụ"
+        case .tools: return "Ổ dịch thuật"
         case .settings: return "Cài đặt"
         }
     }
@@ -2905,7 +2905,7 @@ enum MeineRootTab: String, Codable, CaseIterable, Identifiable, Hashable, Sendab
         case .home: return "square.grid.2x2"
         case .vault: return "books.vertical"
         case .recents: return "clock.arrow.circlepath"
-        case .tools: return "wrench.and.screwdriver"
+        case .tools: return "character.bubble"
         case .settings: return "gearshape"
         }
     }
@@ -2915,7 +2915,7 @@ enum MeineRootTab: String, Codable, CaseIterable, Identifiable, Hashable, Sendab
         case .home: return "square.grid.2x2.fill"
         case .vault: return "books.vertical.fill"
         case .recents: return "clock.arrow.circlepath"
-        case .tools: return "wrench.and.screwdriver.fill"
+        case .tools: return "character.bubble.fill"
         case .settings: return "gearshape.fill"
         }
     }

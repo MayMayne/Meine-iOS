@@ -190,7 +190,7 @@ struct ToolsHubView: View {
     var wifiServerDestination: (() -> AnyView)? = nil
     var lyricsEditorDestination: (() -> AnyView)? = nil
 
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @State private var navigationPath: [ToolsHubRoute] = []
     @State private var searchQuery: String = ""
 
@@ -220,22 +220,16 @@ struct ToolsHubView: View {
 
     var body: some View {
         if embedInNavigationStack {
-            NavigationStack(path: $navigationPath) {
+            CompatNavigationStack {
                 hubScrollContent
                     .navigationTitle("Công cụ")
                     .navigationBarTitleDisplayMode(.large)
-                    .navigationDestination(for: ToolsHubRoute.self) { route in
-                        destinationView(for: route)
-                    }
             }
-            .toolbar(.hidden, for: .tabBar)
+            .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
         } else {
             hubScrollContent
                 .navigationTitle("Công cụ")
                 .navigationBarTitleDisplayMode(.large)
-                .navigationDestination(for: ToolsHubRoute.self) { route in
-                    destinationView(for: route)
-                }
         }
     }
 
@@ -290,7 +284,9 @@ struct ToolsHubView: View {
 
                             LazyVGrid(columns: columns, spacing: 11) {
                                 ForEach(items) { item in
-                                    NavigationLink(value: item.route) {
+                                    NavigationLink {
+                                        destinationView(for: item.route)
+                                    } label: {
                                         toolCard(item)
                                     }
                                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.965))
@@ -304,14 +300,12 @@ struct ToolsHubView: View {
             .padding(.top, 8)
             .padding(.bottom, 20)
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
-        .contentMargins(.bottom, (app?.activeAudioItem != nil) ? 156 : 96, for: .scrollContent)
+        .compatContentMargins(.bottom, (app?.activeAudioItem != nil) ? 156 : 96)
         .trackTabBarScroll()
-        .onScrollPhaseChange { _, phase in
-            ScrollMotionGate.shared.isScrolling = phase.isScrolling
-        }
+        .compatTrackScrollMotionGate()
         .onDisappear {
             ScrollMotionGate.shared.isScrolling = false
         }

@@ -1,8 +1,7 @@
 import AVFoundation
 import MediaPlayer
-import Observation
+import Combine
 import SwiftUI
-import Translation
 import UIKit
 import UniformTypeIdentifiers
 
@@ -11,7 +10,7 @@ struct NovelReaderView: View {
     let item: CatalogItem
     var initialChapterIndex: Int? = nil
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -20,7 +19,7 @@ struct NovelReaderView: View {
 
     @State private var chapters: [TextChapter] = []
     @State private var chapterIndex = 0
-    @State private var positionTracker = NovelPositionTracker()
+    @StateObject private var positionTracker = NovelPositionTracker()
     private var paragraphIndex: Int {
         get { positionTracker.paragraphIndex }
         nonmutating set { positionTracker.paragraphIndex = newValue }
@@ -114,9 +113,10 @@ struct NovelReaderView: View {
     @State private var chapterSummaryText: String? = nil
     @State private var showChapterSummarySheet = false
 
-    // TTS & Procedural Ambient White Noise state
-    @State private var ttsDriver = NovelTTSDriver()
-    @State private var ambientEngine = NovelAmbientSoundEngine()
+    // TTS & Procedural Ambient White Noise & Instrumental BGM state
+    @StateObject private var ttsDriver = NovelTTSDriver()
+    @StateObject private var ambientEngine = NovelAmbientSoundEngine()
+    @ObservedObject private var bgmEngine = NovelBackgroundMusicEngine.shared
     @State private var lastSelectedAmbient: NovelAmbientSound = .rainWindow
     @State private var cachedSystemVoices: [AVSpeechSynthesisVoice] = []
     @State private var ttsSpeed: Double = 1.0
@@ -128,7 +128,6 @@ struct NovelReaderView: View {
     @State private var phoneticTarget = ""
 
     // Scroll & Anchor (scroll offset & visible anchors stored in non-observed box to eliminate 120Hz full-tree re-renders)
-    @State private var scrollPosition = ScrollPosition(edge: .top)
     @State private var scrollBox = NovelScrollOffsetBox()
     @State private var didRestore = false
     @State private var loadingRemoteNovel = false
@@ -237,16 +236,16 @@ struct NovelReaderView: View {
             .onAppear {
                 updateViewportSize(geo.size)
             }
-            .onChange(of: geo.size) { _, newSize in
+            .compatOnChange(of: geo.size) { _, newSize in
                 updateViewportSize(newSize)
             }
         }
         .preferredColorScheme(app.theme.hsbInk == .light ? .dark : .light)
-        .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
+        .compatToolbarHidden(true, forNavigationBar: true, forTabBar: false)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
         .enableInteractivePopBack()
         .statusBarHidden(!chromeVisible)
-        .persistentSystemOverlays(chromeVisible ? .automatic : .hidden)
+        .compatPersistentSystemOverlaysHidden(!(chromeVisible ))
     }
 
     private var readerPresentedSheets: some View {
@@ -254,7 +253,7 @@ struct NovelReaderView: View {
             .sheet(item: $activeDrawer) { drawer in
                 activeDrawerSheet(for: drawer)
             }
-            .translationPresentation(isPresented: $showAppleSheet, text: appleText)
+            .compatTranslationPresentation(isPresented: $showAppleSheet, text: appleText)
             .sheet(isPresented: $showChapterSummarySheet) {
                 AnyView(chapterSummarySheetContent)
             }
@@ -274,8 +273,8 @@ struct NovelReaderView: View {
         case .chapters:
             return AnyView(
                 chapterDrawer
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .annotations:
@@ -329,36 +328,36 @@ struct NovelReaderView: View {
         case .display:
             return AnyView(
                 DrawerChrome { displayDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .translate:
             return AnyView(
                 DrawerChrome { translateDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .tts:
             return AnyView(
                 DrawerChrome { ttsDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .ambient:
             return AnyView(
                 DrawerChrome { ambientDrawer }
-                    .presentationDetents([.medium])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         }
     }
 
     private var chapterSummarySheetContent: some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let title = chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : nil {
@@ -408,37 +407,37 @@ struct NovelReaderView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .compatPresentationDetents([.medium, .large])
     }
 
     private var readerSettingsObservers: some View {
         readerPresentedSheets
-            .onChange(of: fontScale) { _, _ in
+            .compatOnChange(of: fontScale) { _, _ in
                 rebuildTextKitPages(anchorParagraph: paragraphIndex)
                 saveNovelReaderDefaults()
             }
-            .onChange(of: lineSpacing) { _, _ in
+            .compatOnChange(of: lineSpacing) { _, _ in
                 rebuildTextKitPages(anchorParagraph: paragraphIndex)
                 saveNovelReaderDefaults()
             }
-            .onChange(of: horizontalMargin) { _, _ in
+            .compatOnChange(of: horizontalMargin) { _, _ in
                 updateViewportSize(rawViewportSize)
                 saveNovelReaderDefaults()
             }
-            .onChange(of: verticalMargin) { _, _ in
+            .compatOnChange(of: verticalMargin) { _, _ in
                 updateViewportSize(rawViewportSize)
                 saveNovelReaderDefaults()
             }
-            .onChange(of: textOpacity) { _, _ in saveNovelReaderDefaults() }
-            .onChange(of: autoScrollSpeed) { _, _ in saveNovelReaderDefaults() }
-            .onChange(of: translateMode) { _, _ in saveNovelReaderDefaults() }
-            .onChange(of: qtMode) { _, _ in saveNovelReaderDefaults() }
-            .onChange(of: qtFreedomPercent) { _, _ in saveNovelReaderDefaults() }
-            .onChange(of: ttsSpeed) { _, _ in saveNovelReaderDefaults() }
-            .onChange(of: ttsPitch) { _, _ in saveNovelReaderDefaults() }
-            .onChange(of: ttsDialogueModulation) { _, _ in saveNovelReaderDefaults() }
-            .onChange(of: ttsMixMusic) { _, _ in saveNovelReaderDefaults() }
-            .onChange(of: ttsUseGateway) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: textOpacity) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: autoScrollSpeed) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: translateMode) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: qtMode) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: qtFreedomPercent) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: ttsSpeed) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: ttsPitch) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: ttsDialogueModulation) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: ttsMixMusic) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: ttsUseGateway) { _, _ in saveNovelReaderDefaults() }
     }
 
     private var readerLifecycleContainer: some View {
@@ -456,7 +455,7 @@ struct NovelReaderView: View {
                 await periodicAutosave()
             }
             .task(id: autoScroll) { await runAutoScroll() }
-            .onChange(of: chapterIndex) { _, newIdx in
+            .compatOnChange(of: chapterIndex) { _, newIdx in
                 guard didRestore else { return }
                 let targetID = chapters.indices.contains(newIdx) ? chapters[newIdx].id : nil
                 let inflatingStillLoaded = inflatingChapterID.map { inflID in
@@ -473,7 +472,7 @@ struct NovelReaderView: View {
                 }
                 persist()
             }
-            .onChange(of: pageMode) { _, enabled in
+            .compatOnChange(of: pageMode) { _, enabled in
                 if enabled {
                     rebuildTextKitPages(anchorParagraph: paragraphIndex)
                 } else {
@@ -482,7 +481,7 @@ struct NovelReaderView: View {
                 }
                 saveNovelReaderDefaults()
             }
-            .onChange(of: scenePhase) { _, phase in
+            .compatOnChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
                     persist()
                     if isTranslating {
@@ -1104,7 +1103,7 @@ struct NovelReaderView: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("CHƯƠNG \(chapIdx + 1) / \(chapters.count)")
                                     .font(.caption2.weight(.bold))
-                                    .tracking(1.1)
+                                    .compatTracking(1.1)
                                     .foregroundStyle(app.theme.filledAccentColor)
                                 Text(chap.title)
                                     .font(.title2.weight(.semibold))
@@ -1195,13 +1194,10 @@ struct NovelReaderView: View {
                     .frame(width: 0, height: 0)
                 )
             }
-            .scrollPosition($scrollPosition)
-            .onScrollGeometryChange(for: Int.self) { geo in
-                Int(geo.contentOffset.y / 16)
-            } action: { _, bucket in
+            .compatOnScrollOffsetBucket(divisor: 16.0) { bucket in
                 scrollBox.y = CGFloat(bucket) * 16
             }
-            .onChange(of: pendingScrollAnchor, initial: true) { _, target in
+            .compatOnChange(of: pendingScrollAnchor, initial: true) { _, target in
                 guard let target else { return }
                 let isTTSFollow = pendingScrollIsTTSFollow
                 pendingScrollIsTTSFollow = false
@@ -1774,7 +1770,7 @@ struct NovelReaderView: View {
                     }
                 }
                 .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+                .compatScrollContentBackground(.hidden)
                 .meineCenterActiveItem(
                     proxy: proxy,
                     id: trimmedQuery.isEmpty ? activeChapterID : nil,
@@ -1828,7 +1824,7 @@ struct NovelReaderView: View {
     // MARK: - Drawer 2: Display, 12-Color HSB Matrix, Custom Fonts & Auto-Scroll
 
     private var displayDrawer: some View {
-        @Bindable var theme = app.theme
+        @CompatBindable var theme = app.theme
         return VStack(alignment: .leading, spacing: 20) {
             Text("Hiển thị & Màu nền")
                 .font(.headline)
@@ -2047,6 +2043,50 @@ struct NovelReaderView: View {
                 }
             }
 
+            // 1-tap send current chapter to background Ổ dịch thuật (translate while reading/watching elsewhere)
+            Button {
+                HapticTap.medium()
+                TranslationHubManager.shared.registerGatewayConfigProvider { app.aiConfig }
+                let units = paragraphs.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                let enginePref: TranslationHubEnginePreference = (translateMode == .quickTrans) ? .quickTrans : .activeAI
+                TranslationHubManager.shared.enqueueJob(
+                    kind: .novel,
+                    title: item.title,
+                    subtitle: currentChapterTitle,
+                    units: units.isEmpty ? [item.title] : units,
+                    sourceID: sourceID,
+                    itemID: item.id,
+                    engine: enginePref
+                )
+                app.showHUD("Đã gửi vào Ổ dịch thuật chạy nền")
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "character.bubble.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(app.theme.filledAccentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Đẩy sang Ổ dịch thuật chạy nền")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("Vừa dịch chương này vừa xem phim hoặc đọc truyện khác")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                        .strokeBorder(app.theme.chipBorderColor, lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(paragraphs.isEmpty)
+
             if isTranslating {
                 if let batchProgressText {
                     Text(batchProgressText)
@@ -2152,15 +2192,15 @@ struct NovelReaderView: View {
                         .padding(.vertical, 2)
                     }
 
-                    TextField("Quy tắc xưng hô…", text: $pronounRulesDraft, axis: .vertical)
-                        .lineLimit(2...4)
+                    CompatMultilineTextField("Quy tắc xưng hô…", text: $pronounRulesDraft)
+                        .compatLineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
-                        .onChange(of: pronounRulesDraft) { _, _ in savePrompts() }
+                        .compatOnChange(of: pronounRulesDraft) { _, _ in savePrompts() }
 
-                    TextField("Chỉ thị riêng…", text: $customPromptDraft, axis: .vertical)
-                        .lineLimit(2...4)
+                    CompatMultilineTextField("Chỉ thị riêng…", text: $customPromptDraft)
+                        .compatLineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
-                        .onChange(of: customPromptDraft) { _, _ in savePrompts() }
+                        .compatOnChange(of: customPromptDraft) { _, _ in savePrompts() }
 
                     HStack(spacing: 8) {
                         TextField("Tên mẫu mới…", text: $newPresetName)
@@ -2205,10 +2245,10 @@ struct NovelReaderView: View {
                         .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false, compact: true))
                         .disabled(isSummarizingChapter || chapters.isEmpty)
                     }
-                    TextField("Tóm tắt cốt truyện, quan hệ nhân vật…", text: $storySynopsisDraft, axis: .vertical)
-                        .lineLimit(2...4)
+                    CompatMultilineTextField("Tóm tắt cốt truyện, quan hệ nhân vật…", text: $storySynopsisDraft)
+                        .compatLineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
-                        .onChange(of: storySynopsisDraft) { _, _ in savePrompts() }
+                        .compatOnChange(of: storySynopsisDraft) { _, _ in savePrompts() }
                 }
 
                 Divider()
@@ -2216,10 +2256,10 @@ struct NovelReaderView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Từ cần tránh")
                         .font(.subheadline.weight(.semibold))
-                    TextField("Ngăn cách bởi dấu phẩy…", text: $negativeDraft, axis: .vertical)
-                        .lineLimit(2...4)
+                    CompatMultilineTextField("Ngăn cách bởi dấu phẩy…", text: $negativeDraft)
+                        .compatLineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
-                        .onChange(of: negativeDraft) { _, _ in savePrompts() }
+                        .compatOnChange(of: negativeDraft) { _, _ in savePrompts() }
                 }
             }
 
@@ -2371,7 +2411,7 @@ struct NovelReaderView: View {
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .textFieldStyle(.roundedBorder)
-                        .onChange(of: qtCustomURL) { _, newVal in
+                        .compatOnChange(of: qtCustomURL) { _, newVal in
                             QuickTransEngine.shared.customEndpointURL = newVal
                         }
                 }
@@ -2497,7 +2537,7 @@ struct NovelReaderView: View {
                         .font(.title2)
                         .foregroundStyle(app.theme.filledAccentInkColor)
                         .offset(x: ttsDriver.isSpeaking ? 0 : 1.5)
-                        .contentTransition(.symbolEffect(.replace))
+                        .compatContentTransitionSymbolReplace()
                         .frame(width: 56, height: 56)
                         .background(app.theme.filledAccentColor, in: Circle())
                 }
@@ -2518,7 +2558,7 @@ struct NovelReaderView: View {
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .presentationCompactAdaptation(.popover)
+                        .compatPresentationCompactAdaptationPopover()
                         .meineSheetPresentation()
                 }
 
@@ -2550,7 +2590,7 @@ struct NovelReaderView: View {
                     Text("Giọng AI").tag(true)
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: ttsUseGateway) { _, next in
+                .compatOnChange(of: ttsUseGateway) { _, next in
                     UserDefaults.standard.set(!next, forKey: "meine.tts.userForcedSystem")
                     if ttsDriver.isSpeaking { startTTS(from: paragraphIndex) }
                 }
@@ -2879,8 +2919,12 @@ struct NovelReaderView: View {
                 Toggle("Biến điệu lời thoại", isOn: $ttsDialogueModulation)
                     .tint(app.theme.filledAccentColor)
             }
-            Toggle("Hòa cùng nhạc nền", isOn: $ttsMixMusic)
+            Toggle("Hòa cùng nhạc ứng dụng khác", isOn: $ttsMixMusic)
                 .tint(app.theme.filledAccentColor)
+
+            Divider()
+
+            novelBGMControlsSection
 
             Divider()
 
@@ -2919,6 +2963,135 @@ struct NovelReaderView: View {
                         .accessibilityLabel("Xóa quy tắc \(rule.source)")
                     }
                 }
+            }
+        }
+    }
+
+    private var novelBGMControlsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle(isOn: $bgmEngine.isEnabled) {
+                HStack(spacing: 8) {
+                    Image(systemName: "music.note.list")
+                        .foregroundStyle(bgmEngine.selectedGenre.accentColor)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Nhạc nền không lời")
+                            .font(.subheadline.weight(.semibold))
+                        Text(bgmEngine.isEnabled ? "\(bgmEngine.selectedGenre.displayName) · \(bgmEngine.currentTrack.title)" : "11 thể loại · Bật khi nghe TTS")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .tint(app.theme.filledAccentColor)
+
+            if bgmEngine.isEnabled {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(NovelBGMGenre.allCases) { genre in
+                            let selected = bgmEngine.selectedGenre == genre
+                            Button {
+                                HapticTap.selection()
+                                bgmEngine.selectedGenre = genre
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: genre.symbolName)
+                                        .font(.caption.weight(.semibold))
+                                    Text(genre.displayName)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .frame(minHeight: 36)
+                                .background(
+                                    selected ? genre.accentColor : app.theme.chipUnselectedFill,
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(selected ? Color.clear : app.theme.chipBorderColor, lineWidth: 0.75)
+                                )
+                                .foregroundStyle(selected ? Color.white : app.theme.chipUnselectedInk)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                VStack(spacing: 6) {
+                    ForEach(NovelBGMCatalog.tracks(for: bgmEngine.selectedGenre)) { track in
+                        let isSelected = bgmEngine.selectedTrackID == track.id
+                        let isPreviewingThis = bgmEngine.isPreviewing && isSelected && bgmEngine.isPlaying
+                        let isDownloadingThis = bgmEngine.downloadingTrackID == track.id
+                        let isCached = bgmEngine.cachedTrackIDs.contains(track.id)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                HapticTap.selection()
+                                bgmEngine.selectedTrackID = track.id
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.subheadline)
+                                        .foregroundStyle(isSelected ? bgmEngine.selectedGenre.accentColor : .secondary)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(track.title)
+                                            .font(.caption.weight(isSelected ? .semibold : .regular))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(isCached ? "Sẵn offline" : "Tự lưu khi phát")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                HapticTap.light()
+                                bgmEngine.togglePreview(for: track)
+                            } label: {
+                                if isDownloadingThis {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .frame(width: 32, height: 32)
+                                } else {
+                                    Image(systemName: isPreviewingThis ? "stop.circle.fill" : "play.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(isPreviewingThis ? bgmEngine.selectedGenre.accentColor : app.theme.filledAccentColor)
+                                        .frame(width: 32, height: 32)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isPreviewingThis ? "Dừng nghe thử \(track.title)" : "Nghe thử \(track.title)")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            isSelected ? bgmEngine.selectedGenre.accentColor.opacity(0.12) : app.theme.chipUnselectedFill,
+                            in: RoundedRectangle(cornerRadius: app.theme.controlCornerRadius, style: .continuous)
+                        )
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Âm lượng nhạc nền")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Text("\(Int((bgmEngine.volume * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $bgmEngine.volume, in: 0.05...0.65, step: 0.02)
+                        .tint(bgmEngine.selectedGenre.accentColor)
+                }
+
+                Toggle("Tự giảm nhạc khi giọng đang đọc", isOn: $bgmEngine.autoDuckUnderSpeech)
+                    .font(.caption)
+                    .tint(app.theme.filledAccentColor)
             }
         }
     }
@@ -4258,9 +4431,8 @@ private final class NovelScrollOffsetBox {
 }
 
 @MainActor
-@Observable
-private final class NovelPositionTracker {
-    var paragraphIndex: Int = 0
+private final class NovelPositionTracker: ObservableObject {
+    @Published var paragraphIndex: Int = 0
 }
 
 private struct NovelWorkProgressBar: View {
@@ -4712,11 +4884,10 @@ private final class LocalClauseStreamPlayer {
 }
 
 @MainActor
-@Observable
-final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
-    var isSpeaking = false
-    var activeChapterIndex = 0
-    var activeParagraph = 0
+final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate, ObservableObject {
+    @Published var isSpeaking = false
+    @Published var activeChapterIndex = 0
+    @Published var activeParagraph = 0
 
     private let synthesizer = AVSpeechSynthesizer()
     private let localStreamPlayer = LocalClauseStreamPlayer()
@@ -4725,6 +4896,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var lookaheadTasks: [Int: Task<Data, Error>] = [:]
     private var localPCMCache: [Int: [LocalTTSPCMClauseChunk]] = [:]
+    private var localPrefetchTasks: [Int: Task<[LocalTTSPCMClauseChunk], Error>] = [:]
     private var localLookaheadTask: Task<Void, Never>?
     private var holdsLocalRuntimeLease = false
     private var paragraphs: [String] = []
@@ -4809,20 +4981,22 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             LocalAIRuntimeEngine.shared.acquireRuntimeLease(owner: "novel.tts")
         }
 
+        let hasInternalBGM = NovelBackgroundMusicEngine.shared.isEnabled
         let options: AVAudioSession.CategoryOptions
         if duckBackground {
             options = [.duckOthers, .mixWithOthers]
-        } else if keepAmbientMixed {
+        } else if keepAmbientMixed || hasInternalBGM {
             options = [.mixWithOthers]
         } else {
             options = []
         }
-        let mode: AVAudioSession.Mode = keepAmbientMixed ? .default : .spokenAudio
+        let mode: AVAudioSession.Mode = (keepAmbientMixed || hasInternalBGM) ? .default : .spokenAudio
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: mode, options: options)
         try? AVAudioSession.sharedInstance().setActive(true)
 
         configureLockScreen(title: title)
         isSpeaking = true
+        NovelBackgroundMusicEngine.shared.notifyTTSSessionStarted()
         speakCurrentParagraph()
     }
 
@@ -4831,6 +5005,8 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         gatewayTask = nil
         localLookaheadTask?.cancel()
         localLookaheadTask = nil
+        for (_, t) in localPrefetchTasks { t.cancel() }
+        localPrefetchTasks.removeAll()
         localPCMCache.removeAll()
         for (_, t) in lookaheadTasks { t.cancel() }
         lookaheadTasks.removeAll()
@@ -4845,6 +5021,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             LocalAIRuntimeEngine.shared.releaseRuntimeLease(owner: "novel.tts")
         }
         isSpeaking = false
+        NovelBackgroundMusicEngine.shared.notifyTTSSpeakingChanged(false)
     }
 
     private func startKeepAliveAndBackgroundTask(needsSilentWAV: Bool) {
@@ -4913,8 +5090,9 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         }
     }
 
-    /// Computes the natural Vietnamese broadcaster pause at the end of `index` before the next spoken paragraph (0ms on final chapter paragraph).
-    private static func paragraphTrailingPauseMs(for index: Int, in paragraphs: [String]) -> Int {
+    /// Computes authentic Vietnamese podcast pause at paragraph breaks (0ms on final paragraph).
+    /// Calibrated with trimmed VITS tails so paragraph transitions feel natural (~310ms) with zero dead gaps.
+    static func paragraphTrailingPauseMs(for index: Int, in paragraphs: [String]) -> Int {
         guard paragraphs.indices.contains(index) else { return 0 }
         let hasNextSpoken = paragraphs[(index + 1)...].contains { p in
             let t = p.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4923,20 +5101,23 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         guard hasNextSpoken else { return 0 }
         let trimmed = paragraphs[index].trimmingCharacters(in: .whitespacesAndNewlines)
         if VietnameseIPAEngine.isChapterOrSectionHeading(trimmed) {
-            return 760
+            return 390
         }
         if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") {
-            return 760
+            return 390
         }
-        return 680
+        return 310
     }
 
-    /// Strict low-priority (`highPriority: false`) sequential lookahead for Local On-Device TTS.
-    /// ONLY runs AFTER the active foreground paragraph finishes all clauses — never stealing WASM CPU from the active paragraph!
-    /// Prefetches upcoming paragraphs until at least ~260 characters (up to 4 short paragraphs) are buffered ahead.
+    /// Sequential local lookahead that keeps per-paragraph tasks alive across transitions:
+    /// if paragraph `N+1` is already halfway synthesized when `N` finishes, `speakCurrentParagraph()`
+    /// awaits that in-flight task directly instead of canceling and restarting from scratch!
     private func scheduleLocalLookahead(after currentIdx: Int) {
         for k in Array(localPCMCache.keys) where k <= currentIdx {
             localPCMCache.removeValue(forKey: k)
+        }
+        for k in Array(localPrefetchTasks.keys) where k <= currentIdx {
+            localPrefetchTasks.removeValue(forKey: k)?.cancel()
         }
         localLookaheadTask?.cancel()
         let cfg = gatewayConfig
@@ -4957,7 +5138,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         var targetIndices: [Int] = []
         var accumulatedChars = 0
         var probe = currentIdx + 1
-        while probe < allParas.count && targetIndices.count < 4 && accumulatedChars < 280 {
+        while probe < allParas.count && targetIndices.count < 4 && accumulatedChars < 320 {
             let t = allParas[probe].trimmingCharacters(in: .whitespacesAndNewlines)
             if !t.isEmpty && !t.hasPrefix("[MEINE_IMG]") {
                 targetIndices.append(probe)
@@ -4971,12 +5152,17 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             for idx in targetIndices {
                 guard !Task.isCancelled, let self, self.isSpeaking else { return }
                 if self.localPCMCache[idx] != nil { continue }
+                if let existingTask = self.localPrefetchTasks[idx] {
+                    _ = try? await existingTask.value
+                    continue
+                }
                 let trimmed = allParas[idx].trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty, !trimmed.hasPrefix("[MEINE_IMG]") else { continue }
                 let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: rules)
                 let trailingPause = Self.paragraphTrailingPauseMs(for: idx, in: allParas)
-                var collected: [LocalTTSPCMClauseChunk] = []
-                do {
+
+                let perParaTask = Task<[LocalTTSPCMClauseChunk], Error> {
+                    var collected: [LocalTTSPCMClauseChunk] = []
                     let stream = LocalAIRuntimeEngine.shared.synthesizeTTSClauseStream(
                         text: spoken,
                         voiceID: voiceArg,
@@ -4991,13 +5177,20 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                         trailingParagraphPauseMs: trailingPause
                     )
                     for try await chunk in stream {
-                        guard !Task.isCancelled, self.isSpeaking else { return }
+                        try Task.checkCancellation()
                         collected.append(chunk)
                     }
+                    return collected
+                }
+                self.localPrefetchTasks[idx] = perParaTask
+                do {
+                    let collected = try await perParaTask.value
+                    self.localPrefetchTasks.removeValue(forKey: idx)
                     if !Task.isCancelled && self.isSpeaking && !collected.isEmpty && self.activeParagraph < idx {
                         self.localPCMCache[idx] = collected
                     }
                 } catch {
+                    self.localPrefetchTasks.removeValue(forKey: idx)
                     return
                 }
             }
@@ -5039,7 +5232,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         if useGateway {
             let cfg = gatewayConfig
 
-            // PATH A: Local On-Device Neural TTS (Clause-0 Immediate Streaming + Zero Robotic Fallback Mixing)
+            // PATH A: Local On-Device Neural TTS (Gapless Prefetch Reuse + Clause-0 Streaming)
             if cfg.provider == .localOnDevice {
                 startKeepAliveAndBackgroundTask(needsSilentWAV: false)
                 let gen = localStreamPlayer.beginUtterance { [weak self] in
@@ -5062,9 +5255,43 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                     }
                 }
 
-                // 2) Live Foreground Clause-0 Streaming: cancel background lookahead so 100% of WASM goes to currentIdx!
+                // 2) Reuse In-Flight Prefetch Task for `currentIdx` instead of cancelling & restarting from 0!
+                if let inFlightTask = localPrefetchTasks.removeValue(forKey: currentIdx) {
+                    localLookaheadTask?.cancel()
+                    localLookaheadTask = nil
+                    gatewayTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        do {
+                            let chunks = try await inFlightTask.value
+                            guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                            if chunks.isEmpty {
+                                self.advanceParagraph()
+                                return
+                            }
+                            for chunk in chunks {
+                                try self.localStreamPlayer.enqueue(chunk: chunk, generation: gen)
+                            }
+                            self.localStreamPlayer.markAllClausesEnqueued(generation: gen)
+                            self.endBackgroundTaskOnly()
+                            self.scheduleLocalLookahead(after: currentIdx)
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                            self.onError?("AI giọng đọc cục bộ gặp lỗi: \(error.localizedDescription)")
+                            self.stop()
+                        }
+                    }
+                    return
+                }
+
+                // 3) Live Foreground Clause-0 Streaming: cancel only unrelated future prefetch tasks
                 localLookaheadTask?.cancel()
                 localLookaheadTask = nil
+                for (k, t) in localPrefetchTasks where k != currentIdx {
+                    t.cancel()
+                }
+                localPrefetchTasks.removeAll()
 
                 let lowerModel = cfg.model.lowercased()
                 let lowerBase = cfg.baseURL.lowercased()
@@ -5082,12 +5309,10 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
 
                 gatewayTask = Task { @MainActor [weak self] in
                     guard let self else { return }
-                    // ONLY check WebContent suspension when genuinely in `.background` (never `.inactive`!) via a 280ms JS ping.
                     if UIApplication.shared.applicationState == .background {
                         let alive = await LocalAIRuntimeEngine.shared.isRuntimeResponsive(timeoutMs: 320)
                         guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
                         if !alive {
-                            // iOS suspended background WebContent process while screen-locked; switch cleanly for remaining locked session.
                             self.speakWithSystemSynthesizer(raw)
                             return
                         }
@@ -5120,7 +5345,6 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                         }
                         self.localStreamPlayer.markAllClausesEnqueued(generation: gen)
                         self.endBackgroundTaskOnly()
-                        // Now that currentIdx finished ALL clauses (and is playing Clauses 1..K), prefetch upcoming paragraphs!
                         self.scheduleLocalLookahead(after: currentIdx)
                     } catch is CancellationError {
                         return

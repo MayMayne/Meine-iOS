@@ -3,7 +3,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import ImageIO
 import LocalAuthentication
-import Observation
+import Combine
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -1139,10 +1139,9 @@ final class ScrollMotionGate {
 /// Lightweight observable epoch bumped ONLY when security-scoped local folder bookmarks finish restoring.
 /// Read exclusively by `CachedCoverImage` instances displaying unresolved local `file://` covers (zero overhead on remote cards!).
 @MainActor
-@Observable
-final class LocalBookmarkSignal {
+final class LocalBookmarkSignal: ObservableObject {
     static let shared = LocalBookmarkSignal()
-    private(set) var epoch: Int = 0
+    @Published private(set) var epoch: Int = 0
 
     func bump() {
         epoch &+= 1
@@ -1152,37 +1151,36 @@ final class LocalBookmarkSignal {
 // MARK: - Theme Store
 
 @MainActor
-@Observable
-final class ThemeStore {
-    var uiTemplate: AppUIStyleTemplate { didSet { if uiTemplate != oldValue { rebuildCachedColors() } } }
-    var background: HSBColor { didSet { if background != oldValue { rebuildCachedColors() } } }
-    var metallicFinish: MetallicFinish { didSet { if metallicFinish != oldValue { rebuildCachedColors() } } }
-    var homeBackdropMode: HomeBackdropMode { didSet { if homeBackdropMode != oldValue { rebuildCachedColors() } } }
-    var homeEffectPalette: AudioEffectPalette { didSet { if homeEffectPalette != oldValue { rebuildCachedColors() } } }
-    var homeWallpaperImage: UIImage? {
+final class ThemeStore: ObservableObject {
+    @Published var uiTemplate: AppUIStyleTemplate { didSet { if uiTemplate != oldValue { rebuildCachedColors() } } }
+    @Published var background: HSBColor { didSet { if background != oldValue { rebuildCachedColors() } } }
+    @Published var metallicFinish: MetallicFinish { didSet { if metallicFinish != oldValue { rebuildCachedColors() } } }
+    @Published var homeBackdropMode: HomeBackdropMode { didSet { if homeBackdropMode != oldValue { rebuildCachedColors() } } }
+    @Published var homeEffectPalette: AudioEffectPalette { didSet { if homeEffectPalette != oldValue { rebuildCachedColors() } } }
+    @Published var homeWallpaperImage: UIImage? = nil {
         didSet {
             if homeWallpaperImage !== oldValue {
                 schedulePreblurredWallpaper()
             }
         }
     }
-    var homeWallpaperBlurredImage: UIImage?
-    var homeWallpaperBlur: Double {
+    @Published var homeWallpaperBlurredImage: UIImage? = nil
+    @Published var homeWallpaperBlur: Double {
         didSet {
             if abs(homeWallpaperBlur - oldValue) > 0.25 {
                 schedulePreblurredWallpaper()
             }
         }
     }
-    var glassOpacity: Double { didSet { if abs(glassOpacity - oldValue) > 0.005 { rebuildCachedColors() } } }
-    var glassFrost: GlassFrostLevel
-    var glassTintHex: String? { didSet { if glassTintHex != oldValue { rebuildCachedColors() } } }
-    var uiStudio: UIStudioConfig { didSet { if uiStudio != oldValue { rebuildCachedColors() } } }
-    var fontScale: Double
-    var customFontName: String
-    var lyricFontName: String
+    @Published var glassOpacity: Double { didSet { if abs(glassOpacity - oldValue) > 0.005 { rebuildCachedColors() } } }
+    @Published var glassFrost: GlassFrostLevel
+    @Published var glassTintHex: String? = nil { didSet { if glassTintHex != oldValue { rebuildCachedColors() } } }
+    @Published var uiStudio: UIStudioConfig { didSet { if uiStudio != oldValue { rebuildCachedColors() } } }
+    @Published var fontScale: Double
+    @Published var customFontName: String
+    @Published var lyricFontName: String
 
-    @ObservationIgnored private var wallpaperBlurTask: Task<Void, Never>?
+    private var wallpaperBlurTask: Task<Void, Never>?
     private nonisolated static let blurCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
     // Static template-independent dynamic colors (zero closure allocations per body read)
@@ -1209,16 +1207,16 @@ final class ThemeStore {
 
     // Single tracked revision token keeps all cached Color getters 100% reactive with O(1) observation overhead.
     private var colorCacheRevision: UInt64 = 0
-    @ObservationIgnored private var _cachedInkColor: Color = .primary
-    @ObservationIgnored private var _cachedSecondaryInkColor: Color = .secondary
-    @ObservationIgnored private var _cachedFilledAccentColor: Color = Color(hex: "#177A94")
-    @ObservationIgnored private var _cachedFilledAccentInkColor: Color = .white
-    @ObservationIgnored private var _cachedHairlineBorderColor: Color = .primary.opacity(0.08)
-    @ObservationIgnored private var _cachedElevatedSurfaceColor: Color = .white
-    @ObservationIgnored private var _cachedChipUnselectedFill: Color = .primary.opacity(0.06)
-    @ObservationIgnored private var _cachedChipBorderColor: Color = .primary.opacity(0.10)
-    @ObservationIgnored private var _cachedSurfaceCardFill: Color = .white
-    @ObservationIgnored private var _cachedBackgroundColor: Color = .white
+    private var _cachedInkColor: Color = .primary
+    private var _cachedSecondaryInkColor: Color = .secondary
+    private var _cachedFilledAccentColor: Color = Color(hex: "#177A94")
+    private var _cachedFilledAccentInkColor: Color = .white
+    private var _cachedHairlineBorderColor: Color = .primary.opacity(0.08)
+    private var _cachedElevatedSurfaceColor: Color = .white
+    private var _cachedChipUnselectedFill: Color = .primary.opacity(0.06)
+    private var _cachedChipBorderColor: Color = .primary.opacity(0.10)
+    private var _cachedSurfaceCardFill: Color = .white
+    private var _cachedBackgroundColor: Color = .white
 
     init(
         uiTemplate: AppUIStyleTemplate = .liquidGlass,
@@ -1235,19 +1233,19 @@ final class ThemeStore {
         customFontName: String = "system-serif",
         lyricFontName: String = "system-sans"
     ) {
-        self.uiTemplate = uiTemplate
-        self.background = background
-        self.metallicFinish = metallicFinish
-        self.homeBackdropMode = homeBackdropMode
-        self.homeEffectPalette = homeEffectPalette
-        self.homeWallpaperBlur = min(max(homeWallpaperBlur, 0.0), 32.0)
-        self.glassOpacity = min(max(glassOpacity, 0.0), 1.0)
-        self.glassFrost = glassFrost
-        self.glassTintHex = glassTintHex
-        self.uiStudio = uiStudio
-        self.fontScale = fontScale
-        self.customFontName = customFontName
-        self.lyricFontName = lyricFontName
+        self._uiTemplate = Published(initialValue: uiTemplate)
+        self._background = Published(initialValue: background)
+        self._metallicFinish = Published(initialValue: metallicFinish)
+        self._homeBackdropMode = Published(initialValue: homeBackdropMode)
+        self._homeEffectPalette = Published(initialValue: homeEffectPalette)
+        self._homeWallpaperBlur = Published(initialValue: min(max(homeWallpaperBlur, 0.0), 32.0))
+        self._glassOpacity = Published(initialValue: min(max(glassOpacity, 0.0), 1.0))
+        self._glassFrost = Published(initialValue: glassFrost)
+        self._glassTintHex = Published(initialValue: glassTintHex)
+        self._uiStudio = Published(initialValue: uiStudio)
+        self._fontScale = Published(initialValue: fontScale)
+        self._customFontName = Published(initialValue: customFontName)
+        self._lyricFontName = Published(initialValue: lyricFontName)
         rebuildCachedColors()
     }
 
@@ -1922,7 +1920,7 @@ extension View {
 /// Reusable inline feedback strip for standard SwiftUI `.sheet` modals so HUD & persistent error messages
 /// are never obscured behind a presented sheet.
 struct SheetFeedbackBanner: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
 
     var body: some View {
         if let errorText = app.persistentErrorBanner {
@@ -1967,12 +1965,12 @@ struct SheetFeedbackBanner: View {
 // MARK: - GPU-Friendly Motion Tokens (Elastic Liquid Springs & Reduced-Motion Safe)
 
 enum MeineMotion {
-    static let revealCurve = Animation.smooth(duration: 0.32, extraBounce: 0.0)
-    static let quickState = Animation.snappy(duration: 0.22, extraBounce: 0.0)
-    static let drawerSpring = Animation.smooth(duration: 0.30, extraBounce: 0.02)
-    static let pillSpring = Animation.snappy(duration: 0.24, extraBounce: 0.04)
+    static let revealCurve = Animation.compatSmooth(duration: 0.32, extraBounce: 0.0)
+    static let quickState = Animation.compatSnappy(duration: 0.22, extraBounce: 0.0)
+    static let drawerSpring = Animation.compatSmooth(duration: 0.30, extraBounce: 0.02)
+    static let pillSpring = Animation.compatSnappy(duration: 0.24, extraBounce: 0.04)
     static let cardPress = Animation.interactiveSpring(response: 0.20, dampingFraction: 0.80, blendDuration: 0.04)
-    static let heroSpring = Animation.smooth(duration: 0.38, extraBounce: 0.02)
+    static let heroSpring = Animation.compatSmooth(duration: 0.38, extraBounce: 0.02)
     static let reducedFade = Animation.easeOut(duration: 0.12)
 
     static func staggerDelay(for index: Int) -> Double {
@@ -1992,7 +1990,7 @@ struct TactileCardButtonStyle: ButtonStyle {
             .scaleEffect(scale)
             .opacity(configuration.isPressed ? 0.92 : 1.0)
             .animation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.cardPress, value: configuration.isPressed)
-            .onChange(of: configuration.isPressed) { _, pressed in
+            .compatOnChange(of: configuration.isPressed) { _, pressed in
                 if pressed {
                     onPressBegan?()
                 }
@@ -2027,7 +2025,7 @@ struct ScrollRevealModifier: ViewModifier {
     func body(content: Content) -> some View {
         if reduceMotion {
             content
-        } else {
+        } else if #available(iOS 17.0, *) {
             content
                 .scrollTransition(.interactive.threshold(.visible(0.12))) { view, phase in
                     view
@@ -2035,6 +2033,8 @@ struct ScrollRevealModifier: ViewModifier {
                         .scaleEffect(phase.isIdentity ? 1.0 : 0.955)
                         .offset(y: phase.isIdentity ? 0 : (phase.value > 0 ? 10 : -6))
                 }
+        } else {
+            content
         }
     }
 }
@@ -2055,7 +2055,7 @@ struct MetallicSilkBackdropView: View {
         let specCol = Color(hex: stops.specular)
 
         Group {
-            if !ProcessInfo.processInfo.isLowPowerModeEnabled && finish != .none {
+            if #available(iOS 17.0, *), !ProcessInfo.processInfo.isLowPowerModeEnabled && finish != .none {
                 Rectangle()
                     .fill(baseCol)
                     .visualEffect { content, proxy in
@@ -2088,7 +2088,7 @@ struct MetallicSilkBackdropView: View {
 /// Delegates heavy shader layers & tactile canvas textures to an `Equatable` `StaticCanvasBackdropLayer` with `.drawingGroup(opaque: true)`
 /// so scrolling or unrelated AppModel updates never re-evaluate or re-rasterize full-screen Metal/texture backdrops.
 struct MetallicCanvasBackground: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var animated: Bool = false
@@ -2234,7 +2234,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             let baseCol = dark ? (srcColor ?? Color(hex: "#161A23")) : (srcColor ?? Color(hex: "#E5E8EE"))
             let sheenCol = dark ? Color.white.opacity(0.28) : Color.white.opacity(0.68)
             Group {
-                if allowShader {
+                if #available(iOS 17.0, *), allowShader {
                     Rectangle()
                         .fill(baseCol)
                         .visualEffect { content, proxy in
@@ -2261,7 +2261,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             let paperCol = dark ? (srcColor ?? Color(hex: "#141518")) : (srcColor ?? Color(hex: "#F7F4ED"))
             let fiberCol = dark ? Color(hex: "#D8D4CC").opacity(0.45) : Color(hex: "#6B5B45")
             Group {
-                if allowShader {
+                if #available(iOS 17.0, *), allowShader {
                     Rectangle()
                         .fill(paperCol)
                         .visualEffect { content, proxy in
@@ -2280,7 +2280,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             .ignoresSafeArea()
         case .cyberpunk:
             Group {
-                if allowShader && dark {
+                if #available(iOS 17.0, *), allowShader && dark {
                     Rectangle()
                         .fill(srcColor ?? Color(hex: "#040812"))
                         .visualEffect { content, proxy in
@@ -2306,7 +2306,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             .ignoresSafeArea()
         case .y3kChrome:
             Group {
-                if allowShader && dark {
+                if #available(iOS 17.0, *), allowShader && dark {
                     Rectangle()
                         .fill(srcColor ?? Color(hex: "#0E121B"))
                         .visualEffect { content, proxy in
@@ -2333,7 +2333,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             .ignoresSafeArea()
         case .frutigerAero:
             Group {
-                if allowShader {
+                if #available(iOS 17.0, *), allowShader {
                     let skyTop = dark ? Color(hex: "#061B2B") : Color(hex: "#DCF4FF")
                     let aquaMid = dark ? Color(hex: "#0B3552") : Color(hex: "#9ADFFF")
                     let emeraldGlow = dark ? Color(hex: "#0B463F") : Color(hex: "#9BF0CE")
@@ -2365,7 +2365,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             let paper = dark ? (srcColor ?? Color(hex: "#141413")) : (srcColor ?? Color(hex: "#FFF8E7"))
             let dot = dark ? Color(hex: "#FFF8E7") : Color(hex: "#141518")
             Group {
-                if allowShader {
+                if #available(iOS 17.0, *), allowShader {
                     Rectangle()
                         .fill(paper)
                         .visualEffect { content, proxy in
@@ -2386,7 +2386,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             .ignoresSafeArea()
         case .artDeco:
             Group {
-                if allowShader && dark {
+                if #available(iOS 17.0, *), allowShader && dark {
                     Rectangle()
                         .fill(srcColor ?? Color(hex: "#061412"))
                         .visualEffect { content, proxy in
@@ -2421,7 +2421,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             .ignoresSafeArea()
         case .retroCRT:
             Group {
-                if allowShader && dark {
+                if #available(iOS 17.0, *), allowShader && dark {
                     Rectangle()
                         .fill(srcColor ?? Color(hex: "#0B0804"))
                         .visualEffect { content, proxy in
@@ -2460,7 +2460,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                         startRadius: 20,
                         endRadius: 420
                     )
-                } else if allowShader {
+                } else if #available(iOS 17.0, *), allowShader {
                     Rectangle()
                         .fill(dark ? Color(hex: "#070D1B") : Color(hex: "#ECF3FC"))
                         .visualEffect { content, proxy in
@@ -2560,7 +2560,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
                 let headCol = effectPalette == .albumAuto ? Color(hex: "#B7FFD0") : Color(hex: effectPalette.tertiaryHex)
                 let trailCol = effectPalette == .albumAuto ? Color(hex: "#00E65A") : Color(hex: effectPalette.primaryHex)
                 Group {
-                    if allowShader {
+                    if #available(iOS 17.0, *), allowShader {
                         Rectangle()
                             .fill(Color(hex: "#020604"))
                             .visualEffect { content, proxy in
@@ -2586,7 +2586,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             case .hollowGradient:
                 let (c0, c1, c2) = paletteTri
                 Group {
-                    if allowShader {
+                    if #available(iOS 17.0, *), allowShader {
                         Rectangle()
                             .fill(Color(hex: "#05070E"))
                             .visualEffect { content, proxy in
@@ -2617,7 +2617,7 @@ private struct StaticCanvasBackdropLayer: View, Equatable {
             case .auroraHalo:
                 let (c0, c1, c2) = paletteTri
                 Group {
-                    if allowShader {
+                    if #available(iOS 17.0, *), allowShader {
                         Rectangle()
                             .fill(Color(hex: "#05070E"))
                             .visualEffect { content, proxy in
@@ -2759,7 +2759,7 @@ struct AppUITemplatePickerView: View {
         var id: String { rawValue }
     }
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var showHeader: Bool = true
     var showFilterTabs: Bool = true
@@ -3074,14 +3074,14 @@ struct AppUITemplatePickerView: View {
 /// Top layer exposes Live Preview, 13-World Carousel, 3-Segment Layout (`Lưới | Bento | Gọn`) & 4 1-Tap Recipes;
 /// fine-grained material, geometry, accent, typography & backdrop controls live in 3 clean collapsible DisclosureGroups.
 struct MeineAppearanceStudioView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var showTitleHeader: Bool = true
 
     @State private var expandMaterial = false
     @State private var expandGeometry = false
     @State private var expandAccentFont = false
-    @State private var wallpaperItem: PhotosPickerItem? = nil
+    @State private var wallpaperItem: CompatPhotosPickerItem? = nil
     @State private var accentPickerColor: Color = Color(hex: "#177A94")
 
     private let curatedAccentHexes: [(name: String, hex: String)] = [
@@ -3100,7 +3100,7 @@ struct MeineAppearanceStudioView: View {
     }
 
     var body: some View {
-        @Bindable var theme = app.theme
+        @CompatBindable var theme = app.theme
         VStack(alignment: .leading, spacing: 18) {
             if showTitleHeader {
                 studioTitleHeader(theme: theme)
@@ -3149,7 +3149,7 @@ struct MeineAppearanceStudioView: View {
         .onAppear {
             accentPickerColor = Color(hex: app.theme.uiStudio.customAccentHex ?? app.theme.defaultFilledAccentHex)
         }
-        .onChange(of: wallpaperItem) { _, picked in
+        .compatOnChange(of: wallpaperItem) { _, picked in
             guard let picked else { return }
             let appModel = app
             Task.detached(priority: .userInitiated) {
@@ -3196,7 +3196,7 @@ struct MeineAppearanceStudioView: View {
 
     @ViewBuilder
     private func homeLayoutSection(theme: ThemeStore) -> some View {
-        @Bindable var bindableTheme = theme
+        @CompatBindable var bindableTheme = theme
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Bố cục trang chủ")
@@ -3212,7 +3212,7 @@ struct MeineAppearanceStudioView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .onChange(of: theme.uiStudio.homeCardLayout) { _, _ in
+            .compatOnChange(of: theme.uiStudio.homeCardLayout) { _, _ in
                 HapticTap.selection()
                 app.persistSoon()
             }
@@ -3243,7 +3243,7 @@ struct MeineAppearanceStudioView: View {
 
     @ViewBuilder
     private func materialDisclosureContent(theme: ThemeStore) -> some View {
-        @Bindable var bindableTheme = theme
+        @CompatBindable var bindableTheme = theme
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -3315,7 +3315,7 @@ struct MeineAppearanceStudioView: View {
 
     @ViewBuilder
     private func backdropModeControls(theme: ThemeStore) -> some View {
-        @Bindable var bindableTheme = theme
+        @CompatBindable var bindableTheme = theme
         VStack(alignment: .leading, spacing: 10) {
             Text("Nền trang chủ")
                 .font(.caption.weight(.semibold))
@@ -3379,7 +3379,7 @@ struct MeineAppearanceStudioView: View {
             case .personalPhoto:
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 10) {
-                        PhotosPicker(selection: $wallpaperItem, matching: .images) {
+                        CompatPhotosPicker(selection: $wallpaperItem, matching: .images) {
                             Label(theme.homeWallpaperImage == nil ? "Chọn ảnh nền" : "Đổi ảnh nền", systemImage: "photo.badge.plus")
                                 .font(.system(.subheadline, design: theme.effectiveLabelFontDesign).weight(.semibold))
                                 .foregroundStyle(theme.filledAccentInkColor)
@@ -3433,7 +3433,7 @@ struct MeineAppearanceStudioView: View {
 
     @ViewBuilder
     private func glassMaterialControls(theme: ThemeStore) -> some View {
-        @Bindable var bindableTheme = theme
+        @CompatBindable var bindableTheme = theme
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Độ đục kính")
@@ -3457,7 +3457,7 @@ struct MeineAppearanceStudioView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .onChange(of: theme.glassFrost) { _, _ in app.persistSoon() }
+            .compatOnChange(of: theme.glassFrost) { _, _ in app.persistSoon() }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -3490,7 +3490,7 @@ struct MeineAppearanceStudioView: View {
 
     @ViewBuilder
     private func geometryDisclosureContent(theme: ThemeStore) -> some View {
-        @Bindable var bindableTheme = theme
+        @CompatBindable var bindableTheme = theme
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -3606,7 +3606,7 @@ struct MeineAppearanceStudioView: View {
                 ColorPicker("Màu nhấn tuỳ chỉnh", selection: $accentPickerColor, supportsOpacity: false)
                     .font(.subheadline)
                     .frame(minHeight: 44)
-                    .onChange(of: accentPickerColor) { _, newColor in
+                    .compatOnChange(of: accentPickerColor) { _, newColor in
                         let hex = newColor.toHexString()
                         if theme.uiStudio.customAccentHex?.caseInsensitiveCompare(hex) != .orderedSame {
                             theme.uiStudio.customAccentHex = hex
@@ -3707,7 +3707,7 @@ enum MeineButtonRole: Sendable, Equatable {
 /// Single cohesive ButtonStyle that structurally morphs across all 13 `AppUIStyleTemplate` paradigms
 /// with guaranteed 44pt touch targets, single-line scaling, and `accessibilityReduceMotion`.
 struct MeineButtonStyle: ButtonStyle {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
@@ -4018,7 +4018,7 @@ enum MeinePlayerControlRole: Sendable {
 }
 
 struct MeinePlayerControlStyle: ButtonStyle {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var role: MeinePlayerControlRole = .primaryPlay
     var stageInk: Color = .white
@@ -4170,7 +4170,7 @@ struct MeinePlayerControlStyle: ButtonStyle {
 
 /// Unified semantic choice chip honoring active `AppUIStyleTemplate` geometry, borders, textures & Hi-Fi LED status pip.
 struct MeineChoiceChip: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.colorScheme) private var colorScheme
     var title: String
     var systemImage: String? = nil
@@ -4321,7 +4321,7 @@ struct MeineChoiceChip: View {
 
 /// Unified semantic action button (primary / secondary / destructive) backed by `MeineButtonStyle`.
 struct MeineActionButton: View {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     var title: String
     var systemImage: String? = nil
     var prominent: Bool = false
@@ -4349,7 +4349,7 @@ struct MeineActionButton: View {
 
 /// Subtle pill label (reserved strictly for source-authored badges).
 struct XyrisEyebrowPill: View {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     var text: String
     var isLive: Bool = false
     var accent: Color = Color(hex: "#219EBC")
@@ -4376,7 +4376,7 @@ struct XyrisEyebrowPill: View {
 
 /// Clean minimalist section header.
 struct XyrisSectionHeader: View {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     var indexLabel: String? = nil
     var title: String
     var subtitle: String? = nil
@@ -4698,7 +4698,7 @@ struct MeineLiquidGlassRimOverlay: View {
     var pressGlow: Float = 0.0
 
     var body: some View {
-        if !ProcessInfo.processInfo.isLowPowerModeEnabled {
+        if #available(iOS 17.0, *), !ProcessInfo.processInfo.isLowPowerModeEnabled {
             Rectangle()
                 .fill(Color.white.opacity(0.001))
                 .visualEffect { content, proxy in
@@ -4741,7 +4741,7 @@ struct MeineLiquidGlassLensModifier: ViewModifier {
     var isDark: Bool
 
     func body(content: Content) -> some View {
-        if !ProcessInfo.processInfo.isLowPowerModeEnabled && bendStrength > 0.2 {
+        if #available(iOS 17.0, *), !ProcessInfo.processInfo.isLowPowerModeEnabled && bendStrength > 0.2 {
             content.visualEffect { inner, proxy in
                 inner.layerEffect(
                     ShaderLibrary.meineLiquidGlassLens(
@@ -4897,7 +4897,7 @@ enum MeineSurfaceRole: Sendable {
 
 /// Unified paradigm-morphing surface modifier backing `.meineSurface`, `.liquidGlassCard`, and `.liquidGlassCapsule`.
 private struct MeineSurfaceModifier: ViewModifier {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -5631,7 +5631,7 @@ private struct MeineSurfaceModifier: ViewModifier {
 /// Unified 13-world list-row background helper so grouped Settings & Picker rows harmonize
 /// seamlessly with every tactile material paradigm (Paper tooth, Matte clay, Dark elevation, Frosted glass, etc.).
 private struct MeineGlassListRowModifier: ViewModifier {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -5695,7 +5695,7 @@ private struct MeineGlassListRowModifier: ViewModifier {
 /// Lightweight 120Hz media-frame modifier for Hero banners, Poster cards, Bento tiles, and Shorts clips
 /// so full-bleed artwork adopts the active paradigm's physical silhouette & tactile frame.
 private struct MeineMediaFrameModifier: ViewModifier {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.colorScheme) private var colorScheme
     var cornerRadius: CGFloat? = nil
 
@@ -6045,7 +6045,7 @@ struct IconButton: View {
     @State private var showTip = false
     @State private var suppressNextTap = false
     @State private var tipDismissTask: Task<Void, Never>?
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -6066,7 +6066,7 @@ struct IconButton: View {
                 .symbolRenderingMode(isActive ? .palette : (hierarchical ? .hierarchical : .monochrome))
                 .foregroundStyle(isActive ? AnyShapeStyle(resolvedActive) : AnyShapeStyle(resolvedIdle))
                 .font(.system(.title3, design: tpl.labelFontDesign).weight(weight))
-                .contentTransition(.symbolEffect(.replace))
+                .compatContentTransitionSymbolReplace()
                 .offset(x: resolvedOffset)
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
@@ -6091,7 +6091,7 @@ struct IconButton: View {
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .presentationCompactAdaptation(.popover)
+                .compatPresentationCompactAdaptationPopover()
                 .meineSheetPresentation()
         }
     }
@@ -6132,7 +6132,7 @@ struct GlassBackground: ViewModifier {
 }
 
 private struct MeineSheetPresentationModifier: ViewModifier {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     var cornerRadius: CGFloat?
 
     func body(content: Content) -> some View {
@@ -6145,18 +6145,18 @@ private struct MeineSheetPresentationModifier: ViewModifier {
                 content
             } else {
                 content
-                    .presentationCornerRadius(resolvedCorner)
-                    .presentationBackground(.ultraThinMaterial)
+                    .compatPresentationCornerRadius(resolvedCorner)
+                    .compatPresentationBackground(.ultraThinMaterial)
             }
             #else
             content
-                .presentationCornerRadius(resolvedCorner)
-                .presentationBackground(.ultraThinMaterial)
+                .compatPresentationCornerRadius(resolvedCorner)
+                .compatPresentationBackground(.ultraThinMaterial)
             #endif
         } else {
             content
-                .presentationCornerRadius(resolvedCorner)
-                .presentationBackground(app?.theme.elevatedSurfaceColor ?? Color(hex: "#F7F5F0"))
+                .compatPresentationCornerRadius(resolvedCorner)
+                .compatPresentationBackground(app?.theme.elevatedSurfaceColor ?? Color(hex: "#F7F5F0"))
         }
     }
 }
@@ -6176,37 +6176,37 @@ extension View {
                 self
             } else {
                 self
-                    .presentationCornerRadius(resolvedCorner)
-                    .presentationBackground(.ultraThinMaterial)
+                    .compatPresentationCornerRadius(resolvedCorner)
+                    .compatPresentationBackground(.ultraThinMaterial)
             }
             #else
             self
-                .presentationCornerRadius(resolvedCorner)
-                .presentationBackground(.ultraThinMaterial)
+                .compatPresentationCornerRadius(resolvedCorner)
+                .compatPresentationBackground(.ultraThinMaterial)
             #endif
         } else {
             self
-                .presentationCornerRadius(resolvedCorner)
-                .presentationBackground(theme.elevatedSurfaceColor)
+                .compatPresentationCornerRadius(resolvedCorner)
+                .compatPresentationBackground(theme.elevatedSurfaceColor)
         }
     }
 
     func contextualDrawer<C: View>(
         isPresented: Binding<Bool>,
-        detents: Set<PresentationDetent> = [.medium, .large],
+        detents: Set<CompatPresentationDetent> = [.medium, .large],
         @ViewBuilder content: @escaping () -> C
     ) -> some View {
         sheet(isPresented: isPresented) {
             DrawerChrome(content: content)
-                .presentationDetents(detents)
-                .presentationDragIndicator(.visible)
+                .compatPresentationDetents(detents)
+                .compatPresentationDragIndicator(.visible)
                 .meineSheetPresentation()
         }
     }
 }
 
 struct DrawerChrome<C: View>: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @ViewBuilder var content: () -> C
 
     var body: some View {
@@ -6262,7 +6262,7 @@ struct DrawerChrome<C: View>: View {
                     .padding(.bottom, 30)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .scrollDismissesKeyboard(.interactively)
+            .compatScrollDismissesKeyboardInteractively()
         }
         .preferredColorScheme(app.effectiveColorScheme)
     }
@@ -7234,7 +7234,7 @@ struct WidescreenSmartBackdrop: View {
 // MARK: - In-Context 12-Color HSB Matrix Picker
 
 struct HSBColorMatrixView: View {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Binding var color: HSBColor
     var onChange: (() -> Void)? = nil
 
@@ -7388,7 +7388,7 @@ enum QRCodeRenderer {
 
 struct QRScannerSheet: View {
     var onCode: (String) -> Void
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.dismiss) private var dismiss
     @State private var manualText = ""
     @State private var cameraAvailable = AVCaptureDevice.default(for: .video) != nil
@@ -7396,7 +7396,7 @@ struct QRScannerSheet: View {
     var body: some View {
         let accent = app?.theme.filledAccentColor ?? Color(hex: "#177A94")
         let accentInk = app?.theme.filledAccentInkColor ?? .white
-        NavigationStack {
+        CompatNavigationStack {
             ZStack {
                 if cameraAvailable {
                     LiveQRCameraView { code in
@@ -8446,7 +8446,7 @@ enum ToneSynth {
 /// Preserves `DrawerChrome`'s 14pt drag-handle clearance and persistent AI/network error & HUD transparency
 /// without wrapping `content` in an outer `ScrollView` (preventing nested scroll virtualization bugs).
 struct DrawerListChrome<Header: View, Content: View>: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @ViewBuilder var header: () -> Header
     @ViewBuilder var content: () -> Content
 
@@ -8753,7 +8753,7 @@ private struct MeineCenterActiveScrollModifier<IDValue: Hashable, TriggerValue: 
 
     func body(content: Content) -> some View {
         content
-            .onScrollPhaseChange { _, newPhase in
+            .compatOnScrollPhaseChange { _, newPhase in
                 if newPhase == .interacting || newPhase == .decelerating {
                     userInteracted = true
                 }
@@ -8832,8 +8832,7 @@ extension View {
 /// so continuous 120Hz shaders/lyrics, secondary decoders, headless WebViews, and concurrent image pipelines
 /// scale down proactively before iOS devices overheat during prolonged sessions.
 @MainActor
-@Observable
-final class ThermalGovernor {
+final class ThermalGovernor: ObservableObject {
     enum Tier: Int, Comparable, Sendable, CaseIterable {
         case nominal = 0
         case moderate = 1
@@ -8941,9 +8940,9 @@ final class ThermalGovernor {
 
     static let shared = ThermalGovernor()
 
-    private(set) var tier: Tier
-    private(set) var isLowPowerMode: Bool
-    var userMode: UserThermalMode {
+    @Published private(set) var tier: Tier
+    @Published private(set) var isLowPowerMode: Bool
+    @Published var userMode: UserThermalMode {
         didSet {
             guard oldValue != userMode else { return }
             UserDefaults.standard.set(userMode.rawValue, forKey: Self.userModeDefaultsKey)
@@ -9004,9 +9003,9 @@ final class ThermalGovernor {
             isLowPowerMode: lpm,
             userMode: savedMode
         )
-        self.userMode = savedMode
-        self.isLowPowerMode = lpm
-        self.tier = computed
+        self._userMode = Published(initialValue: savedMode)
+        self._isLowPowerMode = Published(initialValue: lpm)
+        self._tier = Published(initialValue: computed)
         Self.atomicState.lock.withLock {
             Self.atomicState.tier = computed
         }

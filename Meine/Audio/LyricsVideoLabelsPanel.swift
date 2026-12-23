@@ -50,7 +50,7 @@ struct LyricsVideoLabelsPanel: View {
 
     @State private var subTab: SubTab = .stickers
     @State private var filter: StickerFilter = .category(.popular)
-    @State private var stickerPhotoItem: PhotosPickerItem? = nil
+    @State private var stickerPhotoItem: CompatPhotosPickerItem? = nil
 
     private let allFilters: [StickerFilter] = [
         .category(.popular),
@@ -116,7 +116,7 @@ struct LyricsVideoLabelsPanel: View {
                 watermarkSection
             }
         }
-        .onChange(of: stickerPhotoItem) { _, newItem in
+        .compatOnChange(of: stickerPhotoItem) { _, newItem in
             guard let newItem else { return }
             importStickerImage(from: newItem)
             stickerPhotoItem = nil
@@ -181,7 +181,7 @@ struct LyricsVideoLabelsPanel: View {
             // 1-tap curated combos + import PNG / custom text badge
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    PhotosPicker(selection: $stickerPhotoItem, matching: .images) {
+                    CompatPhotosPicker(selection: $stickerPhotoItem, matching: .images) {
                         Label("Ảnh PNG", systemImage: "photo.badge.plus")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.white)
@@ -570,7 +570,7 @@ struct LyricsVideoLabelsPanel: View {
         }
     }
 
-    private func importStickerImage(from pickerItem: PhotosPickerItem) {
+    private func importStickerImage(from pickerItem: CompatPhotosPickerItem) {
         Task {
             guard let data = try? await pickerItem.loadTransferable(type: Data.self),
                   !data.isEmpty else { return }

@@ -9,14 +9,17 @@ private struct LyricWordFrameKey: PreferenceKey {
     }
 }
 
+@available(iOS 16.0, *)
 private struct LyricWordJoinsNextKey: LayoutValueKey {
     static let defaultValue: Bool = false
 }
 
+@available(iOS 16.0, *)
 private struct LyricWordSpaceAfterKey: LayoutValueKey {
     static let defaultValue: CGFloat = 0
 }
 
+@available(iOS 16.0, *)
 struct LyricWordFlowLayout: Layout {
     var alignment: HorizontalAlignment = .center
     var lineSpacing: CGFloat = 4
@@ -528,7 +531,7 @@ struct ActiveKineticLyricRowView: View {
                     Text(TimeCodes.format(line.time))
                         .font(.caption2.monospacedDigit().weight(.bold))
                         .foregroundStyle(accent)
-                        .tracking(1.1)
+                        .compatTracking(1.1)
                 }
 
                 primaryLineBody(
@@ -548,7 +551,7 @@ struct ActiveKineticLyricRowView: View {
                         GeometryReader { geo in
                             Color.clear
                                 .onAppear { flowWidth = geo.size.width }
-                                .onChange(of: geo.size.width) { _, w in flowWidth = w }
+                                .compatOnChange(of: geo.size.width) { _, w in flowWidth = w }
                         }
                     }
                 }
@@ -631,7 +634,7 @@ struct ActiveKineticLyricRowView: View {
                     }
                 }
             }
-            .onChange(of: line.id) { _, _ in
+            .compatOnChange(of: line.id) { _, _ in
                 wordFrames = [:]
                 cinemaAppearWallTime = CFAbsoluteTimeGetCurrent()
                 if displayStyle == .kineticFlip {
@@ -897,7 +900,7 @@ struct ActiveKineticLyricRowView: View {
                 // Crisp whole-line Spotify/Apple Music typography (never fake vertical block wipes or heavy boxes!)
                 Text(line.text)
                     .font(font.weight(.bold))
-                    .tracking(-0.015 * CGFloat(fontSize))
+                    .compatTracking(-0.015 * CGFloat(fontSize))
                     .lineSpacing(3)
                     .foregroundStyle(stageInk)
                     .shadow(color: Color.black.opacity(0.22), radius: 6, y: 2)
@@ -1134,39 +1137,48 @@ struct ActiveKineticLyricRowView: View {
         let activeCursor = continuousActiveWordCursor(words: words, now: now)
         let spaceWidth = Self.measuredWordSpaceWidth(forFontSize: explicitFontSize ?? fontSize, fontName: fontName)
 
-        LyricWordFlowLayout(alignment: flowHorizontalAlignment, lineSpacing: 5) {
-            ForEach(Array(words.enumerated()), id: \.offset) { idx, word in
-                let rawEnd = max(word.time + 0.06, word.endTime ?? (word.time + 0.30))
-                let wordDuration = rawEnd - word.time
-                let sweepDur = effectiveSweepDuration(for: word, mode: mode)
-                let rawProgress = (now - word.time) / sweepDur
-                let progress = min(max(rawProgress, 0), 1)
-                let elapsedInWord = max(0, now - word.time)
-                let hasSpaceAfter = (idx + 1 < words.count && word.trailingSpace)
-                let joinsNext = (idx + 1 < words.count && !word.trailingSpace)
+        if #available(iOS 16.0, *) {
+            LyricWordFlowLayout(alignment: flowHorizontalAlignment, lineSpacing: 5) {
+                ForEach(Array(words.enumerated()), id: \.offset) { idx, word in
+                    let rawEnd = max(word.time + 0.06, word.endTime ?? (word.time + 0.30))
+                    let wordDuration = rawEnd - word.time
+                    let sweepDur = effectiveSweepDuration(for: word, mode: mode)
+                    let rawProgress = (now - word.time) / sweepDur
+                    let progress = min(max(rawProgress, 0), 1)
+                    let elapsedInWord = max(0, now - word.time)
+                    let hasSpaceAfter = (idx + 1 < words.count && word.trailingSpace)
+                    let joinsNext = (idx + 1 < words.count && !word.trailingSpace)
 
-                kineticWordToken(
-                    token: word.text,
-                    idx: idx,
-                    progress: progress,
-                    wordDuration: wordDuration,
-                    elapsedInWord: elapsedInWord,
-                    activeCursor: activeCursor,
-                    vocalEnergy: vocalEnergy,
-                    font: font,
-                    mode: mode,
-                    trackChibiFrames: trackChibiFrames
-                )
-                .multilineTextAlignment(.leading)
-                .layoutValue(key: LyricWordJoinsNextKey.self, value: joinsNext)
-                .layoutValue(key: LyricWordSpaceAfterKey.self, value: hasSpaceAfter ? spaceWidth : 0)
+                    kineticWordToken(
+                        token: word.text,
+                        idx: idx,
+                        progress: progress,
+                        wordDuration: wordDuration,
+                        elapsedInWord: elapsedInWord,
+                        activeCursor: activeCursor,
+                        vocalEnergy: vocalEnergy,
+                        font: font,
+                        mode: mode,
+                        trackChibiFrames: trackChibiFrames
+                    )
+                    .multilineTextAlignment(.leading)
+                    .layoutValue(key: LyricWordJoinsNextKey.self, value: joinsNext)
+                    .layoutValue(key: LyricWordSpaceAfterKey.self, value: hasSpaceAfter ? spaceWidth : 0)
+                }
             }
-        }
-        .coordinateSpace(name: "activeLyricFlow")
-        .onPreferenceChange(LyricWordFrameKey.self) { frames in
-            if trackChibiFrames && Self.didWordLayoutShift(from: wordFrames, to: frames) {
-                wordFrames = frames
+            .coordinateSpace(name: "activeLyricFlow")
+            .onPreferenceChange(LyricWordFrameKey.self) { frames in
+                if trackChibiFrames && Self.didWordLayoutShift(from: wordFrames, to: frames) {
+                    wordFrames = frames
+                }
             }
+        } else {
+            let joined = words.map { $0.text + ($0.trailingSpace ? " " : "") }.joined()
+            Text(joined)
+                .font(font)
+                .foregroundStyle(stageInk)
+                .multilineTextAlignment(textAlignment)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1684,7 +1696,7 @@ struct ActiveKineticLyricRowView: View {
         let _ = progress
         Text(text)
             .font(font.weight(.bold))
-            .tracking(-0.015 * CGFloat(fontSize))
+            .compatTracking(-0.015 * CGFloat(fontSize))
             .lineSpacing(3)
             .foregroundStyle(stageInk)
             .shadow(color: Color.black.opacity(0.22), radius: 5, y: 1.5)
@@ -1709,23 +1721,37 @@ struct ActiveKineticLyricRowView: View {
             .fixedSize(horizontal: false, vertical: true)
         } else {
             let spaceWidth = Self.measuredWordSpaceWidth(forFontSize: fontSize, fontName: fontName)
-            LyricWordFlowLayout(alignment: flowHorizontalAlignment, lineSpacing: 5) {
-                ForEach(Array(synthetic.enumerated()), id: \.offset) { _, word in
-                    let wStart = word.time
-                    let wEnd = max(wStart + 0.01, word.endTime ?? 1.0)
-                    let wp = min(max((clamped - wStart) / (wEnd - wStart), 0.0), 1.0)
-                    featheredWordSweep(
-                        token: word.text,
-                        font: font,
-                        progress: wp,
-                        baseColor: stageInk.opacity(0.36),
-                        litLeading: stageInk,
-                        litTrailing: stageInk,
-                        activeEdgeTint: accent
-                    )
-                    .layoutValue(key: LyricWordJoinsNextKey.self, value: !word.trailingSpace)
-                    .layoutValue(key: LyricWordSpaceAfterKey.self, value: word.trailingSpace ? spaceWidth : 0)
+            if #available(iOS 16.0, *) {
+                LyricWordFlowLayout(alignment: flowHorizontalAlignment, lineSpacing: 5) {
+                    ForEach(Array(synthetic.enumerated()), id: \.offset) { _, word in
+                        let wStart = word.time
+                        let wEnd = max(wStart + 0.01, word.endTime ?? 1.0)
+                        let wp = min(max((clamped - wStart) / (wEnd - wStart), 0.0), 1.0)
+                        featheredWordSweep(
+                            token: word.text,
+                            font: font,
+                            progress: wp,
+                            baseColor: stageInk.opacity(0.36),
+                            litLeading: stageInk,
+                            litTrailing: stageInk,
+                            activeEdgeTint: accent
+                        )
+                        .layoutValue(key: LyricWordJoinsNextKey.self, value: !word.trailingSpace)
+                        .layoutValue(key: LyricWordSpaceAfterKey.self, value: word.trailingSpace ? spaceWidth : 0)
+                    }
                 }
+            } else {
+                let joined = synthetic.map { $0.text + ($0.trailingSpace ? " " : "") }.joined()
+                featheredWordSweep(
+                    token: joined,
+                    font: font,
+                    progress: clamped,
+                    baseColor: stageInk.opacity(0.36),
+                    litLeading: stageInk,
+                    litTrailing: stageInk,
+                    activeEdgeTint: accent
+                )
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

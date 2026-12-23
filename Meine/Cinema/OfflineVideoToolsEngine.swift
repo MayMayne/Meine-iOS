@@ -2133,31 +2133,12 @@ enum OfflineVideoToolsEngine {
     }
 }
 
-// MARK: - PhotosPicker Transferable Wrapper
-
-private struct PickedOfflineToolVideo: Transferable {
-    let url: URL
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .movie) { movie in
-            SentTransferredFile(movie.url)
-        } importing: { received in
-            let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("meine_offline_vtools_picks", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
-            let dest = dir.appendingPathComponent("pick_\(UUID().uuidString).\(ext)")
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.copyItem(at: received.file, to: dest)
-            return Self(url: dest)
-        }
-    }
-}
+// Video picking uses iOS 15+ CompatPhotosPickerItem.loadMovieFileURL() directly.
 
 // MARK: - SwiftUI Offline Video Tools Studio
 
 struct OfflineVideoToolsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     let initialVideoURL: URL?
@@ -2170,12 +2151,12 @@ struct OfflineVideoToolsView: View {
     @State private var sourceURL: URL? = nil
     @State private var videoInfo: OfflineVideoInfo? = nil
     @State private var isProbingSource = false
-    @State private var singlePhotoPickerItem: PhotosPickerItem? = nil
+    @State private var singlePhotoPickerItem: CompatPhotosPickerItem? = nil
 
     // Merge multi-video state
     @State private var mergeURLs: [URL] = []
     @State private var mergeInfos: [URL: OfflineVideoInfo] = [:]
-    @State private var mergePhotoPickerItems: [PhotosPickerItem] = []
+    @State private var mergePhotoPickerItems: [CompatPhotosPickerItem] = []
     @State private var mergeContainer: OfflineMergeContainer = .mp4
 
     // Convert FPS options
@@ -2281,7 +2262,7 @@ struct OfflineVideoToolsView: View {
             .padding(.top, 12)
             .padding(.bottom, 36)
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Studio Video")
@@ -2319,26 +2300,26 @@ struct OfflineVideoToolsView: View {
                 ShareSheet(items: [shareURL])
             }
         }
-        .onChange(of: singlePhotoPickerItem) { _, newItem in
+        .compatOnChange(of: singlePhotoPickerItem) { _, newItem in
             guard let newItem else { return }
             Task {
-                if let picked = try? await newItem.loadTransferable(type: PickedOfflineToolVideo.self) {
-                    await loadSingleSource(url: picked.url)
+                if let pickedURL = try? await newItem.loadMovieFileURL() {
+                    await loadSingleSource(url: pickedURL)
                 } else {
                     errorMessage = "Không thể nạp video từ Thư viện Ảnh."
                 }
                 singlePhotoPickerItem = nil
             }
         }
-        .onChange(of: mergePhotoPickerItems) { _, newItems in
+        .compatOnChange(of: mergePhotoPickerItems) { _, newItems in
             guard !newItems.isEmpty else { return }
             let snapshot = newItems
             mergePhotoPickerItems = []
             Task {
                 var urls: [URL] = []
                 for item in snapshot {
-                    if let picked = try? await item.loadTransferable(type: PickedOfflineToolVideo.self) {
-                        urls.append(picked.url)
+                    if let pickedURL = try? await item.loadMovieFileURL() {
+                        urls.append(pickedURL)
                     }
                 }
                 if !urls.isEmpty {
@@ -2346,7 +2327,7 @@ struct OfflineVideoToolsView: View {
                 }
             }
         }
-        .onChange(of: selectedTool) { _, newTool in
+        .compatOnChange(of: selectedTool) { _, newTool in
             errorMessage = nil
             if newTool == .extractSubtitle, let url = sourceURL, embeddedTracks.isEmpty {
                 Task { await scanEmbeddedSubtitles(url: url) }
@@ -2377,7 +2358,7 @@ struct OfflineVideoToolsView: View {
                         let isSelected = (selectedTool == tool)
                         Button {
                             HapticTap.selection()
-                            withAnimation(.snappy(duration: 0.22)) {
+                            withAnimation(.compatSnappy(duration: 0.22)) {
                                 selectedTool = tool
                             }
                         } label: {
@@ -2464,7 +2445,7 @@ struct OfflineVideoToolsView: View {
                         .foregroundStyle(app.theme.inkColor)
                         .lineLimit(2)
 
-                    FlowChipWrap {
+                    CompatFlowChipWrap {
                         metadataPill(TimeCodes.format(info.durationSeconds), symbol: "clock")
                         metadataPill(info.resolutionLabel, symbol: "aspectratio")
                         metadataPill(info.fpsLabel, symbol: "speedometer")
@@ -2512,7 +2493,7 @@ struct OfflineVideoToolsView: View {
                 .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                 .disabled(isProcessing)
 
-                PhotosPicker(selection: $singlePhotoPickerItem, matching: .videos) {
+                CompatPhotosPicker(selection: $singlePhotoPickerItem, matching: .videos) {
                     Label("Ảnh", systemImage: "photo.on.rectangle")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
@@ -2644,7 +2625,7 @@ struct OfflineVideoToolsView: View {
                 .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
                 .disabled(isProcessing)
 
-                PhotosPicker(selection: $mergePhotoPickerItems, maxSelectionCount: 12, matching: .videos) {
+                CompatPhotosPicker(selection: $mergePhotoPickerItems, maxSelectionCount: 12, matching: .videos) {
                     Label("Ảnh", systemImage: "plus.rectangle.on.rectangle")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
@@ -3496,6 +3477,26 @@ struct OfflineVideoToolsView: View {
 
 // MARK: - Lightweight Wrapping Flow Layout for Metadata Chips
 
+private struct CompatFlowChipWrap<Content: View>: View {
+    var spacing: CGFloat = 6
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            FlowChipWrap(spacing: spacing) {
+                content()
+            }
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: spacing) {
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@available(iOS 16.0, *)
 private struct FlowChipWrap: Layout {
     var spacing: CGFloat = 6
 

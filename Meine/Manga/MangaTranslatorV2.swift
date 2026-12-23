@@ -109,7 +109,7 @@ enum MangaTranslatorV2 {
             return lines.joined()
         }
 
-        let softHyphens: Set<Character> = ["-", "\u{2010}", "\u{2011}", "\u{00AD}"]
+        let softHyphens: Set<Character> = ["-", "\u{2010}", "\u{2011}", "\u{00AD}", "\u{2012}", "\u{2013}"]
         func isLatinLetter(_ ch: Character) -> Bool {
             guard let scalar = ch.unicodeScalars.first else { return false }
             let v = scalar.value
@@ -123,14 +123,16 @@ enum MangaTranslatorV2 {
 
         var acc = lines[0]
         for next in lines.dropFirst() {
-            if let lastChar = acc.last, softHyphens.contains(lastChar),
+            let trimmedAcc = acc.trimmingCharacters(in: .whitespaces)
+            if let lastChar = trimmedAcc.last, softHyphens.contains(lastChar),
                let firstNext = next.first, isLatinLetter(firstNext) {
-                let stem = String(acc.dropLast())
-                // Keep double-dash ("--") or spaced dash (" -")
-                if stem.hasSuffix("-") || stem.hasSuffix(" ") || stem.isEmpty {
+                let rawStem = String(trimmedAcc.dropLast())
+                // Keep double-dash ("--") or empty stem
+                if rawStem.hasSuffix("-") || rawStem.isEmpty {
                     acc += " " + next
                     continue
                 }
+                let stem = rawStem.trimmingCharacters(in: .whitespaces)
                 // Extract trailing word segment before hyphen
                 let trailingWord = stem.split(whereSeparator: { $0.isWhitespace }).last.map(String.init) ?? ""
                 let letterCount = trailingWord.filter(isLatinLetter).count
@@ -147,7 +149,7 @@ enum MangaTranslatorV2 {
                 if stemHasLower && nextIsTitleCase {
                     acc = stem + "-" + next
                 } else {
-                    // Rejoin line-break hyphenated word ("imā-" + "ginārī", "CONCEN-" + "TRATION", "POUR-" + "QUOI ?")
+                    // Rejoin line-break hyphenated word ("EMBAR-" + "RASSING", "WHAT-" + "EVER", "CONCEN-" + "TRATION")
                     acc = stem + next
                 }
             } else {
@@ -497,7 +499,8 @@ enum MangaDialogueDetectorV2 {
             "うぉ", "うわ", "えっ", "えー", "おっ", "おー", "くっ", "ぐっ", "ぐぅ", "はっ", "はぁ", "はは", "ははは",
             "ふっ", "ふぅ", "ふふ", "へっ", "へへ", "むっ", "ちっ", "ぎゃ", "ぎゃあ", "きゃ", "きゃあ", "キャ", "キャー",
             "キャハ", "キャハハ", "ケラケラ", "ゲラゲラ", "クス", "クスクス", "ニコ", "ニヤ", "チラ", "ジロ", "ギロ",
-            "ざ", "ざっ", "ざわ", "ドキ", "ドキドキ", "ドクン", "バクバク", "ゴゴ", "ゴゴゴ", "シーン", "ピタ",
+            "ざ", "ざっ", "ざわ", "ザワ", "ザワザワ", "ドキ", "ドキッ", "ドキドキ", "ドクン", "バクバク", "ゴゴ", "ゴゴゴ", "シーン", "ピタ",
+            "くる", "くるっ", "クル", "クルッ", "カァ", "カァァ", "ジズズ", "ビク", "ビクッ", "パチッ", "サッ", "スッ", "パッ", "ギュッ", "ポッ", "ズズッ",
             "ドン", "バン", "バキ", "ボコ", "ガタ", "ガチャ", "カチ", "パチ", "パタ", "ヒソ", "ボソ", "ハァ", "フッ", "ムッ",
             // Korean vocalizations & SFX
             "음", "으", "으음", "으악", "으윽", "윽", "아", "아아", "아악", "앗", "헉", "헛", "흥", "흐", "흐음",
@@ -2347,11 +2350,15 @@ enum MangaDialogueDetectorV2 {
         let req = VNRecognizeTextRequest()
         let useAccurate = (speed == .accurate) || sourceLanguage.isCJK || sourceLanguage == .auto
         req.recognitionLevel = useAccurate ? .accurate : .fast
-        req.revision = VNRecognizeTextRequestRevision3
         // Enable Vision language correction for CJK vertical tategaki accuracy (dramatically improves recall on Japanese manga!)
         req.usesLanguageCorrection = enableLanguageCorrection
         let explicitCJK = (sourceLanguage == .ja || sourceLanguage == .zh)
-        req.automaticallyDetectsLanguage = useAccurate && (sourceLanguage == .auto) && !explicitCJK
+        if #available(iOS 16.0, *) {
+            req.revision = VNRecognizeTextRequestRevision3
+            req.automaticallyDetectsLanguage = useAccurate && (sourceLanguage == .auto) && !explicitCJK
+        } else {
+            req.revision = VNRecognizeTextRequestRevision2
+        }
         if useAccurate {
             if explicitCJK {
                 req.recognitionLanguages = (sourceLanguage == .zh)
@@ -3626,7 +3633,7 @@ enum MangaCoreTextTypesetterV2 {
         let lockedBucket = lockedFontSize.map { Int(($0 * 10).rounded()) } ?? -1
         let maxWKey = maxBoxSize.map { Int(ceil($0.width)) } ?? 0
         let maxHKey = maxBoxSize.map { Int(ceil($0.height)) } ?? 0
-        let fitKey = "v6613|\(Int(ceil(boxSize.width)))x\(Int(ceil(boxSize.height)))|\(maxWKey)x\(maxHKey)|\(postScriptName ?? "sys")|\(role.rawValue)|\(emphasis.rawValue)|\(alignment.rawValue)|\(Int((fontScale * 100).rounded()))|\(forceCaps ? 1 : 0)|\(shape.rawValue)|\(outlineStyle.rawValue)|\(targetBucket)|\(lockedBucket)|\(trimmed)" as NSString
+        let fitKey = "v670|\(Int(ceil(boxSize.width)))x\(Int(ceil(boxSize.height)))|\(maxWKey)x\(maxHKey)|\(postScriptName ?? "sys")|\(role.rawValue)|\(emphasis.rawValue)|\(alignment.rawValue)|\(Int((fontScale * 100).rounded()))|\(forceCaps ? 1 : 0)|\(shape.rawValue)|\(outlineStyle.rawValue)|\(targetBucket)|\(lockedBucket)|\(trimmed)" as NSString
         if let hit = fitCache.object(forKey: fitKey) {
             return hit.value
         }
@@ -3662,19 +3669,19 @@ enum MangaCoreTextTypesetterV2 {
         let scale = CGFloat(min(max(fontScale, 0.72), 1.35))
         let maxCap: CGFloat = (role == .shout) ? 23.0 : 20.0
 
-        func solveFit(for candidateBox: CGSize, useRectPath: Bool, tight: Bool, allowMidWord: Bool) -> (ok: Bool, size: CGFloat, measured: CGSize, geom: LayoutGeometry) {
+        func solveFit(for candidateBox: CGSize, useRectPath: Bool, tight: Bool, allowMidWord: Bool, minPtFloor: CGFloat = 4.5) -> (ok: Bool, size: CGFloat, measured: CGSize, geom: LayoutGeometry) {
             let effectiveShape: MangaBubbleShape = (shape == .floating) ? .floating : (useRectPath ? .rectBox : shape)
             let geom = LayoutGeometry(boxSize: candidateBox, shape: effectiveShape, outlineStyle: outlineStyle)
             let ceiling: CGFloat = {
-                if let lockedFontSize, lockedFontSize >= 4.5 {
+                if let lockedFontSize, lockedFontSize >= minPtFloor {
                     return min(maxCap, lockedFontSize)
                 }
                 let boxBound = min(maxCap, min(geom.innerW * 0.42, geom.innerH * 0.72) * scale)
-                if let targetFontSize, targetFontSize > 4.5 {
+                if let targetFontSize, targetFontSize > minPtFloor {
                     let gentleMax = targetFontSize * (role == .shout ? 1.15 : 1.08)
-                    return max(4.5, min(boxBound, min(maxCap, gentleMax)))
+                    return max(minPtFloor, min(boxBound, min(maxCap, gentleMax)))
                 }
-                return max(4.5, boxBound)
+                return max(minPtFloor, boxBound)
             }()
 
             let testPath = framePath(for: geom.innerRect, shape: effectiveShape)
@@ -3709,11 +3716,11 @@ enum MangaCoreTextTypesetterV2 {
                 return (shapeOK, suggested)
             }
 
-            let minTest = testSize(4.5)
+            let minTest = testSize(minPtFloor)
             guard minTest.0 else {
-                return (false, 4.5, minTest.1, geom)
+                return (false, minPtFloor, minTest.1, geom)
             }
-            var low: CGFloat = 4.5
+            var low: CGFloat = minPtFloor
             var high = max(low, ceiling)
             if high > low {
                 let highCheck = testSize(high)
@@ -3721,7 +3728,7 @@ enum MangaCoreTextTypesetterV2 {
                     return (true, high, highCheck.1, geom)
                 }
             }
-            var bestSize: CGFloat = 4.5
+            var bestSize: CGFloat = minPtFloor
             var bestMeasured = minTest.1
 
             for _ in 0..<10 {
@@ -3738,7 +3745,7 @@ enum MangaCoreTextTypesetterV2 {
             return (true, bestSize, bestMeasured, geom)
         }
 
-        // Progressive fallback ladder strictly anchored inside `boxSize` (zero outward drift past cleaned text area!):
+        // Progressive fallback ladder strictly contained inside `boxSize` (ZERO text overflow past bubble walls!):
         // 1) Normal shape & comfortable line height
         var chosenBox = boxSize
         var chosenRectFallback = false
@@ -3762,13 +3769,9 @@ enum MangaCoreTextTypesetterV2 {
                 chosenTight = true
             }
         }
-        // 4) Strict in-place wrap fallback (at most +4% micro-slack so text stays strictly overlaid without spilling borders!)
+        // 4) Strict interior micro-shrink down to 3.5pt inside exact `boxSize` (ZERO outward spill on enclosed bubbles!)
         if !solved.ok {
-            let expandedW = min(maxBoxSize?.width ?? (boxSize.width * 1.04), boxSize.width * 1.04)
-            let expandedH = min(maxBoxSize?.height ?? (boxSize.height * 1.04), boxSize.height * 1.04)
-            let expandedBox = CGSize(width: max(boxSize.width, expandedW), height: max(boxSize.height, expandedH))
-            let s4 = solveFit(for: expandedBox, useRectPath: shape != .floating, tight: true, allowMidWord: true)
-            chosenBox = expandedBox
+            let s4 = solveFit(for: chosenBox, useRectPath: shape != .floating, tight: true, allowMidWord: true, minPtFloor: 3.5)
             chosenRectFallback = (shape != .floating)
             chosenTight = true
             solved = s4

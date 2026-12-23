@@ -2012,7 +2012,7 @@ struct SourceWebViewSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 0) {
                 if controller.isLoading {
                     ProgressView(value: max(0.08, controller.estimatedProgress))
@@ -2160,7 +2160,7 @@ struct SourceWebViewSheet: View {
                             dismiss()
                         }
                     }
-                    .fontWeight(.semibold)
+                    .compatFontWeight(.semibold)
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -2174,7 +2174,7 @@ struct SourceWebViewSheet: View {
                         .accessibilityLabel("Danh sách chương")
                         .popover(isPresented: $showChapterPopover, arrowEdge: .top) {
                             webViewChapterPopover
-                                .presentationCompactAdaptation(.popover)
+                                .compatPresentationCompactAdaptationPopover()
                         }
                     }
 
@@ -2341,7 +2341,7 @@ struct SourceWebViewSheet: View {
                     .id(chap.id)
                 }
                 .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+                .compatScrollContentBackground(.hidden)
                 .meineCenterActiveItem(
                     proxy: proxy,
                     id: activeID,
@@ -3227,7 +3227,7 @@ struct GoogleDriveSignInSheet: View {
     private static let loginURL = URL(string: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fdrive.google.com%2Fdrive%2Fmy-drive")!
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 0) {
                 if controller.isLoading {
                     ProgressView(value: max(0.08, controller.estimatedProgress))
@@ -3269,7 +3269,7 @@ struct GoogleDriveSignInSheet: View {
                             dismiss()
                         }
                     }
-                    .fontWeight(.semibold)
+                    .compatFontWeight(.semibold)
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -3353,7 +3353,7 @@ struct GoogleDrivePreviewPlayerSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 0) {
                 if controller.isLoading {
                     ProgressView(value: max(0.08, controller.estimatedProgress))
@@ -3370,7 +3370,7 @@ struct GoogleDrivePreviewPlayerSheet: View {
                     .background(Color.black)
                     .ignoresSafeArea(edges: .bottom)
                 } else {
-                    ContentUnavailableView(
+                    CompatContentUnavailableView(
                         "Liên kết Google Drive không hợp lệ",
                         systemImage: "exclamationmark.triangle",
                         description: Text("Mã tệp không hợp lệ để mở trình phát xem trước.")
@@ -3382,7 +3382,7 @@ struct GoogleDrivePreviewPlayerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Xong") { dismiss() }
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {

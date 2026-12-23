@@ -735,8 +735,11 @@ enum MangaBalloonSegmenter {
             let fillToOcr = Double(queue.count) / Double(ocrArea)
             let bboxToOcr = Double(bboxArea) / Double(ocrArea)
             let scaleFactor = max(0.75, min(1.5, Double(bw) / 768.0))
-            let hugsOCR = (avgMargin <= 7.0 * scaleFactor)
-                || (fillToOcr < 1.35 && avgMargin <= 9.5 * scaleFactor)
+            let domLum = 0.299 * dom.r + 0.587 * dom.g + 0.114 * dom.b
+            let isCleanLightBalloonInterior = (domLum >= 0.78 && filledSolidity >= 0.52 && fillToOcr >= 1.18)
+            let hugsOCR = !isCleanLightBalloonInterior
+                && ((avgMargin <= 5.5 * scaleFactor)
+                    || (fillToOcr < 1.25 && avgMargin <= 7.5 * scaleFactor))
             if hugsOCR {
                 let innerRing = max(5, Int((6.0 * scaleFactor).rounded()))
                 let outerRing = max(innerRing + 4, Int((12.0 * scaleFactor).rounded()))
@@ -768,8 +771,8 @@ enum MangaBalloonSegmenter {
                     let mr = sumR / n, mg = sumG / n, mb = sumB / n
                     let colorVar = max(0, sumR2 / n - mr * mr) + max(0, sumG2 / n - mg * mg) + max(0, sumB2 / n - mb * mb)
                     let contrastFrac = Double(contrastHits) / n
-                    let isCrispRectNarrationBox = (filledSolidity >= 0.93 && bboxToOcr >= 1.60 && minMargin >= Int((4.0 * scaleFactor).rounded()))
-                    if (colorVar > 0.018 || contrastFrac >= 0.48) && !isCrispRectNarrationBox {
+                    let isCrispRectNarrationBox = (filledSolidity >= 0.90 && bboxToOcr >= 1.45 && minMargin >= Int((3.0 * scaleFactor).rounded()))
+                    if (colorVar > 0.022 || contrastFrac >= 0.55) && !isCrispRectNarrationBox {
                         results.append(SegmentedBalloonInfo(
                             isEnclosedBalloon: false,
                             componentID: nil,
@@ -1071,10 +1074,10 @@ enum MangaBubbleClusterer {
 
                 let stackMatch = enclosedStackMatch || floatingStackMatch
 
-                // Side-by-side fragments on the same horizontal line
+                // Side-by-side fragments on the same horizontal line (strict gap cap prevents cross-face merging)
                 let sameLineMatch = (!aVert && !bVert)
-                    && hGap <= refLineH * 1.35
-                    && yOverlap >= min(a.height, b.height) * 0.48
+                    && hGap <= refLineH * 0.92
+                    && yOverlap >= min(a.height, b.height) * 0.52
 
                 // Vertical Japanese/Chinese columns side-by-side inside one tall speech bubble
                 let verticalColumnMatch = (aVert && bVert)
@@ -1098,11 +1101,11 @@ enum MangaBubbleClusterer {
                     && yOverlap >= min(a.height, b.height) * 0.40
 
                 if stackMatch || sameLineMatch || verticalColumnMatch || verticalContinuationMatch || orphanBridgeMatch || furiganaLink {
-                    // Tightly stacked floating artwork lines skip dark-artwork barrier checks so hair/lineart doesn't shatter one sentence;
-                    // all enclosed/panel/wide-gap pairs run strict collinear 5-ray barrier checks!
+                    // Never skip dark-barrier check when bridging a wide horizontal gap (prevents merging left & right bubbles across a character's face!)
                     let skipBarrierForTightFloating = floatingStackMatch
-                        && vGap <= refLineH * 1.35
-                        && (xOverlap >= min(a.width, b.width) * 0.18 || vGap <= refLineH * 0.85)
+                        && hGap <= refLineH * 0.35
+                        && vGap <= refLineH * 1.25
+                        && (xOverlap >= min(a.width, b.width) * 0.25 || vGap <= refLineH * 0.75)
                     if !furiganaLink && !skipBarrierForTightFloating,
                        let buf = buffer,
                        buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize) {
@@ -1513,17 +1516,21 @@ enum MangaPixelInpainter {
                 }
             }
 
-            // Mark pixels inside each OCR line (+2px margin) strictly within the balloon interior envelope
+            // Mark pixels inside each OCR line (+4..10px resolution-scaled margin, strictly > 1px!) within the balloon interior envelope
+            let lineExpandPx = max(4, min(10, Int(ceil(Double(max(pw, ph)) * 0.018))))
+            let wallGuard = 2
             for lr in activeLines {
-                let b = toLocal(lr, expand: 2)
+                let b = toLocal(lr, expand: lineExpandPx)
                 for y in b.y0...b.y1 {
-                    let lxMin = rowMinX[y], lxMax = rowMaxX[y]
+                    let lxMin = rowMinX[y] + wallGuard
+                    let lxMax = rowMaxX[y] - wallGuard
                     guard lxMin <= lxMax else { continue }
                     let sx0 = max(b.x0, lxMin)
                     let sx1 = min(b.x1, lxMax)
                     guard sx0 <= sx1 else { continue }
                     for x in sx0...sx1 {
-                        let lyMin = colMinY[x], lyMax = colMaxY[x]
+                        let lyMin = colMinY[x] + wallGuard
+                        let lyMax = colMaxY[x] - wallGuard
                         if lyMin <= lyMax && y >= lyMin && y <= lyMax {
                             outputMask[y * pw + x] = true
                         }
@@ -1531,20 +1538,51 @@ enum MangaPixelInpainter {
                 }
             }
 
-            // Dilate only stroke pixels inside interior envelope by 1px to kill any anti-aliased fringe
-            var rawMaskCopy = outputMask
-            for y in 1..<(ph - 1) {
-                for x in 1..<(pw - 1) where !outputMask[y * pw + x] {
-                    if x >= rowMinX[y] && x <= rowMaxX[y] && y >= colMinY[x] && y <= colMaxY[x] && !matchesBalloonBg(x: x, y: y) {
-                        let touchesMask = outputMask[y * pw + (x - 1)] || outputMask[y * pw + (x + 1)]
-                            || outputMask[(y - 1) * pw + x] || outputMask[(y + 1) * pw + x]
-                        if touchesMask {
-                            rawMaskCopy[y * pw + x] = true
+            // Multi-pass (3px, strictly > 1px) 8-connected dilation on non-background glyph pixels strictly inside the wall-guarded interior
+            // so zero leftover glyph strokes, descenders, or anti-aliased fringe remain while keeping curved bubble outlines crisp.
+            for _ in 0..<3 {
+                var nextMask = outputMask
+                for y in 1..<(ph - 1) {
+                    let lxMin = rowMinX[y] + wallGuard
+                    let lxMax = rowMaxX[y] - wallGuard
+                    guard lxMin <= lxMax else { continue }
+                    for x in max(1, lxMin)...min(pw - 2, lxMax) where !outputMask[y * pw + x] {
+                        let lyMin = colMinY[x] + wallGuard
+                        let lyMax = colMaxY[x] - wallGuard
+                        if lyMin <= lyMax && y >= lyMin && y <= lyMax && !matchesBalloonBg(x: x, y: y) {
+                            let touchesMask = outputMask[y * pw + (x - 1)] || outputMask[y * pw + (x + 1)]
+                                || outputMask[(y - 1) * pw + x] || outputMask[(y + 1) * pw + x]
+                                || outputMask[(y - 1) * pw + (x - 1)] || outputMask[(y - 1) * pw + (x + 1)]
+                                || outputMask[(y + 1) * pw + (x - 1)] || outputMask[(y + 1) * pw + (x + 1)]
+                            if touchesMask {
+                                nextMask[y * pw + x] = true
+                            }
                         }
                     }
                 }
+                outputMask = nextMask
             }
-            outputMask = rawMaskCopy
+
+            // Final 2px uniform feather expansion over interior background so even high-DPI glyph edges are completely covered (> 1px guaranteed)
+            for _ in 0..<2 {
+                var featherMask = outputMask
+                for y in 1..<(ph - 1) {
+                    let lxMin = rowMinX[y] + wallGuard
+                    let lxMax = rowMaxX[y] - wallGuard
+                    guard lxMin <= lxMax else { continue }
+                    for x in max(1, lxMin)...min(pw - 2, lxMax) where !outputMask[y * pw + x] {
+                        let lyMin = colMinY[x] + wallGuard
+                        let lyMax = colMaxY[x] - wallGuard
+                        if lyMin <= lyMax && y >= lyMin && y <= lyMax {
+                            if outputMask[y * pw + (x - 1)] || outputMask[y * pw + (x + 1)]
+                                || outputMask[(y - 1) * pw + x] || outputMask[(y + 1) * pw + x] {
+                                featherMask[y * pw + x] = true
+                            }
+                        }
+                    }
+                }
+                outputMask = featherMask
+            }
 
             // Fill masked interior pixels smoothly from nearest clean interior paper / gradient pixels
             let knownClean = (0..<total).map { interiorClean[$0] && !outputMask[$0] }
@@ -5243,10 +5281,14 @@ actor MangaBubbleTranslationEngine {
         // CRITICAL: Apple Vision `.fast` does NOT support Japanese/Korean/Chinese! Auto-upgrade to `.accurate` for Auto/CJK/Russian.
         let useAccurate = (speed == .accurate) || sourceLanguage.isCJK
         request.recognitionLevel = useAccurate ? .accurate : .fast
-        request.revision = VNRecognizeTextRequestRevision3
+        if #available(iOS 16.0, *) {
+            request.revision = VNRecognizeTextRequestRevision3
+            request.automaticallyDetectsLanguage = useAccurate && (sourceLanguage == .auto)
+        } else {
+            request.revision = VNRecognizeTextRequestRevision2
+        }
         // Disabling dictionary language correction runs 30-50% faster AND preserves katakana SFX / proper character names cleanly!
         request.usesLanguageCorrection = false
-        request.automaticallyDetectsLanguage = useAccurate && (sourceLanguage == .auto)
         if useAccurate {
             request.recognitionLanguages = sourceLanguage.visionLanguages
         }
@@ -5280,7 +5322,11 @@ private struct PatchSmartInvertModifier: ViewModifier {
     var enabled: Bool
     func body(content: Content) -> some View {
         if enabled {
-            content.colorEffect(ShaderLibrary.meineSmartInvert(.float(1.0)))
+            if #available(iOS 17.0, *) {
+                content.colorEffect(ShaderLibrary.meineSmartInvert(.float(1.0)))
+            } else {
+                content.colorInvert()
+            }
         } else {
             content
         }
@@ -5482,12 +5528,14 @@ struct MangaBubbleOverlayView: View {
     ) -> some View {
         let resolvedFont = resolveFontRecord(for: bubble)
         let psName = resolvedFont?.postScriptName
-        let isFloating = (bubble.shape == .floating) || (bubble.isEnclosedBalloon == false)
+        let bgLum = RelativeLuminance.value(r: bubble.bgR, g: bubble.bgG, b: bubble.bgB)
+        let isCleanLightSurface = (bgLum >= 0.72 && bubble.bgConfidence >= 0.55)
+        let isFloating = ((bubble.shape == .floating) || (bubble.isEnclosedBalloon == false)) && !isCleanLightSurface
         let sig = MangaSourceFontSignature.classify(
             profile: bubble.originalFontProfile,
-            shape: bubble.shape,
+            shape: isCleanLightSurface && bubble.shape == .floating ? .oval : bubble.shape,
             role: bubble.role,
-            isEnclosedBalloon: bubble.isEnclosedBalloon
+            isEnclosedBalloon: bubble.isEnclosedBalloon || isCleanLightSurface
         )
         let isFloatingDisplay = isFloating && (clusterStyle?.unifiedFloatingAllCaps ?? (sig == .floatingDisplay))
         let isAllCaps = (resolvedFont?.isAllCapsOnly ?? false) || isFloatingDisplay
@@ -5512,10 +5560,13 @@ struct MangaBubbleOverlayView: View {
 
         let colors = resolvedColors(for: bubble, floatingDarkInkOverride: clusterStyle?.unifiedFloatingDarkInk)
         let effectiveOutline: MangaOutlineStyle = {
+            if isCleanLightSurface {
+                return (bubble.outline == .horrorGlow) ? .horrorGlow : .none
+            }
             if isFloating {
                 return (bubble.outline == .horrorGlow) ? .horrorGlow : .comicStroke
             }
-            if bubble.outline == .comicStroke || bubble.outline == .horrorGlow || bubble.bgConfidence < 0.62 {
+            if bubble.outline == .comicStroke || bubble.outline == .horrorGlow || bubble.bgConfidence < 0.52 {
                 return bubble.outline
             }
             return .none
@@ -5627,17 +5678,23 @@ struct MangaBubbleOverlayView: View {
             }
             return CustomFontManager.defaultBundledComicFont(for: .dialogue)
         }
+        let bgLum = RelativeLuminance.value(r: bubble.bgR, g: bubble.bgG, b: bubble.bgB)
+        let treatAsEnclosed = bubble.isEnclosedBalloon || (bgLum >= 0.72 && bubble.bgConfidence >= 0.55)
         let sig = MangaSourceFontSignature.classify(
             profile: bubble.originalFontProfile,
-            shape: bubble.shape,
+            shape: (treatAsEnclosed && bubble.shape == .floating) ? .oval : bubble.shape,
             role: bubble.role,
-            isEnclosedBalloon: bubble.isEnclosedBalloon
+            isEnclosedBalloon: treatAsEnclosed
         )
         if let mappedPS = settings.assignedFontPSName(forSourceSignature: sig.rawValue), !mappedPS.isEmpty,
            let matched = lookupFontRecord(psName: mappedPS) {
             return matched
         }
-        if let aiFontID = bubble.customFontID, !aiFontID.isEmpty, let matched = lookupFontRecord(psName: aiFontID) {
+        // Only honor AI per-bubble customFontID for special expressive roles (horror/sfx/system),
+        // NEVER letting random AI font IDs scramble consistent comic lettering across normal dialogue!
+        if bubble.role == .horror || bubble.role == .sfx || bubble.role == .system,
+           let aiFontID = bubble.customFontID, !aiFontID.isEmpty,
+           let matched = lookupFontRecord(psName: aiFontID) {
             return matched
         }
         if let rolePS = settings.assignedFontPSName(for: bubble.role), !rolePS.isEmpty,

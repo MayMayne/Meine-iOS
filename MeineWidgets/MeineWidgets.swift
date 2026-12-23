@@ -1,17 +1,40 @@
+#if canImport(AppIntents)
 import AppIntents
+#endif
 import SwiftUI
 import UIKit
 import WidgetKit
 
-// MARK: - Widget Configuration Enums & Intents (Pure Compile-Time String Literals)
+// MARK: - Widget Configuration Enums & Intents (iOS 15+ Enums, iOS 16/17+ AppIntents)
 
-enum MeineDiscStyleOption: String, AppEnum {
+enum MeineDiscStyleOption: String {
     case cd = "cd"
     case vinyl = "vinyl"
     case fullBleed = "fullBleed"
+}
 
+enum MeineRetroStyleOption: String {
+    case cassette = "cassette"
+    case dap = "dap"
+}
+
+enum MeineCardStyleOption: String {
+    case liquid = "liquid"
+    case editorial = "editorial"
+    case minimalBar = "minimalBar"
+}
+
+enum MeineLyricsThemeOption: String {
+    case artwork = "artwork"
+    case midnight = "midnight"
+    case warmPaper = "warmPaper"
+    case glass = "glass"
+}
+
+#if canImport(AppIntents)
+@available(iOS 16.0, *)
+extension MeineDiscStyleOption: AppEnum {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Kiểu đĩa nhạc"
-
     static let caseDisplayRepresentations: [MeineDiscStyleOption: DisplayRepresentation] = [
         .cd: "Đĩa CD Ánh Kim",
         .vinyl: "Đĩa Than Vinyl",
@@ -19,6 +42,7 @@ enum MeineDiscStyleOption: String, AppEnum {
     ]
 }
 
+@available(iOS 17.0, *)
 struct MeineDiscWidgetConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Tùy chỉnh Thẻ Đĩa Nhạc"
     static let description = IntentDescription("Kiểu đĩa CD, Vinyl hoặc bìa.")
@@ -27,18 +51,16 @@ struct MeineDiscWidgetConfigIntent: WidgetConfigurationIntent {
     var style: MeineDiscStyleOption
 }
 
-enum MeineRetroStyleOption: String, AppEnum {
-    case cassette = "cassette"
-    case dap = "dap"
-
+@available(iOS 16.0, *)
+extension MeineRetroStyleOption: AppEnum {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Kiểu máy phát Retro"
-
     static let caseDisplayRepresentations: [MeineRetroStyleOption: DisplayRepresentation] = [
         .cassette: "Băng Cassette Cổ Điển",
         .dap: "Máy Nghe Nhạc DAP Hi-Fi"
     ]
 }
 
+@available(iOS 17.0, *)
 struct MeineRetroWidgetConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Tùy chỉnh Máy Phát Retro"
     static let description = IntentDescription("Chọn kiểu băng Cassette hoặc máy nghe nhạc DAP Hi-Fi.")
@@ -47,13 +69,9 @@ struct MeineRetroWidgetConfigIntent: WidgetConfigurationIntent {
     var style: MeineRetroStyleOption
 }
 
-enum MeineCardStyleOption: String, AppEnum {
-    case liquid = "liquid"
-    case editorial = "editorial"
-    case minimalBar = "minimalBar"
-
+@available(iOS 16.0, *)
+extension MeineCardStyleOption: AppEnum {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Kiểu thẻ thông tin"
-
     static let caseDisplayRepresentations: [MeineCardStyleOption: DisplayRepresentation] = [
         .liquid: "Thẻ Kính Đang Phát",
         .editorial: "Bìa Tạp Chí Editorial",
@@ -61,6 +79,7 @@ enum MeineCardStyleOption: String, AppEnum {
     ]
 }
 
+@available(iOS 17.0, *)
 struct MeineCardWidgetConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Tùy chỉnh Thẻ Thông Tin Nhạc"
     static let description = IntentDescription("Chọn phong cách hiển thị thẻ thông tin bài hát.")
@@ -69,14 +88,9 @@ struct MeineCardWidgetConfigIntent: WidgetConfigurationIntent {
     var style: MeineCardStyleOption
 }
 
-enum MeineLyricsThemeOption: String, AppEnum {
-    case artwork = "artwork"
-    case midnight = "midnight"
-    case warmPaper = "warmPaper"
-    case glass = "glass"
-
+@available(iOS 16.0, *)
+extension MeineLyricsThemeOption: AppEnum {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Màu nền lời bài hát"
-
     static let caseDisplayRepresentations: [MeineLyricsThemeOption: DisplayRepresentation] = [
         .artwork: "Tự động theo Bìa",
         .midnight: "Đêm Sâu",
@@ -85,6 +99,7 @@ enum MeineLyricsThemeOption: String, AppEnum {
     ]
 }
 
+@available(iOS 17.0, *)
 struct MeineLyricsWidgetConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Tùy chỉnh Lời Bài Hát Đồng Bộ"
     static let description = IntentDescription("Chọn màu nền và bố cục cho lời bài hát thời gian thực.")
@@ -95,6 +110,7 @@ struct MeineLyricsWidgetConfigIntent: WidgetConfigurationIntent {
     @Parameter(title: "Hiện bản dịch", default: true)
     var showTranslation: Bool
 }
+#endif
 
 // MARK: - Lightweight Memory-Safe Timeline Entry (ZERO UIImage Stored Inside Entry!)
 
@@ -124,6 +140,38 @@ private func resolveWidgetSnapshot() -> MeineWidgetPlaybackSnapshot {
     return .placeholder
 }
 
+private struct MeineStaticMusicProvider: TimelineProvider {
+    var scheduleLyrics: Bool = false
+
+    func placeholder(in context: Context) -> MeineMusicWidgetEntry {
+        MeineMusicWidgetEntry(date: Date(), snapshot: .placeholder, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (MeineMusicWidgetEntry) -> Void) {
+        let snap = resolveWidgetSnapshot()
+        completion(MeineMusicWidgetEntry(date: Date(), snapshot: snap, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<MeineMusicWidgetEntry>) -> Void) {
+        let now = Date()
+        let snap = resolveWidgetSnapshot()
+        if scheduleLyrics {
+            let dates = MeineWidgetPlaybackSnapshot.buildScheduledLyricDates(for: snap, from: now, maxEntries: 35, minSpacingSeconds: 1.5)
+            let entries = dates.map { dt in
+                MeineMusicWidgetEntry(date: dt, snapshot: snap, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
+            }
+            let nextRefresh = snap.isPlaying ? (dates.last?.addingTimeInterval(4) ?? now.addingTimeInterval(30)) : now.addingTimeInterval(20 * 60)
+            completion(Timeline(entries: entries, policy: .after(nextRefresh)))
+        } else {
+            let entry = MeineMusicWidgetEntry(date: now, snapshot: snap, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
+            let nextRefresh = snap.isPlaying ? now.addingTimeInterval(45) : now.addingTimeInterval(15 * 60)
+            completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+        }
+    }
+}
+
+#if canImport(AppIntents)
+@available(iOS 17.0, *)
 private struct MeineDiscProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> MeineMusicWidgetEntry {
         MeineMusicWidgetEntry(date: Date(), snapshot: .placeholder, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
@@ -143,6 +191,7 @@ private struct MeineDiscProvider: AppIntentTimelineProvider {
     }
 }
 
+@available(iOS 17.0, *)
 private struct MeineRetroProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> MeineMusicWidgetEntry {
         MeineMusicWidgetEntry(date: Date(), snapshot: .placeholder, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
@@ -162,6 +211,7 @@ private struct MeineRetroProvider: AppIntentTimelineProvider {
     }
 }
 
+@available(iOS 17.0, *)
 private struct MeineCardProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> MeineMusicWidgetEntry {
         MeineMusicWidgetEntry(date: Date(), snapshot: .placeholder, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
@@ -181,6 +231,7 @@ private struct MeineCardProvider: AppIntentTimelineProvider {
     }
 }
 
+@available(iOS 17.0, *)
 private struct MeineLyricsProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> MeineMusicWidgetEntry {
         MeineMusicWidgetEntry(date: Date(), snapshot: .placeholder, discStyle: .cd, retroStyle: .cassette, cardStyle: .liquid, lyricsTheme: .artwork, showTranslation: true)
@@ -212,6 +263,7 @@ private struct MeineLyricsProvider: AppIntentTimelineProvider {
         return Timeline(entries: entries, policy: .after(nextRefresh))
     }
 }
+#endif
 
 private struct MeineLockScreenProvider: TimelineProvider {
     func placeholder(in context: Context) -> MeineMusicWidgetEntry {
@@ -287,6 +339,41 @@ private struct MeineWidgetArtworkView: View {
     }
 }
 
+private struct MeineWidgetActionButton<Label: View>: View {
+    let command: MeineWidgetCommand
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        #if canImport(AppIntents)
+        if #available(iOS 17.0, *) {
+            switch command {
+            case .previousTrack:
+                Button(intent: MeinePreviousTrackIntent()) { label() }.buttonStyle(.plain)
+            case .togglePlayPause:
+                Button(intent: MeineTogglePlayPauseIntent()) { label() }.buttonStyle(.plain)
+            case .nextTrack:
+                Button(intent: MeineNextTrackIntent()) { label() }.buttonStyle(.plain)
+            }
+        } else {
+            label()
+        }
+        #else
+        label()
+        #endif
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func compatWidgetBackground<BG: View>(@ViewBuilder _ background: @escaping () -> BG) -> some View {
+        if #available(iOS 17.0, *) {
+            self.containerBackground(for: .widget, content: background)
+        } else {
+            self.background(background())
+        }
+    }
+}
+
 private struct MeineWidgetTransportRow: View {
     var isPlaying: Bool
     var compact: Bool = false
@@ -294,32 +381,29 @@ private struct MeineWidgetTransportRow: View {
 
     var body: some View {
         HStack(spacing: compact ? 10 : 14) {
-            Button(intent: MeinePreviousTrackIntent()) {
+            MeineWidgetActionButton(command: .previousTrack) {
                 Image(systemName: "backward.fill")
                     .font(.system(size: compact ? 13 : 15, weight: .bold))
                     .foregroundStyle(tint.opacity(0.9))
                     .frame(width: compact ? 28 : 32, height: compact ? 28 : 32)
                     .background(tint.opacity(0.14), in: Circle())
             }
-            .buttonStyle(.plain)
 
-            Button(intent: MeineTogglePlayPauseIntent()) {
+            MeineWidgetActionButton(command: .togglePlayPause) {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: compact ? 15 : 17, weight: .bold))
                     .foregroundStyle(.black)
                     .frame(width: compact ? 34 : 38, height: compact ? 34 : 38)
                     .background(.white, in: Circle())
             }
-            .buttonStyle(.plain)
 
-            Button(intent: MeineNextTrackIntent()) {
+            MeineWidgetActionButton(command: .nextTrack) {
                 Image(systemName: "forward.fill")
                     .font(.system(size: compact ? 13 : 15, weight: .bold))
                     .foregroundStyle(tint.opacity(0.9))
                     .frame(width: compact ? 28 : 32, height: compact ? 28 : 32)
                     .background(tint.opacity(0.14), in: Circle())
             }
-            .buttonStyle(.plain)
         }
     }
 }
@@ -380,7 +464,7 @@ private struct MeineDiscWidgetView: View {
             }
         }
         .widgetURL(widgetOpenPlayerURL)
-        .containerBackground(for: .widget) {
+        .compatWidgetBackground {
             LinearGradient(
                 colors: [accent.opacity(0.75), Color(red: 0.08, green: 0.09, blue: 0.14)],
                 startPoint: .topLeading,
@@ -404,14 +488,13 @@ private struct MeineDiscWidgetView: View {
                         .foregroundStyle(.white.opacity(0.74))
                         .lineLimit(1)
                 }
-                Button(intent: MeineTogglePlayPauseIntent()) {
+                MeineWidgetActionButton(command: .togglePlayPause) {
                     Image(systemName: snap.isPlaying ? "pause.fill" : "play.fill")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.black)
                         .frame(width: 28, height: 28)
                         .background(.white, in: Circle())
                 }
-                .buttonStyle(.plain)
             }
             .padding(10)
         } else {
@@ -523,7 +606,7 @@ private struct MeineRetroDeckWidgetView: View {
             }
         }
         .widgetURL(widgetOpenPlayerURL)
-        .containerBackground(for: .widget) {
+        .compatWidgetBackground {
             if entry.retroStyle == .cassette {
                 LinearGradient(
                     colors: [Color(red: 0.13, green: 0.12, blue: 0.14), Color(red: 0.07, green: 0.07, blue: 0.09)],
@@ -640,32 +723,29 @@ private struct MeineRetroDeckWidgetView: View {
             if family != .systemSmall {
                 // Click-Wheel / Tactile DAP Deck Controls
                 VStack(spacing: 8) {
-                    Button(intent: MeinePreviousTrackIntent()) {
+                    MeineWidgetActionButton(command: .previousTrack) {
                         Image(systemName: "backward.end.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white)
                             .frame(width: 34, height: 28)
                             .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    .buttonStyle(.plain)
 
-                    Button(intent: MeineTogglePlayPauseIntent()) {
+                    MeineWidgetActionButton(command: .togglePlayPause) {
                         Image(systemName: snap.isPlaying ? "pause.fill" : "play.fill")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.black)
                             .frame(width: 38, height: 38)
                             .background(accent, in: Circle())
                     }
-                    .buttonStyle(.plain)
 
-                    Button(intent: MeineNextTrackIntent()) {
+                    MeineWidgetActionButton(command: .nextTrack) {
                         Image(systemName: "forward.end.fill")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white)
                             .frame(width: 34, height: 28)
                             .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -749,7 +829,7 @@ private struct MeineNowPlayingCardWidgetView: View {
         }
         .padding(14)
         .widgetURL(widgetOpenPlayerURL)
-        .containerBackground(for: .widget) {
+        .compatWidgetBackground {
             switch entry.cardStyle {
             case .liquid:
                 LinearGradient(
@@ -802,14 +882,13 @@ private struct MeineSyncedLyricsWidgetView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 2)
-                Button(intent: MeineTogglePlayPauseIntent()) {
+                MeineWidgetActionButton(command: .togglePlayPause) {
                     Image(systemName: snap.isPlaying ? "pause.fill" : "play.fill")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(isWarmPaper ? .white : .black)
                         .frame(width: 26, height: 26)
                         .background(primaryInk, in: Circle())
                 }
-                .buttonStyle(.plain)
             }
 
             Spacer(minLength: 2)
@@ -848,18 +927,17 @@ private struct MeineSyncedLyricsWidgetView: View {
                         accent: isWarmPaper ? accent : .white,
                         trackTint: primaryInk.opacity(0.20)
                     )
-                    Button(intent: MeineNextTrackIntent()) {
+                    MeineWidgetActionButton(command: .nextTrack) {
                         Image(systemName: "forward.fill")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(primaryInk.opacity(0.85))
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
         .padding(14)
         .widgetURL(widgetOpenPlayerURL)
-        .containerBackground(for: .widget) {
+        .compatWidgetBackground {
             switch entry.lyricsTheme {
             case .artwork:
                 LinearGradient(
@@ -901,16 +979,15 @@ private struct MeineLockScreenWidgetView: View {
         let pair = snap.lyricPair(at: entry.date)
 
         Group {
-            switch family {
-            case .accessoryCircular:
+            if #available(iOS 16.0, *), family == .accessoryCircular {
                 ZStack {
                     AccessoryWidgetBackground()
                     Image(systemName: snap.isPlaying ? "waveform" : "music.note")
                         .font(.title3.weight(.bold))
                 }
-            case .accessoryInline:
+            } else if #available(iOS 16.0, *), family == .accessoryInline {
                 Label(pair.current.isEmpty ? snap.title : pair.current, systemImage: "music.note")
-            default:
+            } else {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
                         Image(systemName: snap.isPlaying ? "waveform" : "music.note")
@@ -927,12 +1004,14 @@ private struct MeineLockScreenWidgetView: View {
             }
         }
         .widgetURL(widgetOpenPlayerURL)
-        .containerBackground(for: .widget) { Color.clear }
+        .compatWidgetBackground { Color.clear }
     }
 }
 
-// MARK: - Widget Declarations & @main WidgetBundle
+// MARK: - Widget Declarations & @main WidgetBundle (iOS 15+ Static + iOS 17+ Interactive AppIntent)
 
+#if canImport(AppIntents)
+@available(iOS 17.0, *)
 struct MeineDiscPlayerWidget: Widget {
     let kind: String = "MeineDiscPlayerWidget"
 
@@ -947,6 +1026,7 @@ struct MeineDiscPlayerWidget: Widget {
     }
 }
 
+@available(iOS 17.0, *)
 struct MeineRetroDeckWidget: Widget {
     let kind: String = "MeineRetroDeckWidget"
 
@@ -961,6 +1041,7 @@ struct MeineRetroDeckWidget: Widget {
     }
 }
 
+@available(iOS 17.0, *)
 struct MeineNowPlayingCardWidget: Widget {
     let kind: String = "MeineNowPlayingCardWidget"
 
@@ -975,6 +1056,7 @@ struct MeineNowPlayingCardWidget: Widget {
     }
 }
 
+@available(iOS 17.0, *)
 struct MeineSyncedLyricsWidget: Widget {
     let kind: String = "MeineSyncedLyricsWidget"
 
@@ -988,9 +1070,69 @@ struct MeineSyncedLyricsWidget: Widget {
         .contentMarginsDisabled()
     }
 }
+#endif
+
+struct MeineDiscPlayerLegacyWidget: Widget {
+    let kind: String = "MeineDiscPlayerWidget"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: MeineStaticMusicProvider()) { entry in
+            MeineDiscWidgetView(entry: entry)
+        }
+        .configurationDisplayName("Đĩa Nhạc CD & Vinyl")
+        .description("Đĩa CD, Vinyl hoặc bìa album.")
+        .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+
+struct MeineRetroDeckLegacyWidget: Widget {
+    let kind: String = "MeineRetroDeckWidget"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: MeineStaticMusicProvider()) { entry in
+            MeineRetroDeckWidgetView(entry: entry)
+        }
+        .configurationDisplayName("Cassette & Máy DAP Retro")
+        .description("Cassette hoặc máy DAP.")
+        .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+
+struct MeineNowPlayingCardLegacyWidget: Widget {
+    let kind: String = "MeineNowPlayingCardWidget"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: MeineStaticMusicProvider()) { entry in
+            MeineNowPlayingCardWidgetView(entry: entry)
+        }
+        .configurationDisplayName("Thẻ Thông Tin Đang Phát")
+        .description("Bìa nhạc, tiến độ và điều khiển.")
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+    }
+}
+
+struct MeineSyncedLyricsLegacyWidget: Widget {
+    let kind: String = "MeineSyncedLyricsWidget"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: MeineStaticMusicProvider(scheduleLyrics: true)) { entry in
+            MeineSyncedLyricsWidgetView(entry: entry)
+        }
+        .configurationDisplayName("Lời Bài Hát Đồng Bộ (Lyrics)")
+        .description("Lời bài hát đồng bộ.")
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+    }
+}
 
 struct MeineLockScreenMusicWidget: Widget {
     let kind: String = "MeineLockScreenMusicWidget"
+
+    private var families: [WidgetFamily] {
+        if #available(iOS 16.0, *) {
+            return [.accessoryRectangular, .accessoryCircular, .accessoryInline]
+        }
+        return [.systemSmall]
+    }
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: MeineLockScreenProvider()) { entry in
@@ -998,17 +1140,33 @@ struct MeineLockScreenMusicWidget: Widget {
         }
         .configurationDisplayName("Nhạc & Lời Màn Hình Khoá")
         .description("Xem nhanh tên bài hát và dòng lời đang phát ngay trên Màn hình khoá.")
-        .supportedFamilies([.accessoryRectangular, .accessoryCircular, .accessoryInline])
+        .supportedFamilies(families)
     }
 }
 
 @main
 struct MeineWidgetBundle: WidgetBundle {
     var body: some Widget {
-        MeineDiscPlayerWidget()
-        MeineRetroDeckWidget()
-        MeineNowPlayingCardWidget()
-        MeineSyncedLyricsWidget()
+        #if canImport(AppIntents)
+        if #available(iOS 17.0, *) {
+            MeineDiscPlayerWidget()
+            MeineRetroDeckWidget()
+            MeineNowPlayingCardWidget()
+            MeineSyncedLyricsWidget()
+            MeineLockScreenMusicWidget()
+        } else {
+            MeineDiscPlayerLegacyWidget()
+            MeineRetroDeckLegacyWidget()
+            MeineNowPlayingCardLegacyWidget()
+            MeineSyncedLyricsLegacyWidget()
+            MeineLockScreenMusicWidget()
+        }
+        #else
+        MeineDiscPlayerLegacyWidget()
+        MeineRetroDeckLegacyWidget()
+        MeineNowPlayingCardLegacyWidget()
+        MeineSyncedLyricsLegacyWidget()
         MeineLockScreenMusicWidget()
+        #endif
     }
 }

@@ -2,7 +2,7 @@ import AVFoundation
 import AVKit
 import CoreImage
 import MediaPlayer
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -15,7 +15,7 @@ struct CinemaPlayerView: View {
     var item: CatalogItem
     var isFullScreenCover: Bool = false
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -39,7 +39,7 @@ struct CinemaPlayerView: View {
     @State private var webPlayerLoading: Bool = false
     @State private var webPlayerReloadToken: Int = 0
     @State private var webTopBarCollapsed: Bool = false
-    @State private var webBridge = CinemaWebVideoBridge()
+    @StateObject private var webBridge = CinemaWebVideoBridge()
     @State private var webRawControlsMode: Bool = false
     @State private var suppressedNativePromotionWebKeys: Set<String> = []
     @State private var sourceAuthSheetTarget: (url: URL, title: String)? = nil
@@ -83,7 +83,7 @@ struct CinemaPlayerView: View {
     @State private var skipDetectAttemptedItemID: String? = nil
 
     // 2-Tier In-Stream Ad Blocker (HLS Proxy stats + Safe Anti-Loop Burn-In OCR)
-    @State private var burnInAdDetector = CinemaBurnInAdDetector()
+    @StateObject private var burnInAdDetector = CinemaBurnInAdDetector()
     @State private var hlsAdBlockedStats: (segments: Int, seconds: Double) = (0, 0)
     @State private var customAdKeywordDraft = ""
 
@@ -143,11 +143,11 @@ struct CinemaPlayerView: View {
     @State private var selectedExternalSubtitleURL: String? = nil
     @State private var embeddedLegibleTranslatedText: String? = nil
     @State private var lastTranslatedLegibleSource: String = ""
-    @State private var subtitleTranslator = MovieSubtitleTranslator()
-    @State private var subtitleTTS = SubtitleTTSDriver()
+    @StateObject private var subtitleTranslator = MovieSubtitleTranslator()
+    @StateObject private var subtitleTTS = SubtitleTTSDriver()
     @State private var subtitleDisplayMode: SubtitleDisplayMode = .bilingual
-    @State private var liveSTT = LiveAudioSubtitleEngine()
-    @State private var hardsubOCR = CinemaHardsubOCREngine()
+    @StateObject private var liveSTT = LiveAudioSubtitleEngine()
+    @StateObject private var hardsubOCR = CinemaHardsubOCREngine()
     @State private var exportSRTItem: ExportedSubtitleFile?
     @State private var newGlossaryOrig = ""
     @State private var newGlossaryTrans = ""
@@ -177,7 +177,7 @@ struct CinemaPlayerView: View {
     @State private var dragStartSeconds: Double?
     @State private var gestureMeter: (symbol: String, value: Double)?
     private var clock: CinemaPlaybackClock { app.cinemaSession.clock }
-    @State private var scrubOverlay = CinemaScrubOverlayState()
+    @StateObject private var scrubOverlay = CinemaScrubOverlayState()
     @State private var isResolvingStream = false
     @State private var captionDrawerTab: CaptionDrawerTab = .subtitles
     @State private var optionsDrawerTab: OptionsDrawerTab = .playback
@@ -500,10 +500,10 @@ struct CinemaPlayerView: View {
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .statusBarHidden(!chrome)
-        .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
+        .compatToolbarHidden(true, forNavigationBar: true, forTabBar: false)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
         .enableInteractivePopBack()
-        .persistentSystemOverlays(chrome ? .automatic : .hidden)
+        .compatPersistentSystemOverlaysHidden(!(chrome ))
     }
 
     private func applyCinemaLifecycle<Content: View>(_ content: Content) -> some View {
@@ -520,15 +520,15 @@ struct CinemaPlayerView: View {
                 }
                 boot(for: activeItem)
             }
-            .onChange(of: usingWebPlayer) { _, web in
+            .compatOnChange(of: usingWebPlayer) { _, web in
                 app.cinemaSession.usingWebPlayer = web
             }
-            .onChange(of: cachedResolvedPlayURL) { _, url in
+            .compatOnChange(of: cachedResolvedPlayURL) { _, url in
                 if let url {
                     app.cinemaSession.activeResolvedURL = url
                 }
             }
-            .onChange(of: playbackErrorMessage) { _, err in
+            .compatOnChange(of: playbackErrorMessage) { _, err in
                 if err != nil {
                     hideWork?.cancel()
                     hideWork = nil
@@ -537,7 +537,7 @@ struct CinemaPlayerView: View {
                     }
                 }
             }
-            .onChange(of: clock.isSliderScrubbing) { _, scrubbing in
+            .compatOnChange(of: clock.isSliderScrubbing) { _, scrubbing in
                 if scrubbing {
                     hideWork?.cancel()
                     hideWork = nil
@@ -545,7 +545,7 @@ struct CinemaPlayerView: View {
                     armHide()
                 }
             }
-            .onChange(of: scenePhase) { _, phase in
+            .compatOnChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
                     deactivateHoldToSpeedIfNeeded()
                     persist()
@@ -558,14 +558,14 @@ struct CinemaPlayerView: View {
                     volume = CinemaVolumeBridge.shared.currentSystemVolume
                 }
             }
-            .onChange(of: app.cinemaSession.isPiPActive) { _, active in
+            .compatOnChange(of: app.cinemaSession.isPiPActive) { _, active in
                 if active {
                     deactivateHoldToSpeedIfNeeded()
                     syncPiPCaptionProvider()
                     host.teardownScrubPreviewPlayer()
                 }
             }
-            .onChange(of: host.isPlaying) { _, isPlaying in
+            .compatOnChange(of: host.isPlaying) { _, isPlaying in
                 liveSTT.setPlaybackActive(isPlaying)
             }
             .onDisappear {
@@ -615,16 +615,16 @@ struct CinemaPlayerView: View {
 
     private func applyCinemaDefaultsSync<Content: View>(_ content: Content) -> some View {
         let baseSynced = content
-            .onChange(of: engineMode) { _, _ in saveCinemaDefaults() }
-            .onChange(of: aspectMode) { _, _ in saveCinemaDefaults() }
-            .onChange(of: playbackRate) { _, nextRate in
+            .compatOnChange(of: engineMode) { _, _ in saveCinemaDefaults() }
+            .compatOnChange(of: aspectMode) { _, _ in saveCinemaDefaults() }
+            .compatOnChange(of: playbackRate) { _, nextRate in
                 if !isHoldSpeedActive {
                     app.savePlaybackRate(nextRate, forSeriesKey: activeSeriesKey)
                     saveCinemaDefaults()
                 }
             }
-            .onChange(of: smartSkipEnabled) { _, _ in saveCinemaDefaults() }
-            .onChange(of: subtitleDisplayMode) { _, mode in
+            .compatOnChange(of: smartSkipEnabled) { _, _ in saveCinemaDefaults() }
+            .compatOnChange(of: subtitleDisplayMode) { _, mode in
                 saveCinemaDefaults()
                 syncPiPCaptionProvider()
                 if mode != .original && activeCues.isEmpty && !host.liveLegibleText.isEmpty {
@@ -632,30 +632,30 @@ struct CinemaPlayerView: View {
                     translateEmbeddedLegibleCueIfNeeded(host.liveLegibleText)
                 }
             }
-            .onChange(of: cueFontSize) { _, _ in saveCinemaDefaults() }
-            .onChange(of: cueFontChoice) { _, _ in saveCinemaDefaults() }
-            .onChange(of: cueInk) { _, _ in saveCinemaDefaults() }
-            .onChange(of: cueInkOpacity) { _, _ in saveCinemaDefaults() }
+            .compatOnChange(of: cueFontSize) { _, _ in saveCinemaDefaults() }
+            .compatOnChange(of: cueFontChoice) { _, _ in saveCinemaDefaults() }
+            .compatOnChange(of: cueInk) { _, _ in saveCinemaDefaults() }
+            .compatOnChange(of: cueInkOpacity) { _, _ in saveCinemaDefaults() }
 
         return baseSynced
-            .onChange(of: cueBox) { _, _ in saveCinemaDefaults() }
-            .onChange(of: cueBoxOpacity) { _, _ in saveCinemaDefaults() }
-            .onChange(of: cueVerticalOffsetPercent) { _, _ in saveCinemaDefaults() }
-            .onChange(of: cueTimeOffsetSeconds) { _, nextOffset in
+            .compatOnChange(of: cueBox) { _, _ in saveCinemaDefaults() }
+            .compatOnChange(of: cueBoxOpacity) { _, _ in saveCinemaDefaults() }
+            .compatOnChange(of: cueVerticalOffsetPercent) { _, _ in saveCinemaDefaults() }
+            .compatOnChange(of: cueTimeOffsetSeconds) { _, nextOffset in
                 host.setSubtitleDelay(nextOffset)
                 app.saveSubtitleDelay(nextOffset, forItemKey: activeItemPersistenceKey)
                 saveCinemaDefaults()
                 syncPiPCaptionProvider()
             }
-            .onChange(of: hdrSubtitleEnabled) { _, _ in
+            .compatOnChange(of: hdrSubtitleEnabled) { _, _ in
                 saveCinemaDefaults()
                 syncPiPCaptionProvider()
             }
-            .onChange(of: microDVDFPS) { _, nextFPS in
+            .compatOnChange(of: microDVDFPS) { _, nextFPS in
                 saveCinemaDefaults()
                 reparseActiveSubtitlesForMicroDVDFPS(nextFPS)
             }
-            .onChange(of: embeddedLegibleTranslatedText) { _, _ in
+            .compatOnChange(of: embeddedLegibleTranslatedText) { _, _ in
                 syncPiPCaptionProvider()
             }
     }
@@ -665,24 +665,24 @@ struct CinemaPlayerView: View {
         case .captions:
             return AnyView(
                 DrawerChrome { captionDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .options:
             return AnyView(
                 DrawerChrome { optionsDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .colorStudio:
             return AnyView(
                 DrawerChrome { colorStudioDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
-                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                    .compatPresentationBackgroundInteractionMedium()
             )
         case .openSubtitles:
             return AnyView(openSubtitlesSheet)
@@ -738,7 +738,7 @@ struct CinemaPlayerView: View {
                 )
             } else {
                 return AnyView(
-                    ContentUnavailableView("Không tìm thấy tệp Google Drive", systemImage: "exclamationmark.triangle")
+                    CompatContentUnavailableView("Không tìm thấy tệp Google Drive", systemImage: "exclamationmark.triangle")
                 )
             }
         case .sourceAuthWeb:
@@ -765,12 +765,12 @@ struct CinemaPlayerView: View {
                 )
             } else {
                 return AnyView(
-                    ContentUnavailableView("Không có trang gốc để xác thực", systemImage: "globe.badge.chevron.backward")
+                    CompatContentUnavailableView("Không có trang gốc để xác thực", systemImage: "globe.badge.chevron.backward")
                 )
             }
         case .offlineVideoTools:
             return AnyView(
-                NavigationStack {
+                CompatNavigationStack {
                     OfflineVideoToolsView(videoURL: currentLocalVideoURL, showsDismissButton: true)
                 }
                 .meineSheetPresentation()
@@ -1462,7 +1462,7 @@ struct CinemaPlayerView: View {
                     videoSize: videoSize
                 )
                 .frame(width: fullSize.width, height: fullSize.height)
-                .onChange(of: aspectMode) { _, mode in
+                .compatOnChange(of: aspectMode) { _, mode in
                     app.cinemaSession.aspectMode = mode
                 }
 
@@ -2059,7 +2059,7 @@ struct CinemaPlayerView: View {
                                     .font(.title.weight(.bold))
                                     .foregroundStyle(.white)
                                     .offset(x: host.isPlaying ? 0 : 2)
-                                    .contentTransition(.symbolEffect(.replace))
+                                    .compatContentTransitionSymbolReplace()
                                     .frame(width: 68, height: 68)
                                     .meinePlayerGlass(in: orbShape, cornerRadius: 999, tone: .orb, interactive: true)
                             }
@@ -2080,7 +2080,7 @@ struct CinemaPlayerView: View {
                                     .font(.caption.weight(.semibold))
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 9)
-                                    .presentationCompactAdaptation(.popover)
+                                    .compatPresentationCompactAdaptationPopover()
                                     .meineSheetPresentation()
                             }
 
@@ -2773,6 +2773,31 @@ struct CinemaPlayerView: View {
                         Label("Sửa SRT", systemImage: "pencil.line")
                     }
                     .buttonStyle(MeineButtonStyle(.secondary, fullWidth: false))
+                }
+
+                if !activeCues.isEmpty {
+                    Button {
+                        HapticTap.medium()
+                        TranslationHubManager.shared.registerGatewayConfigProvider { app.aiConfig }
+                        let units = activeCues.map(\.text)
+                        let stamps = activeCues.map { cue in
+                            "\(TranslationHubManager.formatSRTTimestamp(cue.start)) --> \(TranslationHubManager.formatSRTTimestamp(cue.end))"
+                        }
+                        TranslationHubManager.shared.enqueueJob(
+                            kind: .movie,
+                            title: activeItem.title,
+                            subtitle: "Phụ đề · \(activeCues.count) câu",
+                            units: units,
+                            timestamps: stamps,
+                            sourceID: sourceID,
+                            itemID: activeItem.id,
+                            bilingual: TranslationHubManager.shared.bilingualSubtitles
+                        )
+                        app.showHUD("Đã gửi phụ đề vào Ổ dịch thuật chạy nền")
+                    } label: {
+                        Label("Đẩy phụ đề vào Ổ dịch thuật chạy nền", systemImage: "character.bubble.fill")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                 }
             }
             .padding(14)
@@ -4654,7 +4679,7 @@ struct CinemaPlayerView: View {
     // MARK: - OpenSubtitles Live Search Sheet
 
     private var openSubtitlesSheet: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(alignment: .leading, spacing: 12) {
                 SheetFeedbackBanner()
                 HStack(spacing: 8) {
@@ -4707,7 +4732,7 @@ struct CinemaPlayerView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .compatPresentationDetents([.medium, .large])
     }
 
     // MARK: - AI Long-Movie Subtitle Translation Sheet (Context-Locked & Checkpoint-Resumable)
@@ -4718,7 +4743,7 @@ struct CinemaPlayerView: View {
             cuesList.filter { subtitleTranslator.translatedByCueID[$0.id]?.isEmpty == false }.suffix(4)
         )
 
-        return NavigationStack {
+        return CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     SheetFeedbackBanner()
@@ -5082,30 +5107,28 @@ struct CinemaPlayerView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Xưng hô & Văn phong")
                             .font(.subheadline.weight(.semibold))
-                        TextField(
+                        CompatMultilineTextField(
                             "Quy tắc xưng hô…",
                             text: Binding(
                                 get: { subtitleTranslator.pronounRules },
                                 set: { subtitleTranslator.pronounRules = $0 }
-                            ),
-                            axis: .vertical
+                            )
                         )
-                        .lineLimit(2...4)
+                        .compatLineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { subtitleTranslator.saveContextMetadata() }
 
                         Text("Bối cảnh phim")
                             .font(.subheadline.weight(.semibold))
                             .padding(.top, 2)
-                        TextField(
+                        CompatMultilineTextField(
                             "Tóm tắt bối cảnh…",
                             text: Binding(
                                 get: { subtitleTranslator.synopsis },
                                 set: { subtitleTranslator.synopsis = $0 }
-                            ),
-                            axis: .vertical
+                            )
                         )
-                        .lineLimit(2...5)
+                        .compatLineLimit(2...5)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { subtitleTranslator.saveContextMetadata() }
                     }
@@ -5246,7 +5269,7 @@ struct CinemaPlayerView: View {
                 ShareSheet(items: [exported.url])
             }
         }
-        .presentationDetents([.large])
+        .compatPresentationDetents([.large])
     }
 
     // MARK: - Custom Cinema Color Grading Preset Studio (Live Preview + Create / Edit / Attach Per-Movie)
@@ -5297,7 +5320,7 @@ struct CinemaPlayerView: View {
                 Text("Mọi phim").tag(false)
             }
             .pickerStyle(.segmented)
-            .onChange(of: colorAttachPerMovie) { _, perMovie in
+            .compatOnChange(of: colorAttachPerMovie) { _, perMovie in
                 if app.cinemaColorPreset(id: current.id) != nil {
                     app.assignCinemaColorPreset(presetID: current.id, forSeriesKey: activeSeriesKey, applyGlobally: !perMovie)
                 }
@@ -5527,7 +5550,7 @@ struct CinemaPlayerView: View {
                         Toggle("Ánh màu", isOn: $colorTintEnabled)
                             .font(.caption.weight(.medium))
                             .tint(app.theme.filledAccentColor)
-                            .onChange(of: colorTintEnabled) { _, on in
+                            .compatOnChange(of: colorTintEnabled) { _, on in
                                 mutateDraftPreset {
                                     $0.tintHex = on ? colorTintPicker.toHexString() : nil
                                     $0.tintStrength = on ? max($0.tintStrength, 0.12) : 0.0
@@ -5536,7 +5559,7 @@ struct CinemaPlayerView: View {
                         if colorTintEnabled {
                             ColorPicker("", selection: $colorTintPicker, supportsOpacity: false)
                                 .labelsHidden()
-                                .onChange(of: colorTintPicker) { _, newColor in
+                                .compatOnChange(of: colorTintPicker) { _, newColor in
                                     mutateDraftPreset {
                                         $0.tintHex = newColor.toHexString()
                                         $0.tintStrength = max($0.tintStrength, 0.10)
@@ -6509,7 +6532,7 @@ struct CinemaPlayerView: View {
         }
         // Coalesce rapid ±10s taps over 160ms so 4 rapid taps fire ONE clean Range jump instead of 4 conflicting seeks!
         quickSeekDebounceTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(160))
+            try? await Task.compatSleep(milliseconds: 160)
             guard !Task.isCancelled else { return }
             host.seek(to: target, tolerance: CMTime(seconds: 2.5, preferredTimescale: 600))
             quickSeekDebounceTask = nil
@@ -6775,7 +6798,7 @@ struct CinemaPlayerView: View {
         }()
         let useGrid = !isLiveChannel && episodeDrawerGridMode && filtered.count >= 4
 
-        return NavigationStack {
+        return CompatNavigationStack {
             VStack(spacing: 0) {
                 if editions.count > 1 {
                     let uniqueEditions = Self.deduplicatedStrings(editions)
@@ -6961,9 +6984,9 @@ struct CinemaPlayerView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationCornerRadius(28)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationDragIndicator(.visible)
+        .compatPresentationCornerRadius(28)
         .meineSheetPresentation()
     }
 
@@ -7369,14 +7392,14 @@ struct CinemaPlayerView: View {
                     torrStatsTask = Task {
                         while !Task.isCancelled {
                             if !host.isPlaying && !host.isOpeningStream && !host.isBuffering {
-                                try? await Task.sleep(for: .seconds(3))
+                                try? await Task.compatSleep(seconds: 3)
                                 continue
                             }
                             if let stat = await TorrServerEngine.cacheStats(hash: pollHash, config: torrCfg) {
                                 guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { break }
                                 torrStatsLabel = stat.summaryLabel
                             }
-                            try? await Task.sleep(for: .seconds(3))
+                            try? await Task.compatSleep(seconds: 3)
                         }
                     }
                 } catch {
@@ -7451,14 +7474,14 @@ struct CinemaPlayerView: View {
                         torrStatsTask = Task {
                             while !Task.isCancelled {
                                 if !host.isPlaying && !host.isOpeningStream && !host.isBuffering {
-                                    try? await Task.sleep(for: .seconds(3))
+                                    try? await Task.compatSleep(seconds: 3)
                                     continue
                                 }
                                 if let stat = await TorrServerEngine.cacheStats(hash: pollHash, config: torrCfg) {
                                     guard !Task.isCancelled, bootGeneration == gen, activeItem.id == targetID else { break }
                                     torrStatsLabel = stat.summaryLabel
                                 }
-                                try? await Task.sleep(for: .seconds(3))
+                                try? await Task.compatSleep(seconds: 3)
                             }
                         }
                     } catch {
@@ -8286,7 +8309,7 @@ struct CinemaPlayerView: View {
                 await readNaturalSize()
             }
             if !targetIsLive, !ProcessInfo.processInfo.isLowPowerModeEnabled, let nextEp = cachedNextEpisode {
-                try? await Task.sleep(for: .seconds(3.5))
+                try? await Task.compatSleep(seconds: 3.5)
                 guard !Task.isCancelled, bootGeneration == gen else { return }
                 await EpisodeStreamPrewarmCache.shared.prewarm(item: nextEp, prewarmHLS: false)
             }
@@ -8562,7 +8585,7 @@ struct CinemaPlayerView: View {
         if isLiveChannel {
             // Coalesce rapid Prev/Next channel zapping by 150ms so 5 rapid taps open ONLY the final channel!
             zapDebounceTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(150))
+                try? await Task.compatSleep(milliseconds: 150)
                 guard !Task.isCancelled, activeItem.id == next.id else { return }
                 zapDebounceTask = nil
                 boot(for: next)
@@ -9958,13 +9981,13 @@ struct CinemaPlayerView: View {
     private func lockLandscape() {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
         landscapeLocked = true
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+        scene.compatRequestOrientation(.landscapeRight)
     }
 
     private func unlockOrientation() {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
         landscapeLocked = false
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .all)) { _ in }
+        scene.compatRequestOrientation(.all)
     }
 
     private func togglePiP() {
@@ -11014,23 +11037,21 @@ private struct CinemaTouchGestureSurface: UIViewRepresentable {
 }
 
 @MainActor
-@Observable
-final class CinemaPlaybackClock {
-    var seconds: Double = 0
-    var length: Double = 0
-    var bufferedSeconds: Double = 0
-    var isSliderScrubbing: Bool = false
+final class CinemaPlaybackClock: ObservableObject {
+    @Published var seconds: Double = 0
+    @Published var length: Double = 0
+    @Published var bufferedSeconds: Double = 0
+    @Published var isSliderScrubbing: Bool = false
 }
 
 @MainActor
-@Observable
-private final class CinemaScrubOverlayState {
-    var label: String? = nil
-    var thumbnail: UIImage? = nil
-    @ObservationIgnored var target: Double? = nil
-    @ObservationIgnored var lastThumbRequestSecond: Double = -10
-    @ObservationIgnored var pendingSeconds: Double? = nil
-    @ObservationIgnored var pumpTask: Task<Void, Never>? = nil
+private final class CinemaScrubOverlayState: ObservableObject {
+    @Published var label: String? = nil
+    @Published var thumbnail: UIImage? = nil
+    var target: Double? = nil
+    var lastThumbRequestSecond: Double = -10
+    var pendingSeconds: Double? = nil
+    var pumpTask: Task<Void, Never>? = nil
 
     func clear() {
         pumpTask?.cancel()
@@ -11823,7 +11844,7 @@ private struct CinemaTimelineScrubber: View {
                         .frame(width: thumbW, height: thumbH)
                         .shadow(color: Color.black.opacity(0.45), radius: isScrubbing ? 6 : 2, y: 1)
                         .offset(x: min(max(thumbX - thumbW * 0.5, 0), max(0, width - thumbW)))
-                        .animation(.spring(duration: 0.18, bounce: 0.2), value: isScrubbing)
+                        .animation(.compatSpring(duration: 0.18, bounce: 0.2), value: isScrubbing)
                 }
                 .frame(height: 44)
                 .contentShape(Rectangle())
@@ -11910,16 +11931,16 @@ private struct CinemaTimelineScrubber: View {
                         }
                 )
             }
-            .onChange(of: isDragGestureActive) { _, active in
+            .compatOnChange(of: isDragGestureActive) { _, active in
                 if !active && isScrubbing {
                     cancelActiveScrubWithoutSeek()
                 }
             }
-            .onChange(of: episodeID) { _, _ in
+            .compatOnChange(of: episodeID) { _, _ in
                 previewFrame = nil
                 lastRequestedBucket = -1
             }
-            .onChange(of: fallbackPosterURL) { _, _ in
+            .compatOnChange(of: fallbackPosterURL) { _, _ in
                 previewFrame = nil
                 lastRequestedBucket = -1
             }
@@ -12226,7 +12247,7 @@ private struct CinemaSkipMarkersEditor: View {
         .onAppear {
             syncDraftsFromSaved()
         }
-        .onChange(of: savedMarkers) { _, _ in
+        .compatOnChange(of: savedMarkers) { _, _ in
             // Only overwrite drafts when user isn't actively typing in a field
             if focusedField == nil {
                 syncDraftsFromSaved()
@@ -12537,8 +12558,7 @@ private final class CinemaLegibleOutputDelegate: NSObject, AVPlayerItemLegibleOu
 }
 
 @MainActor
-@Observable
-final class CinemaPlaybackHost {
+final class CinemaPlaybackHost: ObservableObject {
     struct AudioTrackChoice: Identifiable, Equatable {
         let id: String
         let title: String
@@ -12552,15 +12572,15 @@ final class CinemaPlaybackHost {
     }
 
     let player = AVPlayer()
-    @ObservationIgnored let audioDSP = CinemaAudioDSPProcessor()
-    @ObservationIgnored let colorGradeBox = CinemaColorGradeBox()
-    var usingVLC = false
-    var usingWebPlayer = false
-    @ObservationIgnored weak var webBridge: CinemaWebVideoBridge? = nil
-    var isPlaying = false
-    var isMuted = false
-    var isOpeningStream = false
-    var isBuffering = false
+    let audioDSP = CinemaAudioDSPProcessor()
+    let colorGradeBox = CinemaColorGradeBox()
+    @Published var usingVLC = false
+    @Published var usingWebPlayer = false
+    weak var webBridge: CinemaWebVideoBridge? = nil
+    @Published var isPlaying = false
+    @Published var isMuted = false
+    @Published var isOpeningStream = false
+    @Published var isBuffering = false
 
     func syncWebBridgeState() {
         guard usingWebPlayer, let webBridge else { return }
@@ -12574,87 +12594,87 @@ final class CinemaPlaybackHost {
             liveLegibleSequence &+= 1
         }
     }
-    var vlcErrorOccurred = false
-    var hasLiveAudioTap = false
-    var hasLiveVideoComposition = false
-    var liveLegibleText: String = ""
-    var liveLegibleSequence: Int = 0
-    var mediaTrackRevision: Int = 0
-    var avUndecodableAudioDetected = false
-    @ObservationIgnored var preferEmbeddedLegibleAutoSelect = true
-    @ObservationIgnored private var loadedURLIsHLS = false
-    @ObservationIgnored private var loadedURLIsRemote = false
-    @ObservationIgnored private var loadedURLIsDriveStream = false
-    @ObservationIgnored private var loadedURLIsLive = false
-    @ObservationIgnored private var loadedUpstreamURL: URL? = nil
-    @ObservationIgnored private var audioTapLockedOut = false
-    @ObservationIgnored private var lockedOutAudioTapItemIDs: Set<ObjectIdentifier> = []
-    @ObservationIgnored private var lastSeekInitiatedAt: Date? = nil
-    @ObservationIgnored private var stablePlayingSince: Date? = nil
-    @ObservationIgnored private var didFastStartCurrentItem = false
-    @ObservationIgnored private var didRampBufferForCurrentItem = false
-    @ObservationIgnored private var inspectedReadyItemID: ObjectIdentifier? = nil
-    @ObservationIgnored private var avItemInspectionTask: Task<Void, Never>? = nil
-    @ObservationIgnored private nonisolated(unsafe) var avItemStallObserver: NSObjectProtocol? = nil
-    @ObservationIgnored private nonisolated(unsafe) var avItemFailedEndObserver: NSObjectProtocol? = nil
-    @ObservationIgnored private var avItemLikelyToKeepUpObserver: NSKeyValueObservation? = nil
-    @ObservationIgnored private var avItemStatusObserver: NSKeyValueObservation? = nil
-    @ObservationIgnored private var avItemLoadedRangesObserver: NSKeyValueObservation? = nil
-    @ObservationIgnored private var avLegibleOutput: AVPlayerItemLegibleOutput? = nil
-    @ObservationIgnored private let legibleDelegate = CinemaLegibleOutputDelegate()
-    @ObservationIgnored private var avAudibleGroup: AVMediaSelectionGroup? = nil
-    @ObservationIgnored private var avLegibleGroup: AVMediaSelectionGroup? = nil
-    @ObservationIgnored private var avStalledFlag = false
-    @ObservationIgnored private var avFailedEndFlag = false
-    @ObservationIgnored private var desiredRate: Float = 1.0
-    @ObservationIgnored private var subtitleDelaySeconds: Double = 0.0
-    @ObservationIgnored private var baseVolume: Float = 1.0
-    @ObservationIgnored private var sleepGain: Float = 1.0
-    @ObservationIgnored private var transitionGain: Float = 1.0
-    @ObservationIgnored private var dubbingGain: Float = 1.0
-    @ObservationIgnored private var currentAudioMode: CinemaAudioMode = .standard
-    @ObservationIgnored private var currentVolumeBoost: Double = 1.0
-    @ObservationIgnored private var currentPreampDB: Double = 0.0
-    @ObservationIgnored private weak var boundLayer: AVPlayerLayer?
-    @ObservationIgnored private var activeAsset: AVURLAsset?
-    @ObservationIgnored private var loadedPlayableURL: URL?
-    @ObservationIgnored private var loadedCustomHeaders: [String: String] = [:]
-    @ObservationIgnored private var loadedCleanHLSAds: Bool = true
-    @ObservationIgnored private var loadedUseInProcessHLSLoader: Bool = false
-    @ObservationIgnored private var hlsImageGeneratorUnsupported: Bool = false
-    @ObservationIgnored private var scrubPlayer: AVPlayer?
-    @ObservationIgnored private var scrubPlayerLayer: AVPlayerLayer?
-    @ObservationIgnored private var scrubVideoOutput: AVPlayerItemVideoOutput?
-    @ObservationIgnored private var scrubAssetURL: URL?
-    @ObservationIgnored private var scrubAudioDisabledForCurrentItem: Bool = false
-    @ObservationIgnored private var scrubIdleTeardownTask: Task<Void, Never>?
-    @ObservationIgnored private var scrubWarmupTask: Task<Void, Never>?
-    @ObservationIgnored private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
-    @ObservationIgnored private static let scrubCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
-    @ObservationIgnored private var imageGenerator: AVAssetImageGenerator?
-    @ObservationIgnored private var thumbnailCache: [Int: UIImage] = [:]
-    @ObservationIgnored private var thumbnailCacheOrder: [Int] = []
-    @ObservationIgnored private var thumbnailDecodeInFlight = false
-    @ObservationIgnored private var avVideoOutput: AVPlayerItemVideoOutput?
-    @ObservationIgnored let ocrBox = CinemaOCRGeneratorBox()
+    @Published var vlcErrorOccurred = false
+    @Published var hasLiveAudioTap = false
+    @Published var hasLiveVideoComposition = false
+    @Published var liveLegibleText: String = ""
+    @Published var liveLegibleSequence: Int = 0
+    @Published var mediaTrackRevision: Int = 0
+    @Published var avUndecodableAudioDetected = false
+    var preferEmbeddedLegibleAutoSelect = true
+    private var loadedURLIsHLS = false
+    private var loadedURLIsRemote = false
+    private var loadedURLIsDriveStream = false
+    private var loadedURLIsLive = false
+    private var loadedUpstreamURL: URL? = nil
+    private var audioTapLockedOut = false
+    private var lockedOutAudioTapItemIDs: Set<ObjectIdentifier> = []
+    private var lastSeekInitiatedAt: Date? = nil
+    private var stablePlayingSince: Date? = nil
+    private var didFastStartCurrentItem = false
+    private var didRampBufferForCurrentItem = false
+    private var inspectedReadyItemID: ObjectIdentifier? = nil
+    private var avItemInspectionTask: Task<Void, Never>? = nil
+    private nonisolated(unsafe) var avItemStallObserver: NSObjectProtocol? = nil
+    private nonisolated(unsafe) var avItemFailedEndObserver: NSObjectProtocol? = nil
+    private var avItemLikelyToKeepUpObserver: NSKeyValueObservation? = nil
+    private var avItemStatusObserver: NSKeyValueObservation? = nil
+    private var avItemLoadedRangesObserver: NSKeyValueObservation? = nil
+    private var avLegibleOutput: AVPlayerItemLegibleOutput? = nil
+    private let legibleDelegate = CinemaLegibleOutputDelegate()
+    private var avAudibleGroup: AVMediaSelectionGroup? = nil
+    private var avLegibleGroup: AVMediaSelectionGroup? = nil
+    private var avStalledFlag = false
+    private var avFailedEndFlag = false
+    private var desiredRate: Float = 1.0
+    private var subtitleDelaySeconds: Double = 0.0
+    private var baseVolume: Float = 1.0
+    private var sleepGain: Float = 1.0
+    private var transitionGain: Float = 1.0
+    private var dubbingGain: Float = 1.0
+    private var currentAudioMode: CinemaAudioMode = .standard
+    private var currentVolumeBoost: Double = 1.0
+    private var currentPreampDB: Double = 0.0
+    private weak var boundLayer: AVPlayerLayer?
+    private var activeAsset: AVURLAsset?
+    private var loadedPlayableURL: URL?
+    private var loadedCustomHeaders: [String: String] = [:]
+    private var loadedCleanHLSAds: Bool = true
+    private var loadedUseInProcessHLSLoader: Bool = false
+    private var hlsImageGeneratorUnsupported: Bool = false
+    private var scrubPlayer: AVPlayer?
+    private var scrubPlayerLayer: AVPlayerLayer?
+    private var scrubVideoOutput: AVPlayerItemVideoOutput?
+    private var scrubAssetURL: URL?
+    private var scrubAudioDisabledForCurrentItem: Bool = false
+    private var scrubIdleTeardownTask: Task<Void, Never>?
+    private var scrubWarmupTask: Task<Void, Never>?
+    private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
+    private static let scrubCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    private var imageGenerator: AVAssetImageGenerator?
+    private var thumbnailCache: [Int: UIImage] = [:]
+    private var thumbnailCacheOrder: [Int] = []
+    private var thumbnailDecodeInFlight = false
+    private var avVideoOutput: AVPlayerItemVideoOutput?
+    let ocrBox = CinemaOCRGeneratorBox()
     #if canImport(VLCKitSPM)
-    @ObservationIgnored let vlcPlayer = VLCMediaPlayer()
-    @ObservationIgnored private nonisolated(unsafe) var vlcStateObserver: NSObjectProtocol?
-    @ObservationIgnored private var vlcDrawableAttached = false
-    @ObservationIgnored private var pendingVLCPlay = false
-    @ObservationIgnored private var vlcPlayRequested = false
-    @ObservationIgnored private var vlcExpectedPlaying = false
-    @ObservationIgnored private var pendingVLCSeekSeconds: Double?
-    @ObservationIgnored private var vlcHasEverPlayed = false
-    @ObservationIgnored private var vlcFirstPlayedAt: Date?
-    @ObservationIgnored private var vlcLoadStartedAt: Date?
-    @ObservationIgnored private var vlcSessionToken: UInt64 = 0
-    @ObservationIgnored private var vlcHasSeenOpening = false
-    @ObservationIgnored private var vlcAudioConfiguredForSession = false
-    @ObservationIgnored private var vlcUserDeselectedAudio = false
-    @ObservationIgnored private var vlcPendingMedia: (token: UInt64, media: VLCMedia)? = nil
-    @ObservationIgnored private var vlcAwaitingStopToStart = false
-    @ObservationIgnored private nonisolated(unsafe) var vlcStopSettleWork: DispatchWorkItem? = nil
+    let vlcPlayer = VLCMediaPlayer()
+    private nonisolated(unsafe) var vlcStateObserver: NSObjectProtocol?
+    private var vlcDrawableAttached = false
+    private var pendingVLCPlay = false
+    private var vlcPlayRequested = false
+    private var vlcExpectedPlaying = false
+    private var pendingVLCSeekSeconds: Double?
+    private var vlcHasEverPlayed = false
+    private var vlcFirstPlayedAt: Date?
+    private var vlcLoadStartedAt: Date?
+    private var vlcSessionToken: UInt64 = 0
+    private var vlcHasSeenOpening = false
+    private var vlcAudioConfiguredForSession = false
+    private var vlcUserDeselectedAudio = false
+    private var vlcPendingMedia: (token: UInt64, media: VLCMedia)? = nil
+    private var vlcAwaitingStopToStart = false
+    private nonisolated(unsafe) var vlcStopSettleWork: DispatchWorkItem? = nil
     #endif
 
     var isLoadedURLHLS: Bool { loadedURLIsHLS }

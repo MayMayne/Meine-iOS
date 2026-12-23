@@ -7,7 +7,7 @@ import WebKit
 // MARK: - Native Reverse Image Search Studio (Hentai-Park Inspired)
 
 struct ReverseImageSearchView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     let initialImage: UIImage?
@@ -19,7 +19,7 @@ struct ReverseImageSearchView: View {
     @State private var normalizedCropRect: CGRect? = nil
     @State private var sourceImageURL: URL? = nil
 
-    @State private var photoPickerItem: PhotosPickerItem? = nil
+    @State private var photoPickerItem: CompatPhotosPickerItem? = nil
     @State private var showFileImporter = false
     @State private var showURLInput = false
     @State private var imageURLDraft = ""
@@ -69,7 +69,7 @@ struct ReverseImageSearchView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     imageStageCard
@@ -127,7 +127,7 @@ struct ReverseImageSearchView: View {
         .onDisappear {
             searchTask?.cancel()
         }
-        .onChange(of: photoPickerItem) { _, newItem in
+        .compatOnChange(of: photoPickerItem) { _, newItem in
             guard let newItem else { return }
             photoPickerItem = nil
             isLoadingInputImage = true
@@ -264,7 +264,7 @@ struct ReverseImageSearchView: View {
 
     private var sourcePickerRow: some View {
         HStack(spacing: 8) {
-            PhotosPicker(selection: $photoPickerItem, matching: .images) {
+            CompatPhotosPicker(selection: $photoPickerItem, matching: .images) {
                 sourceActionChip(symbol: "photo.on.rectangle", title: "Thư viện")
             }
             .buttonStyle(.plain)
@@ -676,7 +676,7 @@ struct ReverseImageSearchView: View {
     // MARK: - Auxiliary Sheets
 
     private var sauceNAOKeySheet: some View {
-        NavigationStack {
+        CompatNavigationStack {
             Form {
                 Section {
                     SecureField("Nhập SauceNAO API Key (tùy chọn)", text: $sauceNAOKeyDraft)
@@ -707,17 +707,17 @@ struct ReverseImageSearchView: View {
     }
 
     private func hitMetadataSheet(_ hit: ReverseSearchHit) -> some View {
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section("Kết quả từ \(hit.engine.displayName)") {
-                    LabeledContent("Tiêu đề", value: hit.title)
-                    if let sub = hit.subtitle { LabeledContent("Phụ đề", value: sub) }
-                    if let sim = hit.similarity { LabeledContent("Độ khớp", value: String(format: "%.1f%%", sim)) }
-                    if let page = hit.pageURL { LabeledContent("Liên kết", value: page) }
+                    CompatLabeledContent("Tiêu đề", value: hit.title)
+                    if let sub = hit.subtitle { CompatLabeledContent("Phụ đề", value: sub) }
+                    if let sim = hit.similarity { CompatLabeledContent("Độ khớp", value: String(format: "%.1f%%", sim)) }
+                    if let page = hit.pageURL { CompatLabeledContent("Liên kết", value: page) }
                 }
                 Section("Metadata chi tiết") {
                     ForEach(hit.extraMetadata.sorted(by: { $0.key < $1.key }), id: \.key) { key, val in
-                        LabeledContent(key, value: val)
+                        CompatLabeledContent(key, value: val)
                     }
                 }
             }
@@ -906,7 +906,7 @@ private struct ReverseImageCropSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 16) {
                 GeometryReader { geo in
                     let fitted = fittedImageFrame(imageSize: image.size, in: geo.size)
@@ -979,7 +979,7 @@ private struct ReverseImageCropSheet: View {
             .background(Color.black)
             .navigationTitle("Cắt khung tìm kiếm")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarColorScheme(.dark, for: .navigationBar)
+            .compatToolbarColorScheme(.dark, forNavigationBar: true)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Hủy") { dismiss() }
@@ -990,7 +990,7 @@ private struct ReverseImageCropSheet: View {
                         onApply(isFull ? nil : cropRect)
                         dismiss()
                     }
-                    .fontWeight(.bold)
+                    .compatFontWeight(.bold)
                 }
             }
         }
@@ -1113,7 +1113,7 @@ private struct ReverseSearchInteractiveWebView: View {
     let title: String
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             NonPersistentWebRepresentable(url: url)
                 .ignoresSafeArea(edges: .bottom)
                 .navigationTitle(title)

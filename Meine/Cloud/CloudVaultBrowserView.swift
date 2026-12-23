@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 // MARK: - Unified Cloud Storage Vault & PikPak Torrent-to-Stream Browser
 
 struct CloudVaultBrowserView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.openURL) private var openURL
 
     @State private var selectedProfileID: String?
@@ -33,8 +33,8 @@ struct CloudVaultBrowserView: View {
     @State private var itemToDelete: CloudStorageItem?
 
     // Extended Tools, Cross-Server Transfer & Local Checksum sheets
-    @State private var wifiServer = LocalWiFiWebDAVServer.shared
-    @State private var trashManager = LocalTrashManager.shared
+    @ObservedObject private var wifiServer = LocalWiFiWebDAVServer.shared
+    @ObservedObject private var trashManager = LocalTrashManager.shared
     @State private var activeToolSheet: CloudToolSheet?
     @State private var crossServerCopyTarget: CrossServerTransferRequest?
     @State private var checksumTarget: LocalChecksumRequest?
@@ -150,14 +150,14 @@ struct CloudVaultBrowserView: View {
             }
             Task { await reloadCurrentDirectory() }
         }
-        .onChange(of: selectedProfileID) { _, _ in
+        .compatOnChange(of: selectedProfileID) { _, _ in
             pathStack = [("Gốc", "")]
             items = []
             quota = nil
             errorMessage = nil
             Task { await reloadCurrentDirectory() }
         }
-        .onChange(of: app.pendingMagnetURL, initial: true) { _, incoming in
+        .compatOnChange(of: app.pendingMagnetURL, initial: true) { _, incoming in
             guard let incoming, !incoming.isEmpty else { return }
             magnetInput = incoming
             app.pendingMagnetURL = nil
@@ -171,21 +171,21 @@ struct CloudVaultBrowserView: View {
             }
             Task { await reloadCurrentDirectory() }
         }) {
-            NavigationStack {
+            CompatNavigationStack {
                 LinkedStorageSettingsView()
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button("Xong") { showManageStorageSheet = false }
-                                .fontWeight(.semibold)
+                                .compatFontWeight(.semibold)
                         }
                     }
             }
-            .environment(app)
+            .injectMeineEnvironment(app)
         }
         .sheet(item: $activeToolSheet, onDismiss: {
             Task { await reloadCurrentDirectory() }
         }) { tool in
-            NavigationStack {
+            CompatNavigationStack {
                 Group {
                     switch tool {
                     case .wifiServer:
@@ -199,11 +199,11 @@ struct CloudVaultBrowserView: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Đóng") { activeToolSheet = nil }
-                            .fontWeight(.semibold)
+                            .compatFontWeight(.semibold)
                     }
                 }
             }
-            .environment(app)
+            .injectMeineEnvironment(app)
         }
         .sheet(item: $crossServerCopyTarget, onDismiss: {
             Task { await reloadCurrentDirectory() }
@@ -215,11 +215,11 @@ struct CloudVaultBrowserView: View {
                 fileName: req.item.name,
                 fileSize: req.item.sizeBytes
             )
-            .environment(app)
+            .injectMeineEnvironment(app)
         }
         .sheet(item: $checksumTarget) { req in
             FileChecksumSheet(fileURL: req.url)
-                .environment(app)
+                .injectMeineEnvironment(app)
         }
         .sheet(isPresented: $showPikPakSignIn) {
             if let pikpakStartURL = URL(string: "https://mypikpak.com/drive/all") {

@@ -1,7 +1,7 @@
 import Compression
 import CryptoKit
 import Foundation
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -99,16 +99,15 @@ enum LocalTrashError: LocalizedError {
 }
 
 @MainActor
-@Observable
-final class LocalTrashManager {
+final class LocalTrashManager: ObservableObject {
     static let shared = LocalTrashManager()
     nonisolated static let retentionDays: Int = 30
 
-    private(set) var entries: [TrashEntry] = []
+    @Published private(set) var entries: [TrashEntry] = []
 
-    @ObservationIgnored private let trashRootURL: URL
-    @ObservationIgnored private let itemsRootURL: URL
-    @ObservationIgnored private let manifestURL: URL
+    private let trashRootURL: URL
+    private let itemsRootURL: URL
+    private let manifestURL: URL
 
     var totalTrashBytes: Int64 {
         entries.reduce(0) { $0 + max(0, $1.sizeBytes) }
@@ -1553,8 +1552,8 @@ private extension Data {
 // MARK: - TrashBinView (30-Day Soft-Delete Recovery UI)
 
 struct TrashBinView: View {
-    @Environment(AppModel.self) private var app
-    @State private var trash = LocalTrashManager.shared
+    @EnvironmentObject private var app: AppModel
+    @ObservedObject private var trash = LocalTrashManager.shared
     @State private var showEmptyConfirm = false
     @State private var pendingPermanentDelete: TrashEntry?
     @State private var statusBanner: String?
@@ -1654,7 +1653,7 @@ struct TrashBinView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Thùng rác")
@@ -1830,7 +1829,7 @@ struct TrashBinView: View {
 // MARK: - FileChecksumSheet (Streaming MD5 / SHA-1 / SHA-256 / SHA-512 / CRC32 + Verify Badge)
 
 struct FileChecksumSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     let fileURL: URL
@@ -1842,7 +1841,7 @@ struct FileChecksumSheet: View {
     @State private var copiedAlgorithm: String?
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     fileInfoHeader
@@ -1867,13 +1866,13 @@ struct FileChecksumSheet: View {
                 }
                 .padding(16)
             }
-            .scrollContentBackground(.hidden)
+            .compatScrollContentBackground(.hidden)
             .navigationTitle("Mã kiểm tra (Checksum)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Xong") { dismiss() }
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                 }
             }
         }
@@ -2100,13 +2099,13 @@ struct LocalFileEntry: Identifiable, Hashable, Sendable {
 }
 
 struct LocalFileManagerView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @AppStorage("meine.files.showHidden") private var showHiddenFiles: Bool = false
 
     let initialDirectory: URL?
     let externalExtractHandler: ExternalArchiveExtractHook?
 
-    @State private var trash = LocalTrashManager.shared
+    @ObservedObject private var trash = LocalTrashManager.shared
     @State private var activeRootKind: QuickRootKind = .documents
     @State private var currentRootURL: URL = Self.documentsRootURL()
     @State private var currentDirectory: URL = Self.documentsRootURL()
@@ -2230,13 +2229,13 @@ struct LocalFileManagerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Quản lý Tệp")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
-        .navigationDestination(isPresented: $showTrashDestination) {
+        .compatNavigationDestination(isPresented: $showTrashDestination) {
             TrashBinView()
         }
         .toolbar {
@@ -2286,7 +2285,7 @@ struct LocalFileManagerView: View {
             trash.purgeExpiredItems()
             reloadDirectory()
         }
-        .onChange(of: showHiddenFiles) { _, _ in
+        .compatOnChange(of: showHiddenFiles) { _, _ in
             reloadDirectory()
         }
         .alert("Tạo thư mục mới", isPresented: $showNewFolderAlert) {
@@ -2321,7 +2320,7 @@ struct LocalFileManagerView: View {
         ) {
             if let url = checksumTargetURL {
                 FileChecksumSheet(fileURL: url)
-                    .environment(app)
+                    .injectMeineEnvironment(app)
             }
         }
         .sheet(item: $compressTarget) { target in
@@ -2335,7 +2334,7 @@ struct LocalFileManagerView: View {
                 fileName: target.name,
                 fileSize: target.sizeBytes
             )
-            .environment(app)
+            .injectMeineEnvironment(app)
         }
     }
 
@@ -2656,7 +2655,7 @@ struct LocalFileManagerView: View {
                         Label("Sao chép / Di chuyển lên Server", systemImage: "arrow.left.arrow.right.circle")
                     }
 
-                    ShareLink(item: entry.url) {
+                    CompatShareLink(item: entry.url) {
                         Label("Chia sẻ tệp", systemImage: "square.and.arrow.up")
                     }
                 }
@@ -2697,7 +2696,7 @@ struct LocalFileManagerView: View {
     }
 
     private func compressOptionsSheet(for target: LocalFileEntry) -> some View {
-        NavigationStack {
+        CompatNavigationStack {
             Form {
                 Section("Mục cần nén") {
                     HStack(spacing: 10) {
@@ -2743,11 +2742,11 @@ struct LocalFileManagerView: View {
                         compressTarget = nil
                         startCompression(target: target, format: chosenFormat, splitMB: chosenMB)
                     }
-                    .fontWeight(.semibold)
+                    .compatFontWeight(.semibold)
                 }
             }
         }
-        .presentationDetents([.medium])
+        .compatPresentationDetents([.medium])
     }
 
     // MARK: - Actions

@@ -6171,7 +6171,7 @@ extension DrivePublicResolver {
                 guard let (data, response) = try? await MeineNetwork.apiSession.data(for: req),
                       let http = response as? HTTPURLResponse else {
                     if attempt == 0 {
-                        try? await Task.sleep(for: .milliseconds(250))
+                        try? await Task.compatSleep(milliseconds: 250)
                         continue
                     }
                     return nil
@@ -6180,7 +6180,7 @@ extension DrivePublicResolver {
                     sawRateLimit = true
                     if attempt == 0 {
                         let jitterMs = Int.random(in: 380...760)
-                        try? await Task.sleep(for: .milliseconds(jitterMs))
+                        try? await Task.compatSleep(milliseconds: jitterMs)
                         continue
                     }
                     return nil

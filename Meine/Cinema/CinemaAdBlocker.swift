@@ -2,7 +2,7 @@ import AVFoundation
 import CryptoKit
 import Foundation
 import Network
-import Observation
+import Combine
 import UIKit
 import UniformTypeIdentifiers
 import Vision
@@ -7863,10 +7863,9 @@ struct BurnInAdSuggestion: Equatable, Sendable {
 }
 
 @MainActor
-@Observable
-final class CinemaBurnInAdDetector {
-    var suggestion: BurnInAdSuggestion?
-    var ignoredWatermarks: Set<String> = []
+final class CinemaBurnInAdDetector: ObservableObject {
+    @Published var suggestion: BurnInAdSuggestion? = nil
+    @Published var ignoredWatermarks: Set<String> = []
     private var lastProbeTime: Date = .distantPast
     private var cooldownUntil: Date = .distantPast
     private var isProbing = false

@@ -1,35 +1,34 @@
 import AVFoundation
 import Foundation
-import Observation
+import Combine
 
 /// Live Movie Subtitle Dubbing Driver supporting Offline `AVSpeechSynthesizer` and AI Gateway TTS
 /// with 3-cue lookahead prefetching, automatic adaptive catch-up speed, and ducking callbacks.
 @MainActor
-@Observable
-final class SubtitleTTSDriver {
-    var isEnabled: Bool = false
-    var useAI: Bool = false
-    var baseRate: Double = 1.0
-    var duckingGain: Float = 0.25
-    var offlineVoiceID: String = ""
-    var isSpeaking: Bool = false
-    var lastError: String? = nil
+final class SubtitleTTSDriver: ObservableObject {
+    @Published var isEnabled: Bool = false
+    @Published var useAI: Bool = false
+    @Published var baseRate: Double = 1.0
+    @Published var duckingGain: Float = 0.25
+    @Published var offlineVoiceID: String = ""
+    @Published var isSpeaking: Bool = false
+    @Published var lastError: String? = nil
 
-    @ObservationIgnored var onDuckingChanged: (@MainActor (Float) -> Void)?
+    var onDuckingChanged: (@MainActor (Float) -> Void)?
 
-    @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
-    @ObservationIgnored private let delegateProxy = SpeechDelegateProxy()
-    @ObservationIgnored private var audioPlayer: AVAudioPlayer?
-    @ObservationIgnored private var aiSpeakTask: Task<Void, Never>?
-    @ObservationIgnored private var activeGeneration: Int = 0
-    @ObservationIgnored private var activeUtteranceID: ObjectIdentifier? = nil
-    @ObservationIgnored private var activeAudioPlayerID: ObjectIdentifier? = nil
-    @ObservationIgnored private var lastSpokenCueID: Int? = nil
+    private let synthesizer = AVSpeechSynthesizer()
+    private let delegateProxy = SpeechDelegateProxy()
+    private var audioPlayer: AVAudioPlayer?
+    private var aiSpeakTask: Task<Void, Never>?
+    private var activeGeneration: Int = 0
+    private var activeUtteranceID: ObjectIdentifier? = nil
+    private var activeAudioPlayerID: ObjectIdentifier? = nil
+    private var lastSpokenCueID: Int? = nil
 
     // Bounded LRU cache (max 24 audio clips) + in-flight dedup for AI lookahead prefetching
-    @ObservationIgnored private var aiAudioCache: [String: Data] = [:]
-    @ObservationIgnored private var aiAudioOrder: [String] = []
-    @ObservationIgnored private var prefetchTasks: [String: Task<Void, Never>] = [:]
+    private var aiAudioCache: [String: Data] = [:]
+    private var aiAudioOrder: [String] = []
+    private var prefetchTasks: [String: Task<Void, Never>] = [:]
 
     init() {
         delegateProxy.onUtteranceEnded = { [weak self] uid in
@@ -163,7 +162,7 @@ final class SubtitleTTSDriver {
         }
     }
 
-    @ObservationIgnored private var lastSpokenLiveKey: String? = nil
+    private var lastSpokenLiveKey: String? = nil
 
     /// Speaks a live streaming caption (from Live Audio STT or Live Hardsub OCR) using AI or Offline TTS.
     func speakLiveCaption(
@@ -360,7 +359,7 @@ final class SubtitleTTSDriver {
                     guard effectiveCfg.provider == .localOnDevice else {
                         throw error
                     }
-                    try? await Task.sleep(for: .milliseconds(120))
+                    try? await Task.compatSleep(milliseconds: 120)
                     guard !Task.isCancelled, self.activeGeneration == generation else { return }
                     data = try await synthesizeOnce()
                 }

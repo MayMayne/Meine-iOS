@@ -4,7 +4,7 @@ import CoreImage
 import CryptoKit
 import Foundation
 import MediaPlayer
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 
@@ -169,8 +169,7 @@ private final class ShortsPiPDelegateProxy: NSObject, AVPictureInPictureControll
 /// `ShortsPlayerSurfaceView` (`layerClass == AVPlayerLayer.self`) that reparents cleanly between
 /// the active vertical card and a full-opacity `90x160` PiP dock behind the app background.
 @MainActor
-@Observable
-final class ShortsPlayerPool {
+final class ShortsPlayerPool: ObservableObject {
     static let shared = ShortsPlayerPool()
     private static let maxStandbySlots = 2
 
@@ -220,11 +219,11 @@ final class ShortsPlayerPool {
         }
     }
 
-    @ObservationIgnored private var activePlayer: AVPlayer
-    @ObservationIgnored private var warmSlots: [WarmSlot] = []
-    @ObservationIgnored let surfaceView: ShortsPlayerSurfaceView
+    private var activePlayer: AVPlayer
+    private var warmSlots: [WarmSlot] = []
+    let surfaceView: ShortsPlayerSurfaceView
     var playerLayer: AVPlayerLayer { surfaceView.playerLayer }
-    @ObservationIgnored let pipAnchorView: UIView = {
+    let pipAnchorView: UIView = {
         let v = UIView(frame: CGRect(x: 0, y: 0, width: 90, height: 160))
         v.backgroundColor = .clear
         v.isUserInteractionEnabled = false
@@ -232,74 +231,74 @@ final class ShortsPlayerPool {
         return v
     }()
 
-    @ObservationIgnored let audioDSP = CinemaAudioDSPProcessor()
+    let audioDSP = CinemaAudioDSPProcessor()
 
-    var isPiPActive: Bool = false
-    var isPiPPossible: Bool = false
-    var pendingPiPStart: Bool = false
-    var isFullscreenRestorePresented: Bool = false
-    var isActiveFrameReady: Bool = false
-    var warmPreviewRevision: UInt64 = 0
-    var activeSourceID: SourceID? = nil
-    var activeFeedItems: [CatalogItem] = []
-    var activeFeedEntries: [ShortFeedEntry] = []
-    var activeItemID: String? = nil
-    var activeLockedSeriesTitle: String? = nil
+    @Published var isPiPActive: Bool = false
+    @Published var isPiPPossible: Bool = false
+    @Published var pendingPiPStart: Bool = false
+    @Published var isFullscreenRestorePresented: Bool = false
+    @Published var isActiveFrameReady: Bool = false
+    @Published var warmPreviewRevision: UInt64 = 0
+    @Published var activeSourceID: SourceID? = nil
+    @Published var activeFeedItems: [CatalogItem] = []
+    @Published var activeFeedEntries: [ShortFeedEntry] = []
+    @Published var activeItemID: String? = nil
+    @Published var activeLockedSeriesTitle: String? = nil
 
-    @ObservationIgnored var activeNavigationToken: UUID? = nil
-    @ObservationIgnored private(set) var lastAttachPreservedPosition: Bool = false
-    @ObservationIgnored private var activeLoader: ShortsCachingResourceLoader?
-    @ObservationIgnored private var activeEntryID: String?
-    @ObservationIgnored private var activeURL: URL?
-    @ObservationIgnored private var activeLoadedIsHLS: Bool = false
-    @ObservationIgnored private var activeAudioTapLockedOut: Bool = false
-    @ObservationIgnored private var audioSessionNeedsReapply: Bool = true
-    @ObservationIgnored private var lockedOutAudioTapItemIDs: Set<ObjectIdentifier> = []
-    @ObservationIgnored private var currentVolume: Float = 1.0
-    @ObservationIgnored private var activeVolumeBoost: Double = 1.0
-    @ObservationIgnored private var activePreampDB: Double = 0.0
-    @ObservationIgnored private let loaderQueue = DispatchQueue(label: "app.meine.shorts.loader")
-    @ObservationIgnored private var activeItemStatusObs: NSKeyValueObservation?
-    @ObservationIgnored private var readyForDisplayObs: NSKeyValueObservation?
-    @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var failedEndObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var backgroundObserver: NSObjectProtocol?
-    @ObservationIgnored private var pipController: AVPictureInPictureController?
-    @ObservationIgnored private var pipDelegateProxy: ShortsPiPDelegateProxy?
-    @ObservationIgnored private var pipPossibleObs: NSKeyValueObservation?
-    @ObservationIgnored private var pipActiveObs: NSKeyValueObservation?
-    @ObservationIgnored private var timeControlObs: NSKeyValueObservation?
-    @ObservationIgnored private var allowInlineAutoPiP: Bool = false
-    @ObservationIgnored private var pendingPiPStartDeadline: Date?
-    @ObservationIgnored private var pendingPiPRestoreCompletion: ((Bool) -> Void)?
-    @ObservationIgnored private var preferredRate: Float = 1.0
-    @ObservationIgnored private var attachGeneration: UInt64 = 0
-    @ObservationIgnored private var attachTask: Task<Void, Never>?
-    @ObservationIgnored private var pendingAttachEntryID: String?
-    @ObservationIgnored private var pendingResolveEntryID: String?
-    @ObservationIgnored private var activeItemIsPrerolledOrResume: Bool = false
-    @ObservationIgnored private var frameReadyGraceGeneration: UInt64 = 0
-    @ObservationIgnored private var frameReadyGraceDeadline: Date = .distantPast
-    @ObservationIgnored private var frameReadyGraceTask: Task<Void, Never>?
-    @ObservationIgnored private weak var boundCanvas: ShortsPlayerCanvas?
-    @ObservationIgnored private var preferredGravity: AVLayerVideoGravity = .resizeAspectFill
-    @ObservationIgnored private var aspectTask: Task<Void, Never>?
-    @ObservationIgnored private var previewGenerator: AVAssetImageGenerator?
-    @ObservationIgnored private var previewGeneratorAsset: AVAsset?
-    @ObservationIgnored private var previewCache: [Int: UIImage] = [:]
-    @ObservationIgnored private var previewCacheOrder: [Int] = []
-    @ObservationIgnored private var shortsScrubPlayer: AVPlayer?
-    @ObservationIgnored private var shortsScrubLayer: AVPlayerLayer?
-    @ObservationIgnored private var shortsScrubOutput: AVPlayerItemVideoOutput?
-    @ObservationIgnored private var shortsScrubAssetURL: URL?
-    @ObservationIgnored private var shortsScrubIdleTask: Task<Void, Never>?
-    @ObservationIgnored private static let shortsScrubCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
-    @ObservationIgnored var autoLoop: Bool = true
-    @ObservationIgnored var onPlayToEnd: (@MainActor () -> Void)?
-    @ObservationIgnored var onAutoLoopSeek: (@MainActor () -> Void)?
-    @ObservationIgnored var onItemFailed: (@MainActor (_ entryID: String?, _ message: String) -> Void)?
+    var activeNavigationToken: UUID? = nil
+    private(set) var lastAttachPreservedPosition: Bool = false
+    private var activeLoader: ShortsCachingResourceLoader?
+    private var activeEntryID: String?
+    private var activeURL: URL?
+    private var activeLoadedIsHLS: Bool = false
+    private var activeAudioTapLockedOut: Bool = false
+    private var audioSessionNeedsReapply: Bool = true
+    private var lockedOutAudioTapItemIDs: Set<ObjectIdentifier> = []
+    private var currentVolume: Float = 1.0
+    private var activeVolumeBoost: Double = 1.0
+    private var activePreampDB: Double = 0.0
+    private let loaderQueue = DispatchQueue(label: "app.meine.shorts.loader")
+    private var activeItemStatusObs: NSKeyValueObservation?
+    private var readyForDisplayObs: NSKeyValueObservation?
+    private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var failedEndObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var backgroundObserver: NSObjectProtocol?
+    private var pipController: AVPictureInPictureController?
+    private var pipDelegateProxy: ShortsPiPDelegateProxy?
+    private var pipPossibleObs: NSKeyValueObservation?
+    private var pipActiveObs: NSKeyValueObservation?
+    private var timeControlObs: NSKeyValueObservation?
+    private var allowInlineAutoPiP: Bool = false
+    private var pendingPiPStartDeadline: Date?
+    private var pendingPiPRestoreCompletion: ((Bool) -> Void)?
+    private var preferredRate: Float = 1.0
+    private var attachGeneration: UInt64 = 0
+    private var attachTask: Task<Void, Never>?
+    private var pendingAttachEntryID: String?
+    private var pendingResolveEntryID: String?
+    private var activeItemIsPrerolledOrResume: Bool = false
+    private var frameReadyGraceGeneration: UInt64 = 0
+    private var frameReadyGraceDeadline: Date = .distantPast
+    private var frameReadyGraceTask: Task<Void, Never>?
+    private weak var boundCanvas: ShortsPlayerCanvas?
+    private var preferredGravity: AVLayerVideoGravity = .resizeAspectFill
+    private var aspectTask: Task<Void, Never>?
+    private var previewGenerator: AVAssetImageGenerator?
+    private var previewGeneratorAsset: AVAsset?
+    private var previewCache: [Int: UIImage] = [:]
+    private var previewCacheOrder: [Int] = []
+    private var shortsScrubPlayer: AVPlayer?
+    private var shortsScrubLayer: AVPlayerLayer?
+    private var shortsScrubOutput: AVPlayerItemVideoOutput?
+    private var shortsScrubAssetURL: URL?
+    private var shortsScrubIdleTask: Task<Void, Never>?
+    private static let shortsScrubCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    var autoLoop: Bool = true
+    var onPlayToEnd: (@MainActor () -> Void)?
+    var onAutoLoopSeek: (@MainActor () -> Void)?
+    var onItemFailed: (@MainActor (_ entryID: String?, _ message: String) -> Void)?
 
     /// Active playback slot count (kept `1` for strict single-active-audio invariant & unit test compatibility).
     var count: Int { 1 }
@@ -4022,7 +4021,7 @@ actor ShortsDiscoveryCrawler {
             if Task.isCancelled { break }
             // Politely yield network bandwidth while active Short is still opening/buffering
             while PlaybackBandwidthGate.isActive && !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(350))
+                try? await Task.compatSleep(milliseconds: 350)
             }
             if Task.isCancelled { break }
 

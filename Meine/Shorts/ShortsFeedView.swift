@@ -1,6 +1,6 @@
 import AVFoundation
 import AVKit
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 
@@ -58,7 +58,7 @@ final class ShortsResolutionStore {
     var lookaheadDebounceTask: Task<Void, Never>?
     var lookaheadCoordinatorTask: Task<Void, Never>?
     var deferredLookaheadTask: Task<Void, Never>?
-    var scrollPhase: ScrollPhase = .idle
+    var scrollPhase: CompatScrollPhase = .idle
 
     var count: Int { streams.count }
 
@@ -268,7 +268,7 @@ struct ShortsFeedView: View {
     var initialLockedSeriesTitle: String? = nil
     var isFullScreenCover: Bool = false
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -300,7 +300,7 @@ struct ShortsFeedView: View {
     @State private var liked: Set<String> = []
     @State private var hearts: [String: Int] = [:]
     @State private var commentsByItem: [String: [String]] = [:]
-    @State private var playbackClockState = ShortsPlaybackClock()
+    @StateObject private var playbackClockState = ShortsPlaybackClock()
     @State private var pausedIndicator = false
     @State private var cleanMode = false
     @State private var heartBursts: [ShortsHeartBurst] = []
@@ -336,11 +336,11 @@ struct ShortsFeedView: View {
     @State private var cueFontSize: Double = 16
     @State private var cueVerticalOffsetPercent: Double = 8
     @State private var cueTimeOffsetSeconds: Double = 0
-    @State private var subtitleTranslator = MovieSubtitleTranslator()
-    @State private var liveSTT = LiveAudioSubtitleEngine()
+    @StateObject private var subtitleTranslator = MovieSubtitleTranslator()
+    @StateObject private var liveSTT = LiveAudioSubtitleEngine()
     @State private var keepLiveSTTAcrossSwipes = false
-    @State private var hardsubOCR = CinemaHardsubOCREngine()
-    @State private var subtitleTTS = SubtitleTTSDriver()
+    @StateObject private var hardsubOCR = CinemaHardsubOCREngine()
+    @StateObject private var subtitleTTS = SubtitleTTSDriver()
     @State private var subtitleFetchTask: Task<Void, Never>?
 
     private let pool = ShortsPlayerPool.shared
@@ -485,11 +485,11 @@ struct ShortsFeedView: View {
                                 .id(entry.id)
                             }
                         }
-                        .scrollTargetLayout()
+                        .compatScrollTargetLayout()
                     }
-                    .scrollTargetBehavior(.paging)
-                    .scrollPosition(id: $activeEntryID)
-                    .onScrollPhaseChange { oldPhase, newPhase in
+                    .compatScrollTargetBehaviorPaging()
+                    .compatScrollPositionID($activeEntryID)
+                    .compatOnScrollPhaseChange { oldPhase, newPhase in
                         resolutionStore.scrollPhase = newPhase
                         ScrollMotionGate.shared.isScrolling = newPhase.isScrolling
                         if newPhase == .idle && oldPhase != .idle,
@@ -533,28 +533,28 @@ struct ShortsFeedView: View {
         .background(Color.black.ignoresSafeArea())
         .enableInteractivePopBack()
         .preferredColorScheme(.dark)
-        .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
+        .compatToolbarHidden(true, forNavigationBar: true, forTabBar: false)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
         .statusBarHidden(true)
         .onAppear(perform: boot)
-        .onChange(of: autoScrollNext) { _, enabled in
+        .compatOnChange(of: autoScrollNext) { _, enabled in
             pool.autoLoop = !(enabled || lockedSeriesTitle != nil)
             if app.shortsDefaults.autoScrollNext != enabled {
                 app.shortsDefaults.autoScrollNext = enabled
                 app.persistSoon()
             }
         }
-        .onChange(of: lockedSeriesTitle) { _, locked in
+        .compatOnChange(of: lockedSeriesTitle) { _, locked in
             pool.autoLoop = !(autoScrollNext || locked != nil)
             recordPoolContext()
         }
-        .onChange(of: cleanMode) { _, clean in
+        .compatOnChange(of: cleanMode) { _, clean in
             if app.shortsDefaults.cleanMode != clean {
                 app.shortsDefaults.cleanMode = clean
                 app.persistSoon()
             }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .compatOnChange(of: scenePhase) { _, phase in
             // NOTE: NEVER auto-pause in background! iOS automatic inline System PiP takes over cleanly when leaving the app!
             if phase == .background {
                 if let activeEntryID { persist(activeEntryID) }
@@ -603,7 +603,7 @@ struct ShortsFeedView: View {
                 }
             }
         }
-        .onChange(of: activeEntryID) { old, new in
+        .compatOnChange(of: activeEntryID) { old, new in
             guard let old, let new, old != new else { return }
             singleTapTask?.cancel()
             playbackClockState.clearScrub()
@@ -1406,7 +1406,7 @@ struct ShortsFeedView: View {
             return nil
         }()
 
-        return NavigationStack {
+        return CompatNavigationStack {
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 10) {
                     SheetFeedbackBanner()
@@ -1717,7 +1717,7 @@ struct ShortsFeedView: View {
                         }
                     }
                     .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
+                    .compatScrollContentBackground(.hidden)
                     .meineCenterActiveItem(
                         proxy: proxy,
                         id: activeEpisodeRowID,
@@ -1744,9 +1744,9 @@ struct ShortsFeedView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationCornerRadius(28)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationDragIndicator(.visible)
+        .compatPresentationCornerRadius(28)
         .preferredColorScheme(.dark)
     }
 
@@ -1755,7 +1755,7 @@ struct ShortsFeedView: View {
     private var commentsSheet: some View {
         let currentKey = activeEntryID ?? "\(sourceID.rawValue)|\(items.first?.id ?? startID)"
         let rows = commentsByItem[currentKey, default: ["Góc quay đẹp quá!", "Chuyển cảnh mượt thật."]]
-        return NavigationStack {
+        return CompatNavigationStack {
             VStack(spacing: 12) {
                 List(Array(rows.enumerated()), id: \.offset) { _, text in
                     Text(text).font(.subheadline)
@@ -1784,8 +1784,8 @@ struct ShortsFeedView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationCornerRadius(28)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationCornerRadius(28)
     }
 
     // MARK: - Deep Random Source Discovery + Continuous Feed Management
@@ -3100,7 +3100,7 @@ struct ShortsFeedView: View {
         let isFlinging = (resolutionStore.scrollPhase == .interacting || resolutionStore.scrollPhase == .decelerating)
         if !immediate && isFlinging {
             resolutionStore.lookaheadDebounceTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(90))
+                try? await Task.compatSleep(milliseconds: 90)
                 guard !Task.isCancelled, activeEntryID == anchorID else { return }
                 if let currentIdx = feedEntries.firstIndex(where: { $0.id == anchorID }) {
                     runLookahead(around: currentIdx, anchorEntryID: anchorID)
@@ -3999,7 +3999,7 @@ private struct ShortsLongPressOverlay: UIViewRepresentable {
 // MARK: - TikTok Long-Press Action Menu Sheet
 
 private struct ShortsActionMenuSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     var entry: ShortFeedEntry?
     var sourceName: String
     var playbackRate: Float
@@ -4032,7 +4032,7 @@ private struct ShortsActionMenuSheet: View {
 
     var body: some View {
         let accent = Color(hex: accentHex)
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if let entry {
@@ -4243,8 +4243,8 @@ private struct ShortsActionMenuSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationCornerRadius(28)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationCornerRadius(28)
         .preferredColorScheme(.dark)
     }
 
@@ -4301,13 +4301,13 @@ private struct ShortsSubtitleSettingsSheet: View {
     var onSyncTranslator: () -> Void
     var onDismiss: () -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var pasteSRTText = ""
     @State private var showPasteBox = false
 
     var body: some View {
         let accent = Color(hex: app.theme.darkFilledAccentHex)
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     trackAndAISection(accent: accent)
@@ -4327,8 +4327,8 @@ private struct ShortsSubtitleSettingsSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationCornerRadius(28)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationCornerRadius(28)
         .preferredColorScheme(.dark)
     }
 
@@ -4397,7 +4397,7 @@ private struct ShortsSubtitleSettingsSheet: View {
                 VStack(spacing: 8) {
                     TextEditor(text: $pasteSRTText)
                         .frame(height: 88)
-                        .scrollContentBackground(.hidden)
+                        .compatScrollContentBackground(.hidden)
                         .padding(8)
                         .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                         .foregroundStyle(.white)
@@ -5001,14 +5001,13 @@ private struct ShortsSubtitleOverlayView: View {
 // MARK: - Isolated 120Hz Shorts Playback & Scrub Leaf State
 
 @MainActor
-@Observable
-private final class ShortsPlaybackClock {
-    var seconds: Double = 0
-    var duration: Double = 0
-    var isBuffering: Bool = false
-    var isScrubbing: Bool = false
-    var scrubPreviewSeconds: Double? = nil
-    @ObservationIgnored var lastSaved: Date = .distantPast
+private final class ShortsPlaybackClock: ObservableObject {
+    @Published var seconds: Double = 0
+    @Published var duration: Double = 0
+    @Published var isBuffering: Bool = false
+    @Published var isScrubbing: Bool = false
+    @Published var scrubPreviewSeconds: Double? = nil
+    var lastSaved: Date = .distantPast
 
     func clearScrub() {
         scrubPreviewSeconds = nil
@@ -5039,7 +5038,7 @@ private struct ShortsBufferingBadge: View {
         .task(id: "\(activeID)|\(clock.isBuffering)") {
             showSpinner = false
             guard clock.isBuffering else { return }
-            try? await Task.sleep(for: .milliseconds(280))
+            try? await Task.compatSleep(milliseconds: 280)
             guard !Task.isCancelled, clock.isBuffering else { return }
             showSpinner = true
         }
@@ -5071,7 +5070,7 @@ private struct ShortsResolvingBadge: View {
         }
         .task(id: entryID) {
             showSpinner = false
-            try? await Task.sleep(for: .milliseconds(280))
+            try? await Task.compatSleep(milliseconds: 280)
             guard !Task.isCancelled else { return }
             showSpinner = true
         }
@@ -5265,7 +5264,7 @@ private struct ShortsBottomScrubBar: View {
             )
             Color.clear.frame(height: max(safeBottom, 6))
         }
-        .onChange(of: isCurrent) { _, nowCurrent in
+        .compatOnChange(of: isCurrent) { _, nowCurrent in
             if !nowCurrent {
                 pendingPreviewSeconds = nil
                 framePumpTask?.cancel()
@@ -5274,7 +5273,7 @@ private struct ShortsBottomScrubBar: View {
                 lastFrameBucket = -1
             }
         }
-        .onChange(of: scrubGestureActive) { _, active in
+        .compatOnChange(of: scrubGestureActive) { _, active in
             if !active && isCurrent {
                 pendingPreviewSeconds = nil
                 framePumpTask?.cancel()

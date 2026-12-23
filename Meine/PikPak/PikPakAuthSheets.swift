@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import WebKit
 
@@ -5,8 +6,7 @@ import WebKit
 /// Never auto-clicks or defeats CAPTCHAs: presents PikPak's own verification page directly to the user,
 /// pauses/resumes cleanly if cancelled, and guards against stealing focus while background audio plays.
 @MainActor
-@Observable
-final class PikPakVerificationCoordinator {
+final class PikPakVerificationCoordinator: ObservableObject {
     static let shared = PikPakVerificationCoordinator()
 
     struct PendingChallenge: Identifiable {
@@ -15,7 +15,7 @@ final class PikPakVerificationCoordinator {
         let verificationURL: URL?
     }
 
-    var activeChallenge: PendingChallenge? = nil
+    @Published var activeChallenge: PendingChallenge? = nil
     private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
     private init() {}
@@ -80,7 +80,7 @@ struct PikPakWebAuthSheet: View {
     @State private var isLoading = true
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     Image(systemName: capturedSession ? "checkmark.circle.fill" : "shield.lefthalf.filled")
@@ -135,7 +135,7 @@ struct PikPakWebAuthSheet: View {
                             onComplete(true)
                             dismiss()
                         }
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                     }
                 }
             }

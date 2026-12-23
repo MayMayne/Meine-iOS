@@ -1,7 +1,7 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
-import Observation
+import Combine
 import SwiftUI
 
 struct DownloadedMediaRecord: Codable, Hashable, Identifiable, Sendable {
@@ -277,9 +277,8 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
 }
 
 @MainActor
-@Observable
-final class OfflineDownloadManager {
-    private(set) var records: [DownloadedMediaRecord] = [] {
+final class OfflineDownloadManager: ObservableObject {
+    @Published private(set) var records: [DownloadedMediaRecord] = [] {
         didSet {
             var map: [String: DownloadedMediaRecord] = [:]
             map.reserveCapacity(records.count)
@@ -287,24 +286,24 @@ final class OfflineDownloadManager {
             recordByKey = map
         }
     }
-    @ObservationIgnored private var recordByKey: [String: DownloadedMediaRecord] = [:]
-    private(set) var activeJobs: [String: ActiveDownloadJob] = [:]
-    private(set) var failedMessages: [String: String] = [:]
-    private(set) var linkedSyncProgress: [String: Double] = [:]
+    private var recordByKey: [String: DownloadedMediaRecord] = [:]
+    @Published private(set) var activeJobs: [String: ActiveDownloadJob] = [:]
+    @Published private(set) var failedMessages: [String: String] = [:]
+    @Published private(set) var linkedSyncProgress: [String: Double] = [:]
 
     /// Optional hooks populated by `AppModel` for automatic Linked Storage export.
-    @ObservationIgnored var activeLinkedProfileProvider: (() -> LinkedStorageProfile?)?
-    @ObservationIgnored var linkedProfileLookup: ((String) -> LinkedStorageProfile?)?
-    @ObservationIgnored var sourceNameLookup: ((SourceID) -> String)?
-    @ObservationIgnored var sourceLookup: ((SourceID) -> SourceManifest?)?
-    @ObservationIgnored var allMusicUpstreamsProvider: (() -> [UpstreamDescriptor])?
+    var activeLinkedProfileProvider: (() -> LinkedStorageProfile?)?
+    var linkedProfileLookup: ((String) -> LinkedStorageProfile?)?
+    var sourceNameLookup: ((SourceID) -> String)?
+    var sourceLookup: ((SourceID) -> SourceManifest?)?
+    var allMusicUpstreamsProvider: (() -> [UpstreamDescriptor])?
 
-    @ObservationIgnored private var activeTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var activeTokens: [String: UUID] = [:]
-    @ObservationIgnored private var syncTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var queuedRequests: [QueuedDownloadRequest] = []
-    @ObservationIgnored private let maxConcurrentDownloads = 3
-    @ObservationIgnored private let baseDirectory: URL
+    private var activeTasks: [String: Task<Void, Never>] = [:]
+    private var activeTokens: [String: UUID] = [:]
+    private var syncTasks: [String: Task<Void, Never>] = [:]
+    private var queuedRequests: [QueuedDownloadRequest] = []
+    private let maxConcurrentDownloads = 3
+    private let baseDirectory: URL
 
     init(directory: URL? = nil) {
         if let directory {
@@ -2619,7 +2618,7 @@ struct DownloadProgressRing: View {
 // MARK: - Clean, Uncluttered Offline Downloads Panel (Used inside VaultView)
 
 struct DownloadsManagerSectionView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     var filterKind: MediaKind? = nil
     @State private var confirmClearAll = false
 
@@ -2754,7 +2753,7 @@ struct DownloadsManagerSectionView: View {
                 LazyVStack(spacing: 9) {
                     ForEach(recs) { rec in
                         HStack(spacing: 10) {
-                            NavigationLink(value: Route.item(rec.sourceID.rawValue, rec.itemID)) {
+                            CompatNavigationLink(value: Route.item(rec.sourceID.rawValue, rec.itemID)) {
                                 HStack(spacing: 12) {
                                     let coverURL = app.downloads.localCoverURL(sourceID: rec.sourceID, itemID: rec.itemID)?.absoluteString
                                         ?? app.item(sourceID: rec.sourceID, itemID: rec.itemID)?.coverURL
@@ -2872,7 +2871,7 @@ struct WorkDownloadPickerTarget: Identifiable {
 
 /// Reusable `.contextMenu` action group offering status-aware `"Tải từ nguồn về"` on any card, track, episode, chapter, or short.
 struct SourceDownloadContextMenuItems: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     var sourceID: SourceID
     var item: CatalogItem
     var work: CatalogWork?
@@ -2956,7 +2955,7 @@ struct SourceDownloadContextMenuItems: View {
 
 /// Native sheet presented when long-pressing a multi-episode/multi-chapter work to pick episodes/chapters to download from the source.
 struct WorkDownloadPickerSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     let target: WorkDownloadPickerTarget
@@ -2998,7 +2997,7 @@ struct WorkDownloadPickerSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section {
                     headerCard
@@ -3025,7 +3024,7 @@ struct WorkDownloadPickerSheet: View {
             }
             .modifier(ConditionalSearchableModifier(enabled: allEpisodes.count >= 12, text: $searchQuery, prompt: "Tìm \(unitLabel)…"))
         }
-        .presentationDetents([.medium, .large])
+        .compatPresentationDetents([.medium, .large])
         .onAppear {
             if selectedIDs.isEmpty {
                 for ep in undownloadedEligible.prefix(1) {

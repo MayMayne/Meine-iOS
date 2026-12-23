@@ -28,7 +28,7 @@ enum SettingsRoute: Hashable {
 }
 
 struct SettingsRootView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var settingsPath: [SettingsRoute] = []
     @State private var localAI: LocalAIModelManager?
     @State private var trashManager: LocalTrashManager?
@@ -44,7 +44,7 @@ struct SettingsRootView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $settingsPath) {
+        CompatNavigationPathStack(path: $settingsPath) {
             List {
                 Section {
                     settingsRow(
@@ -100,14 +100,7 @@ struct SettingsRootView: View {
                         route: .ai,
                         symbol: "sparkles",
                         title: "AI & Giọng nói",
-                        detail: app.activeAIProviderLabel
-                    )
-
-                    settingsRow(
-                        route: .localAI,
-                        symbol: "cpu.fill",
-                        title: "AI Cục bộ (Offline)",
-                        detail: "\(localAI?.installedPackIDs.count ?? 0)/\(LocalAIModelCatalog.allPacks.count) mô hình"
+                        detail: "\(app.activeAIProviderLabel) · \((localAI?.installedVoicePackIDs.count ?? 0) + (localAI?.installedPackIDs.count ?? 0)) cục bộ"
                     )
                 }
                 .meineGlassListRow()
@@ -117,7 +110,7 @@ struct SettingsRootView: View {
                         route: .toolsHub,
                         symbol: "wrench.and.screwdriver.fill",
                         title: "Hộp công cụ Offline",
-                        detail: app.hiddenRootTabs.contains(.tools) ? "Tab đang ẩn" : "11 công cụ"
+                        detail: "11 công cụ"
                     )
 
                     settingsRow(
@@ -192,14 +185,12 @@ struct SettingsRootView: View {
                 .meineGlassListRow()
             }
             .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
+            .compatScrollContentBackground(.hidden)
             .background(Color.clear)
             .meineTransparentNavigation()
-            .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
+            .compatContentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96)
             .trackTabBarScroll()
-            .onScrollPhaseChange { _, phase in
-                ScrollMotionGate.shared.isScrolling = phase.isScrolling
-            }
+            .compatTrackScrollMotionGate()
             .onDisappear {
                 ScrollMotionGate.shared.isScrolling = false
             }
@@ -217,11 +208,10 @@ struct SettingsRootView: View {
             }
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.large)
-            .navigationDestination(for: SettingsRoute.self) { route in
-                SettingsDestinationRouterView(route: route)
-            }
+        } destination: { route in
+            SettingsDestinationRouterView(route: route)
         }
-        .toolbar(.hidden, for: .tabBar)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
     }
 
     private struct SettingsDestinationRouterView: View {
@@ -282,7 +272,7 @@ struct SettingsRootView: View {
         detail: String,
         subtitle: String? = nil
     ) -> some View {
-        NavigationLink(value: route) {
+        CompatNavigationLink(value: route) {
             HStack(spacing: 14) {
                 MeineIconBadge(
                     systemName: symbol,
@@ -320,7 +310,7 @@ struct SettingsRootView: View {
 }
 
 private struct AppearanceMaterialSettingsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var currentIconName: String? = UIApplication.shared.alternateIconName
 
     private var activeAppIcon: MeineAlternateAppIcon {
@@ -331,7 +321,7 @@ private struct AppearanceMaterialSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                NavigationLink(value: SettingsRoute.appIcons) {
+                CompatNavigationLink(value: SettingsRoute.appIcons) {
                     HStack(spacing: 14) {
                         Image(activeAppIcon.previewAssetName)
                             .resizable()
@@ -368,7 +358,7 @@ private struct AppearanceMaterialSettingsView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Giao diện & Chất liệu")
@@ -389,7 +379,7 @@ private enum SourceManagerSheet: Identifiable {
 }
 
 struct SourceManagerView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @AppStorage(ClipboardAutoImportCoordinator.autoImportStorageKey) private var autoImportClipboardOnForeground: Bool = true
     @State private var activeSheet: SourceManagerSheet?
     @State private var updatingAll = false
@@ -407,7 +397,7 @@ struct SourceManagerView: View {
     }
 
     var body: some View {
-        @Bindable var app = app
+        @CompatBindable var app = app
         List {
             Section("Nội dung") {
                 Toggle(isOn: $app.showNSFWContent) {
@@ -486,7 +476,7 @@ struct SourceManagerView: View {
                     let iconSym = source.design?.iconSymbol ?? source.upstreams.first?.kind.symbol ?? "antenna.radiowaves.left.and.right"
 
                     VStack(alignment: .leading, spacing: 6) {
-                        NavigationLink(value: SettingsRoute.sourceDetail(source.id)) {
+                        CompatNavigationLink(value: SettingsRoute.sourceDetail(source.id)) {
                             HStack(spacing: 12) {
                                 Image(systemName: iconSym)
                                     .font(.body.weight(.semibold))
@@ -624,7 +614,7 @@ struct SourceManagerView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Nguồn")
@@ -958,7 +948,7 @@ struct SourceDetailManagementView: View {
     let sourceID: SourceID
     var isPresentedInSheet: Bool = false
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     @State private var updating = false
@@ -1035,7 +1025,7 @@ struct SourceDetailManagementView: View {
             if let source {
                 sourceDetailList(for: source)
             } else {
-                ContentUnavailableView("Nguồn không còn tồn tại", systemImage: "antenna.radiowaves.left.and.right.slash")
+                CompatContentUnavailableView("Nguồn không còn tồn tại", systemImage: "antenna.radiowaves.left.and.right.slash")
             }
         }
         .navigationTitle(source?.name ?? "Quản lý nguồn")
@@ -1045,7 +1035,7 @@ struct SourceDetailManagementView: View {
             if isPresentedInSheet {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Xong") { dismiss() }
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                 }
             }
         }
@@ -1744,7 +1734,7 @@ struct SourceDetailManagementView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
     }
@@ -1860,8 +1850,8 @@ struct SourceDetailManagementView: View {
                     Text("Danh sách liên kết phát (mỗi dòng: URL hoặc Tên | URL)")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    TextField("https://example.com/live.m3u8", text: binding.directLinksText, axis: .vertical)
-                        .lineLimit(3...6)
+                    CompatMultilineTextField("https://example.com/live.m3u8", text: binding.directLinksText)
+                        .compatLineLimit(3...6)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.caption, design: .monospaced))
@@ -1915,8 +1905,8 @@ struct SourceDetailManagementView: View {
             Text("Tên miền dự phòng / Mirrors (mỗi dòng 1 URL)")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
-            TextField("https://mirror1.example.com", text: binding.mirrorsText, axis: .vertical)
-                .lineLimit(2...4)
+            CompatMultilineTextField("https://mirror1.example.com", text: binding.mirrorsText)
+                .compatLineLimit(2...4)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.system(.caption, design: .monospaced))
@@ -1925,8 +1915,8 @@ struct SourceDetailManagementView: View {
             Text("HTTP Headers tuỳ chỉnh (Key: Value mỗi dòng)")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
-            TextField("Referer: https://example.com", text: binding.headersText, axis: .vertical)
-                .lineLimit(2...4)
+            CompatMultilineTextField("Referer: https://example.com", text: binding.headersText)
+                .compatLineLimit(2...4)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(.system(.caption, design: .monospaced))
@@ -1939,7 +1929,7 @@ struct SourceDetailManagementView: View {
     }
 
     private var rawJSONEditorSheet: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 12) {
                 if let jsonSaveError {
                     Text(jsonSaveError)
@@ -1975,7 +1965,7 @@ struct SourceDetailManagementView: View {
                             jsonSaveError = error.localizedDescription
                         }
                     }
-                    .fontWeight(.semibold)
+                    .compatFontWeight(.semibold)
                 }
             }
         }
@@ -2045,7 +2035,7 @@ struct SourceDetailManagementView: View {
 // MARK: - 1C. Dedicated Player & Reader Settings (`PlayerReaderSettingsView`)
 
 struct PlayerReaderSettingsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var selectedSection: SettingsSection = .cinema
     @State private var showFontStudio = false
     @State private var confirmReset = false
@@ -2069,7 +2059,7 @@ struct PlayerReaderSettingsView: View {
     private let holdToSpeedRates: [Float] = [1.25, 1.5, 2.0, 2.5, 3.0, 4.0]
 
     var body: some View {
-        @Bindable var app = app
+        @CompatBindable var app = app
         Form {
             Section {
                 Picker("Nhóm cài đặt", selection: $selectedSection) {
@@ -2381,7 +2371,7 @@ struct PlayerReaderSettingsView: View {
                                 saveTorrServerSettings()
                             } label: {
                                 Label("Lưu cấu hình", systemImage: "checkmark.circle.fill")
-                                    .fontWeight(.semibold)
+                                    .compatFontWeight(.semibold)
                             }
                             .tint(app.theme.filledAccentColor)
                         }
@@ -2774,7 +2764,7 @@ struct PlayerReaderSettingsView: View {
                 }
             }
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Trình phát & Trình đọc")
@@ -2787,7 +2777,7 @@ struct PlayerReaderSettingsView: View {
             torrUserDraft = app.torrServerConfig.username
             torrPassDraft = TorrServerEngine.loadSavedPassword() ?? ""
         }
-        .onChange(of: persistSnapshot) { _, _ in
+        .compatOnChange(of: persistSnapshot) { _, _ in
             app.persistSoon()
         }
         .sheet(isPresented: $showFontStudio) {
@@ -2910,14 +2900,14 @@ struct PlayerReaderSettingsView: View {
 // MARK: - 2. Storage Quota, Linked Download Storage Vault & Background Translate
 
 struct CacheQuotaView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var usedBytes: Int = 0
 
     var body: some View {
-        @Bindable var app = app
+        @CompatBindable var app = app
         Form {
             Section("Kho lưu trữ tải về (Liên kết)") {
-                NavigationLink(value: SettingsRoute.linkedStorage) {
+                CompatNavigationLink(value: SettingsRoute.linkedStorage) {
                     HStack(spacing: 12) {
                         Image(systemName: app.activeLinkedStorageProfile?.kind.symbol ?? "externaldrive.badge.plus")
                             .font(.title3)
@@ -2944,7 +2934,7 @@ struct CacheQuotaView: View {
                 Stepper(value: $app.cacheQuotaGB, in: 0.5...32, step: 0.5) {
                     Text("Giới hạn: \(app.cacheQuotaGB, specifier: "%.1f") GB")
                 }
-                .onChange(of: app.cacheQuotaGB) { _, val in
+                .compatOnChange(of: app.cacheQuotaGB) { _, val in
                     app.persistSoon()
                     Task { await LRUDiskCache.shared.setQuota(gigabytes: val) }
                 }
@@ -2978,7 +2968,7 @@ struct CacheQuotaView: View {
                 }
             }
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Bộ nhớ đệm")
@@ -3004,7 +2994,7 @@ struct CacheQuotaView: View {
 // MARK: - 3. Linked Download Storage Vault Settings View
 
 struct LinkedStorageSettingsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
 
     @State private var showAddForm = false
     @State private var editingProfileID: String? = nil
@@ -3038,7 +3028,7 @@ struct LinkedStorageSettingsView: View {
     @State private var showPikPakSignIn = false
     @State private var testing = false
     @State private var testFeedback: (ok: Bool, message: String)? = nil
-    @State private var lanDiscovery = NearbySMBDiscoveryService()
+    @StateObject private var lanDiscovery = NearbySMBDiscoveryService()
 
     var body: some View {
         Form {
@@ -3200,7 +3190,7 @@ struct LinkedStorageSettingsView: View {
                             Label(kind.title, systemImage: kind.symbol).tag(kind)
                         }
                     }
-                    .onChange(of: draftKind) { _, nextKind in
+                    .compatOnChange(of: draftKind) { _, nextKind in
                         applyKindDefaults(nextKind)
                     }
                     TextField("Tên gợi nhớ (VD: Google Drive, NAS SFTP, FTP, NFS)", text: $draftName)
@@ -3235,7 +3225,7 @@ struct LinkedStorageSettingsView: View {
                                     Image(systemName: "person.badge.key.fill")
                                 }
                                 Text(draftToken.isEmpty ? "Đăng nhập \(draftKind.shortTitle) (OAuth PKCE)" : "Đăng nhập lại \(draftKind.shortTitle)")
-                                    .fontWeight(.semibold)
+                                    .compatFontWeight(.semibold)
                             }
                         }
                         .disabled(authorizingOAuth || draftOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -3268,7 +3258,7 @@ struct LinkedStorageSettingsView: View {
                                 PikPakAuthSession.shared.hasSignedInSession ? "Đổi tài khoản / Xác minh PikPak" : "Đăng nhập PikPak (Torrent & Stream)",
                                 systemImage: "person.crop.circle.badge.checkmark"
                             )
-                            .fontWeight(.semibold)
+                            .compatFontWeight(.semibold)
                         }
                         TextField("Thư mục mặc định (mặc định: /MeineDownloads)", text: $draftBasePath)
                             .textInputAutocapitalization(.never)
@@ -3293,7 +3283,7 @@ struct LinkedStorageSettingsView: View {
                             Text("US (webdav.pcloud.com)").tag("us")
                             Text("EU (ewebdav.pcloud.com)").tag("eu")
                         }
-                        .onChange(of: draftProviderRegion) { _, reg in
+                        .compatOnChange(of: draftProviderRegion) { _, reg in
                             draftEndpoint = reg == "eu" ? "https://ewebdav.pcloud.com" : "https://webdav.pcloud.com"
                         }
                         TextField("Endpoint WebDAV", text: $draftEndpoint)
@@ -3437,7 +3427,7 @@ struct LinkedStorageSettingsView: View {
                             Text("Explicit FTPS").tag("explicitTLS")
                             Text("Implicit FTPS").tag("implicitTLS")
                         }
-                        .onChange(of: draftTLSMode) { oldMode, newMode in
+                        .compatOnChange(of: draftTLSMode) { oldMode, newMode in
                             guard editingProfileID == nil else { return }
                             let oldDefault = oldMode == "implicitTLS" ? "990" : "21"
                             if draftPort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftPort == oldDefault {
@@ -3515,7 +3505,7 @@ struct LinkedStorageSettingsView: View {
                 }
             }
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Kho lưu trữ liên kết")
@@ -3788,7 +3778,7 @@ private enum BackupSheet: Identifiable {
 }
 
 struct BackupRestoreView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var pin = ""
     @State private var activeSheet: BackupSheet?
     @State private var lastExportedURL: URL?
@@ -3821,7 +3811,7 @@ struct BackupRestoreView: View {
                 }
             }
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Sao lưu")
@@ -3943,7 +3933,7 @@ private struct AddOrEditAPISheetView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             Form {
                 if !restUpstreams.isEmpty {
                     Section("Chế độ") {
@@ -3953,7 +3943,7 @@ private struct AddOrEditAPISheetView: View {
                                 Text("Đổi: \(up.displayTitle)").tag(up.id)
                             }
                         }
-                        .onChange(of: selectedUpstreamID) { _, nextID in
+                        .compatOnChange(of: selectedUpstreamID) { _, nextID in
                             loadUpstream(id: nextID)
                         }
                     }
@@ -4080,7 +4070,7 @@ private struct AddOrEditAPISheetView: View {
                     Button("Lưu & Tải") {
                         applyAndHydrate()
                     }
-                    .fontWeight(.semibold)
+                    .compatFontWeight(.semibold)
                     .disabled(endpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
@@ -4332,7 +4322,7 @@ struct HistoryPrivacySettingsView: View {
         let existingCount: Int
     }
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var searchQuery: String = ""
     @State private var confirmClearAll = false
     @State private var pendingClearTarget: HistoryClearTarget? = nil
@@ -4382,10 +4372,10 @@ struct HistoryPrivacySettingsView: View {
             exclusionSection
         }
         .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
-        .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 48, for: .scrollContent)
+        .compatContentMargins(.bottom, app.activeAudioItem != nil ? 156 : 48)
         .navigationTitle("Lịch sử & Tiến trình")
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog(
@@ -4743,7 +4733,7 @@ struct HistoryPrivacySettingsView: View {
 // MARK: - 11. Customizable Root Tab Menu Order & Visibility (`TabMenuOrderSettingsView`)
 
 struct TabMenuOrderSettingsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.editMode) private var editMode
 
     private var normalizedOrder: [MeineRootTab] {
@@ -4759,7 +4749,7 @@ struct TabMenuOrderSettingsView: View {
     }
 
     var body: some View {
-        @Bindable var app = app
+        @CompatBindable var app = app
         let ordered = normalizedOrder
         let visible = app.orderedVisibleRootTabs
 
@@ -4914,7 +4904,7 @@ struct TabMenuOrderSettingsView: View {
             .meineGlassListRow()
         }
         .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Thứ tự & Ẩn/Hiện Tab")
@@ -4940,7 +4930,7 @@ struct TabMenuOrderSettingsView: View {
 // MARK: - 12. Alternate App Icons Picker (`AlternateAppIconsSettingsView`)
 
 struct AlternateAppIconsSettingsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var activeIconName: String? = UIApplication.shared.alternateIconName
     @State private var isApplying = false
     @State private var statusMessage: String? = nil
@@ -5040,7 +5030,7 @@ struct AlternateAppIconsSettingsView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Biểu tượng ứng dụng")
@@ -5087,8 +5077,8 @@ struct AlternateAppIconsSettingsView: View {
 // MARK: - 13. Performance, Thermal & RAM Settings (`PerformanceThermalSettingsView`)
 
 struct PerformanceThermalSettingsView: View {
-    @Environment(AppModel.self) private var app
-    @State private var governor = ThermalGovernor.shared
+    @EnvironmentObject private var app: AppModel
+    @ObservedObject private var governor = ThermalGovernor.shared
     @State private var memoryFootprintBytes: Int64 = Self.measureMemoryFootprintBytes()
     @State private var totalPhysicalBytes: Int64 = Int64(min(ProcessInfo.processInfo.physicalMemory, UInt64(Int64.max)))
     @State private var isPurging = false
@@ -5113,7 +5103,7 @@ struct PerformanceThermalSettingsView: View {
     }
 
     var body: some View {
-        @Bindable var governor = governor
+        @CompatBindable var governor = governor
         let meta = tierMeta
 
         ScrollView {
@@ -5274,7 +5264,7 @@ struct PerformanceThermalSettingsView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Hiệu năng, Nhiệt độ & RAM")
@@ -5284,7 +5274,7 @@ struct PerformanceThermalSettingsView: View {
             while !Task.isCancelled {
                 governor.refreshSystemState()
                 memoryFootprintBytes = Self.measureMemoryFootprintBytes()
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.compatSleep(seconds: 2)
             }
         }
     }
@@ -5321,7 +5311,7 @@ struct PerformanceThermalSettingsView: View {
         ThermalGovernor.shared.purgeAllMemoryNow()
         URLCache.shared.removeAllCachedResponses()
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(160))
+            try? await Task.compatSleep(milliseconds: 160)
             let after = Self.measureMemoryFootprintBytes()
             memoryFootprintBytes = after
             let freed = max(0, before - after)

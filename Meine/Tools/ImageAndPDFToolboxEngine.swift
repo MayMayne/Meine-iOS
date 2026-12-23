@@ -1,3 +1,4 @@
+import Combine
 import AVFoundation
 import CoreGraphics
 import CoreImage
@@ -170,24 +171,7 @@ enum ToolboxMediaUtilities {
     }
 }
 
-private struct ToolboxPickedVideo: Transferable {
-    let url: URL
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .movie) { movie in
-            SentTransferredFile(movie.url)
-        } importing: { received in
-            let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("meine_toolbox_video_picks", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
-            let dest = dir.appendingPathComponent("vid_\(UUID().uuidString).\(ext)")
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.copyItem(at: received.file, to: dest)
-            return Self(url: dest)
-        }
-    }
-}
+// Video picking uses iOS 15+ CompatPhotosPickerItem.loadMovieFileURL() directly.
 
 struct ToolboxCheckerboardView: View {
     var tileSize: CGFloat = 12
@@ -282,21 +266,23 @@ enum SubjectCutoutEngine {
             let handler = VNImageRequestHandler(ciImage: ciInput, options: [:])
 
             // Primary: iOS 17+ VNGenerateForegroundInstanceMaskRequest
-            let fgRequest = VNGenerateForegroundInstanceMaskRequest()
-            do {
-                try handler.perform([fgRequest])
-                if let observation = fgRequest.results?.first, !observation.allInstances.isEmpty {
-                    let maskPixelBuffer = try observation.generateScaledMaskForImage(
-                        forInstances: observation.allInstances,
-                        from: handler
-                    )
-                    let ciMask = CIImage(cvPixelBuffer: maskPixelBuffer)
-                    if let cutout = compositeMask(ciInput: ciInput, ciMask: ciMask) {
-                        return (cutout, false)
+            if #available(iOS 17.0, *) {
+                let fgRequest = VNGenerateForegroundInstanceMaskRequest()
+                do {
+                    try handler.perform([fgRequest])
+                    if let observation = fgRequest.results?.first, !observation.allInstances.isEmpty {
+                        let maskPixelBuffer = try observation.generateScaledMaskForImage(
+                            forInstances: observation.allInstances,
+                            from: handler
+                        )
+                        let ciMask = CIImage(cvPixelBuffer: maskPixelBuffer)
+                        if let cutout = compositeMask(ciInput: ciInput, ciMask: ciMask) {
+                            return (cutout, false)
+                        }
                     }
+                } catch {
+                    // Fall through to person segmentation fallback
                 }
-            } catch {
-                // Fall through to person segmentation fallback
             }
 
             // Fallback: VNGeneratePersonSegmentationRequest
@@ -411,8 +397,8 @@ enum SubjectCutoutEngine {
 }
 
 struct SubjectCutoutToolView: View {
-    @Environment(AppModel.self) private var app: AppModel?
-    @State private var photoPickerItem: PhotosPickerItem?
+    @Environment(\.optionalAppModel) private var app
+    @State private var photoPickerItem: CompatPhotosPickerItem?
     @State private var showFileImporter = false
     @State private var originalImage: UIImage?
     @State private var cutoutImage: UIImage?
@@ -449,14 +435,14 @@ struct SubjectCutoutToolView: View {
         .navigationTitle("Cắt chủ thể AI")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
-        .onChange(of: photoPickerItem) { _, newItem in
+        .compatOnChange(of: photoPickerItem) { _, newItem in
             guard let newItem else { return }
             loadImageFromPicker(newItem)
         }
-        .onChange(of: backgroundPreset) { _, _ in
+        .compatOnChange(of: backgroundPreset) { _, _ in
             refreshComposite()
         }
-        .onChange(of: customBackgroundColor) { _, _ in
+        .compatOnChange(of: customBackgroundColor) { _, _ in
             if backgroundPreset == .customSolid {
                 refreshComposite()
             }
@@ -478,7 +464,7 @@ struct SubjectCutoutToolView: View {
 
     private var importBar: some View {
         HStack(spacing: 10) {
-            PhotosPicker(selection: $photoPickerItem, matching: .images) {
+            CompatPhotosPicker(selection: $photoPickerItem, matching: .images) {
                 Label("Chọn từ Ảnh", systemImage: "photo.on.rectangle.angled")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity)
@@ -622,7 +608,7 @@ struct SubjectCutoutToolView: View {
         }
     }
 
-    private func loadImageFromPicker(_ item: PhotosPickerItem) {
+    private func loadImageFromPicker(_ item: CompatPhotosPickerItem) {
         isProcessing = true
         statusMessage = nil
         Task {
@@ -825,8 +811,8 @@ enum GridCropEngine {
 }
 
 struct GridCropToolView: View {
-    @Environment(AppModel.self) private var app: AppModel?
-    @State private var photoPickerItem: PhotosPickerItem?
+    @Environment(\.optionalAppModel) private var app
+    @State private var photoPickerItem: CompatPhotosPickerItem?
     @State private var showFileImporter = false
     @State private var sourceImage: UIImage?
     @State private var rows: Int = 3
@@ -843,7 +829,7 @@ struct GridCropToolView: View {
         ScrollView {
             VStack(spacing: 16) {
                 HStack(spacing: 10) {
-                    PhotosPicker(selection: $photoPickerItem, matching: .images) {
+                    CompatPhotosPicker(selection: $photoPickerItem, matching: .images) {
                         Label("Chọn ảnh", systemImage: "photo.on.rectangle")
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
@@ -883,7 +869,7 @@ struct GridCropToolView: View {
         .navigationTitle("Cắt lưới ảnh")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
-        .onChange(of: photoPickerItem) { _, newItem in
+        .compatOnChange(of: photoPickerItem) { _, newItem in
             guard let newItem else { return }
             Task {
                 if let data = try? await newItem.loadTransferable(type: Data.self),
@@ -1416,11 +1402,11 @@ struct MediaCompressionToolView: View {
         var id: String { rawValue }
     }
 
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @State private var mode: Mode = .image
 
     // Image state
-    @State private var photoPickerItem: PhotosPickerItem?
+    @State private var photoPickerItem: CompatPhotosPickerItem?
     @State private var showImageFileImporter = false
     @State private var sourceImageData: Data?
     @State private var originalImageDimensions: CGSize = .zero
@@ -1473,7 +1459,7 @@ struct MediaCompressionToolView: View {
         .navigationTitle("Nén ảnh & PDF")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
-        .onChange(of: photoPickerItem) { _, newItem in
+        .compatOnChange(of: photoPickerItem) { _, newItem in
             guard let newItem else { return }
             Task {
                 if let data = try? await newItem.loadTransferable(type: Data.self) {
@@ -1483,9 +1469,9 @@ struct MediaCompressionToolView: View {
                 }
             }
         }
-        .onChange(of: imageFormat) { _, _ in scheduleImageCompression() }
-        .onChange(of: imageQuality) { _, _ in scheduleImageCompression() }
-        .onChange(of: maxEdgeOption) { _, _ in scheduleImageCompression() }
+        .compatOnChange(of: imageFormat) { _, _ in scheduleImageCompression() }
+        .compatOnChange(of: imageQuality) { _, _ in scheduleImageCompression() }
+        .compatOnChange(of: maxEdgeOption) { _, _ in scheduleImageCompression() }
         .sheet(isPresented: $showImageFileImporter) {
             DocumentPicker(contentTypes: [.image]) { url in
                 if let data = ToolboxMediaUtilities.loadPickedData(from: url) {
@@ -1506,7 +1492,7 @@ struct MediaCompressionToolView: View {
     private var imageCompressionSection: some View {
         VStack(spacing: 16) {
             HStack(spacing: 10) {
-                PhotosPicker(selection: $photoPickerItem, matching: .images) {
+                CompatPhotosPicker(selection: $photoPickerItem, matching: .images) {
                     Label("Chọn Ảnh", systemImage: "photo")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
@@ -1988,12 +1974,11 @@ struct WatermarkPreset: Codable, Identifiable, Equatable, Sendable {
 }
 
 @MainActor
-@Observable
-final class WatermarkPresetStore {
+final class WatermarkPresetStore: ObservableObject {
     static let shared = WatermarkPresetStore()
     private let storageKey = "meine.tools.watermark.presets.v1"
 
-    private(set) var presets: [WatermarkPreset] = []
+    @Published private(set) var presets: [WatermarkPreset] = []
 
     init() {
         load()
@@ -2224,13 +2209,13 @@ enum WatermarkEngine {
 }
 
 struct WatermarkToolView: View {
-    @Environment(AppModel.self) private var app: AppModel?
-    @State private var presetStore = WatermarkPresetStore.shared
+    @Environment(\.optionalAppModel) private var app
+    @ObservedObject private var presetStore = WatermarkPresetStore.shared
     @State private var config = WatermarkPreset(name: "Tùy chỉnh")
     @State private var textColor: Color = .white
 
-    @State private var pickedPhotoItems: [PhotosPickerItem] = []
-    @State private var pickedLogoItem: PhotosPickerItem?
+    @State private var pickedPhotoItems: [CompatPhotosPickerItem] = []
+    @State private var pickedLogoItem: CompatPhotosPickerItem?
     @State private var showFileImporter = false
     @State private var sourceImages: [UIImage] = []
     @State private var selectedImageIndex: Int = 0
@@ -2272,11 +2257,11 @@ struct WatermarkToolView: View {
         .navigationTitle("Chèn Watermark")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
-        .onChange(of: pickedPhotoItems) { _, items in
+        .compatOnChange(of: pickedPhotoItems) { _, items in
             guard !items.isEmpty else { return }
             loadPickedImages(items)
         }
-        .onChange(of: pickedLogoItem) { _, item in
+        .compatOnChange(of: pickedLogoItem) { _, item in
             guard let item else { return }
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self),
@@ -2290,14 +2275,14 @@ struct WatermarkToolView: View {
                 }
             }
         }
-        .onChange(of: textColor) { _, newColor in
+        .compatOnChange(of: textColor) { _, newColor in
             config.colorHex = newColor.toHexString()
             schedulePreview()
         }
-        .onChange(of: config) { _, _ in
+        .compatOnChange(of: config) { _, _ in
             schedulePreview()
         }
-        .onChange(of: selectedImageIndex) { _, _ in
+        .compatOnChange(of: selectedImageIndex) { _, _ in
             schedulePreview()
         }
         .alert("Lưu cấu hình Watermark", isPresented: $showSavePresetAlert) {
@@ -2340,7 +2325,7 @@ struct WatermarkToolView: View {
 
     private var importHeader: some View {
         HStack(spacing: 10) {
-            PhotosPicker(selection: $pickedPhotoItems, maxSelectionCount: 20, matching: .images) {
+            CompatPhotosPicker(selection: $pickedPhotoItems, maxSelectionCount: 20, matching: .images) {
                 Label(
                     sourceImages.isEmpty ? "Chọn 1 hoặc nhiều Ảnh" : "Đổi ảnh (\(sourceImages.count))",
                     systemImage: "photo.stack"
@@ -2514,7 +2499,7 @@ struct WatermarkToolView: View {
                             .background(ToolboxCheckerboardView(tileSize: 6))
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    PhotosPicker(selection: $pickedLogoItem, matching: .images) {
+                    CompatPhotosPicker(selection: $pickedLogoItem, matching: .images) {
                         Label(config.logoPNGData == nil ? "Chọn ảnh Logo / PNG" : "Đổi Logo", systemImage: "photo.badge.plus")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 14)
@@ -2683,7 +2668,7 @@ struct WatermarkToolView: View {
         }
     }
 
-    private func loadPickedImages(_ items: [PhotosPickerItem]) {
+    private func loadPickedImages(_ items: [CompatPhotosPickerItem]) {
         Task {
             var loaded: [UIImage] = []
             for item in items {
@@ -3028,18 +3013,18 @@ struct GIFStudioToolView: View {
         var id: String { rawValue }
     }
 
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @State private var mode: Mode = .imagesToGIF
 
     // Images -> GIF
-    @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var pickedPhotos: [CompatPhotosPickerItem] = []
     @State private var sourceFrames: [ReorderableGIFSourceFrame] = []
     @State private var imgFPS: Int = 6
     @State private var imgWidth: Int = 640
     @State private var loopCount: Int = 0
 
     // Video -> GIF
-    @State private var pickedVideoItem: PhotosPickerItem?
+    @State private var pickedVideoItem: CompatPhotosPickerItem?
     @State private var showVideoFileImporter = false
     @State private var showMeineVideoPicker = false
     @State private var videoURL: URL?
@@ -3054,7 +3039,7 @@ struct GIFStudioToolView: View {
     @State private var outputGIFData: Data?
 
     // Extract GIF
-    @State private var pickedGIFPhoto: PhotosPickerItem?
+    @State private var pickedGIFPhoto: CompatPhotosPickerItem?
     @State private var showGIFFileImporter = false
     @State private var extractedFrames: [ExtractedGIFFrame] = []
     @State private var selectedFrameIDs: Set<UUID> = []
@@ -3100,7 +3085,7 @@ struct GIFStudioToolView: View {
         .navigationTitle("Studio GIF")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
-        .onChange(of: pickedPhotos) { _, items in
+        .compatOnChange(of: pickedPhotos) { _, items in
             guard !items.isEmpty else { return }
             Task {
                 var added: [ReorderableGIFSourceFrame] = []
@@ -3116,15 +3101,15 @@ struct GIFStudioToolView: View {
                 }
             }
         }
-        .onChange(of: pickedVideoItem) { _, item in
+        .compatOnChange(of: pickedVideoItem) { _, item in
             guard let item else { return }
             Task {
-                if let picked = try? await item.loadTransferable(type: ToolboxPickedVideo.self) {
-                    await loadVideoAsset(picked.url)
+                if let pickedURL = try? await item.loadMovieFileURL() {
+                    await loadVideoAsset(pickedURL)
                 }
             }
         }
-        .onChange(of: pickedGIFPhoto) { _, item in
+        .compatOnChange(of: pickedGIFPhoto) { _, item in
             guard let item else { return }
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self) {
@@ -3157,7 +3142,7 @@ struct GIFStudioToolView: View {
     private var imagesToGIFSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                PhotosPicker(selection: $pickedPhotos, maxSelectionCount: 30, matching: .images) {
+                CompatPhotosPicker(selection: $pickedPhotos, maxSelectionCount: 30, matching: .images) {
                     Label("Thêm ảnh (\(sourceFrames.count))", systemImage: "plus.rectangle.on.rectangle")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
@@ -3279,7 +3264,7 @@ struct GIFStudioToolView: View {
                 }
                 .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
-                PhotosPicker(selection: $pickedVideoItem, matching: .videos) {
+                CompatPhotosPicker(selection: $pickedVideoItem, matching: .videos) {
                     Label("Ảnh", systemImage: "film")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
@@ -3361,7 +3346,7 @@ struct GIFStudioToolView: View {
     private var extractFramesSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                PhotosPicker(selection: $pickedGIFPhoto, matching: .images) {
+                CompatPhotosPicker(selection: $pickedGIFPhoto, matching: .images) {
                     Label("Chọn GIF từ Ảnh", systemImage: "photo.on.rectangle")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
@@ -3952,7 +3937,7 @@ struct QRCodeStudioView: View {
         var id: String { rawValue }
     }
 
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.openURL) private var openURL
     @State private var mode: Mode = .generate
 
@@ -3969,7 +3954,7 @@ struct QRCodeStudioView: View {
     @State private var fgColor: Color = .black
     @State private var bgColor: Color = .white
     @State private var correctionLevel: QRErrorCorrectionLevel = .M
-    @State private var logoPickerItem: PhotosPickerItem?
+    @State private var logoPickerItem: CompatPhotosPickerItem?
     @State private var centerLogo: UIImage?
     @State private var logoScale: Double = 0.22
     @State private var generatedQR: UIImage?
@@ -3978,7 +3963,7 @@ struct QRCodeStudioView: View {
     @State private var cameraAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var isCameraRunning = true
     @State private var torchOn = false
-    @State private var scanPhotoItem: PhotosPickerItem?
+    @State private var scanPhotoItem: CompatPhotosPickerItem?
     @State private var showQRFileImporter = false
     @State private var scannedPayloads: [String] = []
     @State private var latestPayload: String?
@@ -4036,12 +4021,12 @@ struct QRCodeStudioView: View {
             regenerateQR()
             cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
         }
-        .onChange(of: activePayload) { _, _ in regenerateQR() }
-        .onChange(of: fgColor) { _, _ in regenerateQR() }
-        .onChange(of: bgColor) { _, _ in regenerateQR() }
-        .onChange(of: correctionLevel) { _, _ in regenerateQR() }
-        .onChange(of: logoScale) { _, _ in regenerateQR() }
-        .onChange(of: logoPickerItem) { _, item in
+        .compatOnChange(of: activePayload) { _, _ in regenerateQR() }
+        .compatOnChange(of: fgColor) { _, _ in regenerateQR() }
+        .compatOnChange(of: bgColor) { _, _ in regenerateQR() }
+        .compatOnChange(of: correctionLevel) { _, _ in regenerateQR() }
+        .compatOnChange(of: logoScale) { _, _ in regenerateQR() }
+        .compatOnChange(of: logoPickerItem) { _, item in
             guard let item else { return }
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self),
@@ -4056,7 +4041,7 @@ struct QRCodeStudioView: View {
                 }
             }
         }
-        .onChange(of: scanPhotoItem) { _, item in
+        .compatOnChange(of: scanPhotoItem) { _, item in
             guard let item else { return }
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self),
@@ -4144,8 +4129,8 @@ struct QRCodeStudioView: View {
 
                 switch template {
                 case .textURL:
-                    TextField("Nhập liên kết URL hoặc văn bản…", text: $plainText, axis: .vertical)
-                        .lineLimit(2...5)
+                    CompatMultilineTextField("Nhập liên kết URL hoặc văn bản…", text: $plainText)
+                        .compatLineLimit(2...5)
                         .textFieldStyle(.roundedBorder)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -4208,7 +4193,7 @@ struct QRCodeStudioView: View {
                             .frame(width: 44, height: 44)
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    PhotosPicker(selection: $logoPickerItem, matching: .images) {
+                    CompatPhotosPicker(selection: $logoPickerItem, matching: .images) {
                         Label(centerLogo == nil ? "Thêm Logo ở giữa" : "Đổi Logo", systemImage: "photo.badge.plus")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 12)
@@ -4331,7 +4316,7 @@ struct QRCodeStudioView: View {
                 }
 
                 HStack(spacing: 10) {
-                    PhotosPicker(selection: $scanPhotoItem, matching: .images) {
+                    CompatPhotosPicker(selection: $scanPhotoItem, matching: .images) {
                         Label("Đọc QR từ Ảnh", systemImage: "doc.viewfinder")
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
@@ -4733,9 +4718,9 @@ enum ExifInspectorEngine {
 }
 
 struct ExifInspectorToolView: View {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.openURL) private var openURL
-    @State private var photoPickerItem: PhotosPickerItem?
+    @State private var photoPickerItem: CompatPhotosPickerItem?
     @State private var showFileImporter = false
     @State private var rawData: Data?
     @State private var previewImage: UIImage?
@@ -4752,7 +4737,7 @@ struct ExifInspectorToolView: View {
         ScrollView {
             VStack(spacing: 16) {
                 HStack(spacing: 10) {
-                    PhotosPicker(selection: $photoPickerItem, matching: .images) {
+                    CompatPhotosPicker(selection: $photoPickerItem, matching: .images) {
                         Label("Chọn từ Ảnh", systemImage: "photo.on.rectangle.angled")
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
@@ -4849,7 +4834,7 @@ struct ExifInspectorToolView: View {
         .navigationTitle("Xem EXIF & GPS")
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
-        .onChange(of: photoPickerItem) { _, item in
+        .compatOnChange(of: photoPickerItem) { _, item in
             guard let item else { return }
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self) {

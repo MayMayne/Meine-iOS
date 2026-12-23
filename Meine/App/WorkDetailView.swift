@@ -9,7 +9,7 @@ struct WorkDetailView: View {
     let workID: String
     var onOpenItem: (SourceID, CatalogItem, Int?) -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -135,18 +135,16 @@ struct WorkDetailView: View {
                             .padding(.bottom, 42)
                         }
                     }
-                    .onScrollPhaseChange { _, phase in
-                        ScrollMotionGate.shared.isScrolling = phase.isScrolling
-                    }
+                    .compatTrackScrollMotionGate()
                     .ignoresSafeArea(edges: .top)
                 }
             } else {
-                ContentUnavailableView("Không tìm thấy tác phẩm", systemImage: "film.stack")
+                CompatContentUnavailableView("Không tìm thấy tác phẩm", systemImage: "film.stack")
             }
         }
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbarColorScheme(scheme, for: .navigationBar)
+        .compatToolbarBackground(.hidden, forNavigationBar: true)
+        .compatToolbarColorScheme(scheme, forNavigationBar: true)
         .toolbar {
             if let work, let webURL = UpstreamRunner.webURL(forWork: work, in: source) {
                 let authInfo = VaxUpstreamEngine.lastAuthChallenge(forURL: webURL)
@@ -174,7 +172,7 @@ struct WorkDetailView: View {
             ScrollMotionGate.shared.isScrolling = false
             cancelPrewarms()
         }
-        .onChange(of: workID) { _, _ in
+        .compatOnChange(of: workID) { _, _ in
             cancelPrewarms()
         }
         .task(id: workID) {
@@ -593,7 +591,7 @@ struct WorkDetailView: View {
                 Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(isBookmarked ? sourceAccent : .primary)
-                    .contentTransition(.symbolEffect(.replace))
+                    .compatContentTransitionSymbolReplace()
                     .frame(width: 48, height: 48)
                     .meineSurface(.scrollCard, cornerRadius: app.theme.controlCornerRadius, border: app.theme.chipBorderColor)
             }
@@ -619,7 +617,7 @@ struct WorkDetailView: View {
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(uniqueGenres, id: \.self) { genre in
-                    NavigationLink(value: Route.genre(genre, kind, sourceID.rawValue)) {
+                    CompatNavigationLink(value: Route.genre(genre, kind, sourceID.rawValue)) {
                         HStack(spacing: 5) {
                             Text(genre)
                                 .font(.caption.weight(.semibold))
@@ -923,7 +921,7 @@ struct WorkDetailView: View {
                     }
                     if changedFilter {
                         Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(80))
+                            try? await Task.compatSleep(milliseconds: 80)
                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
                                 scrollProxy.scrollTo(targetID, anchor: .center)
                             }
@@ -1078,7 +1076,7 @@ struct WorkDetailView: View {
                     HStack(spacing: 4) {
                         Image(systemName: sortAscending ? "arrow.up" : "arrow.down")
                             .font(.caption.weight(.semibold))
-                            .contentTransition(.symbolEffect(.replace))
+                            .compatContentTransitionSymbolReplace()
                         Text(sortAscending ? "Cũ → Mới" : "Mới → Cũ")
                             .font(.caption.weight(.medium))
                     }
@@ -1456,7 +1454,7 @@ struct WorkDetailView: View {
         let fallbackTitle = chapter.title
 
         prewarmNovelTask = Task.detached(priority: .utility) {
-            try? await Task.sleep(for: .milliseconds(120))
+            try? await Task.compatSleep(milliseconds: 120)
             guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
 
             if detail.hasPrefix("vbook://chap|") {
@@ -1509,7 +1507,7 @@ struct WorkDetailView: View {
             await withTaskGroup(of: Void.self) { group in
                 if profile == .video {
                     group.addTask(priority: .userInitiated) {
-                        try? await Task.sleep(for: .milliseconds(30))
+                        try? await Task.compatSleep(milliseconds: 30)
                         guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
                         await LocalMediaHeaderProxy.shared.prewarmListener()
                         guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
@@ -1519,7 +1517,7 @@ struct WorkDetailView: View {
 
                 if let url = remoteStreamURL {
                     group.addTask(priority: .utility) {
-                        try? await Task.sleep(for: .milliseconds(300))
+                        try? await Task.compatSleep(milliseconds: 300)
                         guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
                         if profile == .video {
                             await LocalMediaHeaderProxy.shared.prewarmListener()
@@ -1555,7 +1553,7 @@ struct WorkDetailView: View {
 }
 
 private struct PrimaryWorkDownloadButton: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let sourceID: SourceID
     let item: CatalogItem
     let source: SourceManifest?
@@ -1585,12 +1583,12 @@ private struct PrimaryWorkDownloadButton: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(app.theme.successColor)
-                        .contentTransition(.symbolEffect(.replace))
+                        .compatContentTransitionSymbolReplace()
                 default:
                     Image(systemName: "arrow.down.circle")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .contentTransition(.symbolEffect(.replace))
+                        .compatContentTransitionSymbolReplace()
                 }
             }
             .frame(width: 48, height: 48)
@@ -1602,7 +1600,7 @@ private struct PrimaryWorkDownloadButton: View {
 }
 
 private struct EpisodeDownloadButton: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let sourceID: SourceID
     let item: CatalogItem
     let source: SourceManifest?
@@ -1632,12 +1630,12 @@ private struct EpisodeDownloadButton: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.subheadline)
                         .foregroundStyle(app.theme.successColor)
-                        .contentTransition(.symbolEffect(.replace))
+                        .compatContentTransitionSymbolReplace()
                 default:
                     Image(systemName: "arrow.down.circle")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .contentTransition(.symbolEffect(.replace))
+                        .compatContentTransitionSymbolReplace()
                 }
             }
             .frame(width: 44, height: 44)

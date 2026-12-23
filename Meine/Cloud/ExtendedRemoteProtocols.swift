@@ -2,7 +2,7 @@ import CommonCrypto
 import CryptoKit
 import Foundation
 import Network
-import Observation
+import Combine
 import Security
 import SwiftUI
 import UIKit
@@ -4556,16 +4556,15 @@ private final class CrossServerDownloadDelegate: NSObject, URLSessionDownloadDel
 }
 
 @MainActor
-@Observable
-final class CrossServerTransferCoordinator {
+final class CrossServerTransferCoordinator: ObservableObject {
     static let shared = CrossServerTransferCoordinator()
 
-    private(set) var jobs: [CrossServerTransferJob] = []
-    private(set) var savedExtendedServers: [SavedExtendedRemoteServer] = []
+    @Published private(set) var jobs: [CrossServerTransferJob] = []
+    @Published private(set) var savedExtendedServers: [SavedExtendedRemoteServer] = []
 
-    @ObservationIgnored private var activeTasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored private let stagingRootURL: URL
-    @ObservationIgnored private let serversConfigURL: URL
+    private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    private let stagingRootURL: URL
+    private let serversConfigURL: URL
 
     init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -5036,7 +5035,7 @@ final class CrossServerTransferCoordinator {
 // MARK: - CrossServerCopySheet UI
 
 struct CrossServerCopySheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     let sourceEndpoint: CrossServerEndpoint
@@ -5045,7 +5044,7 @@ struct CrossServerCopySheet: View {
     let fileName: String
     let fileSize: Int64
 
-    @State private var coordinator = CrossServerTransferCoordinator.shared
+    @ObservedObject private var coordinator = CrossServerTransferCoordinator.shared
     @State private var mode: CrossServerTransferMode = .copy
     @State private var selectedDestinationID: String = ""
     @State private var destinationDirectory: String = ""
@@ -5065,7 +5064,7 @@ struct CrossServerCopySheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     sourceSummaryCard
@@ -5081,13 +5080,13 @@ struct CrossServerCopySheet: View {
                 }
                 .padding(16)
             }
-            .scrollContentBackground(.hidden)
+            .compatScrollContentBackground(.hidden)
             .navigationTitle("Chuyển giữa Máy chủ")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Đóng") { dismiss() }
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                 }
             }
             .onAppear {

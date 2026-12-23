@@ -2,7 +2,7 @@ import AVFoundation
 import AVKit
 import Foundation
 import MediaPlayer
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 import WidgetKit
@@ -136,50 +136,49 @@ struct SourceBrowseState: Sendable {
 }
 
 @MainActor
-@Observable
-final class AppModel {
-    var theme = ThemeStore()
-    var sources: [SourceManifest] = [] {
+final class AppModel: ObservableObject {
+    @Published var theme = ThemeStore()
+    @Published var sources: [SourceManifest] = [] {
         didSet { refreshActiveCanvasSourceDesign() }
     }
-    var progressByKey: [String: ProgressSnapshot] = [:]
-    @ObservationIgnored private var recentSnapshotsCache: [ProgressSnapshot]? = nil
+    @Published var progressByKey: [String: ProgressSnapshot] = [:]
+    private var recentSnapshotsCache: [ProgressSnapshot]? = nil
     var sortedRecentSnapshots: [ProgressSnapshot] {
         if let recentSnapshotsCache { return recentSnapshotsCache }
         let sorted = progressByKey.values.sorted { $0.updatedAt > $1.updatedAt }
         recentSnapshotsCache = sorted
         return sorted
     }
-    var vault: [VaultRecord] = []
-    var publicCollections: [VaultCollection] = []
-    var privateCollections: [VaultCollection] = []
-    var privateVaultUnlocked = false
-    var privateVaultPINHash: PasswordHash?
+    @Published var vault: [VaultRecord] = []
+    @Published var publicCollections: [VaultCollection] = []
+    @Published var privateCollections: [VaultCollection] = []
+    @Published var privateVaultUnlocked = false
+    @Published var privateVaultPINHash: PasswordHash? = nil
 
-    var contexts: [String: StoryAIContext] = [:]
-    var translatedChapters: [String: String] = [:]
-    var translatedChapterIDs: Set<String> = []
-    var pendingBackgroundTranslations: [PendingTranslationJob] = []
-    var presets: [AIPresetTemplate] = []
-    var phoneticRules: [PhoneticRule] = []
-    var customFonts: [CustomFontRecord] = []
-    var mangaTranslationSettings = MangaTranslationSettings()
-    var cinemaDefaults = CinemaPlayerDefaults()
-    var mangaReaderDefaults = MangaReaderDefaults()
-    var novelReaderDefaults = NovelReaderDefaults()
-    var shortsDefaults = ShortsPlayerDefaults()
-    var localBookmarks: [LocalFolderBookmark] = []
-    var linkedStorageProfiles: [LinkedStorageProfile] = [] {
+    @Published var contexts: [String: StoryAIContext] = [:]
+    @Published var translatedChapters: [String: String] = [:]
+    @Published var translatedChapterIDs: Set<String> = []
+    @Published var pendingBackgroundTranslations: [PendingTranslationJob] = []
+    @Published var presets: [AIPresetTemplate] = []
+    @Published var phoneticRules: [PhoneticRule] = []
+    @Published var customFonts: [CustomFontRecord] = []
+    @Published var mangaTranslationSettings = MangaTranslationSettings()
+    @Published var cinemaDefaults = CinemaPlayerDefaults()
+    @Published var mangaReaderDefaults = MangaReaderDefaults()
+    @Published var novelReaderDefaults = NovelReaderDefaults()
+    @Published var shortsDefaults = ShortsPlayerDefaults()
+    @Published var localBookmarks: [LocalFolderBookmark] = []
+    @Published var linkedStorageProfiles: [LinkedStorageProfile] = [] {
         didSet { syncShareExtensionTargets() }
     }
-    var activeLinkedStorageID: String? = nil
-    var pendingMagnetURL: String? = nil
-    var pendingVaultTabRequest: String? = nil
-    var pendingVaultTransientRoute: Route? = nil
+    @Published var activeLinkedStorageID: String? = nil
+    @Published var pendingMagnetURL: String? = nil
+    @Published var pendingVaultTabRequest: String? = nil
+    @Published var pendingVaultTransientRoute: Route? = nil
     static let cloudTransientSourceID = SourceID(rawValue: "cloud.vault.transient")
-    var dismissedDocumentsSubpaths: Set<String> = []
-    var browseStates: [String: SourceBrowseState] = [:]
-    var sourceRuntimeByID: [String: SourceRuntimeRecord] = [:] {
+    @Published var dismissedDocumentsSubpaths: Set<String> = []
+    @Published var browseStates: [String: SourceBrowseState] = [:]
+    @Published var sourceRuntimeByID: [String: SourceRuntimeRecord] = [:] {
         didSet { refreshActiveCanvasSourceDesign() }
     }
 
@@ -207,44 +206,44 @@ final class AppModel {
         }
     }
 
-    var passwords: [String: PasswordHash] = [:]
-    var unlocked: Set<String> = [] {
+    @Published var passwords: [String: PasswordHash] = [:]
+    @Published var unlocked: Set<String> = [] {
         didSet { refreshActiveCanvasSourceDesign() }
     }
-    var sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
-    var cacheQuotaGB: Double = 2
-    var allowBackgroundTranslate = false
-    var hudMessage: String?
-    var persistentErrorBanner: String?
-    var activeBackgroundStatus: String?
-    var pendingClipboard: SourceManifest?
-    var activeDownloadPickerTarget: WorkDownloadPickerTarget? = nil
+    @Published var sleepTimer = SleepTimerState(deadline: nil, endOfTrack: false, fadeStarted: nil)
+    @Published var cacheQuotaGB: Double = 2
+    @Published var allowBackgroundTranslate = false
+    @Published var hudMessage: String? = nil
+    @Published var persistentErrorBanner: String? = nil
+    @Published var activeBackgroundStatus: String? = nil
+    @Published var pendingClipboard: SourceManifest? = nil
+    @Published var activeDownloadPickerTarget: WorkDownloadPickerTarget? = nil
     /// Cross-modal trigger (e.g., from Reverse Image Search "Tìm trong Meine") to switch to Home and expand live search.
-    var pendingCrossSourceSearch: String? = nil
-    var aiConfig = AIGatewayConfig.empty
-    var aiProviders: [AIProviderInstance] = []
-    var activeAIProviderID: String?
-    var activeTTSProviderID: String?
-    var includeSecretsInBackup = false
+    @Published var pendingCrossSourceSearch: String? = nil
+    @Published var aiConfig = AIGatewayConfig.empty
+    @Published var aiProviders: [AIProviderInstance] = []
+    @Published var activeAIProviderID: String? = nil
+    @Published var activeTTSProviderID: String? = nil
+    @Published var includeSecretsInBackup = false
 
-    @ObservationIgnored private var isRestoringPersistence = false
-    var showNSFWContent: Bool = false {
+    private var isRestoringPersistence = false
+    @Published var showNSFWContent: Bool = false {
         didSet {
             guard !isRestoringPersistence, oldValue != showNSFWContent else { return }
             invalidateAllCatalogViewsForNSFWChange()
             persistSoon()
         }
     }
-    var customMergeGroups: [CustomSourceMergeGroup] = []
-    var activeMergeGroupID: String? = nil
-    var torrServerConfig = TorrServerConfig() {
+    @Published var customMergeGroups: [CustomSourceMergeGroup] = []
+    @Published var activeMergeGroupID: String? = nil
+    @Published var torrServerConfig = TorrServerConfig() {
         didSet {
             guard !isRestoringPersistence, oldValue != torrServerConfig else { return }
             persistSoon()
         }
     }
-    var favoriteLiveChannelIDs: Set<String> = []
-    var offlineTTSVoiceID: String = ""
+    @Published var favoriteLiveChannelIDs: Set<String> = []
+    @Published var offlineTTSVoiceID: String = ""
 
     func saveTorrServerPassword(_ password: String) {
         TorrServerEngine.savePassword(password)
@@ -256,20 +255,20 @@ final class AppModel {
 
     // Isolated per-source workspace vs user-opted Merged Hub with fixed templates
     static let activeHomeSourceDefaultsKey = "meine.activeHomeSourceID"
-    var activeHomeSourceID: String? {
+    @Published var activeHomeSourceID: String? = nil {
         didSet { refreshActiveCanvasSourceDesign() }
     }
-    var isMergedHome = false {
+    @Published var isMergedHome = false {
         didSet { refreshActiveCanvasSourceDesign() }
     }
-    var mergedTemplate: MergedHomeTemplate = .shelf
-    var mergedSourceIDs: Set<String> = []
-    var activeUpstreamIDsBySource: [String: [String]] = [:]
-    var savedMihonRepos: [SavedMihonRepo] = []
-    var pendingMihonRepoURL: String? = nil
-    @ObservationIgnored private var hydratedUpstreamKeys: Set<String> = []
-    @ObservationIgnored private var failedBrowseUpstreamsBySource: [String: Set<String>] = [:]
-    private(set) var autoFailoverGeneration: Int = 0
+    @Published var mergedTemplate: MergedHomeTemplate = .shelf
+    @Published var mergedSourceIDs: Set<String> = []
+    @Published var activeUpstreamIDsBySource: [String: [String]] = [:]
+    @Published var savedMihonRepos: [SavedMihonRepo] = []
+    @Published var pendingMihonRepoURL: String? = nil
+    private var hydratedUpstreamKeys: Set<String> = []
+    private var failedBrowseUpstreamsBySource: [String: Set<String>] = [:]
+    @Published private(set) var autoFailoverGeneration: Int = 0
     private static let rootTabOrderKey = "meine.ui.rootTabOrder.v1"
     private static let hiddenRootTabsKey = "meine.ui.hiddenRootTabs.v1"
     private static let rememberLastTabKey = "meine.ui.rememberLastTab.v1"
@@ -280,13 +279,13 @@ final class AppModel {
     private static let audioVizPresetKey = "meine.audio.visualizerPreset.v1"
     private static let audioVizPaletteKey = "meine.audio.visualizerPalette.v1"
 
-    var rootTabOrder: [MeineRootTab] = MeineRootTab.defaultOrder {
+    @Published var rootTabOrder: [MeineRootTab] = MeineRootTab.defaultOrder {
         didSet {
             let raw = rootTabOrder.map(\.rawValue)
             UserDefaults.standard.set(raw, forKey: Self.rootTabOrderKey)
         }
     }
-    var hiddenRootTabs: Set<MeineRootTab> = [] {
+    @Published var hiddenRootTabs: Set<MeineRootTab> = [] {
         didSet {
             let safe = hiddenRootTabs.filter(\.canBeHidden)
             if safe != hiddenRootTabs {
@@ -296,7 +295,7 @@ final class AppModel {
             UserDefaults.standard.set(safe.map(\.rawValue), forKey: Self.hiddenRootTabsKey)
         }
     }
-    var rememberLastOpenedTab: Bool = true {
+    @Published var rememberLastOpenedTab: Bool = true {
         didSet {
             UserDefaults.standard.set(rememberLastOpenedTab, forKey: Self.rememberLastTabKey)
         }
@@ -317,7 +316,7 @@ final class AppModel {
         return result
     }
 
-    var activeRootTab: Int = 0 {
+    @Published var activeRootTab: Int = 0 {
         didSet {
             refreshActiveCanvasSourceDesign()
             if rememberLastOpenedTab {
@@ -325,10 +324,10 @@ final class AppModel {
             }
         }
     }
-    var audioVisualizerPresetRaw: String = UserDefaults.standard.string(forKey: "meine.audio.visualizerPreset.v1") ?? "audioTunnel" {
+    @Published var audioVisualizerPresetRaw: String = UserDefaults.standard.string(forKey: "meine.audio.visualizerPreset.v1") ?? "audioTunnel" {
         didSet { UserDefaults.standard.set(audioVisualizerPresetRaw, forKey: Self.audioVizPresetKey) }
     }
-    var audioVisualizerPaletteRaw: String = UserDefaults.standard.string(forKey: "meine.audio.visualizerPalette.v1") ?? "neonCyber" {
+    @Published var audioVisualizerPaletteRaw: String = UserDefaults.standard.string(forKey: "meine.audio.visualizerPalette.v1") ?? "neonCyber" {
         didSet { UserDefaults.standard.set(audioVisualizerPaletteRaw, forKey: Self.audioVizPaletteKey) }
     }
 
@@ -338,9 +337,9 @@ final class AppModel {
         var serverName: String
         var localPathsToDelete: [String]
     }
-    var pendingShareUploadDeletePrompt: ShareUploadDeletePrompt? = nil
-    @ObservationIgnored private var isRunningBackgroundTranslations: Bool = false
-    @ObservationIgnored private var memoryWarningObserverToken: NSObjectProtocol? = nil
+    @Published var pendingShareUploadDeletePrompt: ShareUploadDeletePrompt? = nil
+    private var isRunningBackgroundTranslations: Bool = false
+    private var memoryWarningObserverToken: NSObjectProtocol? = nil
 
     func savedPlaybackRate(forSeriesKey key: String) -> Float? {
         guard cinemaDefaults.rememberPerSeriesPlaybackSpeed, !key.isEmpty else { return nil }
@@ -517,14 +516,14 @@ final class AppModel {
         }
     }
 
-    var presentedDetailSourceID: SourceID? = nil {
+    @Published var presentedDetailSourceID: SourceID? = nil {
         didSet { refreshActiveCanvasSourceDesign() }
     }
     let cinemaSession = CinemaSessionManager()
 
     /// Cached active source design updated ONLY when its resolved value actually changes,
     /// preventing background catalog hydration / `sources` mutations from invalidating the root canvas & colorScheme!
-    private(set) var cachedActiveCanvasSourceDesign: SourceDesignTheme? = nil
+    @Published private(set) var cachedActiveCanvasSourceDesign: SourceDesignTheme? = nil
 
     private func computeActiveCanvasSourceDesign() -> SourceDesignTheme? {
         if let detailID = presentedDetailSourceID,
@@ -585,7 +584,7 @@ final class AppModel {
     nonisolated static let defaultMeineAudioBundleID = SourceID(rawValue: "meine.audio.bundle")
 
     private static let preferredMusicQualityDefaultsKey = "meine.audio.preferredQuality.v1"
-    var preferredMusicQuality: MeineMusicQuality = MeineMusicQuality(
+    @Published var preferredMusicQuality: MeineMusicQuality = MeineMusicQuality(
         rawValue: UserDefaults.standard.string(forKey: "meine.audio.preferredQuality.v1") ?? ""
     ) ?? .high320 {
         didSet {
@@ -847,11 +846,11 @@ final class AppModel {
     // Shared background audio playback engine (survives navigating away from AudioPlayerView so Novel TTS ducking works)
     let audioEngine = AudioPlaybackEngine()
     let activeLyrics = ActiveLyricsSession()
-    var musicWidgets: [MusicWidgetConfig] = MusicWidgetConfig.defaultPair
+    @Published var musicWidgets: [MusicWidgetConfig] = MusicWidgetConfig.defaultPair
     let downloads = OfflineDownloadManager()
-    var activeAudioArtwork: UIImage? = nil
-    var activeMediaPlayerTokens: Set<UUID> = []
-    var mediaPlayerActiveCount: Int = 0
+    @Published var activeAudioArtwork: UIImage? = nil
+    @Published var activeMediaPlayerTokens: Set<UUID> = []
+    @Published var mediaPlayerActiveCount: Int = 0
     var isInMediaPlayer: Bool {
         get { !activeMediaPlayerTokens.isEmpty || mediaPlayerActiveCount > 0 }
         set {
@@ -875,10 +874,10 @@ final class AppModel {
     func leaveMediaPlayer() {
         mediaPlayerActiveCount = max(0, mediaPlayerActiveCount - 1)
     }
-    var isAudioPlayerVisible = false
-    var presentMiniPlayer = false
-    @ObservationIgnored private var lastBackgroundAudioProgressSaveAt: Date = .distantPast
-    var spokenWordPlaybackRate: Float = {
+    @Published var isAudioPlayerVisible = false
+    @Published var presentMiniPlayer = false
+    private var lastBackgroundAudioProgressSaveAt: Date = .distantPast
+    @Published var spokenWordPlaybackRate: Float = {
         let v = UserDefaults.standard.float(forKey: "meine.audio.spokenWordRate.v1")
         return (v >= 0.5 && v <= 3.5) ? v : 1.0
     }() {
@@ -891,12 +890,12 @@ final class AppModel {
             UserDefaults.standard.set(clamped, forKey: "meine.audio.spokenWordRate.v1")
         }
     }
-    var spokenWordPresetRaw: String = UserDefaults.standard.string(forKey: "meine.audio.spokenWordPreset.v1") ?? "voiceClarity" {
+    @Published var spokenWordPresetRaw: String = UserDefaults.standard.string(forKey: "meine.audio.spokenWordPreset.v1") ?? "voiceClarity" {
         didSet {
             UserDefaults.standard.set(spokenWordPresetRaw, forKey: "meine.audio.spokenWordPreset.v1")
         }
     }
-    var spokenWordSmartVoiceBoost: Bool = {
+    @Published var spokenWordSmartVoiceBoost: Bool = {
         if UserDefaults.standard.object(forKey: "meine.audio.spokenWordSmartBoost.v1") == nil { return true }
         return UserDefaults.standard.bool(forKey: "meine.audio.spokenWordSmartBoost.v1")
     }() {
@@ -904,12 +903,12 @@ final class AppModel {
             UserDefaults.standard.set(spokenWordSmartVoiceBoost, forKey: "meine.audio.spokenWordSmartBoost.v1")
         }
     }
-    var spokenWordTrimSilence: Bool = UserDefaults.standard.bool(forKey: "meine.audio.spokenWordTrimSilence.v1") {
+    @Published var spokenWordTrimSilence: Bool = UserDefaults.standard.bool(forKey: "meine.audio.spokenWordTrimSilence.v1") {
         didSet {
             UserDefaults.standard.set(spokenWordTrimSilence, forKey: "meine.audio.spokenWordTrimSilence.v1")
         }
     }
-    var audioExperienceOverrides: [String: AudioExperienceOverride] = {
+    @Published var audioExperienceOverrides: [String: AudioExperienceOverride] = {
         guard let raw = UserDefaults.standard.dictionary(forKey: "meine.audio.experienceOverrides.v1") as? [String: String] else {
             return [:]
         }
@@ -1078,74 +1077,74 @@ final class AppModel {
         ))
     }
 
-    @ObservationIgnored var isSourceImportSheetPresented = false
-    var isSearchingSource = false
-    @ObservationIgnored var isPresentingSystemPicker = false
-    @ObservationIgnored var isOAuthSheetPresented = false
-    var hydratingSourceIDs: Set<String> = []
-    var updatingSourceIDs: Set<String> = []
-    var loadingSplitCatalogIDs: Set<String> = []
-    var sourceHydrationErrors: [String: String] = [:]
-    var activeAudioSourceID: SourceID?
-    var activeAudioItem: CatalogItem?
-    var activeAudioQueue: [CatalogItem] = []
-    var activeAudioQueueEntries: [AudioQueueEntry] = []
-    var activeAudioQueueIndex: Int = 0
-    var audioQueueRefreshVersion: Int = 0
-    @ObservationIgnored private var activeSourceUpdateTasks: [String: Task<SourceUpdateOutcome, Never>] = [:]
-    @ObservationIgnored private var autoUpgradedLegacyCloudSourceIDs: Set<String> = []
-    var activeAudioRepeatMode: RepeatMode = .off
-    var activeAudioShuffle: Bool = false
-    var audioBands: [Float] = Array(repeating: 0, count: 10)
-    var audioBassBoost: Float = 0
-    var audioCrossfade: Double = 3
-    var audioReplayGainEnabled: Bool = true
-    var audioGaplessEnabled: Bool = true
-    var audioPreset: AudioEQPreset = .flat
-    var audioSpatialMode: SpatialAudioMode = .normal
-    var audioSpeedPreset: AudioSpeedPreset = .normal
-    var audioVibeMode: AudioVibeMode = .none
-    var audioAmbientLayer: AmbientBeatLayer = .none
-    var audioAmbientLevel: Float = 0.35
-    var audioPlayerTemplate: AudioPlayerTemplate = .appleMusic
-    var audioLandscapeTemplate: AudioLandscapeTemplate = .splitStudio
-    var audioBackdropMode: AudioBackdropMode = .blurredArtwork
-    var audioCustomBackdropBlur: Double = 4.0
-    var audioArtworkBackdropBlur: Double = 24.0
-    var audioLyricsBackdropBlur: Double = 16.0
-    var audioLyricsBlurMatchesPlayer: Bool = false
-    var audioCustomBackdropGlobal: Bool = false
-    var audioLyricDisplayStyle: LyricDisplayStyle = .standard
-    var audioLyricAutoMatchFormat: Bool = true
-    var audioLyricStyleByFormat: [String: LyricDisplayStyle] = [:]
-    var audioLyricFontScale: Double = 1.0
-    var audioLyricAlignment: LyricTextAlignment = .leading
-    var audioLyricEffectColorMode: LyricEffectColorMode = .artworkAuto
-    var audioLyricEffectColorHex: String = "#7DD3FC"
-    var audioEffectPalette: AudioEffectPalette = .albumAuto
-    var audioLyricOffset: Double = 0
-    var audioLyricDeviceOffsets: [String: Double] = [:]
-    var disabledLyricsTrackIDs: Set<String> = []
-    var audioLyricChibi: LyricChibiMascot = .none
-    var audioCustomChibiID: String? = nil
-    var audioAutomixEnabled: Bool = false
-    var audioAutomixDuration: Double = 7.0
-    var lyricTranslationLanguage: LyricTranslationLanguage = .vi
-    var novelAmbientSound: NovelAmbientSound = .off
-    var novelAmbientVolume: Double = 0.35
-    var novelSystemVoiceID: String = ""
-    var novelAIVoiceOverride: String = ""
-    var pendingPlaylistEntries: [AudioQueueEntry]? = nil
-    var forceResumeOnPlayerOpen: Bool = false
-    var activeAutomixNextIndex: Int? = nil
+    var isSourceImportSheetPresented = false
+    @Published var isSearchingSource = false
+    var isPresentingSystemPicker = false
+    var isOAuthSheetPresented = false
+    @Published var hydratingSourceIDs: Set<String> = []
+    @Published var updatingSourceIDs: Set<String> = []
+    @Published var loadingSplitCatalogIDs: Set<String> = []
+    @Published var sourceHydrationErrors: [String: String] = [:]
+    @Published var activeAudioSourceID: SourceID? = nil
+    @Published var activeAudioItem: CatalogItem? = nil
+    @Published var activeAudioQueue: [CatalogItem] = []
+    @Published var activeAudioQueueEntries: [AudioQueueEntry] = []
+    @Published var activeAudioQueueIndex: Int = 0
+    @Published var audioQueueRefreshVersion: Int = 0
+    private var activeSourceUpdateTasks: [String: Task<SourceUpdateOutcome, Never>] = [:]
+    private var autoUpgradedLegacyCloudSourceIDs: Set<String> = []
+    @Published var activeAudioRepeatMode: RepeatMode = .off
+    @Published var activeAudioShuffle: Bool = false
+    @Published var audioBands: [Float] = Array(repeating: 0, count: 10)
+    @Published var audioBassBoost: Float = 0
+    @Published var audioCrossfade: Double = 3
+    @Published var audioReplayGainEnabled: Bool = true
+    @Published var audioGaplessEnabled: Bool = true
+    @Published var audioPreset: AudioEQPreset = .flat
+    @Published var audioSpatialMode: SpatialAudioMode = .normal
+    @Published var audioSpeedPreset: AudioSpeedPreset = .normal
+    @Published var audioVibeMode: AudioVibeMode = .none
+    @Published var audioAmbientLayer: AmbientBeatLayer = .none
+    @Published var audioAmbientLevel: Float = 0.35
+    @Published var audioPlayerTemplate: AudioPlayerTemplate = .appleMusic
+    @Published var audioLandscapeTemplate: AudioLandscapeTemplate = .splitStudio
+    @Published var audioBackdropMode: AudioBackdropMode = .blurredArtwork
+    @Published var audioCustomBackdropBlur: Double = 4.0
+    @Published var audioArtworkBackdropBlur: Double = 24.0
+    @Published var audioLyricsBackdropBlur: Double = 16.0
+    @Published var audioLyricsBlurMatchesPlayer: Bool = false
+    @Published var audioCustomBackdropGlobal: Bool = false
+    @Published var audioLyricDisplayStyle: LyricDisplayStyle = .standard
+    @Published var audioLyricAutoMatchFormat: Bool = true
+    @Published var audioLyricStyleByFormat: [String: LyricDisplayStyle] = [:]
+    @Published var audioLyricFontScale: Double = 1.0
+    @Published var audioLyricAlignment: LyricTextAlignment = .leading
+    @Published var audioLyricEffectColorMode: LyricEffectColorMode = .artworkAuto
+    @Published var audioLyricEffectColorHex: String = "#7DD3FC"
+    @Published var audioEffectPalette: AudioEffectPalette = .albumAuto
+    @Published var audioLyricOffset: Double = 0
+    @Published var audioLyricDeviceOffsets: [String: Double] = [:]
+    @Published var disabledLyricsTrackIDs: Set<String> = []
+    @Published var audioLyricChibi: LyricChibiMascot = .none
+    @Published var audioCustomChibiID: String? = nil
+    @Published var audioAutomixEnabled: Bool = false
+    @Published var audioAutomixDuration: Double = 7.0
+    @Published var lyricTranslationLanguage: LyricTranslationLanguage = .vi
+    @Published var novelAmbientSound: NovelAmbientSound = .off
+    @Published var novelAmbientVolume: Double = 0.35
+    @Published var novelSystemVoiceID: String = ""
+    @Published var novelAIVoiceOverride: String = ""
+    @Published var pendingPlaylistEntries: [AudioQueueEntry]? = nil
+    @Published var forceResumeOnPlayerOpen: Bool = false
+    @Published var activeAutomixNextIndex: Int? = nil
 
-    @ObservationIgnored private var lastWidgetReloadAt: Date = .distantPast
-    @ObservationIgnored private var widgetReloadTask: Task<Void, Never>?
-    @ObservationIgnored private var widgetWriteTask: Task<Void, Never>?
-    @ObservationIgnored private var lastWidgetArtworkSignature: String = ""
-    @ObservationIgnored private var widgetArtworkRevision: Int = 0
-    @ObservationIgnored private var lastWidgetTrackID: String = ""
-    @ObservationIgnored private var lastWidgetWasPlaying: Bool = false
+    private var lastWidgetReloadAt: Date = .distantPast
+    private var widgetReloadTask: Task<Void, Never>?
+    private var widgetWriteTask: Task<Void, Never>?
+    private var lastWidgetArtworkSignature: String = ""
+    private var widgetArtworkRevision: Int = 0
+    private var lastWidgetTrackID: String = ""
+    private var lastWidgetWasPlaying: Bool = false
 
     func deviceLyricOffset(forDeviceKey key: String) -> Double {
         audioLyricDeviceOffsets[key] ?? 0
@@ -1181,34 +1180,34 @@ final class AppModel {
     }
 
     // Persistence dirty flags, auto-dismiss tasks & debounced background save handle (non-observed)
-    @ObservationIgnored private var passwordsDirty = false
-    @ObservationIgnored private var bookmarksDirty = false
-    @ObservationIgnored private var pinDirty = false
-    @ObservationIgnored private var privateVaultDirty = false
-    @ObservationIgnored private var translatedChaptersDirty = false
-    @ObservationIgnored private var translatedChaptersLoaded = false
-    @ObservationIgnored private var dirtySourceIDs: Set<String> = []
-    @ObservationIgnored private var removedSourceIDs: Set<String> = []
-    @ObservationIgnored private var lastPersistedSourceVersion: [String: UInt64] = [:]
-    @ObservationIgnored private var persistDebounceTask: Task<Void, Never>?
-    @ObservationIgnored private var hudDismissTask: Task<Void, Never>?
-    @ObservationIgnored private var errorDismissTask: Task<Void, Never>?
-    @ObservationIgnored private var lastCloudHydrationAt: [String: Date] = [:]
-    @ObservationIgnored private var activeHydrationTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var activeHydrationRunIDs: [String: UUID] = [:]
-    @ObservationIgnored private var activeBrowseTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var activePrefetchTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var drivePrewarmTask: Task<Void, Never>? = nil
-    @ObservationIgnored private var cachedLiveTVSignature: String = ""
-    @ObservationIgnored private var cachedLiveTVChannels: [(source: SourceManifest, item: CatalogItem)] = []
+    private var passwordsDirty = false
+    private var bookmarksDirty = false
+    private var pinDirty = false
+    private var privateVaultDirty = false
+    private var translatedChaptersDirty = false
+    private var translatedChaptersLoaded = false
+    private var dirtySourceIDs: Set<String> = []
+    private var removedSourceIDs: Set<String> = []
+    private var lastPersistedSourceVersion: [String: UInt64] = [:]
+    private var persistDebounceTask: Task<Void, Never>?
+    private var hudDismissTask: Task<Void, Never>?
+    private var errorDismissTask: Task<Void, Never>?
+    private var lastCloudHydrationAt: [String: Date] = [:]
+    private var activeHydrationTasks: [String: Task<Void, Never>] = [:]
+    private var activeHydrationRunIDs: [String: UUID] = [:]
+    private var activeBrowseTasks: [String: Task<Void, Never>] = [:]
+    private var activePrefetchTasks: [String: Task<Void, Never>] = [:]
+    private var drivePrewarmTask: Task<Void, Never>? = nil
+    private var cachedLiveTVSignature: String = ""
+    private var cachedLiveTVChannels: [(source: SourceManifest, item: CatalogItem)] = []
     private static var cachedOfflineVoicesByPrefix: [String: [AVSpeechSynthesisVoice]] = [:]
-    @ObservationIgnored private var isSyncingDocumentsSources = false
-    @ObservationIgnored private var hydratedWorkEpisodes: [String: [CatalogItem]] = [:]
-    @ObservationIgnored private var hydratedWorkEpisodeLookup: [String: [String: CatalogItem]] = [:]
-    @ObservationIgnored private var hydratedWorkDetailURLs: [String: String] = [:]
-    @ObservationIgnored private var hydratedAliasToWorkKey: [String: String] = [:]
-    @ObservationIgnored private var hydratedWorkOrder: [String] = []
-    @ObservationIgnored private var metadataHarvestVersions: [String: UInt64] = [:]
+    private var isSyncingDocumentsSources = false
+    private var hydratedWorkEpisodes: [String: [CatalogItem]] = [:]
+    private var hydratedWorkEpisodeLookup: [String: [String: CatalogItem]] = [:]
+    private var hydratedWorkDetailURLs: [String: String] = [:]
+    private var hydratedAliasToWorkKey: [String: String] = [:]
+    private var hydratedWorkOrder: [String] = []
+    private var metadataHarvestVersions: [String: UInt64] = [:]
 
     // O(1) Memoized CatalogWorkGrouper, item-by-ID, Home metrics & pre-folded search index caches
     struct SourceSearchEntry: Sendable {
@@ -1235,18 +1234,18 @@ final class AppModel {
         let lastID: String?
     }
 
-    @ObservationIgnored private var sourceIndexByID: [SourceID: Int] = [:]
-    @ObservationIgnored private var sourceCatalogVersions: [String: UInt64] = [:]
-    @ObservationIgnored private var workGroupCache: [String: (stamp: CatalogVersionStamp, works: [CatalogWork], byID: [String: CatalogWork])] = [:]
-    @ObservationIgnored private var worksByUpstreamCache: [String: (stamp: CatalogVersionStamp, byUpstream: [String: [CatalogWork]], untagged: [CatalogWork])] = [:]
-    @ObservationIgnored private var itemLookupCache: [String: (stamp: CatalogVersionStamp, byID: [String: CatalogItem])] = [:]
-    @ObservationIgnored private var searchIndexCache: [String: (stamp: CatalogVersionStamp, entries: [SourceSearchEntry])] = [:]
-    @ObservationIgnored private var homeMetricsCache: [String: (stamp: CatalogVersionStamp, metrics: SourceHomeMetrics)] = [:]
-    @ObservationIgnored private var genresCache: [String: (stampKey: String, genres: [(name: String, count: Int)])] = [:]
-    @ObservationIgnored private var transientSearchOrder: [String] = []
-    @ObservationIgnored private var pendingHarvestQueue: [SourceID: [(String, HarvestedAudioMetadata)]] = [:]
-    @ObservationIgnored private var harvestFlushTask: Task<Void, Never>?
-    @ObservationIgnored private var cachedSupportDirURL: URL?
+    private var sourceIndexByID: [SourceID: Int] = [:]
+    private var sourceCatalogVersions: [String: UInt64] = [:]
+    private var workGroupCache: [String: (stamp: CatalogVersionStamp, works: [CatalogWork], byID: [String: CatalogWork])] = [:]
+    private var worksByUpstreamCache: [String: (stamp: CatalogVersionStamp, byUpstream: [String: [CatalogWork]], untagged: [CatalogWork])] = [:]
+    private var itemLookupCache: [String: (stamp: CatalogVersionStamp, byID: [String: CatalogItem])] = [:]
+    private var searchIndexCache: [String: (stamp: CatalogVersionStamp, entries: [SourceSearchEntry])] = [:]
+    private var homeMetricsCache: [String: (stamp: CatalogVersionStamp, metrics: SourceHomeMetrics)] = [:]
+    private var genresCache: [String: (stampKey: String, genres: [(name: String, count: Int)])] = [:]
+    private var transientSearchOrder: [String] = []
+    private var pendingHarvestQueue: [SourceID: [(String, HarvestedAudioMetadata)]] = [:]
+    private var harvestFlushTask: Task<Void, Never>?
+    private var cachedSupportDirURL: URL?
 
     private func rebuildSourceIndex() {
         var map: [SourceID: Int] = Dictionary(minimumCapacity: sources.count)
@@ -1666,20 +1665,20 @@ final class AppModel {
     }
 
     // Cinema, Shorts & Audio Amplifier (Preamp -12...+12 dB + Volume Boost 100%...300%)
-    var seriesSkipMarkers: [String: SeriesSkipMarkers] = [:]
-    var cinemaAudioMode: CinemaAudioMode = .standard
-    var cinemaVolumeBoost: Double = 1.0
-    var cinemaPreampDB: Double = 0.0
-    var shortsVolumeBoost: Double = 1.0
-    var shortsPreampDB: Double = 0.0
-    var audioPreampDB: Double = 0.0
-    var audioVolumeBoost: Double = 1.0
-    @ObservationIgnored private var localTTSObserver: NSObjectProtocol?
-    var cinemaHLSAdBlockEnabled: Bool = true
-    var cinemaBurnInAdDetectEnabled: Bool = false
-    var cinemaBurnInAutoSkip: Bool = false
-    var cinemaCustomAdKeywords: [String] = []
-    var cinemaBannerMaskFraction: Double = 0.0
+    @Published var seriesSkipMarkers: [String: SeriesSkipMarkers] = [:]
+    @Published var cinemaAudioMode: CinemaAudioMode = .standard
+    @Published var cinemaVolumeBoost: Double = 1.0
+    @Published var cinemaPreampDB: Double = 0.0
+    @Published var shortsVolumeBoost: Double = 1.0
+    @Published var shortsPreampDB: Double = 0.0
+    @Published var audioPreampDB: Double = 0.0
+    @Published var audioVolumeBoost: Double = 1.0
+    private var localTTSObserver: NSObjectProtocol?
+    @Published var cinemaHLSAdBlockEnabled: Bool = true
+    @Published var cinemaBurnInAdDetectEnabled: Bool = false
+    @Published var cinemaBurnInAutoSkip: Bool = false
+    @Published var cinemaCustomAdKeywords: [String] = []
+    @Published var cinemaBannerMaskFraction: Double = 0.0
 
     func skipMarkers(for seriesKey: String) -> SeriesSkipMarkers? {
         seriesSkipMarkers[seriesKey]
@@ -1696,13 +1695,13 @@ final class AppModel {
     }
 
     // Cinema Custom Color Grading Presets & Per-Movie Attachment (v3.0)
-    var cinemaCustomColorPresets: [CinemaColorPreset] = []
-    var cinemaGlobalColorPresetID: String = CinemaColorPreset.originalID
-    var cinemaSeriesColorPresetMap: [String: String] = [:]
-    @ObservationIgnored var transientSearchItems: [String: CatalogItem] = [:]
-    @ObservationIgnored var transientWorksByKey: [String: CatalogWork] = [:]
-    @ObservationIgnored var pinnedItemSnapshots: [String: CatalogItem] = [:]
-    @ObservationIgnored private var pinnedSnapshotsDirty: Bool = false
+    @Published var cinemaCustomColorPresets: [CinemaColorPreset] = []
+    @Published var cinemaGlobalColorPresetID: String = CinemaColorPreset.originalID
+    @Published var cinemaSeriesColorPresetMap: [String: String] = [:]
+    var transientSearchItems: [String: CatalogItem] = [:]
+    var transientWorksByKey: [String: CatalogWork] = [:]
+    var pinnedItemSnapshots: [String: CatalogItem] = [:]
+    private var pinnedSnapshotsDirty: Bool = false
 
     var allCinemaColorPresets: [CinemaColorPreset] {
         CinemaColorPreset.builtInPresets + cinemaCustomColorPresets
@@ -1765,19 +1764,19 @@ final class AppModel {
         persistSoon()
     }
 
-    @ObservationIgnored private var didLoad = false
-    @ObservationIgnored private var didCheckETags = false
-    @ObservationIgnored private var privateVaultLoaded = false
-    @ObservationIgnored private var activeScopedURLs: [String: URL] = [:]
-    @ObservationIgnored private var backgroundAdvanceTask: Task<Void, Never>?
-    @ObservationIgnored var backgroundPrefetchTask: Task<Void, Never>?
-    @ObservationIgnored var activeAudioDSPCacheTask: Task<Void, Never>?
-    @ObservationIgnored private var backgroundAutomixTask: Task<Void, Never>?
-    @ObservationIgnored private var backgroundAutomixArmedTrackID: String?
-    @ObservationIgnored var audioShuffleOrder: [Int] = []
-    @ObservationIgnored private var peekedNextShuffleIndex: Int? = nil
-    @ObservationIgnored private var peekedShuffleSignature: String = ""
-    @ObservationIgnored private var metadataHarvestTasks: [String: Task<Void, Never>] = [:]
+    private var didLoad = false
+    private var didCheckETags = false
+    private var privateVaultLoaded = false
+    private var activeScopedURLs: [String: URL] = [:]
+    private var backgroundAdvanceTask: Task<Void, Never>?
+    var backgroundPrefetchTask: Task<Void, Never>?
+    var activeAudioDSPCacheTask: Task<Void, Never>?
+    private var backgroundAutomixTask: Task<Void, Never>?
+    private var backgroundAutomixArmedTrackID: String?
+    var audioShuffleOrder: [Int] = []
+    private var peekedNextShuffleIndex: Int? = nil
+    private var peekedShuffleSignature: String = ""
+    private var metadataHarvestTasks: [String: Task<Void, Never>] = [:]
 
     func invalidatePeekedShuffleIndex() {
         peekedNextShuffleIndex = nil
@@ -2194,7 +2193,7 @@ final class AppModel {
                         break
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.compatSleep(milliseconds: 100)
             }
 
             let modeStillOn = isDJAutomix
@@ -2587,7 +2586,7 @@ final class AppModel {
                 } else if self.widgetReloadTask == nil || importantTransition {
                     self.widgetReloadTask?.cancel()
                     self.widgetReloadTask = Task { @MainActor [weak self] in
-                        try? await Task.sleep(for: .milliseconds(importantTransition ? 250 : 650))
+                        try? await Task.compatSleep(milliseconds: importantTransition ? 250 : 650)
                         guard !Task.isCancelled, let self else { return }
                         self.lastWidgetReloadAt = Date()
                         self.widgetReloadTask = nil
@@ -2975,7 +2974,7 @@ final class AppModel {
 
         backgroundPrefetchTask?.cancel()
         backgroundPrefetchTask = Task(priority: .utility) { [weak self] in
-            try? await Task.sleep(for: .milliseconds(1200))
+            try? await Task.compatSleep(milliseconds: 1200)
             guard !Task.isCancelled else { return }
             let (needsLocalFile, tooLongForCache, alreadyLocal) = await MainActor.run { [weak self] () -> (Bool, Bool, Bool) in
                 guard let self, self.activeAudioItem?.id == trackID else { return (false, true, true) }
@@ -3042,10 +3041,15 @@ final class AppModel {
         syncHomeScreenWidgets()
     }
 
+    private var themeChangeCancellable: AnyCancellable?
+
     init() {
         // v5.28 Clean Slate: zero built-in default sources; users paste/add only the sources they want!
         sources = []
         presets = AIPresetTemplate.defaultLibrary()
+        themeChangeCancellable = theme.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
         audioEngine.onHUDMessage = { [weak self] msg in
             self?.showHUD(msg)
         }
@@ -10202,7 +10206,7 @@ final class AppModel {
 
     // MARK: - Persistence & Encrypted Private Vault
 
-    @ObservationIgnored private var pendingSplitCatalogIDs: Set<String> = []
+    private var pendingSplitCatalogIDs: Set<String> = []
 
     func loadPersisted() {
         guard !didLoad else { return }

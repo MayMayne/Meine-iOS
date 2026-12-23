@@ -3,7 +3,7 @@ import AVKit
 import CoreImage
 import ImageIO
 import MediaPlayer
-import Observation
+import Combine
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -86,7 +86,7 @@ struct AudioPlayerView: View {
     var sourceID: SourceID
     var item: CatalogItem
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -128,7 +128,7 @@ struct AudioPlayerView: View {
     @State private var dspCacheTask: Task<Void, Never>?
     @State private var automixPrepTask: Task<Void, Never>?
     @State private var automixArmedTrackID: String?
-    @State private var scrubState = AudioScrubState()
+    @StateObject private var scrubState = AudioScrubState()
     @State private var pollClock = AudioPollClockBox()
     @State private var trackedActiveLineIndex: Int = -1
     @State private var sleepLeftText: String?
@@ -159,9 +159,9 @@ struct AudioPlayerView: View {
         return min(max(lyricTimeOffset + dev, -8.0), 8.0)
     }
     @State private var effectPalette: AudioEffectPalette = .albumAuto
-    @State private var customCoverItem: PhotosPickerItem?
+    @State private var customCoverItem: CompatPhotosPickerItem?
     @State private var customCoverImage: UIImage?
-    @State private var customBackdropItem: PhotosPickerItem?
+    @State private var customBackdropItem: CompatPhotosPickerItem?
     @State private var customBackdropImage: UIImage?
     @State private var customBackdropBlur: Double = 4.0
     @State private var artworkBackdropBlur: Double = 22.0
@@ -191,7 +191,7 @@ struct AudioPlayerView: View {
     @State private var lyricLoopRange: (start: Double, end: Double, label: String)? = nil
     @State private var glossSheetText: LyricGlossSheetItem? = nil
     @State private var isLoadingGloss = false
-    @State private var customChibiPhotoItem: PhotosPickerItem? = nil
+    @State private var customChibiPhotoItem: CompatPhotosPickerItem? = nil
     @State private var showChibiFileImporter = false
     @State private var appendingFrameChibiID: String? = nil
 
@@ -216,7 +216,7 @@ struct AudioPlayerView: View {
     @State private var shareColorPreset: LyricShareColorPreset = .obsidianNight
     @State private var shareUseCustomColor = false
     @State private var shareCustomColor: Color = Color(hex: "#1B2845")
-    @State private var shareCustomPhotoItem: PhotosPickerItem?
+    @State private var shareCustomPhotoItem: CompatPhotosPickerItem?
     @State private var showLyricsVideoStudio = false
     @State private var studioInitialLineID: Int? = nil
     @State private var showKaraokePopover = false
@@ -325,7 +325,7 @@ struct AudioPlayerView: View {
                     if isLandscape && !isSpokenWordStage { scheduleLandscapeAutoHide() }
                 }
             }
-            .onChange(of: isLandscape) { _, nowLandscape in
+            .compatOnChange(of: isLandscape) { _, nowLandscape in
                 currentIsLandscape = nowLandscape
                 if nowLandscape && !isSpokenWordStage {
                     landscapeChromeVisible = true
@@ -338,11 +338,11 @@ struct AudioPlayerView: View {
         }
         .ignoresSafeArea()
         .statusBarHidden(hideSystemChrome)
-        .persistentSystemOverlays(hideSystemChrome ? .hidden : .automatic)
+        .compatPersistentSystemOverlaysHidden(hideSystemChrome )
         .environment(\.colorScheme, resolvedPlayerColorScheme)
         .preferredColorScheme(resolvedPlayerColorScheme)
-        .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
+        .compatToolbarHidden(true, forNavigationBar: true, forTabBar: false)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
         .enableInteractivePopBack()
     }
 
@@ -518,20 +518,20 @@ struct AudioPlayerView: View {
             .task(id: "\(backdropBlurCacheKey)|\(scenePhase == .active ? 1 : 0)") {
                 await refreshPreblurredBackdropIfActive()
             }
-            .onChange(of: parsedLines) { _, _ in syncActiveLyricsToApp() }
-            .onChange(of: lyricSyncMode) { _, _ in
+            .compatOnChange(of: parsedLines) { _, _ in syncActiveLyricsToApp() }
+            .compatOnChange(of: lyricSyncMode) { _, _ in
                 applyAutoFormatLyricStyleIfEnabled()
                 syncActiveLyricsToApp()
             }
-            .onChange(of: lyricFormat) { _, _ in
+            .compatOnChange(of: lyricFormat) { _, _ in
                 applyAutoFormatLyricStyleIfEnabled()
                 syncActiveLyricsToApp()
             }
-            .onChange(of: aiTranslatedLines) { _, _ in syncActiveLyricsToApp() }
-            .onChange(of: showAITranslation) { _, _ in syncActiveLyricsToApp() }
-            .onChange(of: lyricTimeOffset) { _, _ in syncActiveLyricsToApp() }
-            .onChange(of: resolvedMusicQuality) { _, _ in syncActiveLyricsToApp() }
-            .onChange(of: backdropLuminance) { _, _ in syncActiveLyricsToApp() }
+            .compatOnChange(of: aiTranslatedLines) { _, _ in syncActiveLyricsToApp() }
+            .compatOnChange(of: showAITranslation) { _, _ in syncActiveLyricsToApp() }
+            .compatOnChange(of: lyricTimeOffset) { _, _ in syncActiveLyricsToApp() }
+            .compatOnChange(of: resolvedMusicQuality) { _, _ in syncActiveLyricsToApp() }
+            .compatOnChange(of: backdropLuminance) { _, _ in syncActiveLyricsToApp() }
             .fullScreenCover(isPresented: $showVisualizerFullScreen) {
                 AudioLiveObserverLeaf {
                     AudioVisualizerFullScreenView(
@@ -575,7 +575,7 @@ struct AudioPlayerView: View {
 
     private var playerObserversAttachedStage: some View {
         playerLifecycleCoreStage
-            .onChange(of: app.activeAudioItem?.id) { _, newID in
+            .compatOnChange(of: app.activeAudioItem?.id) { _, newID in
                 guard let newID, newID != current.id else { return }
                 if let idx = queueEntries.firstIndex(where: { $0.item.id == newID }) {
                     queueIndex = idx
@@ -584,26 +584,26 @@ struct AudioPlayerView: View {
                     updateNowPlaying()
                 }
             }
-            .onChange(of: scenePhase) { _, phase in
+            .compatOnChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
                     app.syncHomeScreenWidgets(forceImmediate: true)
                     persist()
                 }
             }
-            .onChange(of: engine.playing) { _, nowPlaying in
+            .compatOnChange(of: engine.playing) { _, nowPlaying in
                 if !nowPlaying { vinylClock.pause() }
                 app.syncHomeScreenWidgets(forceImmediate: true)
             }
-            .onChange(of: customCoverItem) { _, picked in
+            .compatOnChange(of: customCoverItem) { _, picked in
                 handlePickedCustomCover(picked)
             }
-            .onChange(of: customBackdropItem) { _, picked in
+            .compatOnChange(of: customBackdropItem) { _, picked in
                 handlePickedCustomBackdrop(picked)
             }
-            .onChange(of: shareCustomPhotoItem) { _, picked in
+            .compatOnChange(of: shareCustomPhotoItem) { _, picked in
                 handlePickedSharePhoto(picked)
             }
-            .onChange(of: app.audioQueueRefreshVersion) { _, _ in
+            .compatOnChange(of: app.audioQueueRefreshVersion) { _, _ in
                 syncRefreshedQueueEntries()
             }
     }
@@ -631,7 +631,7 @@ struct AudioPlayerView: View {
         preblurredBackdropKey = key
     }
 
-    private func handlePickedCustomCover(_ picked: PhotosPickerItem?) {
+    private func handlePickedCustomCover(_ picked: CompatPhotosPickerItem?) {
         guard let picked else { return }
         customCoverItem = nil
         let trackID = current.id
@@ -659,7 +659,7 @@ struct AudioPlayerView: View {
         }
     }
 
-    private func handlePickedCustomBackdrop(_ picked: PhotosPickerItem?) {
+    private func handlePickedCustomBackdrop(_ picked: CompatPhotosPickerItem?) {
         guard let picked else { return }
         customBackdropItem = nil
         let trackID = current.id
@@ -691,7 +691,7 @@ struct AudioPlayerView: View {
         }
     }
 
-    private func handlePickedSharePhoto(_ picked: PhotosPickerItem?) {
+    private func handlePickedSharePhoto(_ picked: CompatPhotosPickerItem?) {
         guard let picked else { return }
         shareCustomPhotoItem = nil
         Task {
@@ -895,24 +895,24 @@ struct AudioPlayerView: View {
         case .audioMode:
             return AnyView(
                 DrawerChrome { audioModeDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .eq:
             return AnyView(
                 DrawerChrome { eqDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .style:
             return AnyView(
                 DrawerChrome { styleDrawer }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
-                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                    .compatPresentationBackgroundInteractionMedium()
             )
         case .lyricsSettings:
             return AnyView(
@@ -926,24 +926,24 @@ struct AudioPlayerView: View {
                             searchAllLyricsAPIsForCurrentTrack(customQuery: nil, silent: true)
                         }
                     }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
-                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                    .compatPresentationBackgroundInteractionMedium()
             )
         case .lyricColor:
             return AnyView(
                 DrawerChrome { lyricEffectColorDrawer }
-                    .presentationDetents([.height(270), .medium])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.height(270), .medium])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
-                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                    .compatPresentationBackgroundInteractionMedium()
             )
         case .sleep:
             return AnyView(
                 DrawerChrome { sleepDrawer }
-                    .presentationDetents([.medium])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .share:
@@ -1001,7 +1001,7 @@ struct AudioPlayerView: View {
             return AnyView(spokenChaptersBookmarksSheet)
         case .offlineMediaConverter:
             return AnyView(
-                NavigationStack {
+                CompatNavigationStack {
                     OfflineMediaConverterView()
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
@@ -1009,8 +1009,8 @@ struct AudioPlayerView: View {
                             }
                         }
                 }
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+                .compatPresentationDetents([.large])
+                .compatPresentationDragIndicator(.visible)
                 .meineSheetPresentation()
             )
         case .lyricsEditor:
@@ -1032,7 +1032,7 @@ struct AudioPlayerView: View {
     }
 
     private func glossExplanationSheet(_ gloss: LyricGlossSheetItem) -> some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(gloss.line)
@@ -1054,8 +1054,8 @@ struct AudioPlayerView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
-        .presentationDragIndicator(.visible)
+        .compatPresentationDetents([.medium])
+        .compatPresentationDragIndicator(.visible)
         .meineSheetPresentation()
     }
 
@@ -1291,7 +1291,7 @@ struct AudioPlayerView: View {
 
     private func requestPlayerOrientation(_ mask: UIInterfaceOrientationMask) {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        scene.compatRequestOrientation(mask)
     }
 
     private func toggleLandscapeRotation(toLandscape: Bool) {
@@ -1423,7 +1423,7 @@ struct AudioPlayerView: View {
                 .transition(.opacity)
             }
         }
-        .onChange(of: showQueue) { _, isShowing in
+        .compatOnChange(of: showQueue) { _, isShowing in
             if isShowing {
                 landscapeAutoHideTask?.cancel()
                 landscapeChromeVisible = true
@@ -1431,7 +1431,7 @@ struct AudioPlayerView: View {
                 scheduleLandscapeAutoHide()
             }
         }
-        .onChange(of: activeModal) { _, modal in
+        .compatOnChange(of: activeModal) { _, modal in
             if modal == nil, currentIsLandscape, landscapeChromeVisible {
                 scheduleLandscapeAutoHide()
             }
@@ -1696,7 +1696,7 @@ struct AudioPlayerView: View {
             } label: {
                 Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                     .font(.title3.weight(.bold))
-                    .contentTransition(.symbolEffect(.replace))
+                    .compatContentTransitionSymbolReplace()
                     .offset(x: engine.playing ? 0 : 1.5)
                     .foregroundStyle(stageInverseInk)
                     .frame(width: 48, height: 48)
@@ -2793,7 +2793,7 @@ struct AudioPlayerView: View {
                         let orbShape = app.theme.uiTemplate.playOrbShape()
                         Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                             .font(.headline.weight(.bold))
-                            .contentTransition(.symbolEffect(.replace))
+                            .compatContentTransitionSymbolReplace()
                             .offset(x: engine.playing ? 0 : 1.5)
                             .foregroundStyle(stageInk)
                             .frame(width: 48, height: 48)
@@ -4193,14 +4193,14 @@ struct AudioPlayerView: View {
                     proxy.scrollTo(targetID, anchor: .center)
                 }
             }
-            .onChange(of: lines.count) { _, _ in
+            .compatOnChange(of: lines.count) { _, _ in
                 guard lyricsAreSynced, !lines.isEmpty else { return }
                 let targetID = activeLine >= 0 ? activeLine : lines[0].id
                 DispatchQueue.main.async {
                     proxy.scrollTo(targetID, anchor: .center)
                 }
             }
-            .onChange(of: currentActive) { _, id in
+            .compatOnChange(of: currentActive) { _, id in
                 guard lyricsAreSynced, id >= 0 else { return }
                 withAnimation(reduceMotion ? .easeInOut(duration: 0.20) : .spring(response: 0.44, dampingFraction: 0.88)) {
                     proxy.scrollTo(id, anchor: .center)
@@ -4508,7 +4508,7 @@ struct AudioPlayerView: View {
                     let orbShape = app.theme.uiTemplate.playOrbShape()
                     Image(systemName: engine.playing ? "pause.fill" : "play.fill")
                         .font(.system(size: 26, weight: .bold))
-                        .contentTransition(.symbolEffect(.replace))
+                        .compatContentTransitionSymbolReplace()
                         .offset(x: engine.playing ? 0 : 2)
                         .foregroundStyle(stageInk)
                         .frame(width: 68, height: 68)
@@ -4543,7 +4543,7 @@ struct AudioPlayerView: View {
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .presentationCompactAdaptation(.popover)
+                        .compatPresentationCompactAdaptationPopover()
                         .meineSheetPresentation()
                 }
                 IconButton(
@@ -4748,7 +4748,7 @@ struct AudioPlayerView: View {
             }
 
             HStack(spacing: 10) {
-                PhotosPicker(selection: $customCoverItem, matching: .images) {
+                CompatPhotosPicker(selection: $customCoverItem, matching: .images) {
                     Label(customCoverImage == nil ? "Đổi ảnh bìa" : "Đổi lại", systemImage: "square.stack.fill")
                 }
                 .buttonStyle(MeineButtonStyle(.primary, compact: true))
@@ -4833,7 +4833,7 @@ struct AudioPlayerView: View {
             }
 
             HStack(spacing: 10) {
-                PhotosPicker(selection: $customBackdropItem, matching: .images) {
+                CompatPhotosPicker(selection: $customBackdropItem, matching: .images) {
                     Label(hasCustomPhoto ? "Đổi ảnh khác" : "Chọn ảnh nền", systemImage: "photo.on.rectangle.angled")
                 }
                 .buttonStyle(MeineButtonStyle(.primary, compact: true))
@@ -4865,7 +4865,7 @@ struct AudioPlayerView: View {
                 Toggle("Dùng ảnh này cho mọi bài hát", isOn: $customBackdropGlobal)
                     .font(.caption)
                     .tint(app.theme.filledAccentColor)
-                    .onChange(of: customBackdropGlobal) { _, newVal in
+                    .compatOnChange(of: customBackdropGlobal) { _, newVal in
                         app.audioCustomBackdropGlobal = newVal
                         app.persistSoon()
                         let trackID = current.id
@@ -4961,7 +4961,7 @@ struct AudioPlayerView: View {
 
     /// Clean Player Appearance Drawer ONLY (all Lyrics settings live inside the Lyrics screen!)
     private var styleDrawer: some View {
-        @Bindable var theme = app.theme
+        @CompatBindable var theme = app.theme
         let controlShape = app.theme.uiTemplate.controlShape()
         return VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
@@ -5390,7 +5390,7 @@ struct AudioPlayerView: View {
                         Text("Nhân vật Chibi nhảy trên chữ")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        PhotosPicker(
+                        CompatPhotosPicker(
                             selection: $customChibiPhotoItem,
                             matching: .images,
                             photoLibrary: .shared()
@@ -5600,7 +5600,7 @@ struct AudioPlayerView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .onChange(of: customChibiPhotoItem) { _, pickedItem in
+                .compatOnChange(of: customChibiPhotoItem) { _, pickedItem in
                     guard let pickedItem else { return }
                     Task {
                         defer { customChibiPhotoItem = nil }
@@ -6541,7 +6541,7 @@ struct AudioPlayerView: View {
             }
 
             if shareBackdropSource == .customPhoto {
-                PhotosPicker(selection: $shareCustomPhotoItem, matching: .images) {
+                CompatPhotosPicker(selection: $shareCustomPhotoItem, matching: .images) {
                     Label(shareCustomPhoto == nil ? "Chọn ảnh từ Thư viện" : "Đổi ảnh nền thiệp khác", systemImage: "photo.badge.plus")
                 }
                 .buttonStyle(MeineButtonStyle(.secondary, compact: true))
@@ -6589,7 +6589,7 @@ struct AudioPlayerView: View {
                 }
                 ColorPicker("Hoặc chọn màu nền tự do", selection: $shareCustomColor, supportsOpacity: false)
                     .font(.caption.weight(.medium))
-                    .onChange(of: shareCustomColor) { _, _ in
+                    .compatOnChange(of: shareCustomColor) { _, _ in
                         shareUseCustomColor = true
                     }
             } else {
@@ -6699,7 +6699,7 @@ struct AudioPlayerView: View {
         let canvas = shareAspect.renderSize
         let previewScale = shareAspect.previewScale(fitting: 300, maxHeight: 248)
 
-        return NavigationStack {
+        return CompatNavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
                     SheetFeedbackBanner()
@@ -6781,7 +6781,7 @@ struct AudioPlayerView: View {
             }
         }
         .tint(app.theme.filledAccentColor)
-        .presentationDetents([.large])
+        .compatPresentationDetents([.large])
     }
 
     private var resolvedShareBackdropImage: UIImage? {
@@ -6843,12 +6843,7 @@ struct AudioPlayerView: View {
 
     private func renderCardImage() -> UIImage? {
         let size = shareAspect.renderSize
-        let renderer = ImageRenderer(
-            content: cardPreview.frame(width: size.width, height: size.height)
-        )
-        renderer.proposedSize = ProposedViewSize(size)
-        renderer.scale = 3
-        return renderer.uiImage
+        return CompatViewSnapshotter.renderImage(cardPreview, size: size, scale: 3)
     }
 
     // MARK: - Playback Coordination, Real-Time DSP & Multi-Format Lyrics Loading
@@ -7371,7 +7366,7 @@ struct AudioPlayerView: View {
         }
         .padding(16)
         .frame(width: 280)
-        .presentationCompactAdaptation(.popover)
+        .compatPresentationCompactAdaptationPopover()
     }
 
     private func triggerLocalDSPFallbackUpgrade() {
@@ -7583,7 +7578,7 @@ struct AudioPlayerView: View {
                         break
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.compatSleep(milliseconds: 100)
             }
 
             let modeStillOn = isDJAutomix
@@ -8855,10 +8850,10 @@ struct AudioPlayerView: View {
                 if isRemoteCloudURL && localOrCachedURL == nil {
                     for _ in 0..<10 {
                         if !engine.isBuffering && engine.playing { break }
-                        try? await Task.sleep(for: .milliseconds(300))
+                        try? await Task.compatSleep(milliseconds: 300)
                         guard !Task.isCancelled, current.id == trackID else { return }
                     }
-                    try? await Task.sleep(for: .milliseconds(450))
+                    try? await Task.compatSleep(milliseconds: 450)
                     guard !Task.isCancelled, current.id == trackID else { return }
                 }
                 let asset: AVURLAsset?
@@ -10000,7 +9995,7 @@ struct AudioPlayerView: View {
         // Store active cache+prefetch task on AppModel so minimizing AudioPlayerView to mini-player does not cancel it.
         let appModel = app
         app.backgroundPrefetchTask = Task(priority: .utility) { [weak appModel] in
-            try? await Task.sleep(for: .milliseconds(1200))
+            try? await Task.compatSleep(milliseconds: 1200)
             guard !Task.isCancelled, let appModel, appModel.activeAudioItem?.id == trackID else { return }
             let playbackEngine = appModel.audioEngine
             let needsLocalFile = isGoogleDriveTrack
@@ -10602,7 +10597,7 @@ struct AudioPlayerView: View {
                         .frame(width: 7, height: 7)
                     Text("TRỰC TIẾP")
                         .font(.system(size: 10, weight: .bold))
-                        .tracking(0.5)
+                        .compatTracking(0.5)
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
@@ -10922,7 +10917,7 @@ struct AudioPlayerView: View {
 
     private var spokenSpeedSheet: some View {
         let quickRates: [Float] = [0.75, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
-        return NavigationStack {
+        return CompatNavigationStack {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
                     Text("Tốc độ đọc")
@@ -10984,17 +10979,17 @@ struct AudioPlayerView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Xong") { activeModal = nil }
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                 }
             }
         }
-        .presentationDetents([.height(340), .medium])
-        .presentationDragIndicator(.visible)
+        .compatPresentationDetents([.height(340), .medium])
+        .compatPresentationDragIndicator(.visible)
         .meineSheetPresentation()
     }
 
     private var spokenVoiceFXSheet: some View {
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section("Khuếch đại âm thanh") {
                     MeineAudioAmplifierCard(
@@ -11096,12 +11091,12 @@ struct AudioPlayerView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Xong") { activeModal = nil }
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationDragIndicator(.visible)
         .meineSheetPresentation()
     }
 
@@ -11123,7 +11118,7 @@ struct AudioPlayerView: View {
             if spokenDrawerTab == 1 { return embeddedChapters.count }
             return spokenBookmarks.count
         }()
-        return NavigationStack {
+        return CompatNavigationStack {
             VStack(spacing: 0) {
                 Picker("Mục lục", selection: $spokenDrawerTab) {
                     Text("Danh sách tập (\(queue.count))").tag(0)
@@ -11268,8 +11263,8 @@ struct AudioPlayerView: View {
                 syncTrackedActiveChapter()
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationDragIndicator(.visible)
         .meineSheetPresentation()
     }
 }
@@ -11883,53 +11878,52 @@ struct PlaybackSpeedSnapshot: Sendable {
 }
 
 @MainActor
-@Observable
-final class AudioPlaybackEngine {
-    var playing = false
+final class AudioPlaybackEngine: ObservableObject {
+    @Published var playing = false
     /// Remains true while a track is actively loaded/paused in the engine (avoids observing high-frequency `seconds` in the MiniBar).
-    var hasActiveSession = false
-    var isBuffering = false
-    var preparingLocalDSP = false
-    var seconds: Double = 0
+    @Published var hasActiveSession = false
+    @Published var isBuffering = false
+    @Published var preparingLocalDSP = false
+    @Published var seconds: Double = 0
     /// Hardware-latency-compensated audio timestamp actually reaching the user's ears (locks scrubber & lyrics to audio!).
-    var effectiveAudioSeconds: Double = 0
-    var duration: Double = 12
-    var shouldAdvance = false
-    var usingVLC = false
-    var streamingTapActive = false
-    var activeURLAsset: AVURLAsset?
-    var isAutomixing = false
-    var automixNextTitle: String?
-    var lastPlaybackErrorMessage: String? = nil
-    private(set) var loadedItemID: String?
+    @Published var effectiveAudioSeconds: Double = 0
+    @Published var duration: Double = 12
+    @Published var shouldAdvance = false
+    @Published var usingVLC = false
+    @Published var streamingTapActive = false
+    @Published var activeURLAsset: AVURLAsset? = nil
+    @Published var isAutomixing = false
+    @Published var automixNextTitle: String? = nil
+    @Published var lastPlaybackErrorMessage: String? = nil
+    @Published private(set) var loadedItemID: String? = nil
 
-    var spatialMode: SpatialAudioMode = .normal
-    var speedPreset: AudioSpeedPreset = .normal
-    var vibeMode: AudioVibeMode = .none
-    var ambientLayer: AmbientBeatLayer = .none
-    var ambientLevel: Float = 0.35
-    var vocalRemovalEnabled: Bool = false
-    var vocalRemovalStrength: Float = 0.85
-    var vocalRemovalPreserveBass: Bool = true
-    var isPlayingAIInstrumentalStem: Bool = false
-    var isVisualizerActive: Bool = false {
+    @Published var spatialMode: SpatialAudioMode = .normal
+    @Published var speedPreset: AudioSpeedPreset = .normal
+    @Published var vibeMode: AudioVibeMode = .none
+    @Published var ambientLayer: AmbientBeatLayer = .none
+    @Published var ambientLevel: Float = 0.35
+    @Published var vocalRemovalEnabled: Bool = false
+    @Published var vocalRemovalStrength: Float = 0.85
+    @Published var vocalRemovalPreserveBass: Bool = true
+    @Published var isPlayingAIInstrumentalStem: Bool = false
+    @Published var isVisualizerActive: Bool = false {
         didSet {
             if isVisualizerActive && !oldValue {
                 attachStreamingTapIfNeeded()
             }
         }
     }
-    var preservePitchForMusic: Bool = false
-    var musicPitchCents: Float = 0
+    @Published var preservePitchForMusic: Bool = false
+    @Published var musicPitchCents: Float = 0
 
-    private(set) var isSpokenWordMode: Bool = false
-    private(set) var spokenWordRate: Float = 1.0
-    private(set) var spokenPreset: SpokenWordDSPPreset = .off
-    private(set) var spokenSmartVoiceBoost: Bool = false
-    private(set) var spokenTrimSilence: Bool = false
+    @Published private(set) var isSpokenWordMode: Bool = false
+    @Published private(set) var spokenWordRate: Float = 1.0
+    @Published private(set) var spokenPreset: SpokenWordDSPPreset = .off
+    @Published private(set) var spokenSmartVoiceBoost: Bool = false
+    @Published private(set) var spokenTrimSilence: Bool = false
 
-    private(set) var activeDeckBURL: URL?
-    private(set) var activeDeckBTitle: String?
+    @Published private(set) var activeDeckBURL: URL? = nil
+    @Published private(set) var activeDeckBTitle: String? = nil
 
     var isUsingLocalDSPEngine: Bool { usingEngine }
     var isLiveDSPActive: Bool { usingEngine || streamingTapActive }
@@ -11998,125 +11992,125 @@ final class AudioPlaybackEngine {
         fallbackAttemptedStreamGen = streamGeneration
     }
 
-    @ObservationIgnored var onTrackDidFinish: (() -> Void)?
-    @ObservationIgnored var onHUDMessage: ((String) -> Void)?
-    @ObservationIgnored var onRefreshExpiredCloudItem: ((_ sourceIDKey: String, _ itemID: String, _ titleHint: String?) async -> CatalogItem?)?
-    @ObservationIgnored var installedMusicUpstreamsProvider: (() -> [UpstreamDescriptor])?
-    @ObservationIgnored private var lastInstalledMusicUpstreams: [UpstreamDescriptor] = []
-    @ObservationIgnored private var activeDSPProcessor = MeineAudioDSPProcessor()
+    var onTrackDidFinish: (() -> Void)?
+    var onHUDMessage: ((String) -> Void)?
+    var onRefreshExpiredCloudItem: ((_ sourceIDKey: String, _ itemID: String, _ titleHint: String?) async -> CatalogItem?)?
+    var installedMusicUpstreamsProvider: (() -> [UpstreamDescriptor])?
+    private var lastInstalledMusicUpstreams: [UpstreamDescriptor] = []
+    private var activeDSPProcessor = MeineAudioDSPProcessor()
 
-    @ObservationIgnored private var player: AVPlayer?
-    @ObservationIgnored private var crossfadePlayer: AVPlayer?
-    @ObservationIgnored private var crossfadeAsset: AVURLAsset?
-    @ObservationIgnored private nonisolated(unsafe) var crossfadeTimer: DispatchSourceTimer?
-    @ObservationIgnored private var crossfadeURL: URL?
-    @ObservationIgnored private var crossfadeUsesResourceLoader: Bool = false
-    @ObservationIgnored private var crossfadeItemID: String?
-    @ObservationIgnored private var crossfadeTitle: String?
-    @ObservationIgnored private var crossfadeBadge: String?
-    @ObservationIgnored private var crossfadeSourceIDKey: String?
-    @ObservationIgnored private var crossfadeStartedAt: CFAbsoluteTime = 0
-    @ObservationIgnored private var crossfadeWaitBeganAt: CFAbsoluteTime = 0
-    @ObservationIgnored private var crossfadeDuration: Double = 0
-    @ObservationIgnored private var crossfadeStartOffset: Double = 0
-    @ObservationIgnored private var crossfadeTargetGainB: Float = 1.0
-    @ObservationIgnored private var crossfadeActive: Bool = false
-    @ObservationIgnored private var crossfadePrepared: Bool = false
-    @ObservationIgnored private var crossfadeCompletedFlag: Bool = false
-    @ObservationIgnored private var crossfadeCompletedElapsed: Double = 0
-    @ObservationIgnored private var pendingAutomixURL: URL?
-    @ObservationIgnored private var pendingAutomixItemID: String?
-    @ObservationIgnored private var pendingAutomixTitle: String?
-    @ObservationIgnored private var pendingAutomixBadge: String?
-    @ObservationIgnored private var pendingAutomixSourceIDKey: String?
-    @ObservationIgnored private var pendingAutomixRMS: Float = 0.24
-    @ObservationIgnored private var pendingAutomixPeak: Float = 0.92
-    @ObservationIgnored private var pendingAutomixReplayGain: Float = 1.0
-    @ObservationIgnored private var tapHandle: StreamingAudioTapBridge.TapHandle?
-    @ObservationIgnored private var streamPlaybackStartedAt: Date?
-    @ObservationIgnored private var tapAttachStartedAt: Date?
-    @ObservationIgnored private var fallbackAttemptedStreamGen: UInt64?
-    @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var stalledObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var failedEndObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var routeChangeObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
-    @ObservationIgnored private nonisolated(unsafe) var vlcStateObserver: NSObjectProtocol?
-    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
-    @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
-    @ObservationIgnored private var loadedTimeRangesObservation: NSKeyValueObservation?
-    @ObservationIgnored private var tapAttachTask: Task<Void, Never>?
-    @ObservationIgnored private var stallRecoveryTask: Task<Void, Never>?
-    @ObservationIgnored private var localEngineStartTask: Task<Void, Never>?
-    @ObservationIgnored private var deferredResolveTask: Task<Void, Never>?
-    @ObservationIgnored private var activeStreamURL: URL?
-    @ObservationIgnored private var audioDemandPaused: Bool = false
+    private var player: AVPlayer?
+    private var crossfadePlayer: AVPlayer?
+    private var crossfadeAsset: AVURLAsset?
+    private nonisolated(unsafe) var crossfadeTimer: DispatchSourceTimer?
+    private var crossfadeURL: URL?
+    private var crossfadeUsesResourceLoader: Bool = false
+    private var crossfadeItemID: String?
+    private var crossfadeTitle: String?
+    private var crossfadeBadge: String?
+    private var crossfadeSourceIDKey: String?
+    private var crossfadeStartedAt: CFAbsoluteTime = 0
+    private var crossfadeWaitBeganAt: CFAbsoluteTime = 0
+    private var crossfadeDuration: Double = 0
+    private var crossfadeStartOffset: Double = 0
+    private var crossfadeTargetGainB: Float = 1.0
+    private var crossfadeActive: Bool = false
+    private var crossfadePrepared: Bool = false
+    private var crossfadeCompletedFlag: Bool = false
+    private var crossfadeCompletedElapsed: Double = 0
+    private var pendingAutomixURL: URL?
+    private var pendingAutomixItemID: String?
+    private var pendingAutomixTitle: String?
+    private var pendingAutomixBadge: String?
+    private var pendingAutomixSourceIDKey: String?
+    private var pendingAutomixRMS: Float = 0.24
+    private var pendingAutomixPeak: Float = 0.92
+    private var pendingAutomixReplayGain: Float = 1.0
+    private var tapHandle: StreamingAudioTapBridge.TapHandle?
+    private var streamPlaybackStartedAt: Date?
+    private var tapAttachStartedAt: Date?
+    private var fallbackAttemptedStreamGen: UInt64?
+    private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var stalledObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var failedEndObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var policyObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var routeChangeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var configChangeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var vlcStateObserver: NSObjectProtocol?
+    private var statusObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
+    private var loadedTimeRangesObservation: NSKeyValueObservation?
+    private var tapAttachTask: Task<Void, Never>?
+    private var stallRecoveryTask: Task<Void, Never>?
+    private var localEngineStartTask: Task<Void, Never>?
+    private var deferredResolveTask: Task<Void, Never>?
+    private var activeStreamURL: URL?
+    private var audioDemandPaused: Bool = false
 
-    @ObservationIgnored private var remainingMirrors: [URL] = []
-    @ObservationIgnored private var originalStreamURL: URL?
-    @ObservationIgnored private var deferredSourceURL: URL?
-    @ObservationIgnored private var didAttemptDeferredRefresh = false
-    @ObservationIgnored private var didAttemptSourceRefresh = false
-    @ObservationIgnored private var didAttemptDriveAltEndpoint = false
-    @ObservationIgnored private var currentLocalEngineURL: URL?
-    @ObservationIgnored private var streamGeneration: UInt64 = 0
-    @ObservationIgnored private var engineGeneration: UInt64 = 0
-    @ObservationIgnored private var pendingSeekTarget: Double?
-    @ObservationIgnored private var pendingSeekDeadline: Date?
-    @ObservationIgnored private var seekRequestID: UInt64 = 0
-    var currentOutputDeviceKey: String = "builtin::speaker"
-    var currentOutputDeviceName: String = "Loa iPhone"
-    var currentOutputDeviceSymbol: String = "iphone.radiowaves.left.and.right"
-    @ObservationIgnored private var cachedOutputLatencySeconds: Double = 0.02
-    @ObservationIgnored private var lastDeckBGainA: Float = 1.0
-    @ObservationIgnored private var lastDeckBGainB: Float = 0.0
-    @ObservationIgnored private var lastDeckBOffset: Double = 0
+    private var remainingMirrors: [URL] = []
+    private var originalStreamURL: URL?
+    private var deferredSourceURL: URL?
+    private var didAttemptDeferredRefresh = false
+    private var didAttemptSourceRefresh = false
+    private var didAttemptDriveAltEndpoint = false
+    private var currentLocalEngineURL: URL?
+    private var streamGeneration: UInt64 = 0
+    private var engineGeneration: UInt64 = 0
+    private var pendingSeekTarget: Double?
+    private var pendingSeekDeadline: Date?
+    private var seekRequestID: UInt64 = 0
+    @Published var currentOutputDeviceKey: String = "builtin::speaker"
+    @Published var currentOutputDeviceName: String = "Loa iPhone"
+    @Published var currentOutputDeviceSymbol: String = "iphone.radiowaves.left.and.right"
+    private var cachedOutputLatencySeconds: Double = 0.02
+    private var lastDeckBGainA: Float = 1.0
+    private var lastDeckBGainB: Float = 0.0
+    private var lastDeckBOffset: Double = 0
 
     private var lastBands: [Float] = Array(repeating: 0, count: 10)
     private var lastBass: Float = 0
     private var userPreampDB: Float = 0
     private var userVolumeBoost: Float = 1.0
-    @ObservationIgnored private var lastReplayGain = true
-    @ObservationIgnored private var lastBadge: String?
-    @ObservationIgnored private var lastTitle: String?
-    @ObservationIgnored private var lastSourceIDKey: String?
-    @ObservationIgnored private var lastSeek: Double = 0
-    @ObservationIgnored private var lastAppliedVolume: Float = -1
+    private var lastReplayGain = true
+    private var lastBadge: String?
+    private var lastTitle: String?
+    private var lastSourceIDKey: String?
+    private var lastSeek: Double = 0
+    private var lastAppliedVolume: Float = -1
 
     private var customVarispeedRate: Float?
     private var customReverbMix: Float?
 
-    @ObservationIgnored private var engine: AVAudioEngine?
-    @ObservationIgnored private var sourceNode: AVAudioSourceNode?
-    @ObservationIgnored private var timePitch: AVAudioUnitTimePitch?
-    @ObservationIgnored private var varispeed: AVAudioUnitVarispeed?
-    @ObservationIgnored private var ringCore: AudioRingBufferCore?
-    @ObservationIgnored private var sampleRate: Double = 44_100
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    private var timePitch: AVAudioUnitTimePitch?
+    private var varispeed: AVAudioUnitVarispeed?
+    private var ringCore: AudioRingBufferCore?
+    private var sampleRate: Double = 44_100
     private var usingEngine = false
-    @ObservationIgnored private var wasPlayingBeforeInterruption = false
+    private var wasPlayingBeforeInterruption = false
 
-    @ObservationIgnored private var duck: Float = 1
-    @ObservationIgnored private var sleepGain: Float = 1
-    @ObservationIgnored private var userVolume: Float = 1
-    @ObservationIgnored private var replayGainLinear: Float = 1
-    @ObservationIgnored private var measuredRMS: Float = 0.24
-    @ObservationIgnored private var measuredPeak: Float = 0.92
-    @ObservationIgnored private var fading = false
-    @ObservationIgnored private var diagnosticEntries: [AudioDiagnosticEntry] = []
-    @ObservationIgnored private var vlcAnchorMediaSeconds: Double = 0
-    @ObservationIgnored private var vlcAnchorWallTime: CFAbsoluteTime = 0
-    @ObservationIgnored private var vlcLastReportedRawMs: Double = -1
-    @ObservationIgnored private var vlcLastInterpolatedSeconds: Double = 0
+    private var duck: Float = 1
+    private var sleepGain: Float = 1
+    private var userVolume: Float = 1
+    private var replayGainLinear: Float = 1
+    private var measuredRMS: Float = 0.24
+    private var measuredPeak: Float = 0.92
+    private var fading = false
+    private var diagnosticEntries: [AudioDiagnosticEntry] = []
+    private var vlcAnchorMediaSeconds: Double = 0
+    private var vlcAnchorWallTime: CFAbsoluteTime = 0
+    private var vlcLastReportedRawMs: Double = -1
+    private var vlcLastInterpolatedSeconds: Double = 0
 
     #if canImport(VLCKitSPM)
     /// Single persistent VLCMediaPlayer created lazily once and NEVER deallocated on stop/track switch
     /// (prevents VLCKit 4 `libvlc_media_player_stop_async` use-after-free dealloc crashes!).
-    @ObservationIgnored private var vlcPlayer: VLCMediaPlayer?
-    @ObservationIgnored private var vlcHasSeenOpening = false
-    @ObservationIgnored private var vlcHasEverPlayed = false
-    @ObservationIgnored private var vlcLoadStartedAt: Date?
+    private var vlcPlayer: VLCMediaPlayer?
+    private var vlcHasSeenOpening = false
+    private var vlcHasEverPlayed = false
+    private var vlcLoadStartedAt: Date?
     #endif
 
     init() {
@@ -12985,7 +12979,7 @@ final class AudioPlaybackEngine {
                 prepared.core.seek(to: seekPos)
                 for _ in 0..<8 {
                     if prepared.core.hasBufferedFrames(2048) { break }
-                    try? await Task.sleep(for: .milliseconds(10))
+                    try? await Task.compatSleep(milliseconds: 10)
                 }
                 guard !Task.isCancelled, self.streamGeneration == gen, !self.usingEngine else {
                     prepared.core.close()
@@ -14835,7 +14829,7 @@ final class AudioPlaybackEngine {
                 self.stallRecoveryTask?.cancel()
                 self.stallRecoveryTask = Task { @MainActor [weak self] in
                     for _ in 0..<15 {
-                        try? await Task.sleep(for: .seconds(1))
+                        try? await Task.compatSleep(seconds: 1)
                         guard let self, !Task.isCancelled, self.streamGeneration == gen else { return }
                         if !self.playing { return }
                         if self.player?.timeControlStatus == .playing {
@@ -14985,10 +14979,9 @@ private struct AudioLiveObserverLeaf<Content: View>: View {
 }
 
 @MainActor
-@Observable
-private final class AudioScrubState {
-    var isScrubbing: Bool = false
-    var previewSeconds: Double? = nil
+private final class AudioScrubState: ObservableObject {
+    @Published var isScrubbing: Bool = false
+    @Published var previewSeconds: Double? = nil
 
     func setPreview(_ value: Double?) {
         previewSeconds = value
@@ -15088,28 +15081,36 @@ private struct AudioLiveShaderBackdropView: View {
 
     @ViewBuilder
     private func shaderSurface(elapsed: Float) -> some View {
-        Rectangle()
-            .fill(Color(hex: "#05070E"))
-            .visualEffect { content, proxy in
-                let w = Float(max(proxy.size.width, 1))
-                let h = Float(max(proxy.size.height, 1))
-                let shader: Shader
-                switch kind {
-                case .bokehOrbs:
-                    shader = ShaderLibrary.meineBokehOrbs(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
-                case .nebulaMist:
-                    shader = ShaderLibrary.meineNebulaMist(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
-                case .prismWave:
-                    shader = ShaderLibrary.meinePrismWave(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
-                case .hollowGradient:
-                    shader = ShaderLibrary.meineHollowGradient(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
-                case .auroraHalo:
-                    shader = ShaderLibrary.meineAuroraHalo(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
-                case .fluidMesh:
-                    shader = ShaderLibrary.meineFluidMesh(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2), .color(c3))
+        if #available(iOS 17.0, *) {
+            Rectangle()
+                .fill(Color(hex: "#05070E"))
+                .visualEffect { content, proxy in
+                    let w = Float(max(proxy.size.width, 1))
+                    let h = Float(max(proxy.size.height, 1))
+                    let shader: Shader
+                    switch kind {
+                    case .bokehOrbs:
+                        shader = ShaderLibrary.meineBokehOrbs(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
+                    case .nebulaMist:
+                        shader = ShaderLibrary.meineNebulaMist(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
+                    case .prismWave:
+                        shader = ShaderLibrary.meinePrismWave(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
+                    case .hollowGradient:
+                        shader = ShaderLibrary.meineHollowGradient(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
+                    case .auroraHalo:
+                        shader = ShaderLibrary.meineAuroraHalo(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2))
+                    case .fluidMesh:
+                        shader = ShaderLibrary.meineFluidMesh(.float2(w, h), .float(elapsed), .color(c0), .color(c1), .color(c2), .color(c3))
+                    }
+                    return content.colorEffect(shader)
                 }
-                return content.colorEffect(shader)
-            }
+        } else {
+            LinearGradient(
+                colors: [c0.opacity(0.65), c1.opacity(0.55), c2.opacity(0.65), Color(hex: "#05070E")],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
     }
 }
 

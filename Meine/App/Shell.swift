@@ -1,3 +1,4 @@
+import Combine
 import AVKit
 import BackgroundTasks
 import ImageIO
@@ -27,13 +28,13 @@ private final class BGTaskCompletionOnce: @unchecked Sendable {
 
 @main
 struct MeineApp: App {
-    @State private var app: AppModel
+    @StateObject private var app: AppModel
     @AppStorage("meine.security.privacyShield") private var privacyShieldEnabled: Bool = true
 
     init() {
         MeineSecurityHardening.activateReleaseProtections()
         MeineNetworkRoutingManager.shared.apply(clearDeadHosts: false)
-        _app = State(initialValue: AppModel())
+        _app = StateObject(wrappedValue: AppModel())
         _ = MeineWidgetIntentRegistry.registerAll()
         BackgroundTranslateScheduler.registerIfNeeded { task in
             let once = BGTaskCompletionOnce(task)
@@ -53,7 +54,7 @@ struct MeineApp: App {
         WindowGroup {
             RootTabView()
                 .background { AppleTranslationHostView() }
-                .environment(app)
+                .injectMeineEnvironment(app)
                 .preferredColorScheme(app.effectiveColorScheme)
                 .tint(app.theme.filledAccentColor)
                 .modifier(MeinePrivacyShieldModifier(enabled: privacyShieldEnabled))
@@ -68,14 +69,13 @@ struct MeineApp: App {
 // MARK: - Flexible TabBar Chrome Controller (Leaf-Isolated, Auto-Hide on Push & Compact on Scroll)
 
 @MainActor
-@Observable
-final class TabBarChromeState {
-    private(set) var hiddenTokens: Set<UUID> = []
-    var isCollapsed: Bool = false
+final class TabBarChromeState: ObservableObject {
+    @Published private(set) var hiddenTokens: Set<UUID> = []
+    @Published var isCollapsed: Bool = false
 
-    @ObservationIgnored private var lastBucketY: Int = 0
-    @ObservationIgnored private var accumulatedDelta: CGFloat = 0
-    @ObservationIgnored private var lastFlipTime: CFTimeInterval = 0
+    private var lastBucketY: Int = 0
+    private var accumulatedDelta: CGFloat = 0
+    private var lastFlipTime: CFTimeInterval = 0
 
     var isHidden: Bool { !hiddenTokens.isEmpty }
     var isHiddenOnScroll: Bool { isCollapsed }
@@ -133,7 +133,7 @@ final class TabBarChromeState {
 }
 
 private struct HideMeineTabBarModifier: ViewModifier {
-    @Environment(TabBarChromeState.self) private var tabBarChrome: TabBarChromeState?
+    @Environment(\.optionalTabBarChrome) private var tabBarChrome
     @State private var token = UUID()
 
     func body(content: Content) -> some View {
@@ -148,13 +148,11 @@ private struct HideMeineTabBarModifier: ViewModifier {
 }
 
 private struct TrackMeineTabBarScrollModifier: ViewModifier {
-    @Environment(TabBarChromeState.self) private var tabBarChrome: TabBarChromeState?
+    @Environment(\.optionalTabBarChrome) private var tabBarChrome
 
     func body(content: Content) -> some View {
         content
-            .onScrollGeometryChange(for: Int.self) { geo in
-                Int(((geo.contentOffset.y + geo.contentInsets.top) / 12.0).rounded())
-            } action: { _, bucket in
+            .compatOnScrollOffsetBucket(divisor: 12.0, includeTopInset: true) { bucket in
                 tabBarChrome?.updateScroll(bucketY: bucket)
             }
     }
@@ -173,7 +171,7 @@ extension View {
 // MARK: - Shared Tools Hub Builder & Lazy Shorts PiP Gate
 
 private struct ToolsLyricsEditorDestination: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var pickedLocalURL: URL? = nil
     @State private var pickedTitle: String? = nil
     @State private var pickedArtist: String? = nil
@@ -287,17 +285,16 @@ enum MeineToolsHubBuilder {
 }
 
 @MainActor
-@Observable
-private final class ShortsSessionGate {
+private final class ShortsSessionGate: ObservableObject {
     static let shared = ShortsSessionGate()
-    var hasActivatedShorts: Bool = false
+    @Published var hasActivatedShorts: Bool = false
 }
 
 private struct ShortsPiPRestoreHost: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
 
     var body: some View {
-        @Bindable var shortsPool = ShortsPlayerPool.shared
+        @CompatBindable var shortsPool = ShortsPlayerPool.shared
         let shouldMountAnchor = shortsPool.isPiPActive
             || shortsPool.isFullscreenRestorePresented
             || shortsPool.pendingPiPStart
@@ -312,7 +309,7 @@ private struct ShortsPiPRestoreHost: View {
                     .accessibilityHidden(true)
             }
         }
-        .onChange(of: app.pendingCrossSourceSearch) { _, pending in
+        .compatOnChange(of: app.pendingCrossSourceSearch) { _, pending in
             guard let pending = pending?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty else { return }
             if shortsPool.isFullscreenRestorePresented {
                 shortsPool.isFullscreenRestorePresented = false
@@ -321,7 +318,7 @@ private struct ShortsPiPRestoreHost: View {
         .fullScreenCover(isPresented: $shortsPool.isFullscreenRestorePresented) {
             if let sid = shortsPool.activeSourceID,
                let first = shortsPool.activeFeedItems.first {
-                NavigationStack {
+                CompatNavigationStack {
                     ShortsFeedView(
                         sourceID: sid,
                         items: shortsPool.activeFeedItems,
@@ -338,16 +335,16 @@ private struct ShortsPiPRestoreHost: View {
 // MARK: - Root 5-Tab Native iOS Shell (Single Hoisted Canvas + Leaf-Isolated Transient Overlays)
 
 struct RootTabView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
-    @State private var tabBarChrome = TabBarChromeState()
-    @State private var shortsGate = ShortsSessionGate.shared
+    @StateObject private var tabBarChrome = TabBarChromeState()
+    @ObservedObject private var shortsGate = ShortsSessionGate.shared
 
     var body: some View {
-        @Bindable var app = app
-        @Bindable var cinemaSession = app.cinemaSession
-        @Bindable var pikpakVerifier = PikPakVerificationCoordinator.shared
+        @CompatBindable var app = app
+        @CompatBindable var cinemaSession = app.cinemaSession
+        @CompatBindable var pikpakVerifier = PikPakVerificationCoordinator.shared
         ZStack {
             MetallicCanvasBackground()
 
@@ -358,7 +355,7 @@ struct RootTabView: View {
                     .tag(MeineRootTab.vault.legacyTag)
                 RecentsView()
                     .tag(MeineRootTab.recents.legacyTag)
-                MeineToolsHubBuilder.makeView(embedInNavigationStack: true)
+                TranslationHubView()
                     .tag(MeineRootTab.tools.legacyTag)
                 SettingsRootView()
                     .tag(MeineRootTab.settings.legacyTag)
@@ -374,7 +371,7 @@ struct RootTabView: View {
         .overlay(alignment: .top) {
             TopBannersOverlay()
         }
-        .environment(tabBarChrome)
+        .injectTabBarChrome(tabBarChrome)
         .background {
             BackgroundAudioTickerHost()
             // Permanent non-interactive full-opacity window docks tucked cleanly behind MetallicCanvasBackground
@@ -403,18 +400,18 @@ struct RootTabView: View {
             ClipboardAutoImportCoordinator.shared.checkAndAutoImportOnForeground(app: app)
             app.drainShareExtensionInbox()
         }
-        .onChange(of: tab) { _, next in
+        .compatOnChange(of: tab) { _, next in
             if app.activeRootTab != next {
                 app.activeRootTab = next
             }
             tabBarChrome.resetScroll()
         }
-        .onChange(of: app.activeRootTab) { _, targetTab in
+        .compatOnChange(of: app.activeRootTab) { _, targetTab in
             if tab != targetTab {
                 tab = targetTab
             }
         }
-        .onChange(of: app.hiddenRootTabs) { _, _ in
+        .compatOnChange(of: app.hiddenRootTabs) { _, _ in
             let currentTab = MeineRootTab.fromLegacyTag(tab)
             if !app.orderedVisibleRootTabs.contains(currentTab),
                let fallback = app.orderedVisibleRootTabs.first?.legacyTag {
@@ -422,7 +419,7 @@ struct RootTabView: View {
                 app.activeRootTab = fallback
             }
         }
-        .onChange(of: app.pendingCrossSourceSearch) { _, pending in
+        .compatOnChange(of: app.pendingCrossSourceSearch) { _, pending in
             guard let pending = pending?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty else { return }
             if app.cinemaSession.isFullscreenPresented {
                 app.cinemaSession.isFullscreenPresented = false
@@ -435,7 +432,7 @@ struct RootTabView: View {
                 app.activeRootTab = MeineRootTab.home.legacyTag
             }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .compatOnChange(of: scenePhase) { _, phase in
             app.cinemaSession.handleScenePhase(phase)
             if phase == .active {
                 app.drainShareExtensionInbox()
@@ -487,14 +484,14 @@ struct RootTabView: View {
         }
         .fullScreenCover(isPresented: $app.presentMiniPlayer) {
             if let sid = app.activeAudioSourceID, let track = app.activeAudioItem {
-                NavigationStack {
+                CompatNavigationStack {
                     AudioPlayerView(sourceID: sid, item: track)
                 }
             }
         }
         .fullScreenCover(isPresented: $cinemaSession.isFullscreenPresented) {
             if let sid = app.cinemaSession.activeSourceID, let item = app.cinemaSession.activeItem {
-                NavigationStack {
+                CompatNavigationStack {
                     CinemaPlayerView(sourceID: sid, item: item, isFullScreenCover: true)
                 }
             }
@@ -517,8 +514,8 @@ struct RootTabView: View {
 }
 
 private struct BottomChromeOverlay: View {
-    @Environment(AppModel.self) private var app
-    @Environment(TabBarChromeState.self) private var tabBarChrome
+    @EnvironmentObject private var app: AppModel
+    @EnvironmentObject private var tabBarChrome: TabBarChromeState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var selection: Int
 
@@ -543,7 +540,7 @@ private struct BottomChromeOverlay: View {
 }
 
 private struct BackgroundAudioTickerHost: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
 
     var body: some View {
         let shouldRun = (app.audioEngine.playing || app.audioEngine.shouldAdvance) && !app.isAudioPlayerVisible
@@ -560,7 +557,7 @@ private struct BackgroundAudioTickerHost: View {
 }
 
 private struct TopBannersOverlay: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -635,8 +632,8 @@ private struct TopBannersOverlay: View {
 // MARK: - Paradigm-Morphing Floating TabBar (10 Distinct Iconic Styles, Scroll-Adaptive Compact Mode)
 
 private struct MeineFloatingTabBar: View {
-    @Environment(AppModel.self) private var app
-    @Environment(TabBarChromeState.self) private var tabBarChrome
+    @EnvironmentObject private var app: AppModel
+    @EnvironmentObject private var tabBarChrome: TabBarChromeState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var selection: Int
@@ -892,7 +889,7 @@ private struct MeineFloatingTabBar: View {
 // MARK: - Safe-Area Inset Now Playing Mini-Bar (Isolated Progress Hairline -> Zero Tree Redraws)
 
 private struct MiniBarProgressLine: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
 
     var body: some View {
         let progress = min(1.0, max(0.0, app.audioEngine.effectiveAudioSeconds / max(app.audioEngine.duration, 1.0)))
@@ -909,7 +906,7 @@ private struct MiniBarProgressLine: View {
 }
 
 private struct MiniBarLiveLyricSubtitle: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.scenePhase) private var scenePhase
     var fallbackText: String
     var experience: AudioExperienceKind = .music
@@ -955,7 +952,7 @@ private struct MiniBarLiveLyricSubtitle: View {
 }
 
 struct NowPlayingMiniBarSlot: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func stopMusicPlayback() {
@@ -1188,7 +1185,7 @@ private struct HomeSourceActions {
 }
 
 struct HomeView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var searchExpanded = false
     @State private var searchScopeMode: HomeSearchScopeMode = .currentSite
@@ -1201,7 +1198,7 @@ struct HomeView: View {
     @State private var visibleSiteLimit = 8
     @State private var mergedKindFilter: MediaKind? = nil
     @State private var refreshingSourceID: SourceID?
-    @State private var homePath = NavigationPath()
+    @State private var homePath: [Route] = []
     @State private var viewportWidth: CGFloat = {
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         return scene?.screen.bounds.width ?? 390
@@ -1512,7 +1509,7 @@ struct HomeView: View {
             if valid.count > 1 { return "\(valid.count) trang đã chọn" }
             return nil
         }()
-        NavigationStack(path: $homePath) {
+        CompatNavigationPathStack(path: $homePath) {
             HomeScrollContentView(
                 activeSource: activeSource,
                 effectiveHomeUpstreamIDs: effectiveHomeUpstreamIDs,
@@ -1532,7 +1529,7 @@ struct HomeView: View {
             .background(Color.clear)
             .meineTransparentNavigation()
             .environment(\.colorScheme, resolvedScheme)
-            .toolbarColorScheme(resolvedScheme, for: .navigationBar)
+            .compatToolbarColorScheme(resolvedScheme)
             .navigationTitle(navTitleText)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -1568,13 +1565,6 @@ struct HomeView: View {
                         activeSheet: $activeSheet
                     )
                 }
-            }
-            .navigationDestination(for: Route.self) { route in
-                HomeRouteDestinationView(
-                    route: route,
-                    homePath: $homePath,
-                    selectedUpstreamIDs: selectedUpstreamIDs
-                )
             }
             .sheet(item: $activeSheet) { sheet in
                 HomeSheetRouterView(
@@ -1626,13 +1616,19 @@ struct HomeView: View {
                     }
                 )
             )
+        } destination: { route in
+            HomeRouteDestinationView(
+                route: route,
+                homePath: $homePath,
+                selectedUpstreamIDs: selectedUpstreamIDs
+            )
         }
-        .toolbar(.hidden, for: .tabBar)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
     }
 }
 
 private struct HomeLifecycleModifier: ViewModifier {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let homeReloadKey: String
     @Binding var selectedUpstreamIDs: Set<String>
@@ -1640,7 +1636,7 @@ private struct HomeLifecycleModifier: ViewModifier {
     @Binding var genreMatchAll: Bool
     @Binding var visibleSiteLimit: Int
     @Binding var activeSheet: HomeSheet?
-    @Binding var homePath: NavigationPath
+    @Binding var homePath: [Route]
     @Binding var searchScopeMode: HomeSearchScopeMode
     @Binding var searchExpanded: Bool
     let onOpenKeiyoushiRepo: (String) -> Void
@@ -1690,7 +1686,7 @@ private struct HomeLifecycleModifier: ViewModifier {
                     selectedUpstreamIDs.removeAll()
                 }
             }
-            .onChange(of: app.autoFailoverGeneration) { _, _ in
+            .compatOnChange(of: app.autoFailoverGeneration) { _, _ in
                 if let active = app.selectedHomeSource,
                    (app.activeUpstreamIDsBySource[active.id.rawValue] ?? []).isEmpty {
                     let nextUps = app.effectiveUpstreamIDs(for: active)
@@ -1699,12 +1695,12 @@ private struct HomeLifecycleModifier: ViewModifier {
                     }
                 }
             }
-            .onChange(of: app.pendingCrossSourceSearch, initial: true) { _, pendingQuery in
+            .compatOnChange(of: app.pendingCrossSourceSearch, initial: true) { _, pendingQuery in
                 guard let pendingQuery = pendingQuery?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !pendingQuery.isEmpty else { return }
                 activeSheet = nil
                 if !homePath.isEmpty {
-                    homePath = NavigationPath()
+                    homePath.removeAll()
                 }
                 searchScopeMode = .allSources
                 if !searchExpanded {
@@ -1713,12 +1709,12 @@ private struct HomeLifecycleModifier: ViewModifier {
                     }
                 }
             }
-            .onChange(of: app.pendingMihonRepoURL) { _, pendingURL in
+            .compatOnChange(of: app.pendingMihonRepoURL) { _, pendingURL in
                 guard let pendingURL, !pendingURL.isEmpty else { return }
                 app.pendingMihonRepoURL = nil
                 onOpenKeiyoushiRepo(pendingURL)
             }
-            .onChange(of: app.activeUpstreamIDsBySource[app.selectedHomeSource?.id.rawValue ?? ""]) { _, newIDs in
+            .compatOnChange(of: app.activeUpstreamIDsBySource[app.selectedHomeSource?.id.rawValue ?? ""]) { _, newIDs in
                 guard let active = app.selectedHomeSource, let newIDs, !newIDs.isEmpty else { return }
                 let nextSet = Set(newIDs)
                 if nextSet != selectedUpstreamIDs {
@@ -1730,7 +1726,7 @@ private struct HomeLifecycleModifier: ViewModifier {
 }
 
 private struct HomeScrollContentView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let activeSource: SourceManifest?
     let effectiveHomeUpstreamIDs: Set<String>
@@ -1815,7 +1811,7 @@ private struct HomeScrollContentView: View {
                 viewportWidth = newWidth
             }
         }
-        .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
+        .compatContentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96)
         .trackTabBarScroll()
         .refreshable {
             await app.syncDocumentsLibrarySources(force: false)
@@ -1836,9 +1832,7 @@ private struct HomeScrollContentView: View {
                 }
             }
         }
-        .onScrollPhaseChange { _, phase in
-            ScrollMotionGate.shared.isScrolling = phase.isScrolling
-        }
+        .compatTrackScrollMotionGate()
         .onDisappear {
             ScrollMotionGate.shared.isScrolling = false
         }
@@ -1848,7 +1842,7 @@ private struct HomeScrollContentView: View {
 // MARK: - Independent Source Switcher vs User-Opted Merged Mode
 
 private struct HomeSourceSwitcherStripView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var homePillNS
     @Binding var selectedCategory: String
@@ -2028,7 +2022,7 @@ private struct HomeSourceSwitcherStripView: View {
 }
 
 private struct HomeSourceSwitcherPillButton: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let src: SourceManifest
     let pillShape: MeineThemeShape
@@ -2124,7 +2118,7 @@ private struct HomeSourceSwitcherPillButton: View {
 }
 
 private struct HomeMergeGroupSwitcherPillButton: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let group: CustomSourceMergeGroup
     let pillShape: MeineThemeShape
@@ -2170,7 +2164,7 @@ private struct HomeMergeGroupSwitcherPillButton: View {
 }
 
 private struct HomeMergeTogglePillButton: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let pillShape: MeineThemeShape
     let unselectedFill: Color
@@ -2235,10 +2229,10 @@ private struct HomeMergeTogglePillButton: View {
 }
 
 private struct HomeSheetRouterView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let sheet: HomeSheet
     @Binding var activeSheet: HomeSheet?
-    @Binding var homePath: NavigationPath
+    @Binding var homePath: [Route]
     let selectedUpstreamIDs: Set<String>
     let genreMatchAll: Bool
     let currentSelectedGenres: (SourceManifest, Set<String>) -> [SourceGenre]
@@ -2252,7 +2246,7 @@ private struct HomeSheetRouterView: View {
         case .designStudio(let src):
             SourceDesignStudioSheet(source: app.source(byID: src.id) ?? src)
         case .manageSource(let sid):
-            NavigationStack {
+            CompatNavigationStack {
                 SourceDetailManagementView(sourceID: sid, isPresentedInSheet: true)
             }
         case .mergedConfig:
@@ -2263,9 +2257,9 @@ private struct HomeSheetRouterView: View {
             AddToPlaylistSheet(sourceID: sid, item: item)
         case .theme:
             DrawerChrome { MeineAppearanceStudioView(showTitleHeader: true) }
-                .presentationDetents([.medium, .large])
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                .presentationDragIndicator(.visible)
+                .compatPresentationDetents([.medium, .large])
+                .compatPresentationBackgroundInteractionMedium()
+                .compatPresentationDragIndicator(.visible)
                 .meineSheetPresentation()
         case .sitePicker(let sid):
             let currentUps = app.source(byID: sid).map { src in
@@ -2279,7 +2273,7 @@ private struct HomeSheetRouterView: View {
                 onOpenWebView: { webURL, title in
                     activeSheet = nil
                     Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(220))
+                        try? await Task.compatSleep(milliseconds: 220)
                         activeSheet = .webView(webURL, title, sid)
                     }
                 }
@@ -2288,8 +2282,8 @@ private struct HomeSheetRouterView: View {
                     onApplySiteSelection(src, committedIDs)
                 }
             }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+            .compatPresentationDetents([.medium, .large])
+            .compatPresentationDragIndicator(.visible)
             .meineSheetPresentation()
         case .genrePicker(let sid):
             if let src = app.source(byID: sid) {
@@ -2307,8 +2301,8 @@ private struct HomeSheetRouterView: View {
                 ) { committedGenres, matchAll in
                     onApplyGenreSelection(src, activeIDs, committedGenres, matchAll)
                 }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                .compatPresentationDetents([.medium, .large])
+                .compatPresentationDragIndicator(.visible)
                 .meineSheetPresentation()
             }
         case .webView(let url, let title, let sid):
@@ -2356,7 +2350,7 @@ private struct HomeSheetRouterView: View {
         case .musicWidgetStudio(let editing):
             MusicWidgetStudioSheet(editingWidget: editing)
         case .toolsHub:
-            NavigationStack {
+            CompatNavigationStack {
                 MeineToolsHubBuilder.makeView(embedInNavigationStack: false)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -2364,13 +2358,13 @@ private struct HomeSheetRouterView: View {
                         }
                     }
             }
-            .presentationDragIndicator(.visible)
+            .compatPresentationDragIndicator(.visible)
         }
     }
 }
 
 private struct HomeOptionsMenuView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let source: SourceManifest?
     let selectedUpstreamIDs: Set<String>
@@ -2523,9 +2517,9 @@ private struct HomeOptionsMenuView: View {
 }
 
 private struct HomeRouteDestinationView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let route: Route
-    @Binding var homePath: NavigationPath
+    @Binding var homePath: [Route]
     let selectedUpstreamIDs: Set<String>
 
     var body: some View {
@@ -2569,7 +2563,7 @@ private struct HomeRouteDestinationView: View {
 }
 
 private struct HomeEmptyStateView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Binding var activeSheet: HomeSheet?
 
     var body: some View {
@@ -2598,7 +2592,7 @@ private struct HomeEmptyStateView: View {
 }
 
 private struct HomeTrackContextMenuView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let sourceID: SourceID
     let item: CatalogItem
     var work: CatalogWork? = nil
@@ -2627,7 +2621,7 @@ private struct HomeTrackContextMenuView: View {
 // MARK: - Isolated Per-Source Space (100% Creative Source-Owner Layouts, Zero Duplication)
 
 private struct HomeIsolatedSourceView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let viewportWidth: CGFloat
     @Binding var selectedUpstreamIDs: Set<String>
@@ -2942,7 +2936,7 @@ private struct HomeIsolatedSourceView: View {
 }
 
 private struct HomePersonalCategoryBarView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let source: SourceManifest
     let combinedKinds: Set<MediaKind>
@@ -3018,7 +3012,7 @@ private struct HomePersonalCategoryBarView: View {
 }
 
 private struct HomeQuickShortsLaunchButtonView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let accent: Color
     let onLaunch: () -> Void
 
@@ -3100,7 +3094,7 @@ private struct HomeLiveBrowseSectionView: View {
 }
 
 private struct HomeLiveBrowseErrorCardView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let errorMessage: String
     let activeUpstreamIDs: Set<String>
@@ -3217,7 +3211,7 @@ private struct HomeLiveBrowseErrorCardView: View {
 }
 
 private struct HomeLiveBrowseResultsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let activeUpstreamIDs: Set<String>
     let activeSiteName: String?
@@ -3478,7 +3472,7 @@ private struct HomeStaticSourceSectionView: View {
 }
 
 private struct HomeMultiSiteStaticOverviewView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let activeUps: [UpstreamDescriptor]
     let activeUpstreamIDs: Set<String>
@@ -3614,7 +3608,7 @@ private struct HomeMultiSiteSectionRowView: View {
             if preferredLayout == "trackList" || (preferredLayout == "auto" && isMusicFocused) {
                 VStack(spacing: 9) {
                     ForEach(Array(siteWorks.prefix(6).enumerated()), id: \.element.id) { tIdx, work in
-                        NavigationLink(value: Route.entry(for: work)) {
+                        CompatNavigationLink(value: Route.entry(for: work)) {
                             TrackRowView(
                                 index: tIdx + 1,
                                 sourceID: source.id,
@@ -3638,7 +3632,7 @@ private struct HomeMultiSiteSectionRowView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 12) {
                         ForEach(Array(siteWorks.prefix(10))) { work in
-                            NavigationLink(value: Route.entry(for: work)) {
+                            CompatNavigationLink(value: Route.entry(for: work)) {
                                 MediaCard(
                                     sourceID: source.id,
                                     item: work.primaryItem,
@@ -3805,7 +3799,7 @@ private enum HomeGenreMerger {
 }
 
 private struct HomeDirectGenreRailView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let activeUpstreamIDs: Set<String>
     let selectedGenreNames: [String]
@@ -3934,7 +3928,7 @@ private struct HomeDirectGenreRailView: View {
         .task(id: reloadKey) {
             // Wait until primary browse load finishes so genre fetch NEVER competes with source/stream speed!
             guard !browseState.isLoading, !PlaybackBandwidthGate.isActive else { return }
-            try? await Task.sleep(for: .milliseconds(450))
+            try? await Task.compatSleep(milliseconds: 450)
             guard !Task.isCancelled, !PlaybackBandwidthGate.isActive else { return }
             app.loadGenresIfNeeded(sourceID: source.id, upstreamIDs: activeUpstreamIDs)
         }
@@ -3977,7 +3971,7 @@ private struct HomeDirectGenreRailView: View {
             .frame(minHeight: 36)
             .background(
                 isPicked
-                    ? AnyShapeStyle(genreTint.gradient)
+                    ? AnyShapeStyle(genreTint.compatGradient)
                     : AnyShapeStyle(app.theme.chipUnselectedFill),
                 in: pillShape
             )
@@ -3997,7 +3991,7 @@ private struct HomeDirectGenreRailView: View {
 }
 
 private struct HomeUnifiedSourceControlBarView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let upstreams: [UpstreamDescriptor]
     let activeUpstreamIDs: Set<String>
@@ -4093,7 +4087,7 @@ private struct HomeUnifiedSourceControlBarView: View {
 }
 
 private struct HomeMangaQuickSitesStripView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let upstreams: [UpstreamDescriptor]
     let activeUpstreamIDs: Set<String>
@@ -4161,7 +4155,7 @@ private struct HomeMangaQuickSitesStripView: View {
 }
 
 private struct HomeSourceControlActionsRowView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let upstreams: [UpstreamDescriptor]
     let activeUpstreamIDs: Set<String>
@@ -4386,7 +4380,7 @@ private struct HomeSourceControlActionsRowView: View {
 }
 
 private struct HomeActiveFilterChipsRowView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let upstreams: [UpstreamDescriptor]
     let activeUpstreamIDs: Set<String>
@@ -4494,7 +4488,7 @@ private struct HomeActiveFilterChipsRowView: View {
 }
 
 private struct HomeBrowsePillButton: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let title: String
     let symbol: String
     let isSelected: Bool
@@ -4523,7 +4517,7 @@ private struct HomeBrowsePillButton: View {
 }
 
 private struct HomeSourceHeroBannerView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let urlString: String
     let workCount: Int
@@ -4562,7 +4556,7 @@ private struct HomeSourceHeroBannerView: View {
 }
 
 private struct HomeShortsPosterStripView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let items: [CatalogItem]
     let accent: Color
@@ -4582,7 +4576,7 @@ private struct HomeShortsPosterStripView: View {
                 }
                 Spacer()
                 if let first = items.first {
-                    NavigationLink(value: Route.item(source.id.rawValue, first.id)) {
+                    CompatNavigationLink(value: Route.item(source.id.rawValue, first.id)) {
                         Text("Xem ngay")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(accent)
@@ -4595,7 +4589,7 @@ private struct HomeShortsPosterStripView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 12) {
                     ForEach(items) { clip in
-                        NavigationLink(value: Route.item(source.id.rawValue, clip.id)) {
+                        CompatNavigationLink(value: Route.item(source.id.rawValue, clip.id)) {
                             ZStack(alignment: .bottomLeading) {
                                 shape
                                     .fill(
@@ -4651,7 +4645,7 @@ private struct HomeShortsPosterStripView: View {
 }
 
 private struct HomeMusicPlaybackActionRowView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let musicItems: [CatalogItem]
     let firstSong: CatalogItem
@@ -4671,7 +4665,7 @@ private struct HomeMusicPlaybackActionRowView: View {
                     Image(systemName: "play.fill")
                         .offset(x: MeineOpticalIconOffset.x(for: "play.fill", size: 15))
                     Text("Phát")
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                 }
                 .font(.footnote)
                 .foregroundStyle(accentInk)
@@ -4690,7 +4684,7 @@ private struct HomeMusicPlaybackActionRowView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "shuffle")
                     Text("Trộn")
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                 }
                 .font(.footnote)
                 .foregroundStyle(.primary)
@@ -4723,7 +4717,7 @@ private struct HomeMusicPlaybackActionRowView: View {
 }
 
 private struct HomeIsolatedSourceHeaderView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let metrics: AppModel.SourceHomeMetrics
     let accent: Color
@@ -4786,7 +4780,7 @@ private struct HomeIsolatedSourceHeaderView: View {
 }
 
 private struct HomeSourceCoverMosaicView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let covers: [String]
     let accent: Color
     let fallbackSymbol: String
@@ -4852,7 +4846,7 @@ private struct HomeWorkBentoChunk: Identifiable {
 }
 
 private struct HomeBentoCardTileView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let work: CatalogWork
     let height: CGFloat
@@ -4868,7 +4862,7 @@ private struct HomeBentoCardTileView: View {
         let radius = app.theme.cardCornerRadius
         let pillShape = app.theme.pillShape()
 
-        NavigationLink(value: Route.entry(for: work)) {
+        CompatNavigationLink(value: Route.entry(for: work)) {
             ZStack(alignment: .bottomLeading) {
                 Color.clear
                     .overlay {
@@ -4945,7 +4939,7 @@ private struct HomeBentoCardTileView: View {
 }
 
 private struct HomeSourceWorkGridView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let works: [CatalogWork]
     let columns: Int
@@ -5088,7 +5082,7 @@ private struct HomeBentoChunkRowView: View {
 }
 
 private struct HomeCompactWorkListView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let works: [CatalogWork]
     var onPrefetchIndex: ((Int, Int) -> Void)? = nil
@@ -5099,7 +5093,7 @@ private struct HomeCompactWorkListView: View {
         let accent = source.design?.accentHex.map(Color.init(hex:)) ?? app.theme.filledAccentColor
         LazyVStack(spacing: 9) {
             ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
-                NavigationLink(value: Route.entry(for: work)) {
+                CompatNavigationLink(value: Route.entry(for: work)) {
                     TrackRowView(
                         index: idx + 1,
                         sourceID: source.id,
@@ -5137,7 +5131,7 @@ private struct HomeRegularWorkGridView: View {
     var body: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 14) {
             ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
-                NavigationLink(value: Route.entry(for: work)) {
+                CompatNavigationLink(value: Route.entry(for: work)) {
                     MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, sourceNameBadge: nil, workOverride: work)
                 }
                 .buttonStyle(TactileCardButtonStyle())
@@ -5195,7 +5189,7 @@ private struct HomeMergedBentoChunk: Identifiable {
 }
 
 private struct HomeMergedHubView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let viewportWidth: CGFloat
     @Binding var mergedKindFilter: MediaKind?
     @Binding var activeSheet: HomeSheet?
@@ -5253,7 +5247,7 @@ private struct HomeMergedHubView: View {
 }
 
 private struct HomeMergedHubHeaderView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let sourceCount: Int
     let workCount: Int
@@ -5333,7 +5327,7 @@ private struct HomeMergedHubHeaderView: View {
 }
 
 private struct HomeMergedShelfView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let perSourceWorks: [(SourceManifest, [CatalogWork])]
     let onAddToPlaylist: (SourceID, CatalogItem) -> Void
@@ -5371,7 +5365,7 @@ private struct HomeMergedShelfView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(spacing: 12) {
                                 ForEach(works.prefix(20)) { work in
-                                    NavigationLink(value: Route.entry(for: work)) {
+                                    CompatNavigationLink(value: Route.entry(for: work)) {
                                         MediaCard(sourceID: src.id, item: work.primaryItem, design: nil, sourceNameBadge: nil, workOverride: work)
                                             .frame(width: 162)
                                     }
@@ -5392,14 +5386,14 @@ private struct HomeMergedShelfView: View {
 }
 
 private struct HomeMergedCatalogView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let entries: [HomeMergedEntry]
     let onAddToPlaylist: (SourceID, CatalogItem) -> Void
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(entries) { entry in
-                NavigationLink(value: Route.entry(for: entry.work)) {
+                CompatNavigationLink(value: Route.entry(for: entry.work)) {
                     TrackRowView(
                         index: entry.idx + 1,
                         sourceID: entry.source.id,
@@ -5429,7 +5423,7 @@ private struct HomeMergedGalleryView: View {
     var body: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
             ForEach(entries) { entry in
-                NavigationLink(value: Route.entry(for: entry.work)) {
+                CompatNavigationLink(value: Route.entry(for: entry.work)) {
                     MediaCard(sourceID: entry.source.id, item: entry.work.primaryItem, design: nil, sourceNameBadge: entry.source.name, workOverride: entry.work)
                 }
                 .buttonStyle(TactileCardButtonStyle())
@@ -5445,7 +5439,7 @@ private struct HomeMergedGalleryView: View {
 }
 
 private struct HomeMergedEditorialView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let entries: [HomeMergedEntry]
     let cols: Int
     let kindFilterKey: String
@@ -5474,7 +5468,7 @@ private struct HomeMergedEditorialView: View {
                         if kind == .music {
                             VStack(spacing: 8) {
                                 ForEach(Array(rows.prefix(12).enumerated()), id: \.element.key) { rIdx, entry in
-                                    NavigationLink(value: Route.entry(for: entry.work)) {
+                                    CompatNavigationLink(value: Route.entry(for: entry.work)) {
                                         TrackRowView(
                                             index: rIdx + 1,
                                             sourceID: entry.source.id,
@@ -5493,7 +5487,7 @@ private struct HomeMergedEditorialView: View {
                         } else {
                             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
                                 ForEach(Array(rows.prefix(8))) { entry in
-                                    NavigationLink(value: Route.entry(for: entry.work)) {
+                                    CompatNavigationLink(value: Route.entry(for: entry.work)) {
                                         MediaCard(sourceID: entry.source.id, item: entry.work.primaryItem, design: nil, sourceNameBadge: entry.source.name, workOverride: entry.work)
                                     }
                                     .buttonStyle(TactileCardButtonStyle())
@@ -5641,7 +5635,7 @@ struct GenreExploreView: View {
     let initialUpstreamIDs: Set<String>
     let initialGenre: SourceGenre?
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selectedKind: MediaKind?
     @State private var scopeAllSources: Bool
@@ -5807,7 +5801,7 @@ struct GenreExploreView: View {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
                         ForEach(Array(onlineOnly.enumerated()), id: \.element.id) { idx, hit in
                             let src = sourceByID[hit.sourceID]
-                            NavigationLink(value: Route.entry(for: hit.work)) {
+                            CompatNavigationLink(value: Route.entry(for: hit.work)) {
                                 MediaCard(
                                     sourceID: hit.sourceID,
                                     item: hit.work.primaryItem,
@@ -5845,7 +5839,7 @@ struct GenreExploreView: View {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: cols), spacing: 14) {
                         ForEach(localHits) { hit in
                             let src = sourceByID[hit.sourceID]
-                            NavigationLink(value: Route.entry(for: hit.work)) {
+                            CompatNavigationLink(value: Route.entry(for: hit.work)) {
                                 MediaCard(
                                     sourceID: hit.sourceID,
                                     item: hit.work.primaryItem,
@@ -5914,9 +5908,7 @@ struct GenreExploreView: View {
             .padding(.top, 10)
             .padding(.bottom, 32)
         }
-        .onScrollPhaseChange { _, phase in
-            ScrollMotionGate.shared.isScrolling = phase.isScrolling
-        }
+        .compatTrackScrollMotionGate()
         .onDisappear {
             ScrollMotionGate.shared.isScrolling = false
         }
@@ -5933,7 +5925,7 @@ struct GenreExploreView: View {
 // MARK: - Isolated Leaf Views (Prevent progress/download/hydration mutations from invalidating HomeView & Cards)
 
 private struct ContinueRibbonSection: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let allowedIDs: [SourceID]
     let accent: Color
 
@@ -5948,7 +5940,7 @@ private struct ContinueRibbonSection: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 10) {
                         ForEach(items, id: \.snap.ref) { entry in
-                            NavigationLink(value: Route.item(entry.sourceID.rawValue, entry.item.id)) {
+                            CompatNavigationLink(value: Route.item(entry.sourceID.rawValue, entry.item.id)) {
                                 HStack(spacing: 10) {
                                     ZStack {
                                         app.theme.controlShape()
@@ -6031,7 +6023,7 @@ private struct ContinueRibbonSection: View {
 }
 
 private struct SourceHydratingBanner: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let sourceID: String
     let isCatalogEmpty: Bool
     var isBrowseLoading: Bool = false
@@ -6130,7 +6122,7 @@ private struct SourceHydratingBanner: View {
 }
 
 private struct CardProgressBar: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let sourceID: SourceID
     let item: CatalogItem
     let accent: Color
@@ -6150,7 +6142,7 @@ private struct CardProgressBar: View {
 }
 
 private struct CardTopRightBadge: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let sourceID: SourceID
     let itemID: String
     let displayRating: Double?
@@ -6180,7 +6172,7 @@ private struct CardTopRightBadge: View {
 // MARK: - Isolated Zero-Lag Search Overlay (Debounced Off-MainActor Indexed Search + LazyVStack)
 
 private struct SourceSearchOverlayView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Binding var scopeMode: HomeSearchScopeMode
     let currentSourceID: SourceID?
     let currentSourceName: String?
@@ -6282,7 +6274,7 @@ private struct SourceSearchOverlayView: View {
                     .onSubmit {
                         triggerSearch(immediate: true)
                     }
-                    .onChange(of: query) { _, _ in
+                    .compatOnChange(of: query) { _, _ in
                         triggerSearch(immediate: false)
                     }
                 if !query.isEmpty {
@@ -6404,8 +6396,7 @@ private struct SourceSearchOverlayView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(quickGenres, id: \.name) { entry in
-                                    NavigationLink(
-                                        value: Route.genre(entry.name, selectedKind, scopedSourceID?.rawValue)
+                                    CompatNavigationLink(value: Route.genre(entry.name, selectedKind, scopedSourceID?.rawValue)
                                     ) {
                                         HStack(spacing: 5) {
                                             Image(systemName: "tag.fill")
@@ -6442,7 +6433,7 @@ private struct SourceSearchOverlayView: View {
                     Text("Không thấy kết quả")
                         .font(.subheadline)
                         .foregroundStyle(app.theme.secondaryInkColor)
-                    NavigationLink(value: Route.genre(trimmed, selectedKind, scopedSourceID?.rawValue)) {
+                    CompatNavigationLink(value: Route.genre(trimmed, selectedKind, scopedSourceID?.rawValue)) {
                         Label("Tìm theo thể loại \"\(trimmed)\"", systemImage: "tag.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(app.theme.filledAccentColor)
@@ -6466,7 +6457,7 @@ private struct SourceSearchOverlayView: View {
                 let stableRemote = remoteOnlyHits
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(stableLocal, id: \.id) { entry in
-                        NavigationLink(value: Route.entry(for: entry.work)) {
+                        CompatNavigationLink(value: Route.entry(for: entry.work)) {
                                     SearchResultRowView(
                                         sourceID: entry.sourceID,
                                         item: entry.work.primaryItem,
@@ -6496,7 +6487,7 @@ private struct SourceSearchOverlayView: View {
                                     .padding(.horizontal, 4)
 
                                 ForEach(stableRemote, id: \.id) { entry in
-                                    NavigationLink(value: Route.entry(for: entry.work)) {
+                                    CompatNavigationLink(value: Route.entry(for: entry.work)) {
                                         SearchResultRowView(
                                             sourceID: entry.sourceID,
                                             item: entry.item,
@@ -6535,7 +6526,7 @@ private struct SourceSearchOverlayView: View {
                         }
                     }
                 }
-                .onChange(of: app.pendingCrossSourceSearch) { _, pending in
+                .compatOnChange(of: app.pendingCrossSourceSearch) { _, pending in
                     guard let pending = pending?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty else { return }
                     app.pendingCrossSourceSearch = nil
                     scopeMode = .allSources
@@ -6547,17 +6538,17 @@ private struct SourceSearchOverlayView: View {
                     localTask?.cancel()
                     apiTask?.cancel()
                 }
-                .onChange(of: scopeMode) { _, _ in
+                .compatOnChange(of: scopeMode) { _, _ in
                     if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         triggerSearch(immediate: true)
                     }
                 }
-                .onChange(of: currentSourceID) { _, _ in
+                .compatOnChange(of: currentSourceID) { _, _ in
                     if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         triggerSearch(immediate: true)
                     }
                 }
-                .onChange(of: currentUpstreamIDs) { _, _ in
+                .compatOnChange(of: currentUpstreamIDs) { _, _ in
                     if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         triggerSearch(immediate: true)
                     }
@@ -6657,7 +6648,7 @@ private struct SourceSearchOverlayView: View {
         }
 
 private struct SearchResultRowView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let sourceID: SourceID
     let item: CatalogItem
     let work: CatalogWork
@@ -6723,7 +6714,7 @@ private struct SearchResultRowView: View {
 // MARK: - Compact Track / Catalog Row (Clean Apple Music / Xyris Index Style)
 
 struct TrackRowView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     var index: Int = 0
     var sourceID: SourceID
     var item: CatalogItem
@@ -6864,7 +6855,7 @@ struct TrackRowView: View {
 // MARK: - Xyris-Inspired 3D Fanned Card Deck Carousel
 
 struct XyrisCardDeck: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var entries: [(SourceManifest, CatalogItem)]
     var showSourceBadge: Bool
@@ -6882,7 +6873,7 @@ struct XyrisCardDeck: View {
                     let isAccentSurface = idx % 3 == 1
                     let cardRoute = work.map { Route.entry(for: $0) } ?? Route.entry(source: src, item: item, app: app)
 
-                    NavigationLink(value: cardRoute) {
+                    CompatNavigationLink(value: cardRoute) {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 6) {
                                 Text(showSourceBadge ? src.name : item.kind.accessibilityName)
@@ -6976,7 +6967,7 @@ private struct ConditionalGlassCard: ViewModifier {
 // MARK: - MediaCard (Full Per-Source Theme + Work-First Grouping + Clean Typography)
 
 struct MediaCard: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     var sourceID: SourceID
     var item: CatalogItem
     var design: SourceDesignTheme? = nil
@@ -7201,7 +7192,7 @@ struct MediaCard: View {
 // MARK: - Complete SDUI v2 Renderer (Full Creative Freedom + Work-First Grouping)
 
 struct SDUIView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     var node: SDUINode
     var source: SourceManifest
     var containerWidth: CGFloat = 390
@@ -7224,7 +7215,7 @@ struct SDUIView: View {
 }
 
 private struct SDUISourceTabsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var tabs: [SDUITabPage]
     var source: SourceManifest
@@ -7418,7 +7409,7 @@ private struct SDUIFilterContext {
 }
 
 private struct SDUIContextMenuView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let sourceID: SourceID
     let item: CatalogItem
     var work: CatalogWork? = nil
@@ -7445,7 +7436,7 @@ private struct SDUIContextMenuView: View {
 }
 
 private struct SDUIBlock: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     var node: SDUINode
     var source: SourceManifest
     var containerWidth: CGFloat = 390
@@ -7560,7 +7551,7 @@ private struct SDUIBlock: View {
 }
 
 private struct SDUIStyledTextBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let value: String
     let style: String?
     let colorHex: String?
@@ -7582,7 +7573,7 @@ private struct SDUIStyledTextBlockView: View {
 }
 
 private struct SDUIMediaCardBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let itemID: String
     let source: SourceManifest
     let filterCtx: SDUIFilterContext
@@ -7592,7 +7583,7 @@ private struct SDUIMediaCardBlockView: View {
         if let item = app.itemByID(for: source)[itemID], filterCtx.matchesActiveFilter(item) {
             let work = app.work(forWorkID: item.id, in: source)
             let route = work.map { Route.entry(for: $0) } ?? Route.entry(source: source, item: item, app: app)
-            NavigationLink(value: route) {
+            CompatNavigationLink(value: route) {
                 MediaCard(sourceID: source.id, item: item, design: source.design, workOverride: work)
             }
             .buttonStyle(TactileCardButtonStyle())
@@ -7602,7 +7593,7 @@ private struct SDUIMediaCardBlockView: View {
 }
 
 private struct SDUIHeroCarouselBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let itemIDs: [String]
     let aspectRatio: Double?
     let source: SourceManifest
@@ -7622,7 +7613,7 @@ private struct SDUIHeroCarouselBlockView: View {
                     ForEach(matched, id: \.id) { item in
                         let work = app.work(forWorkID: item.id, in: source)
                         let route = work.map { Route.entry(for: $0) } ?? Route.entry(source: source, item: item, app: app)
-                        NavigationLink(value: route) {
+                        CompatNavigationLink(value: route) {
                             SDUIHero(item: item, aspectRatio: ratio, workOverride: work)
                         }
                         .buttonStyle(TactileCardButtonStyle())
@@ -7635,7 +7626,7 @@ private struct SDUIHeroCarouselBlockView: View {
 }
 
 private struct SDUIDeckCarouselBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let itemIDs: [String]
     let source: SourceManifest
     let filterCtx: SDUIFilterContext
@@ -7653,7 +7644,7 @@ private struct SDUIDeckCarouselBlockView: View {
 }
 
 private struct SDUIEditorialHeaderBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let eyebrow: String?
     let title: String
     let subtitle: String?
@@ -7685,7 +7676,7 @@ private struct SDUIEditorialHeaderBlockView: View {
 }
 
 private struct SDUITrackListBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let itemIDs: [String]
     let source: SourceManifest
     let sourceAccent: Color
@@ -7701,7 +7692,7 @@ private struct SDUITrackListBlockView: View {
         if !resolved.isEmpty {
             LazyVStack(spacing: 9) {
                 ForEach(Array(resolved.enumerated()), id: \.element.id) { idx, item in
-                    NavigationLink(value: Route.entry(source: source, item: item, app: app)) {
+                    CompatNavigationLink(value: Route.entry(source: source, item: item, app: app)) {
                         TrackRowView(index: idx + 1, sourceID: source.id, item: item, accent: sourceAccent, sourceNameBadge: nil)
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
@@ -7713,7 +7704,7 @@ private struct SDUITrackListBlockView: View {
 }
 
 private struct SDUIStatBarBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let items: [SDUIStatItem]
 
     var body: some View {
@@ -7739,7 +7730,7 @@ private struct SDUIStatBarBlockView: View {
 }
 
 private struct SDUIBannerCardBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let title: String
     let subtitle: String?
     let imageURL: String?
@@ -7791,7 +7782,7 @@ private struct SDUIBannerCardBlockView: View {
         .meineMediaFrame(cornerRadius: corner)
 
         if let itemID, let target = app.itemByID(for: source)[itemID] {
-            NavigationLink(value: Route.entry(source: source, item: target, app: app)) {
+            CompatNavigationLink(value: Route.entry(source: source, item: target, app: app)) {
                 cardContent
             }
             .buttonStyle(TactileCardButtonStyle())
@@ -7802,7 +7793,7 @@ private struct SDUIBannerCardBlockView: View {
 }
 
 private struct SDUIParallaxBannerBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let itemID: String
     let height: Double?
     let source: SourceManifest
@@ -7812,7 +7803,7 @@ private struct SDUIParallaxBannerBlockView: View {
     var body: some View {
         if let item = app.itemByID(for: source)[itemID], filterCtx.matchesActiveFilter(item) {
             let work = app.work(forWorkID: item.id, in: source)
-            NavigationLink(value: Route.entry(source: source, item: item, app: app)) {
+            CompatNavigationLink(value: Route.entry(source: source, item: item, app: app)) {
                 SDUIParallaxBanner(item: item, height: CGFloat(height ?? 126))
             }
             .buttonStyle(TactileCardButtonStyle())
@@ -7822,7 +7813,7 @@ private struct SDUIParallaxBannerBlockView: View {
 }
 
 private struct SDUISegmentedPillsBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let categories: [String]
     let source: SourceManifest
@@ -7864,7 +7855,7 @@ private struct SDUISegmentedPillsBlockView: View {
 }
 
 private struct SDUIFilterTriggerBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let label: String
     let tags: [String]
     let sourceAccent: Color
@@ -7888,7 +7879,7 @@ private struct SDUIFilterTriggerBlockView: View {
 }
 
 private struct SDUIGridBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     let columns: Int
     let children: [SDUINode]
@@ -7924,7 +7915,7 @@ private struct SDUIGridBlockView: View {
 }
 
 private struct SDUIWorkShelfBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let title: String?
     let kind: String?
     let tag: String?
@@ -7944,7 +7935,7 @@ private struct SDUIWorkShelfBlockView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 12) {
                         ForEach(works) { work in
-                            NavigationLink(value: Route.entry(for: work)) {
+                            CompatNavigationLink(value: Route.entry(for: work)) {
                                 MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, workOverride: work)
                                     .frame(width: 158)
                             }
@@ -7959,7 +7950,7 @@ private struct SDUIWorkShelfBlockView: View {
 }
 
 private struct SDUIWorkGridBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     let columns: Int
     let kind: String?
@@ -7980,7 +7971,7 @@ private struct SDUIWorkGridBlockView: View {
         if !works.isEmpty {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: adaptiveCols), spacing: 14) {
                 ForEach(Array(works.enumerated()), id: \.element.id) { idx, work in
-                    NavigationLink(value: Route.entry(for: work)) {
+                    CompatNavigationLink(value: Route.entry(for: work)) {
                         MediaCard(sourceID: source.id, item: work.primaryItem, design: source.design, workOverride: work)
                     }
                     .buttonStyle(TactileCardButtonStyle())
@@ -8001,7 +7992,7 @@ private struct SDUIWorkGridBlockView: View {
 }
 
 private struct SDUIBentoShowcaseBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let itemIDs: [String]
     let source: SourceManifest
     let filterCtx: SDUIFilterContext
@@ -8024,7 +8015,7 @@ private struct SDUIBentoShowcaseBlockView: View {
             let first = works[0]
             let rest = Array(works.dropFirst().prefix(2))
             HStack(alignment: .top, spacing: 12) {
-                NavigationLink(value: Route.entry(for: first)) {
+                CompatNavigationLink(value: Route.entry(for: first)) {
                     SDUIBentoTileView(source: source, work: first, height: rest.isEmpty ? 200 : 244)
                 }
                 .buttonStyle(TactileCardButtonStyle())
@@ -8032,7 +8023,7 @@ private struct SDUIBentoShowcaseBlockView: View {
                 if !rest.isEmpty {
                     VStack(spacing: 12) {
                         ForEach(rest) { w in
-                            NavigationLink(value: Route.entry(for: w)) {
+                            CompatNavigationLink(value: Route.entry(for: w)) {
                                 SDUIBentoTileView(source: source, work: w, height: rest.count == 1 ? 244 : 116)
                             }
                             .buttonStyle(TactileCardButtonStyle())
@@ -8045,7 +8036,7 @@ private struct SDUIBentoShowcaseBlockView: View {
 }
 
 private struct SDUIBentoTileView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let source: SourceManifest
     let work: CatalogWork
     let height: CGFloat
@@ -8077,7 +8068,7 @@ private struct SDUIBentoTileView: View {
 }
 
 private struct SDUISpotlightHeroBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let itemID: String?
     let height: Double?
     let source: SourceManifest
@@ -8097,7 +8088,7 @@ private struct SDUISpotlightHeroBlockView: View {
             let route = work.map { Route.entry(for: $0) } ?? Route.entry(source: source, item: item, app: app)
             let h = CGFloat(max(180, min(380, height ?? 240)))
             let corner = CGFloat(source.design?.cornerRadius ?? Double(app.theme.cardCornerRadius))
-            NavigationLink(value: route) {
+            CompatNavigationLink(value: route) {
                 ZStack(alignment: .bottomLeading) {
                     CachedCoverImage(urlString: work?.backdropURL ?? item.coverURL, fallbackSymbol: item.symbol, maxPixelSize: 720)
                         .frame(height: h)
@@ -8134,7 +8125,7 @@ private struct SDUISpotlightHeroBlockView: View {
 }
 
 private struct SDUIContinueRailBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let title: String?
     let source: SourceManifest
     let sourceAccent: Color
@@ -8163,7 +8154,7 @@ private struct SDUIContinueRailBlockView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 10) {
                         ForEach(pairs, id: \.snap.ref) { entry in
-                            NavigationLink(value: Route.item(source.id.rawValue, entry.item.id)) {
+                            CompatNavigationLink(value: Route.item(source.id.rawValue, entry.item.id)) {
                                 HStack(spacing: 10) {
                                     CachedCoverImage(urlString: entry.item.coverURL, fallbackSymbol: entry.item.symbol, maxPixelSize: 144)
                                         .frame(width: 42, height: 42)
@@ -8191,7 +8182,7 @@ private struct SDUIContinueRailBlockView: View {
 }
 
 private struct SDUIGenreStripBlockView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let genres: [String]
     let source: SourceManifest
@@ -8237,7 +8228,7 @@ private struct SDUIGenreStripBlockView: View {
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(on ? .isSelected : [])
                         } else {
-                            NavigationLink(value: Route.genre(g, nil, source.id.rawValue)) {
+                            CompatNavigationLink(value: Route.genre(g, nil, source.id.rawValue)) {
                                 HStack(spacing: 4) {
                                     Text(g)
                                         .font(.system(.caption2, design: app.theme.uiTemplate.labelFontDesign).weight(.medium))
@@ -8265,7 +8256,7 @@ private struct SDUIGenreStripBlockView: View {
 }
 
 private struct SDUIHero: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     var item: CatalogItem
     var aspectRatio: Double
@@ -8322,7 +8313,7 @@ private struct SDUIHero: View {
 }
 
 private struct SDUIParallaxBanner: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var item: CatalogItem
     var height: CGFloat
@@ -8380,8 +8371,8 @@ struct PlayerHost: View {
     var sourceID: SourceID
     var item: CatalogItem
     var initialChapterIndex: Int? = nil
-    @Environment(AppModel.self) private var app
-    @Environment(TabBarChromeState.self) private var tabBarChrome: TabBarChromeState?
+    @EnvironmentObject private var app: AppModel
+    @Environment(\.optionalTabBarChrome) private var tabBarChrome
     @State private var mediaPlayerToken = UUID()
 
     var body: some View {
@@ -8400,7 +8391,7 @@ struct PlayerHost: View {
                     .onAppear { ShortsSessionGate.shared.hasActivatedShorts = true }
             }
         }
-        .toolbar(.hidden, for: .tabBar)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
         .onAppear { app.enterMediaPlayer(token: mediaPlayerToken) }
         .onDisappear {
             app.leaveMediaPlayer(token: mediaPlayerToken)
@@ -8471,7 +8462,7 @@ private enum VaultTab: String, CaseIterable, Identifiable {
 }
 
 private struct VaultDownloadBadgeText: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     let selected: Bool
 
     var body: some View {
@@ -8486,11 +8477,11 @@ private struct VaultDownloadBadgeText: View {
 }
 
 struct VaultView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var vaultTabNS
-    @State private var vaultPath = NavigationPath()
+    @State private var vaultPath: [Route] = []
     @State private var activeTab: VaultTab = .playlists
     @State private var filterKind: MediaKind? = nil
     @State private var activeVaultSheet: VaultSheet?
@@ -8500,7 +8491,7 @@ struct VaultView: View {
     @State private var newPINInput = ""
 
     var body: some View {
-        NavigationStack(path: $vaultPath) {
+        CompatNavigationPathStack(path: $vaultPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     vaultTabBar
@@ -8535,15 +8526,13 @@ struct VaultView: View {
                 .frame(maxWidth: sizeClass == .regular ? 820 : .infinity)
                 .frame(maxWidth: .infinity)
             }
-            .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
+            .compatContentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96)
             .trackTabBarScroll()
-            .onScrollPhaseChange { _, phase in
-                ScrollMotionGate.shared.isScrolling = phase.isScrolling
-            }
+            .compatTrackScrollMotionGate()
             .onDisappear {
                 ScrollMotionGate.shared.isScrolling = false
             }
-            .onChange(of: app.pendingVaultTabRequest, initial: true) { _, req in
+            .compatOnChange(of: app.pendingVaultTabRequest, initial: true) { _, req in
                 guard let req else { return }
                 if req == "cloud" {
                     activeTab = .cloud
@@ -8552,7 +8541,7 @@ struct VaultView: View {
                 }
                 app.pendingVaultTabRequest = nil
             }
-            .onChange(of: app.pendingVaultTransientRoute) { _, route in
+            .compatOnChange(of: app.pendingVaultTransientRoute) { _, route in
                 guard let route else { return }
                 app.pendingVaultTransientRoute = nil
                 vaultPath.append(route)
@@ -8593,39 +8582,6 @@ struct VaultView: View {
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Tùy chọn thư viện")
-                }
-            }
-            .navigationDestination(for: Route.self) { route in
-                switch route {
-                case .item(let source, let id, let chapterIdx):
-                    let sid = SourceID(rawValue: source)
-                    if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID || app.downloads.isDownloaded(sourceID: sid, itemID: id)),
-                       let item = app.item(sourceID: sid, itemID: id) {
-                        PlayerHost(sourceID: sid, item: item, initialChapterIndex: chapterIdx)
-                    } else {
-                        MissingView()
-                    }
-                case .work(let source, let workID):
-                    let sid = SourceID(rawValue: source)
-                    if app.source(byID: sid) != nil {
-                        WorkDetailView(sourceID: sid, workID: workID) { s, it, chIdx in
-                            vaultPath.append(Route.item(s.rawValue, it.id, chIdx))
-                        }
-                    } else {
-                        MissingView()
-                    }
-                case .collection(let cid):
-                    if let col = app.visibleCollections.first(where: { $0.id == cid }) {
-                        CollectionDetailView(collection: col)
-                    } else {
-                        MissingView()
-                    }
-                case .genre(let name, let kind, let sourceIDRaw):
-                    GenreExploreView(
-                        genreName: name,
-                        initialKind: kind,
-                        initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
-                    )
                 }
             }
             .sheet(item: $activeVaultSheet) { sheet in
@@ -8674,8 +8630,40 @@ struct VaultView: View {
                 }
                 Button("Hủy", role: .cancel) { newPINInput = "" }
             }
+        } destination: { route in
+            switch route {
+            case .item(let source, let id, let chapterIdx):
+                let sid = SourceID(rawValue: source)
+                if (app.source(byID: sid) != nil || sid == AppModel.cloudTransientSourceID || app.downloads.isDownloaded(sourceID: sid, itemID: id)),
+                   let item = app.item(sourceID: sid, itemID: id) {
+                    PlayerHost(sourceID: sid, item: item, initialChapterIndex: chapterIdx)
+                } else {
+                    MissingView()
+                }
+            case .work(let source, let workID):
+                let sid = SourceID(rawValue: source)
+                if app.source(byID: sid) != nil {
+                    WorkDetailView(sourceID: sid, workID: workID) { s, it, chIdx in
+                        vaultPath.append(Route.item(s.rawValue, it.id, chIdx))
+                    }
+                } else {
+                    MissingView()
+                }
+            case .collection(let cid):
+                if let col = app.visibleCollections.first(where: { $0.id == cid }) {
+                    CollectionDetailView(collection: col)
+                } else {
+                    MissingView()
+                }
+            case .genre(let name, let kind, let sourceIDRaw):
+                GenreExploreView(
+                    genreName: name,
+                    initialKind: kind,
+                    initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
+                )
+            }
         }
-        .toolbar(.hidden, for: .tabBar)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
     }
 
     private var vaultTabBar: some View {
@@ -8855,7 +8843,7 @@ struct VaultView: View {
                     LazyVStack(spacing: 10) {
                         ForEach(cols) { col in
                             HStack(spacing: 8) {
-                                NavigationLink(value: Route.collection(col.id)) {
+                                CompatNavigationLink(value: Route.collection(col.id)) {
                                     HStack(spacing: 12) {
                                         Image(systemName: col.collectionKind.symbol)
                                             .font(.title3)
@@ -8979,7 +8967,7 @@ struct VaultView: View {
                         return Route.item(record.sourceID.rawValue, record.itemID)
                     }()
 
-                    NavigationLink(value: destination) {
+                    CompatNavigationLink(value: destination) {
                         HStack(spacing: 12) {
                             ZStack {
                                 app.theme.controlShape()
@@ -9037,8 +9025,8 @@ struct VaultView: View {
 }
 
 struct CollectionDetailView: View {
-    @Environment(AppModel.self) private var app
-    @Environment(TabBarChromeState.self) private var tabBarChrome: TabBarChromeState?
+    @EnvironmentObject private var app: AppModel
+    @Environment(\.optionalTabBarChrome) private var tabBarChrome
     var collection: VaultCollection
     @State private var showShare = false
     @State private var presentShortsPlaylist = false
@@ -9126,7 +9114,7 @@ struct CollectionDetailView: View {
             if !nested.isEmpty {
                 Section("Danh sách con (\(nested.count))") {
                     ForEach(nested) { sub in
-                        NavigationLink(value: Route.collection(sub.id)) {
+                        CompatNavigationLink(value: Route.collection(sub.id)) {
                             Label("\(sub.title) (\(sub.items.count))", systemImage: sub.collectionKind.symbol)
                         }
                     }
@@ -9215,7 +9203,7 @@ struct CollectionDetailView: View {
                                     SourceDownloadContextMenuItems(sourceID: ref.sourceID, item: item)
                                 }
                             } else {
-                                NavigationLink(value: Route.item(ref.sourceID.rawValue, item.id)) {
+                                CompatNavigationLink(value: Route.item(ref.sourceID.rawValue, item.id)) {
                                     HStack(spacing: 12) {
                                         Image(systemName: item.symbol)
                                             .foregroundStyle(app.theme.filledAccentColor)
@@ -9251,9 +9239,9 @@ struct CollectionDetailView: View {
                 }
             }
         }
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(MetallicCanvasBackground(animated: false))
-        .toolbar(.hidden, for: .tabBar)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
         .hidesMeineTabBar()
         .navigationTitle(col.title)
         .toolbar {
@@ -9271,7 +9259,7 @@ struct CollectionDetailView: View {
         .sheet(isPresented: $showShare) {
             PublicPlaylistShareSheet(collection: col)
         }
-        .navigationDestination(isPresented: $presentShortsPlaylist) {
+        .compatNavigationDestination(isPresented: $presentShortsPlaylist) {
             if let firstShort = shortsResolved.first {
                 ShortsFeedView(
                     sourceID: firstShort.sourceID,
@@ -9293,7 +9281,7 @@ struct CollectionDetailView: View {
 }
 
 private struct CreateCollectionSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
     @State private var collectionKind: VaultCollectionKind = .playlist
@@ -9321,7 +9309,7 @@ private struct CreateCollectionSheet: View {
         let candidateChildren = app.visibleCollections.filter { $0.isPrivate == isPrivate && $0.collectionKind != .album }
         let itemsToPick = cachedCandidates
 
-        NavigationStack {
+        CompatNavigationStack {
             Form {
                 Section("Thông tin") {
                     TextField("Tên danh sách", text: $title)
@@ -9426,7 +9414,7 @@ private struct CreateCollectionSheet: View {
 }
 
 private struct PublicPlaylistShareSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     var collection: VaultCollection
     @State private var showShareFile = false
@@ -9435,7 +9423,7 @@ private struct PublicPlaylistShareSheet: View {
     @State private var cachedQR: UIImage?
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 18) {
                 SheetFeedbackBanner()
                 if let qr = cachedQR {
@@ -9499,7 +9487,7 @@ private struct PublicPlaylistShareSheet: View {
                 }.value
             }
         }
-        .presentationDetents([.medium, .large])
+        .compatPresentationDetents([.medium, .large])
     }
 }
 
@@ -9513,8 +9501,8 @@ struct RecentsView: View {
         var id: String { key }
     }
 
-    @Environment(AppModel.self) private var app
-    @State private var recentsPath = NavigationPath()
+    @EnvironmentObject private var app: AppModel
+    @State private var recentsPath: [Route] = []
     @State private var isSelecting = false
     @State private var selectedKeys: Set<String> = []
     @State private var confirmClearAll = false
@@ -9522,21 +9510,19 @@ struct RecentsView: View {
     var body: some View {
         let recentList = resolvedRecent
         let hasAnyHistory = !recentList.isEmpty || !app.progressByKey.isEmpty
-        NavigationStack(path: $recentsPath) {
+        CompatNavigationPathStack(path: $recentsPath) {
             List {
                 ForEach(recentList) { entry in
                     recentRow(entry)
                 }
             }
             .listStyle(.plain)
-            .scrollContentBackground(.hidden)
+            .compatScrollContentBackground(.hidden)
             .background(Color.clear)
             .meineTransparentNavigation()
-            .contentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96, for: .scrollContent)
+            .compatContentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96)
             .trackTabBarScroll()
-            .onScrollPhaseChange { _, phase in
-                ScrollMotionGate.shared.isScrolling = phase.isScrolling
-            }
+            .compatTrackScrollMotionGate()
             .onDisappear {
                 ScrollMotionGate.shared.isScrolling = false
             }
@@ -9562,11 +9548,10 @@ struct RecentsView: View {
                     recentsEmptyOverlay
                 }
             }
-            .navigationDestination(for: Route.self) { route in
-                recentsDestination(for: route)
-            }
+        } destination: { route in
+            recentsDestination(for: route)
         }
-        .toolbar(.hidden, for: .tabBar)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
     }
 
     private var resolvedRecent: [ResolvedRecentEntry] {
@@ -9590,7 +9575,7 @@ struct RecentsView: View {
                 .buttonStyle(.plain)
             } else {
                 ZStack {
-                    NavigationLink(value: Route.item(entry.snapshot.ref.sourceID.rawValue, entry.item.id)) {
+                    CompatNavigationLink(value: Route.item(entry.snapshot.ref.sourceID.rawValue, entry.item.id)) {
                         EmptyView()
                     }
                     .opacity(0)
@@ -9721,7 +9706,7 @@ struct RecentsView: View {
                     isSelecting = false
                     selectedKeys.removeAll()
                 }
-                .fontWeight(.semibold)
+                .compatFontWeight(.semibold)
             }
         } else {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -9834,7 +9819,7 @@ struct RecentsView: View {
 // MARK: - Unified Searchable Multi-Select Site & Genre Filter Sheet
 
 private struct SourceSitePickerSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     let sourceID: SourceID
@@ -9881,7 +9866,7 @@ private struct SourceSitePickerSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             Group {
                 if let source {
                     let includeNSFW = app.effectiveShowNSFW(for: source.id)
@@ -10126,7 +10111,7 @@ private struct SourceSitePickerSheet: View {
                         }
                     }
                     .listStyle(.insetGrouped)
-                    .scrollContentBackground(.hidden)
+                    .compatScrollContentBackground(.hidden)
                     .searchable(text: $searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Tìm trang web, API...")
                     .safeAreaInset(edge: .bottom) {
                         HStack(spacing: 12) {
@@ -10226,7 +10211,7 @@ private struct SourceSitePickerSheet: View {
 }
 
 private struct SourceGenrePickerSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     let sourceID: SourceID
@@ -10265,7 +10250,7 @@ private struct SourceGenrePickerSheet: View {
     ]
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             Group {
                 if let source {
                     let includeNSFW = app.effectiveShowNSFW(for: source.id)
@@ -10526,7 +10511,7 @@ private struct SourceGenrePickerSheet: View {
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
             .background(
                 picked
-                    ? AnyShapeStyle(cardTint.gradient)
+                    ? AnyShapeStyle(cardTint.compatGradient)
                     : AnyShapeStyle(cardTint.opacity(0.08)),
                 in: RoundedRectangle(cornerRadius: 15, style: .continuous)
             )

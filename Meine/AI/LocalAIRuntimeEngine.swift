@@ -578,13 +578,13 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             var i = 0
             while i < chars.count {
                 let ch = chars[i]
-                // Preserve multi-dot ellipsis "..." as an expressive reflective broadcaster boundary (520ms pause)
+                // Preserve multi-dot ellipsis "..." as a smooth reflective pause (340ms)
                 if ch == "." && i + 2 < chars.count && chars[i + 1] == "." && chars[i + 2] == "." {
                     buffer.append("...")
                     i += 3
                     while i < chars.count && chars[i] == "." { i += 1 }
                     let isTail = i >= chars.count
-                    flushBuffer(pauseMs: isTail ? max(520, endPauseMs) : 520)
+                    flushBuffer(pauseMs: isTail ? max(340, endPauseMs) : 340)
                     continue
                 }
                 buffer.append(ch)
@@ -593,19 +593,17 @@ final class VietnameseIPAEngine: @unchecked Sendable {
 
                 if ch == "!" || ch == "?" {
                     let isTail = (i + 1 >= chars.count)
-                    flushBuffer(pauseMs: isTail ? max(380, endPauseMs) : 380)
+                    flushBuffer(pauseMs: isTail ? (endPauseMs > 0 ? endPauseMs : 235) : 235)
                 } else if ch == "." {
                     let isTail = (i + 1 >= chars.count)
-                    flushBuffer(pauseMs: isTail ? max(400, endPauseMs) : 400)
+                    flushBuffer(pauseMs: isTail ? (endPauseMs > 0 ? endPauseMs : 245) : 245)
                 } else if ch == ";" || ch == ":" {
                     let remaining = chars.count - (i + 1)
                     if !isHeading && remaining >= 12 && (!isFirstClause || buffer.count >= 24) {
-                        flushBuffer(pauseMs: 280, terminalFallback: ",")
+                        flushBuffer(pauseMs: 185, terminalFallback: ",")
                     }
                 } else if ch == "," {
-                    // Broadcaster comma continuity: keep commas INSIDE one fluid melodic arc whenever possible!
-                    // Only split at `,` when the whole sentence truly exceeds `activeLimit` so neural TTS never emits
-                    // an unnatural period-drop cadence right in the middle of a normal sentence.
+                    // Podcast comma continuity: keep commas INSIDE one fluid melodic arc whenever possible!
                     var distToStrongStop = 0
                     var k = i + 1
                     while k < chars.count {
@@ -617,7 +615,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     let minCommaSplit = isFirstClause ? 56 : 82
                     let wholeSentenceTooLong = (buffer.count + distToStrongStop) > activeLimit
                     if buffer.count >= minCommaSplit && distToStrongStop >= 20 && wholeSentenceTooLong {
-                        flushBuffer(pauseMs: 200, terminalFallback: ",")
+                        flushBuffer(pauseMs: 130, terminalFallback: ",")
                     }
                 }
                 i += 1
@@ -625,7 +623,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             flushBuffer(pauseMs: endPauseMs, terminalFallback: ".")
         }
 
-        // Split input into logical lines while tracking single (`\n` -> 480ms), heading (`640ms`), and blank-line (`\n\n` -> 680ms) breaks!
+        // Split input into logical lines while tracking natural Vietnamese podcast breaks (`\n` -> 275ms, heading -> 380ms, `\n\n` -> 320ms)
         let nsCleaned = cleaned as NSString
         var lineSegments: [(text: String, breakAfterMs: Int)] = []
         var lineStart = 0
@@ -641,7 +639,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                 }
                 if !lineText.isEmpty {
                     let isHeading = Self.isChapterOrSectionHeading(lineText)
-                    let breakMs = nlCount >= 2 ? 680 : (isHeading ? 640 : 480)
+                    let breakMs = isHeading ? 380 : (nlCount >= 2 ? 320 : 275)
                     lineSegments.append((lineText, breakMs))
                 }
                 lineStart = scanIdx
@@ -677,14 +675,13 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                             let narr = nsLine.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
                                 .trimmingCharacters(in: .whitespacesAndNewlines)
                             if !narr.isEmpty {
-                                // Smooth 240ms broadcaster breath between narrative intro ("Cô khẽ nói:") and spoken quote
-                                appendSpan(narr, isDialogue: false, isHeading: false, endPauseMs: 240)
+                                appendSpan(narr, isDialogue: false, isHeading: false, endPauseMs: 175)
                             }
                         }
                         let quoted = nsLine.substring(with: match.range)
                             .trimmingCharacters(in: Self.quoteEdgeTrimSet)
                         if !quoted.isEmpty {
-                            appendSpan(quoted, isDialogue: true, isHeading: false, endPauseMs: isLastPart ? linePause : 280)
+                            appendSpan(quoted, isDialogue: true, isHeading: false, endPauseMs: isLastPart ? linePause : 195)
                         }
                         cursor = match.range.location + match.range.length
                     }
@@ -711,7 +708,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
 
         // Guarantee final clause carries exact requested trailingParagraphPauseMs (0 when standalone/end of chapter)
         if !results.isEmpty && trailingParagraphPauseMs == 0 && lineSegments.count == 1 {
-            if results.last?.pauseMs == 400 || results.last?.pauseMs == 380 || results.last?.pauseMs == 520 {
+            if results.last?.pauseMs == 245 || results.last?.pauseMs == 235 || results.last?.pauseMs == 340 {
                 if results.count > 1 || results[0].clause.hasSuffix(".") {
                     let lastClause = results[results.count - 1].clause
                     if !lastClause.hasSuffix("!") && !lastClause.hasSuffix("?") && !lastClause.hasSuffix("...") {
@@ -4783,6 +4780,27 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         for i in work.indices {
             let v = (work[i].isFinite ? work[i] : 0.0) * gain
             work[i] = max(-0.95, min(0.95, v))
+        }
+
+        // Trim baked VITS trailing silence (> 22 ms below -44 dBFS) with a smooth 10 ms cosine tail fade
+        // so inter-clause and inter-paragraph pauses match exact Vietnamese podcast cadence without stacking.
+        let silenceThresh: Float = 0.0063
+        let keepTailSamples = max(64, Int(Double(sampleRate) * 0.022))
+        var lastActive = work.count - 1
+        while lastActive > keepTailSamples && abs(work[lastActive]) < silenceThresh {
+            lastActive -= 1
+        }
+        let trimmedEnd = min(work.count, lastActive + keepTailSamples)
+        if trimmedEnd > 256 && trimmedEnd < work.count {
+            work.removeLast(work.count - trimmedEnd)
+            let fadeSamples = min(Int(Double(sampleRate) * 0.010), work.count / 4)
+            if fadeSamples > 1 {
+                let startFade = work.count - fadeSamples
+                for k in 0..<fadeSamples {
+                    let t = Float(k) / Float(fadeSamples - 1)
+                    work[startFade + k] *= 0.5 * (1.0 + cos(Float.pi * t))
+                }
+            }
         }
 
         let silenceCount = calibratedPauseSamples(pauseMs: pauseMs, sampleRate: sampleRate, speed: speed)

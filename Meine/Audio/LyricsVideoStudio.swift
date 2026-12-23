@@ -6,31 +6,14 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// MARK: - PhotosPicker Video Transferable
-
-private struct PickedStudioVideo: Transferable {
-    let url: URL
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .movie) { movie in
-            SentTransferredFile(movie.url)
-        } importing: { received in
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("meine_lvs_picks", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
-            let copy = dir.appendingPathComponent("vid_\(UUID().uuidString).\(ext)")
-            try? FileManager.default.removeItem(at: copy)
-            try FileManager.default.copyItem(at: received.file, to: copy)
-            return Self(url: copy)
-        }
-    }
-}
+// Video picking uses iOS 15+ CompatPhotosPickerItem.loadMovieFileURL() directly.
 
 // MARK: - Lyrics Video Studio View
 
 struct LyricsVideoStudioView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
 
     let track: CatalogItem
     let sourceID: SourceID
@@ -115,7 +98,7 @@ struct LyricsVideoStudioView: View {
     @State private var selectedOverlayID: UUID? = nil
     @State private var rotateStartDeg: Double? = nil
 
-    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var pickerItems: [CompatPhotosPickerItem] = []
     @State private var isLoadingMedia = false
     @State private var showFontImporter = false
 
@@ -196,14 +179,14 @@ struct LyricsVideoStudioView: View {
             previewCache.clear()
             cleanupSessionTempFiles()
         }
-        .onChange(of: pickerItems) { _, newItems in
+        .compatOnChange(of: pickerItems) { _, newItems in
             guard !newItems.isEmpty else { return }
             loadPickedMedia(newItems)
         }
-        .onChange(of: project.aspect) { _, _ in
+        .compatOnChange(of: project.aspect) { _, _ in
             previewCache.clear()
         }
-        .onChange(of: project.backgroundBlur) { _, _ in
+        .compatOnChange(of: project.backgroundBlur) { _, _ in
             rebuildBlurredCaches(immediate: false)
         }
         .onChange(of: project.mediaClips.map(\.id)) { _, _ in
@@ -370,7 +353,7 @@ struct LyricsVideoStudioView: View {
                     .gesture(canvasDragGesture(fitW: fitW, fitH: fitH))
                     .simultaneousGesture(canvasPinchGesture)
                     .simultaneousGesture(canvasRotateGesture)
-                    .onChange(of: t) { _, newT in
+                    .compatOnChange(of: t) { _, newT in
                         if engine.playing && project.useTrim && loopTrimPreview && scrubPreviewTime == nil {
                             let r = project.effectiveClipRange(trackDuration: trackDuration)
                             if newT >= r.end - 0.08 {
@@ -674,10 +657,10 @@ struct LyricsVideoStudioView: View {
             HStack {
                 sectionTitle("Nguồn nền")
                 Spacer()
-                PhotosPicker(
+                CompatPhotosPicker(
                     selection: $pickerItems,
                     maxSelectionCount: 12,
-                    matching: .any(of: [.images, .videos]),
+                    matching: .imagesAndVideos,
                     photoLibrary: .shared()
                 ) {
                     Label("Thêm ảnh / video", systemImage: "plus.circle.fill")
@@ -1506,7 +1489,7 @@ struct LyricsVideoStudioView: View {
     // MARK: - Export Progress & Completion Sheet
 
     private var exportProgressSheet: some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 18) {
                     Spacer(minLength: 4)
@@ -1672,8 +1655,8 @@ struct LyricsVideoStudioView: View {
             }
         }
         .interactiveDismissDisabled(isExporting)
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationDragIndicator(.visible)
     }
 
     private var quickExportConfigContent: some View {
@@ -2075,7 +2058,7 @@ struct LyricsVideoStudioView: View {
         }
     }
 
-    private func loadPickedMedia(_ items: [PhotosPickerItem]) {
+    private func loadPickedMedia(_ items: [CompatPhotosPickerItem]) {
         isLoadingMedia = true
         Task {
             defer {
@@ -2090,11 +2073,11 @@ struct LyricsVideoStudioView: View {
             var addedThumbs: [UUID: UIImage] = [:]
             for item in items {
                 if item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) }),
-                   let picked = try? await item.loadTransferable(type: PickedStudioVideo.self) {
-                    let asset = AVURLAsset(url: picked.url)
+                   let pickedURL = try? await item.loadMovieFileURL() {
+                    let asset = AVURLAsset(url: pickedURL)
                     let dur = (try? await asset.load(.duration).seconds) ?? 5.0
                     let safeDur = max(1.0, dur.isFinite ? dur : 5.0)
-                    let clip = LyricsVideoMediaClip(kind: .video, fileURL: picked.url, duration: safeDur, naturalDuration: safeDur)
+                    let clip = LyricsVideoMediaClip(kind: .video, fileURL: pickedURL, duration: safeDur, naturalDuration: safeDur)
                     addedClips.append(clip)
                     let gen = AVAssetImageGenerator(asset: asset)
                     gen.appliesPreferredTrackTransform = true

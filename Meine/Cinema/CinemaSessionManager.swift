@@ -2,7 +2,7 @@ import AVFoundation
 import AVKit
 import Foundation
 import MediaPlayer
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 #if canImport(VLCKitSPM)
@@ -551,13 +551,12 @@ private final class CinemaPiPCaptionWindowOverlay {
 }
 
 @MainActor
-@Observable
-final class CinemaSessionManager {
+final class CinemaSessionManager: ObservableObject {
     let host = CinemaPlaybackHost()
     let clock = CinemaPlaybackClock()
 
     /// Persistent `AVPlayerLayer`-backed UIView moved seamlessly between Fullscreen, MiniPlayer, and the PiP-only window dock.
-    @ObservationIgnored let surfaceView = CinemaPlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 160, height: 90))
+    let surfaceView = CinemaPlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 160, height: 90))
 
     var playerLayer: AVPlayerLayer {
         surfaceView.playerLayer
@@ -565,7 +564,7 @@ final class CinemaSessionManager {
 
     /// Full-opacity (`alpha = 1.0`) PiP-only dock tucked behind `MetallicCanvasBackground` in the root UIWindow.
     /// Keeps `surfaceView` inside a live visible window ONLY when a host view leaves the window during active/pending PiP!
-    @ObservationIgnored let pipAnchorView: UIView = {
+    let pipAnchorView: UIView = {
         let v = UIView(frame: CGRect(x: 0, y: 0, width: 160, height: 90))
         v.backgroundColor = .clear
         v.isUserInteractionEnabled = false
@@ -582,53 +581,53 @@ final class CinemaSessionManager {
         return view
     }()
 
-    var activeSourceID: SourceID? = nil
-    var activeItem: CatalogItem? = nil
-    var activeResolvedURL: URL? = nil
-    var isFullscreenPresented: Bool = false
-    var isMiniPlayerActive: Bool = false
-    var isPiPActive: Bool = false
-    var isPiPPossible: Bool = false
-    var pendingPiPStart: Bool = false
-    var usingWebPlayer: Bool = false
-    var aspectMode: CinemaAspectMode = .fit
-    var videoSize: CGSize = CGSize(width: 16, height: 9)
-    var miniCorner: MiniPlayerCorner = .bottomTrailing
-    var currentPiPCaptionPrimary: String = ""
-    var currentPiPCaptionSecondary: String? = nil
-    var isPiPHDRSubtitle: Bool = false
+    @Published var activeSourceID: SourceID? = nil
+    @Published var activeItem: CatalogItem? = nil
+    @Published var activeResolvedURL: URL? = nil
+    @Published var isFullscreenPresented: Bool = false
+    @Published var isMiniPlayerActive: Bool = false
+    @Published var isPiPActive: Bool = false
+    @Published var isPiPPossible: Bool = false
+    @Published var pendingPiPStart: Bool = false
+    @Published var usingWebPlayer: Bool = false
+    @Published var aspectMode: CinemaAspectMode = .fit
+    @Published var videoSize: CGSize = CGSize(width: 16, height: 9)
+    @Published var miniCorner: MiniPlayerCorner = .bottomTrailing
+    @Published var currentPiPCaptionPrimary: String = ""
+    @Published var currentPiPCaptionSecondary: String? = nil
+    @Published var isPiPHDRSubtitle: Bool = false
     /// Fast-start transcoded Google Drive progressive streams (`*.c.drive.google.com/videoplayback`) cached per item so MiniPlayer & quality menu persist seamlessly.
-    var driveFastPlaybackByItemID: [String: DrivePlaybackResult] = [:]
+    @Published var driveFastPlaybackByItemID: [String: DrivePlaybackResult] = [:]
     /// Per-item user Drive quality override: `nil` = Smart Auto, `-1` = Raw Original file, `> 0` = explicit Drive `itag` (37/22/59/18/999).
-    var selectedDriveQualityTagByItemID: [String: Int] = [:]
+    @Published var selectedDriveQualityTagByItemID: [String: Int] = [:]
     /// Series-scoped Drive quality preference (e.g. if user picks Raw MKV once on Episode 1 for softsubs, Episodes 2-24 inherit `-1` automatically!).
-    var selectedDriveQualityTagBySeriesKey: [String: Int] = [:]
+    @Published var selectedDriveQualityTagBySeriesKey: [String: Int] = [:]
     /// Tracks series keys that already received the one-time Drive Fast Stream MKV softsub hint.
-    @ObservationIgnored var shownDriveMKVHintSeriesKeys: Set<String> = []
-    @ObservationIgnored private var vlcWasPlayingBeforeBackground: Bool = false
+    var shownDriveMKVHintSeriesKeys: Set<String> = []
+    private var vlcWasPlayingBeforeBackground: Bool = false
 
-    @ObservationIgnored var pendingSeekTarget: Double? = nil
-    @ObservationIgnored var pendingSeekDeadline: Date? = nil
+    var pendingSeekTarget: Double? = nil
+    var pendingSeekDeadline: Date? = nil
     /// Non-nil while a navigation-pushed `CinemaPlayerView` is live on screen so PiP restore never opens a duplicate `fullScreenCover`.
-    @ObservationIgnored var activeNavigationPlayerToken: UUID? = nil
+    var activeNavigationPlayerToken: UUID? = nil
 
     /// Live caption resolver evaluated by `CinemaSessionManager`'s PiP loop so external/dual/AI captions keep updating even if `CinemaPlayerView` is dismissed during PiP.
-    @ObservationIgnored var pipCaptionProvider: (@MainActor (Double) -> (primary: String, secondary: String?, hdr: Bool))? = nil
-    @ObservationIgnored private let pipCaptionOverlay = CinemaPiPCaptionWindowOverlay()
-    @ObservationIgnored private var pipCaptionLoopTask: Task<Void, Never>? = nil
+    var pipCaptionProvider: (@MainActor (Double) -> (primary: String, secondary: String?, hdr: Bool))? = nil
+    private let pipCaptionOverlay = CinemaPiPCaptionWindowOverlay()
+    private var pipCaptionLoopTask: Task<Void, Never>? = nil
 
-    @ObservationIgnored private var prewarmedNextItemID: String? = nil
-    @ObservationIgnored private var prewarmTask: Task<Void, Never>? = nil
-    @ObservationIgnored private var pipController: AVPictureInPictureController? = nil
-    @ObservationIgnored private var pipDelegateProxy: CinemaPiPDelegateProxy? = nil
-    @ObservationIgnored private var pipPossibleObs: NSKeyValueObservation? = nil
-    @ObservationIgnored private var pipActiveObs: NSKeyValueObservation? = nil
-    @ObservationIgnored private var timeControlStatusObs: NSKeyValueObservation? = nil
-    @ObservationIgnored private var currentItemObs: NSKeyValueObservation? = nil
-    @ObservationIgnored private var pendingPiPStartDeadline: Date? = nil
-    @ObservationIgnored private var pendingPiPRestoreCompletion: ((Bool) -> Void)? = nil
-    @ObservationIgnored private nonisolated(unsafe) var audioPolicyObserver: NSObjectProtocol? = nil
-    @ObservationIgnored private nonisolated(unsafe) var resignActiveObserver: NSObjectProtocol? = nil
+    private var prewarmedNextItemID: String? = nil
+    private var prewarmTask: Task<Void, Never>? = nil
+    private var pipController: AVPictureInPictureController? = nil
+    private var pipDelegateProxy: CinemaPiPDelegateProxy? = nil
+    private var pipPossibleObs: NSKeyValueObservation? = nil
+    private var pipActiveObs: NSKeyValueObservation? = nil
+    private var timeControlStatusObs: NSKeyValueObservation? = nil
+    private var currentItemObs: NSKeyValueObservation? = nil
+    private var pendingPiPStartDeadline: Date? = nil
+    private var pendingPiPRestoreCompletion: ((Bool) -> Void)? = nil
+    private nonisolated(unsafe) var audioPolicyObserver: NSObjectProtocol? = nil
+    private nonisolated(unsafe) var resignActiveObserver: NSObjectProtocol? = nil
 
     init() {
         playerLayer.player = host.player
@@ -1584,7 +1583,7 @@ struct PersistentVideoSurfaceView: UIViewRepresentable {
 // MARK: - Draggable Corner-Snapping Video Mini-Player Overlay
 
 struct VideoMiniPlayerOverlay: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var dragOffset: CGSize = .zero
 

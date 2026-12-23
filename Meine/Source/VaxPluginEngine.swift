@@ -5346,7 +5346,7 @@ private final class VaxNovelWebViewExtractor: NSObject, WKNavigationDelegate {
                 self.pollingTask = Task { @MainActor [weak self] in
                     let deadline = Date().addingTimeInterval(max(3.5, timeoutSeconds))
                     while Date() < deadline && !Task.isCancelled {
-                        try? await Task.sleep(for: .milliseconds(350))
+                        try? await Task.compatSleep(milliseconds: 350)
                         guard let self, self.token == myToken, !self.activeTokenFinished else { return }
                         guard let currentWV = self.activeWebView else {
                             self.finish(with: nil, expectedToken: myToken)
@@ -6431,7 +6431,7 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
 
                         // Watchdog cancels slow/hung probe after 4.5s without blocking healthy streams
                         let probeWatchdog = Task.detached {
-                            try? await Task.sleep(for: .milliseconds(4500))
+                            try? await Task.compatSleep(milliseconds: 4500)
                             if !Task.isCancelled {
                                 probeChunk.cancel()
                             }
@@ -6628,7 +6628,7 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
                     }
                     if attempt == 0 {
                         Task.detached(priority: .userInitiated) { [weak self] in
-                            try? await Task.sleep(for: .milliseconds(220))
+                            try? await Task.compatSleep(milliseconds: 220)
                             self?.startProgressiveSoraDownload(
                                 into: prog,
                                 session: session,
@@ -6698,7 +6698,7 @@ final class AbyssHydraxStreamEngine: NSObject, AVAssetResourceLoaderDelegate, @u
                 return effective
             }
             if attempt == 0 {
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.compatSleep(milliseconds: 200)
             }
         }
         return nil
@@ -7123,7 +7123,7 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
             for (idx, embedURL) in validURLs.enumerated() {
                 group.addTask {
                     if idx > 0 {
-                        try? await Task.sleep(for: .milliseconds(1400))
+                        try? await Task.compatSleep(milliseconds: 1400)
                         if Task.isCancelled { return nil }
                     }
                     let timeout = idx == 0 ? 6.2 : 5.0
@@ -13289,7 +13289,7 @@ enum VaxUpstreamEngine {
                     for (idx, cand) in cappedMirrors.enumerated() {
                         let t = Task {
                             if idx > 0 {
-                                try? await Task.sleep(for: .milliseconds(idx * 450))
+                                try? await Task.compatSleep(milliseconds: idx * 450)
                                 if Task.isCancelled {
                                     raceState.complete(idx: idx, outcome: .failed)
                                     return

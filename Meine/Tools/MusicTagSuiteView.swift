@@ -1,3 +1,4 @@
+import Combine
 import AVFAudio
 import AVFoundation
 import Network
@@ -817,7 +818,7 @@ struct MeineMediaFilePickerSheet: View {
     let initiallySelected: Set<URL>
     let onConfirm: ([URL]) -> Void
 
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var pickedPaths: Set<String> = []
@@ -833,7 +834,7 @@ struct MeineMediaFilePickerSheet: View {
         let downloadedItems = filtered.filter(\.isFromDownloads)
         let localItems = filtered.filter { !$0.isFromDownloads }
 
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 if kind == .audio,
                    let activeItem = app?.activeAudioItem,
@@ -886,7 +887,7 @@ struct MeineMediaFilePickerSheet: View {
                             onConfirm(selected)
                             dismiss()
                         }
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                         .disabled(pickedPaths.isEmpty)
                     }
                 }
@@ -989,36 +990,20 @@ struct MeineMediaFilePickerSheet: View {
     }
 }
 
-/// Zero-OOM Transferable video representation for `PhotosPicker` (streams directly to temp file instead of loading Data into RAM).
-private struct MeinePickedVideoTransferable: Transferable {
-    let url: URL
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .movie) { movie in
-            SentTransferredFile(movie.url)
-        } importing: { received in
-            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
-            let dest = FileManager.default.temporaryDirectory
-                .appendingPathComponent("meine_pick_\(UUID().uuidString).\(ext)")
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.copyItem(at: received.file, to: dest)
-            return Self(url: dest)
-        }
-    }
-}
+/// Zero-OOM video picking uses iOS 15+ `CompatPhotosPickerItem.loadMovieFileURL()`.
 
 // MARK: - 1. Single & Batch Music Tag Editor (MP3tag Suite)
 
 struct MusicTagEditorView: View {
     var preselectedURLs: [URL] = []
 
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @State private var selectedURLs: [URL] = []
     @State private var activeIndex: Int = 0
     @State private var activeRecord: MusicTagTrackRecord?
     @State private var draft = MusicTagDraft()
     @State private var filenamePattern: MusicTagFilenamePattern = .autoSmart
-    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var selectedPhotoItem: CompatPhotosPickerItem?
     @State private var isLoading = false
     @State private var isAutoMatching = false
     @State private var isSaving = false
@@ -1075,7 +1060,7 @@ struct MusicTagEditorView: View {
                 Task { await loadCurrentTrack() }
             }
         }
-        .onChange(of: selectedPhotoItem) { _, newItem in
+        .compatOnChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
             Task {
                 if let data = try? await newItem.loadTransferable(type: Data.self),
@@ -1197,7 +1182,7 @@ struct MusicTagEditorView: View {
     private var artworkAndSpecsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
-                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                CompatPhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                     ZStack(alignment: .bottomTrailing) {
                         if let art = draft.artworkData, let img = UIImage(data: art) {
                             Image(uiImage: img)
@@ -1396,7 +1381,7 @@ struct MusicTagEditorView: View {
             TextEditor(text: $draft.lyrics)
                 .font(.caption.monospaced())
                 .frame(minHeight: 96)
-                .scrollContentBackground(.hidden)
+                .compatScrollContentBackground(.hidden)
                 .padding(8)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
@@ -1467,7 +1452,7 @@ struct MusicTagEditorView: View {
             }
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity, minHeight: 48)
-            .background(accent.gradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(accent.compatGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(isSaving)
@@ -1583,13 +1568,12 @@ struct MusicTagEditorView: View {
 // MARK: - 2. ShazamKit Audio Fingerprinting & Online Auto-Match Tagger
 
 @MainActor
-@Observable
-private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate {
-    var isMatching = false
-    var isListeningMic = false
-    var candidates: [MusicAutoMatchCandidate] = []
-    var selectedCandidate: MusicAutoMatchCandidate?
-    var statusText: String? = nil
+private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate, ObservableObject {
+    @Published var isMatching = false
+    @Published var isListeningMic = false
+    @Published var candidates: [MusicAutoMatchCandidate] = []
+    @Published var selectedCandidate: MusicAutoMatchCandidate? = nil
+    @Published var statusText: String? = nil
 
     var matchedTitle: String? { selectedCandidate?.title }
     var matchedArtist: String? { selectedCandidate?.artist }
@@ -1598,9 +1582,9 @@ private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate {
     var matchedYear: String? { selectedCandidate?.year }
     var matchedArtworkURL: URL? { selectedCandidate?.artworkURL }
 
-    @ObservationIgnored private var session: SHSession?
-    @ObservationIgnored private var audioEngine: AVAudioEngine?
-    @ObservationIgnored private var pendingFileFallbackURL: URL?
+    private var session: SHSession?
+    private var audioEngine: AVAudioEngine?
+    private var pendingFileFallbackURL: URL?
 
     func matchFile(at url: URL) async {
         stopMic()
@@ -1797,9 +1781,9 @@ private extension String {
 }
 
 struct MusicAutoMatchView: View {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @Environment(\.dismiss) private var dismiss
-    @State private var coordinator = ShazamAutoMatchCoordinator()
+    @StateObject private var coordinator = ShazamAutoMatchCoordinator()
     @State private var targetFileURL: URL?
     @State private var showMeineAudioPicker = false
     @State private var manualQuery = ""
@@ -1988,7 +1972,7 @@ struct MusicAutoMatchView: View {
                                 }
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(accent.gradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .background(accent.compatGradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
                             .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
                             .disabled(isWriting)
@@ -2068,7 +2052,7 @@ struct MusicAutoMatchView: View {
 // MARK: - 3. Music Library Checkup (Complete / Missing Tags / Duplicates)
 
 struct MusicLibraryCheckupView: View {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @State private var report: MusicLibraryCheckupReport?
     @State private var isScanning = false
     @State private var autoFillingPath: String?
@@ -2182,7 +2166,7 @@ struct MusicLibraryCheckupView: View {
             get: { editingURL.map { IdentifiableURL(url: $0) } },
             set: { editingURL = $0?.url }
         )) { wrapped in
-            NavigationStack {
+            CompatNavigationStack {
                 MusicTagEditorView(preselectedURLs: [wrapped.url])
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
@@ -2206,7 +2190,7 @@ struct MusicLibraryCheckupView: View {
         VStack(spacing: 4) {
             Text("\(count)")
                 .font(.title3.weight(.bold).monospacedDigit())
-                .contentTransition(.numericText())
+                .compatContentTransitionNumeric()
                 .foregroundStyle(tint)
             Text(title)
                 .font(.caption2.weight(.semibold))
@@ -2336,9 +2320,9 @@ struct MusicLibraryCheckupView: View {
 // MARK: - 4. Video -> Audio Extractor (with MP3tag Auto-Trim Last 3s Outro!)
 
 struct VideoAudioExtractorView: View {
-    @Environment(AppModel.self) private var app: AppModel?
+    @Environment(\.optionalAppModel) private var app
     @State private var sourceVideoURL: URL?
-    @State private var selectedPhotoVideo: PhotosPickerItem?
+    @State private var selectedPhotoVideo: CompatPhotosPickerItem?
     @State private var showMeineVideoPicker = false
     @State private var durationSeconds: Double = 0
     @State private var outputFormat: String = "m4a" // "m4a" | "wav"
@@ -2365,7 +2349,7 @@ struct VideoAudioExtractorView: View {
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
-                    PhotosPicker(selection: $selectedPhotoVideo, matching: .videos) {
+                    CompatPhotosPicker(selection: $selectedPhotoVideo, matching: .videos) {
                         Label("Ảnh", systemImage: "photo.on.rectangle")
                             .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 42)
@@ -2436,7 +2420,7 @@ struct VideoAudioExtractorView: View {
                         }
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity, minHeight: 46)
-                        .background(accent.gradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .background(accent.compatGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(TactileCardButtonStyle(pressScale: 0.97))
                     .disabled(sourceVideoURL == nil || isExporting)
@@ -2488,7 +2472,7 @@ struct VideoAudioExtractorView: View {
                             }
                             .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
 
-                            ShareLink(item: exportedAudioURL) {
+                            CompatShareLink(item: exportedAudioURL) {
                                 Image(systemName: "square.and.arrow.up")
                                     .font(.caption.weight(.bold))
                                     .frame(width: 44, height: 40)
@@ -2523,12 +2507,12 @@ struct VideoAudioExtractorView: View {
                 }
             }
         }
-        .onChange(of: selectedPhotoVideo) { _, item in
+        .compatOnChange(of: selectedPhotoVideo) { _, item in
             guard let item else { return }
             Task {
-                if let picked = try? await item.loadTransferable(type: MeinePickedVideoTransferable.self) {
-                    await MainActor.run { sourceVideoURL = picked.url }
-                    await inspectVideo(picked.url)
+                if let pickedURL = try? await item.loadMovieFileURL() {
+                    await MainActor.run { sourceVideoURL = pickedURL }
+                    await inspectVideo(pickedURL)
                 }
             }
         }
@@ -2657,13 +2641,12 @@ struct NearbyLANDevice: Identifiable, Hashable, Sendable {
 }
 
 @MainActor
-@Observable
-final class NearbySMBDiscoveryService {
-    var devices: [NearbyLANDevice] = []
-    var isScanning = false
+final class NearbySMBDiscoveryService: ObservableObject {
+    @Published var devices: [NearbyLANDevice] = []
+    @Published var isScanning = false
 
-    @ObservationIgnored private var smbBrowser: NWBrowser?
-    @ObservationIgnored private var webdavBrowser: NWBrowser?
+    private var smbBrowser: NWBrowser?
+    private var webdavBrowser: NWBrowser?
 
     func startScanning() {
         stopScanning()

@@ -302,7 +302,7 @@ struct LyricsVideoTimelineView: View {
 
     private func trimHandle(isLeft: Bool, color: Color) -> some View {
         ZStack {
-            UnevenRoundedRectangle(
+            CompatUnevenRoundedRectangle(
                 topLeadingRadius: isLeft ? 7 : 0,
                 bottomLeadingRadius: isLeft ? 7 : 0,
                 bottomTrailingRadius: isLeft ? 0 : 7,
@@ -354,7 +354,7 @@ struct LyricsVideoTimelineView: View {
                 }
             }
             .frame(height: 26)
-            .onChange(of: selectedLineID) { _, newID in
+            .compatOnChange(of: selectedLineID) { _, newID in
                 if let newID {
                     withAnimation(.easeOut(duration: 0.18)) {
                         proxy.scrollTo(newID, anchor: .center)

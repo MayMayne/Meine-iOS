@@ -371,7 +371,7 @@ struct AudioMixStudioSheet: View {
     var bands: [Float]
     var onApplyLiveDSP: () -> Void
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     enum StudioTab: String, CaseIterable, Identifiable {
@@ -430,7 +430,7 @@ struct AudioMixStudioSheet: View {
     @State private var statusBanner: String?
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     SheetFeedbackBanner()
@@ -537,7 +537,7 @@ struct AudioMixStudioSheet: View {
                 }
             }
         }
-        .presentationDetents([.large])
+        .compatPresentationDetents([.large])
         .task { await prepareLocalAudio() }
         .task(id: statusBanner) {
             guard statusBanner != nil else { return }
@@ -943,7 +943,7 @@ struct AudioMixStudioSheet: View {
                         }
                         Slider(value: $crossfader, in: 0...1)
                             .tint(app.theme.warningColor)
-                            .onChange(of: crossfader) { _, v in
+                            .compatOnChange(of: crossfader) { _, v in
                                 deckAGain = Float(min(1.0, (1.0 - v) * 1.45))
                                 deckBGain = Float(min(1.0, v * 1.45))
                                 engine.updateDeckMixGains(gainA: deckAGain, gainB: deckBGain)
@@ -963,7 +963,7 @@ struct AudioMixStudioSheet: View {
                 }
                 Slider(value: $customRate, in: 0.70...1.40, step: 0.01)
                     .tint(app.theme.filledAccentColor)
-                    .onChange(of: customRate) { _, val in
+                    .compatOnChange(of: customRate) { _, val in
                         engine.setCustomVarispeedRate(Float(val))
                     }
 
@@ -977,7 +977,7 @@ struct AudioMixStudioSheet: View {
                 }
                 Slider(value: $customReverb, in: 0...0.75, step: 0.02)
                     .tint(app.theme.filledAccentColor)
-                    .onChange(of: customReverb) { _, val in
+                    .compatOnChange(of: customReverb) { _, val in
                         engine.setCustomReverbMix(Float(val))
                     }
 
@@ -1289,7 +1289,7 @@ struct AudioMixStudioSheet: View {
 private struct LibraryMusicPickerSheet: View {
     var title: String
     var onPick: (CatalogItem) -> Void
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
 
@@ -1303,7 +1303,7 @@ private struct LibraryMusicPickerSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             List(allMusic) { track in
                 Button {
                     onPick(track)

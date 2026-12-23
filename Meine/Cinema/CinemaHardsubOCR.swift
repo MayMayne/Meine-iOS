@@ -3,7 +3,7 @@ import CoreImage
 import CoreVideo
 import CryptoKit
 import Foundation
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 import Vision
@@ -807,22 +807,21 @@ enum HardsubOCRHelper {
 // MARK: - Live Rolling 4.5 Hz + Ahead-of-Playhead HLS Lookahead & Batch Hardsub OCR Engine
 
 @MainActor
-@Observable
-final class CinemaHardsubOCREngine {
-    var isLiveRunning = false
-    var isBatchExtracting = false
-    var cropZone: HardsubCropZone = .bottom24 {
+final class CinemaHardsubOCREngine: ObservableObject {
+    @Published var isLiveRunning = false
+    @Published var isBatchExtracting = false
+    @Published var cropZone: HardsubCropZone = .bottom24 {
         didSet {
             lastEdgeSignature = .empty
             lastAuxEdgeSignature = .empty
         }
     }
-    var sourceLanguage: HardsubSourceLanguage = .auto {
+    @Published var sourceLanguage: HardsubSourceLanguage = .auto {
         didSet {
             resetAutoLanguageNarrowing()
         }
     }
-    var ocrEngineMode: HardsubOCREngineMode = {
+    @Published var ocrEngineMode: HardsubOCREngineMode = {
         if let raw = UserDefaults.standard.string(forKey: HardsubOCREngineMode.userDefaultsKey),
            let saved = HardsubOCREngineMode(rawValue: raw) {
             return saved
@@ -835,22 +834,22 @@ final class CinemaHardsubOCREngine {
             lastAuxEdgeSignature = .empty
         }
     }
-    var preferLocalOnDeviceTranslation: Bool = UserDefaults.standard.bool(forKey: "meine.cinema.hardsubPreferLocalAI") {
+    @Published var preferLocalOnDeviceTranslation: Bool = UserDefaults.standard.bool(forKey: "meine.cinema.hardsubPreferLocalAI") {
         didSet {
             UserDefaults.standard.set(preferLocalOnDeviceTranslation, forKey: "meine.cinema.hardsubPreferLocalAI")
         }
     }
-    var liveAITranslate = true
-    var translationEngine: LiveSTTTranslationEngine = .aiHybrid
-    var targetLanguage: LyricTranslationLanguage = .vi
+    @Published var liveAITranslate = true
+    @Published var translationEngine: LiveSTTTranslationEngine = .aiHybrid
+    @Published var targetLanguage: LyricTranslationLanguage = .vi
 
-    var liveOriginalText: String = ""
-    var liveTranslatedText: String = ""
-    var liveCaptionKey: String = ""
-    var statusMessage: String? = nil
+    @Published var liveOriginalText: String = ""
+    @Published var liveTranslatedText: String = ""
+    @Published var liveCaptionKey: String = ""
+    @Published var statusMessage: String? = nil
 
-    var batchProgress: Double = 0
-    var batchCueCount: Int = 0
+    @Published var batchProgress: Double = 0
+    @Published var batchCueCount: Int = 0
 
     /// Display caption matching `LiveAudioSubtitleEngine` shape for seamless overlay rendering.
     var displayCaption: (primary: String, secondary: String?)? {
@@ -863,34 +862,34 @@ final class CinemaHardsubOCREngine {
         return (orig, nil)
     }
 
-    @ObservationIgnored private var liveTask: Task<Void, Never>?
-    @ObservationIgnored private var auxLookaheadTask: Task<Void, Never>?
-    @ObservationIgnored private var batchTask: Task<Void, Never>?
-    @ObservationIgnored private var videoOutput: AVPlayerItemVideoOutput?
-    @ObservationIgnored private weak var attachedItem: AVPlayerItem?
-    @ObservationIgnored private var transformLoadedForItemID: ObjectIdentifier?
-    @ObservationIgnored private var attachedTransform: CGAffineTransform = .identity
+    private var liveTask: Task<Void, Never>?
+    private var auxLookaheadTask: Task<Void, Never>?
+    private var batchTask: Task<Void, Never>?
+    private var videoOutput: AVPlayerItemVideoOutput?
+    private weak var attachedItem: AVPlayerItem?
+    private var transformLoadedForItemID: ObjectIdentifier?
+    private var attachedTransform: CGAffineTransform = .identity
 
     // Single auxiliary muted lookahead HLS AVPlayer mutex (disabled in Shorts & under serious thermal state)
-    @ObservationIgnored private var auxPlayer: AVPlayer?
-    @ObservationIgnored private var auxVideoOutput: AVPlayerItemVideoOutput?
-    @ObservationIgnored private var auxStreamKey: String = ""
+    private var auxPlayer: AVPlayer?
+    private var auxVideoOutput: AVPlayerItemVideoOutput?
+    private var auxStreamKey: String = ""
 
-    @ObservationIgnored private var lastEdgeSignature: ROIGlyphEdgeSignature = .empty
-    @ObservationIgnored private var lastAuxEdgeSignature: ROIGlyphEdgeSignature = .empty
-    @ObservationIgnored private var lastFingerprint: [UInt8] = []
-    @ObservationIgnored private var translationCache: [String: String] = [:]
-    @ObservationIgnored private var translationOrder: [String] = []
-    @ObservationIgnored private var inFlightTranslations: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var pendingCuesForOriginal: [String: [SubtitleCue]] = [:]
-    @ObservationIgnored private var recentDialogueHistory: [(source: String, translated: String)] = []
-    @ObservationIgnored private var translationContextProvider: (@MainActor () -> LiveSTTTranslationContext)?
+    private var lastEdgeSignature: ROIGlyphEdgeSignature = .empty
+    private var lastAuxEdgeSignature: ROIGlyphEdgeSignature = .empty
+    private var lastFingerprint: [UInt8] = []
+    private var translationCache: [String: String] = [:]
+    private var translationOrder: [String] = []
+    private var inFlightTranslations: [String: Task<Void, Never>] = [:]
+    private var pendingCuesForOriginal: [String: [SubtitleCue]] = [:]
+    private var recentDialogueHistory: [(source: String, translated: String)] = []
+    private var translationContextProvider: (@MainActor () -> LiveSTTTranslationContext)?
 
     // Guarded `.auto` language narrowing counters
-    @ObservationIgnored private var autoScriptCounts: [String: Int] = [:]
-    @ObservationIgnored private var narrowedRecognitionLanguages: [String]? = nil
+    private var autoScriptCounts: [String: Int] = [:]
+    private var narrowedRecognitionLanguages: [String]? = nil
 
-    @ObservationIgnored private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
 
     init() {
         resignObserver = NotificationCenter.default.addObserver(
@@ -1913,7 +1912,7 @@ struct CinemaSubtitleEditorSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 0) {
                 // Global timing shift & quick add bar
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1947,7 +1946,7 @@ struct CinemaSubtitleEditorSheet: View {
                 Divider()
 
                 if editableCues.isEmpty {
-                    ContentUnavailableView {
+                    CompatContentUnavailableView {
                         Label("Chưa có dòng phụ đề SRT", systemImage: "captions.bubble")
                     } description: {
                         Text("Nạp SRT hoặc quét Hardsub.")
@@ -2010,7 +2009,7 @@ struct CinemaSubtitleEditorSheet: View {
                         onSave(cleaned.cues, cleaned.translatedByCueID)
                         dismiss()
                     }
-                    .fontWeight(.semibold)
+                    .compatFontWeight(.semibold)
                 }
             }
             .onAppear {
@@ -2146,7 +2145,7 @@ struct CinemaSubtitleEditorSheet: View {
                     Text("Lời gốc")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    TextField("Lời thoại gốc…", text: Binding(
+                    CompatMultilineTextField("Lời thoại gốc…", text: Binding(
                         get: {
                             guard let i = liveCueIndex(for: cueID, fallback: resolvedIdx),
                                   editableCues.indices.contains(i) else { return "" }
@@ -2157,7 +2156,7 @@ struct CinemaSubtitleEditorSheet: View {
                                   editableCues.indices.contains(i) else { return }
                             editableCues[i].text = newVal
                         }
-                    ), axis: .vertical)
+                    ))
                     .font(.subheadline)
                     .textFieldStyle(.roundedBorder)
                 }
@@ -2166,7 +2165,7 @@ struct CinemaSubtitleEditorSheet: View {
                     Text("Bản dịch (tuỳ chỉnh)")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(accentColor)
-                    TextField("Nhập bản dịch tiếng Việt…", text: Binding(
+                    CompatMultilineTextField("Nhập bản dịch tiếng Việt…", text: Binding(
                         get: { editableTranslations[cueID] ?? "" },
                         set: { newVal in
                             let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2176,7 +2175,7 @@ struct CinemaSubtitleEditorSheet: View {
                                 editableTranslations[cueID] = newVal
                             }
                         }
-                    ), axis: .vertical)
+                    ))
                     .font(.subheadline)
                     .textFieldStyle(.roundedBorder)
                 }
@@ -2195,7 +2194,7 @@ struct CinemaSubtitleEditorSheet: View {
 }
 
 struct HardsubOCREnginePickerBar: View {
-    @Bindable var hardsubOCR: CinemaHardsubOCREngine
+    @ObservedObject var hardsubOCR: CinemaHardsubOCREngine
     var accentColor: Color
 
     var body: some View {

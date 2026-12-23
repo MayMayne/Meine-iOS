@@ -1,6 +1,6 @@
+import Combine
 import Foundation
 import NaturalLanguage
-import Observation
 import SwiftUI
 import UIKit
 #if canImport(Translation)
@@ -38,15 +38,15 @@ enum LocalOnDeviceTextAIError: LocalizedError, Sendable {
     }
 }
 
+@available(iOS 18.0, *)
 @MainActor
-@Observable
-final class AppleTranslationSessionBridge {
+final class AppleTranslationSessionBridge: ObservableObject {
     static let shared = AppleTranslationSessionBridge()
 
     #if canImport(Translation)
-    var configuration: TranslationSession.Configuration?
+    @Published var configuration: TranslationSession.Configuration?
     #endif
-    private(set) var isHostMounted: Bool = false
+    @Published private(set) var isHostMounted: Bool = false
 
     private var activePairKey: String?
     private var streamContinuation: AsyncStream<LocalTranslationJob>.Continuation?
@@ -145,7 +145,18 @@ final class AppleTranslationSessionBridge {
 /// Invisible `0×0` host view mounted once on `RootTabView` so programmatic on-device `TranslationSession`
 /// stays warm across Cinema, Shorts, Manga, Novel, and Audio without recreating XPC sessions per cue.
 struct AppleTranslationHostView: View {
-    @State private var bridge = AppleTranslationSessionBridge.shared
+    var body: some View {
+        if #available(iOS 18.0, *) {
+            AppleTranslationHostView18()
+        } else {
+            EmptyView()
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+private struct AppleTranslationHostView18: View {
+    @ObservedObject private var bridge = AppleTranslationSessionBridge.shared
 
     var body: some View {
         Color.clear
@@ -374,6 +385,7 @@ actor OnDeviceLocalTextAIEngine {
         targetCode: String
     ) async -> [String]? {
         #if canImport(Translation)
+        guard #available(iOS 18.0, *) else { return nil }
         let isMountedAndForeground = await MainActor.run {
             AppleTranslationSessionBridge.shared.isHostMounted
                 && UIApplication.shared.applicationState != .background

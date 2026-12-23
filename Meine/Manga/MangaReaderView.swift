@@ -1,4 +1,4 @@
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -38,15 +38,14 @@ enum MangaReaderBackground: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-@Observable
-private final class MangaTurboUIState {
-    var progress: MangaTurboBatchProgress? = nil
-    var revision: Int = 0
-    var activeRunID: UUID? = nil
+private final class MangaTurboUIState: ObservableObject {
+    @Published var progress: MangaTurboBatchProgress? = nil
+    @Published var revision: Int = 0
+    @Published var activeRunID: UUID? = nil
 }
 
 struct MangaReaderView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -111,7 +110,7 @@ struct MangaReaderView: View {
     @State private var mode: ReadingMode = .webtoon
     @State private var zonePreset: TapZonePreset = .outerEdges
     @State private var readerBackground: MangaReaderBackground = .black
-    @State private var pageTracker = MangaPageTracker()
+    @StateObject private var pageTracker = MangaPageTracker()
     private var pageIndex: Int {
         get { pageTracker.pageIndex }
         nonmutating set { setPageIndex(newValue) }
@@ -133,7 +132,7 @@ struct MangaReaderView: View {
     @State private var webtoonJumpID: MangaChapterPageID?
     /// Non-observed scroll box eliminates 120Hz full-tree re-renders & repeated UIKit geometry arbitration while scrolling!
     @State private var scrollBox = MangaScrollOffsetBox()
-    @State private var scrollPosition = ScrollPosition(edge: .top)
+    @State private var requestedScrollY: CGFloat? = nil
     @State private var webtoonGap: Double = 0
     @State private var horizontalPadding: Double = 0
     @State private var chromeVisible = true
@@ -155,7 +154,7 @@ struct MangaReaderView: View {
     @State private var peekOriginal = false
     @State private var translateErrorBanner: String?
     @State private var lookaheadTask: Task<Void, Never>?
-    @State private var turboUI = MangaTurboUIState()
+    @StateObject private var turboUI = MangaTurboUIState()
     @State private var turboTask: Task<Void, Never>? = nil
     @State private var inspectedBubble: TranslatedBubble? = nil
 
@@ -397,7 +396,7 @@ struct MangaReaderView: View {
                     timerBadge(minutes: stopMinutes, safeInsets: insets)
                 }
             }
-            .onChange(of: size.width) { _, w in viewportWidth = w }
+            .compatOnChange(of: size.width) { _, w in viewportWidth = w }
             .onAppear { viewportWidth = size.width }
         }
         .ignoresSafeArea()
@@ -406,9 +405,9 @@ struct MangaReaderView: View {
         .background(MangaOrientationHost(lock: orientation))
         .enableInteractivePopBack()
         .statusBarHidden(!chromeVisible)
-        .persistentSystemOverlays(chromeVisible ? .automatic : .hidden)
-        .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
+        .compatPersistentSystemOverlaysHidden(!(chromeVisible ))
+        .compatToolbarHidden(true, forNavigationBar: true, forTabBar: false)
+        .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
         .sheet(item: $activeModal) { modal in
             activeModalSheet(for: modal)
         }
@@ -426,12 +425,12 @@ struct MangaReaderView: View {
             await runAutoScrollLoop()
         }
         .task(id: autoscroll && stopMinutes != nil) { await runCountdownTimer() }
-        .onChange(of: app.mangaTranslationSettings.enabled) { _, enabled in
+        .compatOnChange(of: app.mangaTranslationSettings.enabled) { _, enabled in
             if enabled, lookaheadTranslate, let chap = activeChapter {
                 triggerLookaheadTranslation(in: chap, nextPageIndex: pageIndex + 1)
             }
         }
-        .onChange(of: mode) { _, newMode in
+        .compatOnChange(of: mode) { _, newMode in
             HapticTap.selection()
             if newMode != .webtoon {
                 fastScrollActive = false
@@ -439,21 +438,21 @@ struct MangaReaderView: View {
             saveMangaReaderDefaults()
             persist()
         }
-        .onChange(of: zonePreset) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: readerBackground) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: orientation) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: webtoonGap) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: horizontalPadding) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: smartInvert) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: enhanceUnsharp) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: autoCrop) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: scrollSpeed) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: pagedFlipSeconds) { _, _ in saveMangaReaderDefaults() }
-        .onChange(of: keepScreenAwake) { _, awake in
+        .compatOnChange(of: zonePreset) { _, _ in saveMangaReaderDefaults() }
+        .compatOnChange(of: readerBackground) { _, _ in saveMangaReaderDefaults() }
+        .compatOnChange(of: orientation) { _, _ in saveMangaReaderDefaults() }
+        .compatOnChange(of: webtoonGap) { _, _ in saveMangaReaderDefaults() }
+        .compatOnChange(of: horizontalPadding) { _, _ in saveMangaReaderDefaults() }
+        .compatOnChange(of: smartInvert) { _, _ in saveMangaReaderDefaults() }
+        .compatOnChange(of: enhanceUnsharp) { _, _ in saveMangaReaderDefaults() }
+        .compatOnChange(of: autoCrop) { _, _ in saveMangaReaderDefaults() }
+        .compatOnChange(of: scrollSpeed) { _, _ in saveMangaReaderDefaults() }
+        .compatOnChange(of: pagedFlipSeconds) { _, _ in saveMangaReaderDefaults() }
+        .compatOnChange(of: keepScreenAwake) { _, awake in
             UIApplication.shared.isIdleTimerDisabled = awake
             saveMangaReaderDefaults()
         }
-        .onChange(of: scenePhase) { _, phase in
+        .compatOnChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 UIApplication.shared.isIdleTimerDisabled = false
                 persist()
@@ -482,43 +481,43 @@ struct MangaReaderView: View {
         case .mode:
             return AnyView(
                 DrawerChrome { modeDrawerContent }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .zone:
             return AnyView(
                 DrawerChrome { zoneDrawerContent }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .filter:
             return AnyView(
                 DrawerChrome { filterDrawerContent }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .scroll:
             return AnyView(
                 DrawerChrome { scrollDrawerContent }
-                    .presentationDetents([.height(310), .medium])
-                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.height(310), .medium])
+                    .compatPresentationBackgroundInteractionMedium()
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .translate:
             return AnyView(
                 DrawerChrome { translateDrawerContent }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .compatPresentationDetents([.medium, .large])
+                    .compatPresentationDragIndicator(.visible)
                     .meineSheetPresentation()
             )
         case .fontStudio:
             return AnyView(
                 MangaFontRoleStudioSheet()
-                    .environment(app)
+                    .injectMeineEnvironment(app)
             )
         case .glossary:
             return AnyView(
@@ -546,7 +545,7 @@ struct MangaReaderView: View {
                         app.showHUD("Đã lưu Bảng tên & dịch lại trang \(pageIndex + 1)")
                     }
                 }
-                .environment(app)
+                .injectMeineEnvironment(app)
             )
         case .chapters:
             return AnyView(chapterListSheet)
@@ -634,7 +633,7 @@ struct MangaReaderView: View {
         }()
 
         return AnyView(
-            NavigationStack {
+            CompatNavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 8) {
@@ -1008,10 +1007,8 @@ struct MangaReaderView: View {
                     .frame(width: 0, height: 0)
                 )
             }
-            .scrollPosition($scrollPosition)
-            .onScrollGeometryChange(for: Int.self) { geo in
-                Int(max(0, geo.contentOffset.y) / 16.0)
-            } action: { _, bucket in
+            .compatScrollOffsetYDriver(requestedY: $requestedScrollY)
+            .compatOnScrollOffsetBucket(divisor: 16.0, clampNonNegative: true) { bucket in
                 let clampedY = CGFloat(bucket) * 16.0
                 scrollBox.offset = clampedY
                 let autoRunning = autoscroll || fastScrollActive
@@ -1024,7 +1021,7 @@ struct MangaReaderView: View {
                     }
                 }
             }
-            .onChange(of: webtoonJumpID) { _, target in
+            .compatOnChange(of: webtoonJumpID) { _, target in
                 guard let target else { return }
                 withAnimation(reduceMotion ? MeineMotion.reducedFade : .easeInOut(duration: 0.22)) {
                     proxy.scrollTo(target, anchor: .top)
@@ -1184,11 +1181,11 @@ struct MangaReaderView: View {
                         .id(index)
                 }
             }
-            .scrollTargetLayout()
+            .compatScrollTargetLayout()
         }
         .id(chapter.item.id)
-        .scrollTargetBehavior(.paging)
-        .scrollPosition(id: Binding<Int?>(
+        .compatScrollTargetBehaviorPaging()
+        .compatScrollPositionID(Binding<Int?>(
             get: { pageIndex },
             set: { if let val = $0 { pageIndex = min(max(val, 0), max(chapter.pageCount - 1, 0)) } }
         ))
@@ -1362,7 +1359,7 @@ struct MangaReaderView: View {
     private func step(forward: Bool, width: CGFloat) {
         if mode == .webtoon {
             let delta: CGFloat = forward ? 520 : -520
-            scrollPosition.scrollTo(y: max(0, scrollBox.offset + delta))
+            requestedScrollY = max(0, scrollBox.offset + delta)
             return
         }
         let delta = forward ? 1 : -1
@@ -1488,7 +1485,7 @@ struct MangaReaderView: View {
                     .accessibilityLabel("Chương hiện tại: \(activeItem.title)")
                     .popover(isPresented: $showChapterPopover, arrowEdge: .top) {
                         mangaChapterPopover
-                            .presentationCompactAdaptation(.popover)
+                            .compatPresentationCompactAdaptationPopover()
                     }
 
                     MangaPageBookmarkButton(
@@ -1828,7 +1825,7 @@ struct MangaReaderView: View {
                     .id(chap.id)
                 }
                 .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+                .compatScrollContentBackground(.hidden)
                 .meineCenterActiveItem(
                     proxy: proxy,
                     id: currentID,
@@ -1854,7 +1851,7 @@ struct MangaReaderView: View {
             }
         let currentID = activeItem.id
 
-        return NavigationStack {
+        return CompatNavigationStack {
             ScrollViewReader { proxy in
                 List(displayed, id: \.element.id) { idx, chap in
                     let isCurrent = idx == activeChapterIndex
@@ -1947,15 +1944,15 @@ struct MangaReaderView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationCornerRadius(28)
+        .compatPresentationDetents([.medium, .large])
+        .compatPresentationCornerRadius(28)
         .meineSheetPresentation()
     }
 
     // MARK: - In-Context Drawers
 
     private var translateDrawerContent: some View {
-        @Bindable var model = app
+        @CompatBindable var model = app
         return VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -2102,6 +2099,26 @@ struct MangaReaderView: View {
                         )
                     }
                     .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                    .disabled(activeChapter == nil)
+
+                    Button {
+                        HapticTap.medium()
+                        TranslationHubManager.shared.registerGatewayConfigProvider { app.aiConfig }
+                        let chTitle = activeChapter?.title ?? "Chương hiện tại"
+                        TranslationHubManager.shared.enqueueJob(
+                            kind: .manga,
+                            title: item.title,
+                            subtitle: "\(chTitle) · \(pageCount) trang",
+                            units: ["\(item.title) — \(chTitle)"],
+                            sourceID: sourceID,
+                            itemID: item.id,
+                            engine: translateBackend == .aiGateway ? .activeAI : .googleFallback
+                        )
+                        app.showHUD("Đã gửi chương vào Ổ dịch thuật")
+                    } label: {
+                        Label("Gửi sang Ổ dịch thuật chạy nền", systemImage: "character.bubble.fill")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                     .disabled(activeChapter == nil)
                 }
             }
@@ -2559,7 +2576,7 @@ struct MangaReaderView: View {
     }
 
     private var modeDrawerContent: some View {
-        @Bindable var theme = app.theme
+        @CompatBindable var theme = app.theme
         return VStack(alignment: .leading, spacing: 18) {
             Text("Chế độ đọc & Hiển thị").font(.headline)
 
@@ -3602,7 +3619,7 @@ struct MangaReaderView: View {
             scrollBox.anchorAtChromeShow = CGFloat(yOffset)
             Task {
                 try? await Task.sleep(nanoseconds: 120_000_000)
-                scrollPosition.scrollTo(y: CGFloat(yOffset))
+                requestedScrollY = CGFloat(yOffset)
             }
         default:
             break
@@ -3671,7 +3688,11 @@ private struct OptionalSmartInvert: ViewModifier {
     var enabled: Bool
     func body(content: Content) -> some View {
         if enabled {
-            content.colorEffect(ShaderLibrary.meineSmartInvert(.float(1.0)))
+            if #available(iOS 17.0, *) {
+                content.colorEffect(ShaderLibrary.meineSmartInvert(.float(1.0)))
+            } else {
+                content.colorInvert()
+            }
         } else {
             content
         }
@@ -3682,7 +3703,11 @@ private struct OptionalSharpen: ViewModifier {
     var enabled: Bool
     func body(content: Content) -> some View {
         if enabled {
-            content.layerEffect(ShaderLibrary.meineEnhanceSharpen(.float(1.25)), maxSampleOffset: CGSize(width: 1, height: 1))
+            if #available(iOS 17.0, *) {
+                content.layerEffect(ShaderLibrary.meineEnhanceSharpen(.float(1.25)), maxSampleOffset: CGSize(width: 1, height: 1))
+            } else {
+                content.contrast(1.08)
+            }
         } else {
             content
         }
@@ -3692,9 +3717,8 @@ private struct OptionalSharpen: ViewModifier {
 // MARK: - Async Ring-Buffer Page View with Tap-to-Retry & On-Device OCR Color-Matched Bubble Overlay
 
 @MainActor
-@Observable
-private final class MangaPageTracker {
-    var pageIndex: Int = 0
+private final class MangaPageTracker: ObservableObject {
+    @Published var pageIndex: Int = 0
 }
 
 private struct MangaMinimalPageBadge: View {
@@ -3947,7 +3971,7 @@ private struct MangaCachedPageView: View {
     var refreshAIConfig: (@MainActor @Sendable () async -> AIGatewayConfig)? = nil
     var onLongPressBubble: ((TranslatedBubble) -> Void)? = nil
 
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @AppStorage(MangaOCREngineMode.userDefaultsKey) private var ocrEngineModeRaw: String = MangaOCREngineMode.autoHybrid.rawValue
     @State private var decodedPage: DecodedMangaPage?
     @State private var aspectHint: CGFloat = 1.42
@@ -3984,7 +4008,7 @@ private struct MangaCachedPageView: View {
         let translateTaskID = buildTranslateTaskID(modelID: modelID, hasDisplayedPage: displayedPage != nil)
 
         pageVisualContent(displayedPage: displayedPage, effectiveAspect: effectiveAspect)
-            .onChange(of: autoCrop) { _, _ in
+            .compatOnChange(of: autoCrop) { _, _ in
                 bubbles = []
             }
             .onDisappear {
@@ -4346,7 +4370,7 @@ private final class MangaScrollOffsetBox {
 // MARK: - Comic Font Role Studio Sheet (17 Bundled + Unlimited User .ttf/.otf/.zip)
 
 struct MangaFontRoleStudioSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var showFontPicker = false
     @State private var importMessage: String?
@@ -4387,7 +4411,7 @@ struct MangaFontRoleStudioSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section {
                     Toggle(
@@ -4635,7 +4659,7 @@ struct MangaFontRoleStudioSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Xong") { dismiss() }
-                        .fontWeight(.semibold)
+                        .compatFontWeight(.semibold)
                 }
             }
             .sheet(isPresented: $showFontPicker) {
@@ -4697,14 +4721,14 @@ private final class MangaOrientationController: UIViewController {
         case .landscape: mask = .landscapeRight
         case .sensor: mask = .all
         }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        scene.compatRequestOrientation(mask)
     }
 }
 
 // MARK: - Per-Series Manga Context, Character Glossary (Bảng tên) & Fix Rules (Bảng sửa lỗi)
 
 struct MangaGlossaryContextSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     let storyKey: String
@@ -4734,7 +4758,7 @@ struct MangaGlossaryContextSheet: View {
     ]
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             Form {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
@@ -4772,12 +4796,12 @@ struct MangaGlossaryContextSheet: View {
                 }
 
                 Section {
-                    TextField("Tóm tắt bối cảnh (VD: Thế giới hầm ngục, main là thợ săn hạng E…)", text: $draft.storySynopsis, axis: .vertical)
-                        .lineLimit(2...5)
-                    TextField("Thể loại / Giọng dịch (VD: Hài hước, sắc bén, thoại gọn)", text: $draft.genrePrompt, axis: .vertical)
-                        .lineLimit(1...3)
-                    TextField("Quy tắc xưng hô chung (VD: Jinwoo gọi Cha Hae-In là cô/anh…)", text: $draft.pronounRules, axis: .vertical)
-                        .lineLimit(2...4)
+                    CompatMultilineTextField("Tóm tắt bối cảnh (VD: Thế giới hầm ngục, main là thợ săn hạng E…)", text: $draft.storySynopsis)
+                        .compatLineLimit(2...5)
+                    CompatMultilineTextField("Thể loại / Giọng dịch (VD: Hài hước, sắc bén, thoại gọn)", text: $draft.genrePrompt)
+                        .compatLineLimit(1...3)
+                    CompatMultilineTextField("Quy tắc xưng hô chung (VD: Jinwoo gọi Cha Hae-In là cô/anh…)", text: $draft.pronounRules)
+                        .compatLineLimit(2...4)
                 } header: {
                     Text("Bối cảnh & Xưng hô chung")
                 }
@@ -4957,7 +4981,7 @@ struct MangaGlossaryContextSheet: View {
                         saveDraft()
                         dismiss()
                     }
-                    .fontWeight(.semibold)
+                    .compatFontWeight(.semibold)
                 }
             }
             .onAppear {

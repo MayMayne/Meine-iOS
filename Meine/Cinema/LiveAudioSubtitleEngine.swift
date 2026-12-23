@@ -2,7 +2,7 @@ import AudioToolbox
 import AVFoundation
 import CommonCrypto
 import Foundation
-import Observation
+import Combine
 import Speech
 import Synchronization
 import UIKit
@@ -1688,8 +1688,7 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
 // MARK: - MainActor Observable LiveAudioSubtitleEngine (100% Zero-Mic, PiP-Safe)
 
 @MainActor
-@Observable
-final class LiveAudioSubtitleEngine {
+final class LiveAudioSubtitleEngine: ObservableObject {
     private enum CueTranslationState: Equatable, Sendable {
         case notNeeded
         case pending
@@ -1708,24 +1707,24 @@ final class LiveAudioSubtitleEngine {
         var state: CueTranslationState
     }
 
-    var isRunning = false
-    var isExtractingWhisper = false
-    var mode: LiveSTTMode = .internalAudioTap
-    var language: LiveSTTLanguage = .auto
-    var recognitionEngine: LiveSTTRecognitionEngine = .autoBest
-    var autoTranslateToVietnamese: Bool = true {
+    @Published var isRunning = false
+    @Published var isExtractingWhisper = false
+    @Published var mode: LiveSTTMode = .internalAudioTap
+    @Published var language: LiveSTTLanguage = .auto
+    @Published var recognitionEngine: LiveSTTRecognitionEngine = .autoBest
+    @Published var autoTranslateToVietnamese: Bool = true {
         didSet {
             if autoTranslateToVietnamese != oldValue {
                 handleAutoTranslateToggled(from: oldValue, to: autoTranslateToVietnamese)
             }
         }
     }
-    var translationEngine: LiveSTTTranslationEngine = .aiHybrid
-    var isUsingAIForCurrentCaption = false
-    var statusMessage: String? = nil
-    var liveText: String = ""
-    var translatedLiveText: String = ""
-    var generatedCues: [SubtitleCue] = []
+    @Published var translationEngine: LiveSTTTranslationEngine = .aiHybrid
+    @Published var isUsingAIForCurrentCaption = false
+    @Published var statusMessage: String? = nil
+    @Published var liveText: String = ""
+    @Published var translatedLiveText: String = ""
+    @Published var generatedCues: [SubtitleCue] = []
 
     var displayCaption: (primary: String, secondary: String?)? {
         let orig = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1780,65 +1779,65 @@ final class LiveAudioSubtitleEngine {
         return (id: activeSpeakableID, text: candidate)
     }
 
-    @ObservationIgnored private let feeder = SpeechRequestFeeder()
-    @ObservationIgnored private let lookaheadExtractor = StreamLookaheadAudioExtractor()
-    @ObservationIgnored private let lookaheadBuffer = LookaheadUtteranceBuffer()
-    @ObservationIgnored private var recognizer: SFSpeechRecognizer?
-    @ObservationIgnored private var activeRequest: SFSpeechAudioBufferRecognitionRequest?
-    @ObservationIgnored private var activeTask: SFSpeechRecognitionTask?
-    @ObservationIgnored private var rotationTask: Task<Void, Never>?
-    @ObservationIgnored private var watchdogTask: Task<Void, Never>?
-    @ObservationIgnored private var lookaheadProducerTask: Task<Void, Never>?
-    @ObservationIgnored private var lookaheadConsumerTask: Task<Void, Never>?
-    @ObservationIgnored private var lookaheadBatchFlushTask: Task<Void, Never>?
-    @ObservationIgnored private var backfillTranslateTask: Task<Void, Never>?
-    @ObservationIgnored private var playheadSyncTask: Task<Void, Never>?
-    @ObservationIgnored private var captionTTLTask: Task<Void, Never>?
-    @ObservationIgnored private var fastTranslateTask: Task<Void, Never>?
-    @ObservationIgnored private var aiTranslateTask: Task<Void, Never>?
-    @ObservationIgnored private var flashWaitGuardTask: Task<Void, Never>?
-    @ObservationIgnored private var applePauseCommitTask: Task<Void, Never>?
+    private let feeder = SpeechRequestFeeder()
+    private let lookaheadExtractor = StreamLookaheadAudioExtractor()
+    private let lookaheadBuffer = LookaheadUtteranceBuffer()
+    private var recognizer: SFSpeechRecognizer?
+    private var activeRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var activeTask: SFSpeechRecognitionTask?
+    private var rotationTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    private var lookaheadProducerTask: Task<Void, Never>?
+    private var lookaheadConsumerTask: Task<Void, Never>?
+    private var lookaheadBatchFlushTask: Task<Void, Never>?
+    private var backfillTranslateTask: Task<Void, Never>?
+    private var playheadSyncTask: Task<Void, Never>?
+    private var captionTTLTask: Task<Void, Never>?
+    private var fastTranslateTask: Task<Void, Never>?
+    private var aiTranslateTask: Task<Void, Never>?
+    private var flashWaitGuardTask: Task<Void, Never>?
+    private var applePauseCommitTask: Task<Void, Never>?
 
-    @ObservationIgnored private var dualCues: [DualTextLiveCue] = []
-    @ObservationIgnored private var nextDualCueCounter: UInt64 = 0
-    @ObservationIgnored private var pendingBatchCueUIDs: [String] = []
-    @ObservationIgnored private var inFlightTranslationUIDs: Set<String> = []
-    @ObservationIgnored private var lastLookaheadOriginalText: String = ""
+    private var dualCues: [DualTextLiveCue] = []
+    private var nextDualCueCounter: UInt64 = 0
+    private var pendingBatchCueUIDs: [String] = []
+    private var inFlightTranslationUIDs: Set<String> = []
+    private var lastLookaheadOriginalText: String = ""
 
-    @ObservationIgnored private var activeSpeakableID: String = ""
-    @ObservationIgnored private var nextTapSpeakableCounter: UInt64 = 0
-    @ObservationIgnored private var isCurrentLiveCaptionCommitted: Bool = false
-    @ObservationIgnored private var lastCommittedTapUtteranceSeqID: UInt64 = 0
-    @ObservationIgnored private var activeTapDualCueUID: String? = nil
-    @ObservationIgnored private var committedAppleUTF16Offset: Int = 0
+    private var activeSpeakableID: String = ""
+    private var nextTapSpeakableCounter: UInt64 = 0
+    private var isCurrentLiveCaptionCommitted: Bool = false
+    private var lastCommittedTapUtteranceSeqID: UInt64 = 0
+    private var activeTapDualCueUID: String? = nil
+    private var committedAppleUTF16Offset: Int = 0
 
-    @ObservationIgnored private var liveTranslationInFlight: Bool = false
-    @ObservationIgnored private var liveTranslationFlashWaitExpired: Bool = false
-    @ObservationIgnored private var liveTranslationFailed: Bool = false
-    @ObservationIgnored private var heldTranslatedCaption: (primary: String, secondary: String?)? = nil
+    private var liveTranslationInFlight: Bool = false
+    private var liveTranslationFlashWaitExpired: Bool = false
+    private var liveTranslationFailed: Bool = false
+    private var heldTranslatedCaption: (primary: String, secondary: String?)? = nil
 
-    @ObservationIgnored private var processedLookaheadKeys: Set<String> = []
-    @ObservationIgnored private var lastTranslatedSource: String = ""
-    @ObservationIgnored private var sessionToken: UInt64 = 0
-    @ObservationIgnored private var windowToken: UInt64 = 0
-    @ObservationIgnored private var windowStartedAt: Date = .distantPast
-    @ObservationIgnored private var consecutiveErrorCount: Int = 0
-    @ObservationIgnored private var consecutiveCloudSTTFailures: Int = 0
-    @ObservationIgnored private var consecutiveSenseVoiceFailures: Int = 0
-    @ObservationIgnored private var didAttemptFallbackSpeechAuth: Bool = false
-    @ObservationIgnored private var translationSeqID: UInt64 = 0
-    @ObservationIgnored private var lastAppliedAISeqID: UInt64 = 0
-    @ObservationIgnored private var recentTranslationHistory: [(source: String, translated: String)] = []
-    @ObservationIgnored private var timeProvider: (@MainActor () -> Double)?
-    @ObservationIgnored private var playingProvider: (@MainActor () -> Bool)?
-    @ObservationIgnored private var bufferingProvider: (@MainActor () -> Bool)?
-    @ObservationIgnored private var rateProvider: (@MainActor () -> Double)?
-    @ObservationIgnored private var bufferedEndProvider: (@MainActor () -> Double)?
-    @ObservationIgnored private var translationContextProvider: (@MainActor () -> LiveSTTTranslationContext)?
-    @ObservationIgnored var allowMicrophoneFallback: Bool = false
-    @ObservationIgnored var sessionOwner: AudioSessionOwner = .cinema
-    @ObservationIgnored private weak var boundDSP: CinemaAudioDSPProcessor?
-    @ObservationIgnored private var notificationObservers: [NSObjectProtocol] = []
+    private var processedLookaheadKeys: Set<String> = []
+    private var lastTranslatedSource: String = ""
+    private var sessionToken: UInt64 = 0
+    private var windowToken: UInt64 = 0
+    private var windowStartedAt: Date = .distantPast
+    private var consecutiveErrorCount: Int = 0
+    private var consecutiveCloudSTTFailures: Int = 0
+    private var consecutiveSenseVoiceFailures: Int = 0
+    private var didAttemptFallbackSpeechAuth: Bool = false
+    private var translationSeqID: UInt64 = 0
+    private var lastAppliedAISeqID: UInt64 = 0
+    private var recentTranslationHistory: [(source: String, translated: String)] = []
+    private var timeProvider: (@MainActor () -> Double)?
+    private var playingProvider: (@MainActor () -> Bool)?
+    private var bufferingProvider: (@MainActor () -> Bool)?
+    private var rateProvider: (@MainActor () -> Double)?
+    private var bufferedEndProvider: (@MainActor () -> Double)?
+    private var translationContextProvider: (@MainActor () -> LiveSTTTranslationContext)?
+    var allowMicrophoneFallback: Bool = false
+    var sessionOwner: AudioSessionOwner = .cinema
+    private weak var boundDSP: CinemaAudioDSPProcessor?
+    private var notificationObservers: [NSObjectProtocol] = []
 
     init() {}
 
@@ -2546,7 +2545,7 @@ final class LiveAudioSubtitleEngine {
                 guard let self, self.sessionToken == token, self.isRunning else { break }
                 let now = self.timeProvider?() ?? 0
                 self.syncPlayhead(at: now)
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.compatSleep(milliseconds: 100)
             }
         }
     }
@@ -2618,7 +2617,7 @@ final class LiveAudioSubtitleEngine {
             lastObservedTime = now
 
             guard await lookaheadBuffer.hasCapacity() else {
-                try? await Task.sleep(for: .milliseconds(120))
+                try? await Task.compatSleep(milliseconds: 120)
                 continue
             }
 
@@ -2627,7 +2626,7 @@ final class LiveAudioSubtitleEngine {
 
             if isHLS {
                 guard let table = await lookaheadExtractor.resolveHLSTable(for: streamURL) else {
-                    try? await Task.sleep(for: .milliseconds(380))
+                    try? await Task.compatSleep(milliseconds: 380)
                     continue
                 }
                 let isBuffering = bufferingProvider?() ?? false
@@ -2635,7 +2634,7 @@ final class LiveAudioSubtitleEngine {
                 let effectiveHorizon: Double
                 if table.isSingleHighBitrateMuxed {
                     if isBuffering && (bufferedEnd - now < 3.0) {
-                        try? await Task.sleep(for: .milliseconds(300))
+                        try? await Task.compatSleep(milliseconds: 300)
                         continue
                     }
                     effectiveHorizon = min(max(12.0, 12.0 * min(rate, 1.5)), horizonSeconds)
@@ -2665,7 +2664,7 @@ final class LiveAudioSubtitleEngine {
                     if !tail.isEmpty {
                         await lookaheadBuffer.enqueue(tail)
                     }
-                    try? await Task.sleep(for: .milliseconds(220))
+                    try? await Task.compatSleep(milliseconds: 220)
                     continue
                 }
 
@@ -2736,7 +2735,7 @@ final class LiveAudioSubtitleEngine {
                     if !tail.isEmpty {
                         await lookaheadBuffer.enqueue(tail)
                     }
-                    try? await Task.sleep(for: .milliseconds(260))
+                    try? await Task.compatSleep(milliseconds: 260)
                     continue
                 }
                 processedLookaheadKeys.insert("file:\(slot)")
@@ -2758,7 +2757,7 @@ final class LiveAudioSubtitleEngine {
                     if !tail.isEmpty {
                         await lookaheadBuffer.enqueue(tail)
                     }
-                    try? await Task.sleep(for: .milliseconds(300))
+                    try? await Task.compatSleep(milliseconds: 300)
                 }
             }
         }
@@ -2772,7 +2771,7 @@ final class LiveAudioSubtitleEngine {
                 if !pendingBatchCueUIDs.isEmpty {
                     await flushPendingComfortableBatch(token: token)
                 }
-                try? await Task.sleep(for: .milliseconds(75))
+                try? await Task.compatSleep(milliseconds: 75)
                 continue
             }
 
@@ -3060,7 +3059,7 @@ final class LiveAudioSubtitleEngine {
     private func scheduleBatchCoalesceFlush(token: UInt64) {
         guard lookaheadBatchFlushTask == nil else { return }
         lookaheadBatchFlushTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(220))
+            try? await Task.compatSleep(milliseconds: 220)
             guard let self else { return }
             self.lookaheadBatchFlushTask = nil
             guard !Task.isCancelled, self.sessionToken == token, self.isRunning else { return }
@@ -3417,7 +3416,7 @@ final class LiveAudioSubtitleEngine {
                 }
             }
             Task {
-                try? await Task.sleep(for: .milliseconds(4800))
+                try? await Task.compatSleep(milliseconds: 4800)
                 if resumed.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged {
                     task.cancel()
                     let partial = latestBox.load()
@@ -3777,7 +3776,7 @@ final class LiveAudioSubtitleEngine {
         liveTranslationFlashWaitExpired = false
         flashWaitGuardTask?.cancel()
         flashWaitGuardTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(450))
+            try? await Task.compatSleep(milliseconds: 450)
             guard let self, !Task.isCancelled, self.sessionToken == token else { return }
             if self.liveTranslationInFlight {
                 self.liveTranslationFlashWaitExpired = true
@@ -4006,7 +4005,7 @@ final class LiveAudioSubtitleEngine {
         watchdogTask?.cancel()
         let startFrames = dsp.speechFramesCaptured
         watchdogTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(2400))
+            try? await Task.compatSleep(milliseconds: 2400)
             guard let self, !Task.isCancelled, self.sessionToken == token, self.isRunning, self.mode == .internalAudioTap else { return }
             let playing = self.playingProvider?() ?? true
             guard playing else { return }
@@ -4139,7 +4138,7 @@ final class LiveAudioSubtitleEngine {
 
                 if isFinal {
                     self.consecutiveErrorCount = 0
-                    try? await Task.sleep(for: .milliseconds(120))
+                    try? await Task.compatSleep(milliseconds: 120)
                     guard self.sessionToken == token,
                           self.windowToken == wToken,
                           self.isRunning else { return }
@@ -4147,7 +4146,7 @@ final class LiveAudioSubtitleEngine {
                 } else if hasError {
                     self.consecutiveErrorCount += 1
                     let delaySec = Self.backoffDelaySeconds(consecutiveErrors: self.consecutiveErrorCount)
-                    try? await Task.sleep(for: .milliseconds(Int(delaySec * 1000)))
+                    try? await Task.compatSleep(milliseconds: Int(delaySec * 1000))
                     guard self.sessionToken == token,
                           self.windowToken == wToken,
                           self.isRunning else { return }
@@ -4218,7 +4217,7 @@ final class LiveAudioSubtitleEngine {
         let snapshotClause = activeClause
         applePauseCommitTask?.cancel()
         applePauseCommitTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(660))
+            try? await Task.compatSleep(milliseconds: 660)
             guard let self,
                   !Task.isCancelled,
                   self.sessionToken == token,
@@ -4235,7 +4234,7 @@ final class LiveAudioSubtitleEngine {
         rotationTask?.cancel()
         rotationTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.compatSleep(seconds: 2)
                 guard let self, !Task.isCancelled, self.sessionToken == token, self.isRunning else { break }
                 if let playing = self.playingProvider?() {
                     self.feeder.setPlaybackActive(playing)
@@ -4252,7 +4251,7 @@ final class LiveAudioSubtitleEngine {
     private func scheduleCaptionTTL(token: UInt64) {
         captionTTLTask?.cancel()
         captionTTLTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(4500))
+            try? await Task.compatSleep(milliseconds: 4500)
             guard let self, !Task.isCancelled, self.sessionToken == token else { return }
             self.liveText = ""
             self.translatedLiveText = ""
@@ -4358,7 +4357,7 @@ final class LiveAudioSubtitleEngine {
         let tier1DebounceMs: Int = isFinal ? 0 : 110
         fastTranslateTask = Task { @MainActor [weak self] in
             if tier1DebounceMs > 0 {
-                try? await Task.sleep(for: .milliseconds(tier1DebounceMs))
+                try? await Task.compatSleep(milliseconds: tier1DebounceMs)
             }
             guard let self, !Task.isCancelled, self.sessionToken == token, self.isRunning else { return }
 
@@ -4406,7 +4405,7 @@ final class LiveAudioSubtitleEngine {
                 || phrase.count >= 28
             let llmExtraDelayMs: Int = (!tier1Succeeded || isFinal) ? 0 : (looksCompleteClause ? 180 : 380)
             if llmExtraDelayMs > 0 {
-                try? await Task.sleep(for: .milliseconds(llmExtraDelayMs))
+                try? await Task.compatSleep(milliseconds: llmExtraDelayMs)
             }
             guard !Task.isCancelled, self.sessionToken == token, self.isRunning else { return }
 

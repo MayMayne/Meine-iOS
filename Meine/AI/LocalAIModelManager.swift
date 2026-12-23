@@ -1,6 +1,6 @@
 import AVFoundation
 import Foundation
-import Observation
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -179,17 +179,17 @@ enum LocalAIModelCatalog {
 
     static let voicePacksCDNBaseURL = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/ai-voices"
     static let voicePacksRawFallbackBaseURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/ai-voices"
-    static let voicePacksReleaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v6"
+    static let voicePacksReleaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v7"
 
     /// Strictly on-demand downloadable standalone neural TTS voice models hosted outside the IPA (Giọng Meine).
     static let downloadableVoicePacks: [LocalAIVoicePack] = [
         LocalAIVoicePack(
             id: "voice-tiktok-vi",
             displayName: "Nắng",
-            subtitle: "Studio v6 · Giọng phát thanh viên nữ trong trẻo không rè · 22k/24k Offline",
+            subtitle: "Studio v7 · Nữ trong trẻo kể chuyện · Offline",
             language: "vi",
             gender: "female",
-            refText: "Tất cả đều phải tự tranh, tự đoạt và giành lấy. Đừng vì một chút gió sương mà lung lay.",
+            refText: "Mỗi ngày một vấn đề nghị luận. Hôm nay nói về nỗ lực.",
             refAudioURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/ref.wav",
             previewAudioURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/preview.wav",
             metadataURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/voice.json",
@@ -202,16 +202,32 @@ enum LocalAIModelCatalog {
         LocalAIVoicePack(
             id: "voice-nomadland-vi",
             displayName: "Mưa",
-            subtitle: "Studio v6 · Giọng phát thanh viên nữ trầm ấm không rè · 22k/24k Offline",
+            subtitle: "Studio v7 · Nữ trầm ấm truyền cảm · Offline",
             language: "vi",
             gender: "female",
-            refText: "Để lại những ấn tượng sâu sắc trong lòng người đọc. Trong đó có câu chuyện về một người phụ nữ sáu mươi tuổi.",
+            refText: "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình.",
             refAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/ref.wav",
             previewAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/preview.wav",
             metadataURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/voice.json",
             vieneuVoiceURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/vieneu_voice.json",
             onnxModelURL: "\(voicePacksReleaseBaseURL)/meine_mua.onnx",
             onnxConfigURL: "\(voicePacksReleaseBaseURL)/meine_mua.onnx.json",
+            totalKB: 62_450,
+            isUserImported: false
+        ),
+        LocalAIVoicePack(
+            id: "voice-ducisreal-vi",
+            displayName: "ducisreal",
+            subtitle: "Studio v7 · Nam trầm ấm podcast kể chuyện · Offline",
+            language: "vi",
+            gender: "male",
+            refText: "Cậu lái chiếc xe hơi quen thuộc đến trường, trong sự háo hức, pha lẫn chút hồi hộp.",
+            refAudioURL: "\(voicePacksCDNBaseURL)/voice-ducisreal-vi/ref.wav",
+            previewAudioURL: "\(voicePacksCDNBaseURL)/voice-ducisreal-vi/preview.wav",
+            metadataURL: "\(voicePacksCDNBaseURL)/voice-ducisreal-vi/voice.json",
+            vieneuVoiceURL: "\(voicePacksCDNBaseURL)/voice-ducisreal-vi/vieneu_voice.json",
+            onnxModelURL: "\(voicePacksReleaseBaseURL)/meine_ducisreal.onnx",
+            onnxConfigURL: "\(voicePacksReleaseBaseURL)/meine_ducisreal.onnx.json",
             totalKB: 62_450,
             isUserImported: false
         )
@@ -544,6 +560,9 @@ enum LocalAIModelCatalog {
         if folded == "mua" || folded == "giong mua" || folded == "voice-nomadland-vi" {
             return "voice-nomadland-vi"
         }
+        if folded == "ducisreal" || folded == "duc" || folded == "ductherealest" || folded == "giong ducisreal" || folded == "voice-ducisreal-vi" {
+            return "voice-ducisreal-vi"
+        }
         let candidates = downloadableVoicePacks + extraPacks
         for pack in candidates {
             if pack.id.caseInsensitiveCompare(trimmed) == .orderedSame
@@ -651,31 +670,30 @@ private final class FastProgressDownloadDelegate: NSObject, URLSessionDownloadDe
 }
 
 @MainActor
-@Observable
-final class LocalAIModelManager {
+final class LocalAIModelManager: ObservableObject {
     static let shared = LocalAIModelManager()
 
-    var installedPackIDs: Set<String> = []
-    var installedTTSVNVoiceIDs: Set<String> = []
-    var installedKorvaVoiceIDs: Set<String> = []
-    var installedVoicePackIDs: Set<String> = []
-    var userImportedVoicePacks: [LocalAIVoicePack] = []
+    @Published var installedPackIDs: Set<String> = []
+    @Published var installedTTSVNVoiceIDs: Set<String> = []
+    @Published var installedKorvaVoiceIDs: Set<String> = []
+    @Published var installedVoicePackIDs: Set<String> = []
+    @Published var userImportedVoicePacks: [LocalAIVoicePack] = []
 
-    var activeDownloads: [String: Double] = [:]
-    var activeStatusText: [String: String] = [:]
-    var lastErrorByPack: [String: String] = [:]
+    @Published var activeDownloads: [String: Double] = [:]
+    @Published var activeStatusText: [String: String] = [:]
+    @Published var lastErrorByPack: [String: String] = [:]
 
-    var activeVoiceDownloads: [String: Double] = [:]
-    var lastErrorByVoice: [String: String] = [:]
+    @Published var activeVoiceDownloads: [String: Double] = [:]
+    @Published var lastErrorByVoice: [String: String] = [:]
 
-    var activeKorvaVoiceDownloads: [String: Double] = [:]
-    var lastErrorByKorvaVoice: [String: String] = [:]
+    @Published var activeKorvaVoiceDownloads: [String: Double] = [:]
+    @Published var lastErrorByKorvaVoice: [String: String] = [:]
 
-    var activeVoicePackDownloads: [String: Double] = [:]
-    var lastErrorByVoicePack: [String: String] = [:]
-    var activePreviewVoicePackID: String? = nil
+    @Published var activeVoicePackDownloads: [String: Double] = [:]
+    @Published var lastErrorByVoicePack: [String: String] = [:]
+    @Published var activePreviewVoicePackID: String? = nil
 
-    var preferredLocalTTSVoice: String = {
+    @Published var preferredLocalTTSVoice: String = {
         let saved = UserDefaults.standard.string(forKey: "meine.localai.ttsVoice") ?? "viet_thao"
         if saved.lowercased().hasPrefix("meine:")
             || saved.lowercased().hasPrefix("korva:")
@@ -692,7 +710,7 @@ final class LocalAIModelManager {
         }
     }
 
-    var selectedCustomVoicePackID: String? = UserDefaults.standard.string(forKey: "meine.localai.selectedCustomVoicePackID") {
+    @Published var selectedCustomVoicePackID: String? = UserDefaults.standard.string(forKey: "meine.localai.selectedCustomVoicePackID") {
         didSet {
             if let id = selectedCustomVoicePackID, !id.isEmpty {
                 UserDefaults.standard.set(id, forKey: "meine.localai.selectedCustomVoicePackID")
@@ -778,7 +796,7 @@ final class LocalAIModelManager {
         customVoicePacksRootURL.appendingPathComponent(voiceID, isDirectory: true)
     }
 
-    nonisolated static let standaloneVoiceModelVersion = "v6-broadcaster"
+    nonisolated static let standaloneVoiceModelVersion = "v7-podcast"
     nonisolated static let vieneuVoiceEmbeddingVersion = "v3-kaldi"
 
     nonisolated static func voicePackStandaloneONNXPaths(for voiceID: String) -> (onnx: URL, json: URL) {
@@ -801,7 +819,7 @@ final class LocalAIModelManager {
               onnxSize > 10_000_000, jsonSize > 256 else {
             return false
         }
-        // Automatically invalidate legacy v1-v5 checkpoints on built-in Nắng/Mưa packs so clients upgrade seamlessly to Studio v6 Broadcaster.
+        // Automatically invalidate legacy v1-v6 checkpoints on built-in Nắng/Mưa/ducisreal packs so clients upgrade seamlessly to Studio v7 Podcast.
         let isBuiltInStandalone = LocalAIModelCatalog.downloadableVoicePacks.contains(where: { $0.id == voiceID && $0.isStandaloneNeuralModel })
         if isBuiltInStandalone {
             if let marker = try? String(contentsOf: voicePackModelVersionURL(for: voiceID), encoding: .utf8)
@@ -810,7 +828,7 @@ final class LocalAIModelManager {
                 return true
             }
             if let cfgText = try? String(contentsOf: paths.json, encoding: .utf8),
-               cfgText.contains("v6-broadcaster") {
+               cfgText.contains("v7-podcast") {
                 return true
             }
             return false
@@ -1787,7 +1805,7 @@ final class LocalAIModelManager {
 // MARK: - Local AI Models Hub View (Settings -> AI Cục bộ)
 
 struct LocalAIModelsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var selectedCategory: LocalAIModelCategory? = nil
     @State private var showAllTTSVNVoices: Bool = false
     @State private var showAllKorvaVoices: Bool = false
@@ -1820,7 +1838,7 @@ struct LocalAIModelsView: View {
     }
 
     var body: some View {
-        @Bindable var manager = LocalAIModelManager.shared
+        @CompatBindable var manager = LocalAIModelManager.shared
         List {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
@@ -2077,7 +2095,7 @@ struct LocalAIModelsView: View {
                         }
                     }
                 }
-                .onChange(of: manager.preferredLocalTTSVoice) { _, nextVoice in
+                .compatOnChange(of: manager.preferredLocalTTSVoice) { _, nextVoice in
                     let provID = LocalAIRuntimeEngine.providerID(
                         forLocalVoiceID: nextVoice,
                         extraPacks: manager.userImportedVoicePacks
@@ -2155,7 +2173,7 @@ struct LocalAIModelsView: View {
                             .padding(.vertical, 2)
                         }
                     }
-                    .onChange(of: showVoiceSamplesBrowser) { _, open in
+                    .compatOnChange(of: showVoiceSamplesBrowser) { _, open in
                         if open && sampleEntries.isEmpty {
                             loadVoiceSampleEntries()
                         }
@@ -2165,7 +2183,7 @@ struct LocalAIModelsView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .navigationTitle("AI Cục bộ")
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(
@@ -2414,12 +2432,12 @@ struct LocalAIModelsView: View {
         let mgr = LocalAIModelManager.shared
         let hasDemucs = mgr.installedPackIDs.contains("htdemucs-ft-vocals-onnx")
         let hasGenderAI = mgr.installedPackIDs.contains("voice-gender-q8")
-        return NavigationStack {
+        return CompatNavigationStack {
             Form {
                 Section("Thông tin mẫu giọng") {
                     TextField("Tên hiển thị (VD: Giọng đọc của tôi)", text: $importVoiceName)
-                    TextField("Nội dung câu mẫu (tùy chọn)", text: $importVoiceRefText, axis: .vertical)
-                        .lineLimit(2...4)
+                    CompatMultilineTextField("Nội dung câu mẫu (tùy chọn)", text: $importVoiceRefText)
+                        .compatLineLimit(2...4)
                 }
                 Section("Xử lý AI cục bộ khi nhập") {
                     if hasDemucs {
@@ -2486,7 +2504,7 @@ struct LocalAIModelsView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .compatPresentationDetents([.medium, .large])
     }
 
     private func promoteSampleEntryToMeineVoice(_ entry: ZIPEntry, title: String) {

@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - 1-Tap Add Track to Playlist Sheet (With Quick New Playlist Creation)
 
 struct AddToPlaylistSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     var sourceID: SourceID
@@ -13,7 +13,7 @@ struct AddToPlaylistSheet: View {
     @State private var showCreateField = false
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             List {
                 Section {
                     HStack(spacing: 12) {
@@ -104,14 +104,14 @@ struct AddToPlaylistSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .compatPresentationDetents([.medium, .large])
     }
 }
 
 // MARK: - Featured Liquid Metallic Music Playlist Shelf (Home & Library)
 
 struct MusicPlaylistShelfView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     var showCreateButton: Bool = true
     var onCreateTap: () -> Void
 
@@ -176,7 +176,7 @@ struct MusicPlaylistShelfView: View {
                                 app.downloads.isDownloaded(sourceID: $0.sourceID, itemID: $0.item.id)
                             }
                             VStack(alignment: .leading, spacing: 9) {
-                                NavigationLink(value: Route.collection(col.id)) {
+                                CompatNavigationLink(value: Route.collection(col.id)) {
                                     ZStack(alignment: .bottomTrailing) {
                                         CachedCoverImage(urlString: firstCover, fallbackSymbol: "music.note.list", maxPixelSize: 360)
                                             .frame(width: 162, height: 108)

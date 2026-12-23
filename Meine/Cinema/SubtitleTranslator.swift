@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-import Observation
+import Combine
 import UIKit
 
 // MARK: - Subtitle Display Mode
@@ -598,24 +598,23 @@ enum SRTExporter {
 // MARK: - Live Resilient Long-Movie AI Subtitle Translator
 
 @MainActor
-@Observable
-final class MovieSubtitleTranslator {
-    var translatedByCueID: [Int: String] = [:]
-    var targetLanguage: LyricTranslationLanguage = .vi
-    var selectedGenreID: String = FilmGenreLibrary.defaultTemplate.id
-    var synopsis: String = ""
-    var pronounRules: String = FilmGenreLibrary.defaultTemplate.pronounRules
-    var customPrompt: String = ""
-    var glossaryEntries: [GlossaryEntry] = []
-    var negativeRules: [String] = FilmGenreLibrary.defaultTemplate.negative
-    var errorLog: [SubtitleTranslationErrorEntry] = []
+final class MovieSubtitleTranslator: ObservableObject {
+    @Published var translatedByCueID: [Int: String] = [:]
+    @Published var targetLanguage: LyricTranslationLanguage = .vi
+    @Published var selectedGenreID: String = FilmGenreLibrary.defaultTemplate.id
+    @Published var synopsis: String = ""
+    @Published var pronounRules: String = FilmGenreLibrary.defaultTemplate.pronounRules
+    @Published var customPrompt: String = ""
+    @Published var glossaryEntries: [GlossaryEntry] = []
+    @Published var negativeRules: [String] = FilmGenreLibrary.defaultTemplate.negative
+    @Published var errorLog: [SubtitleTranslationErrorEntry] = []
 
-    var isTranslating = false
-    var currentBatchIndex = 0
-    var totalBatchCount = 0
-    var totalCueCount = 0
-    var statusMessage: String?
-    var lastError: String? {
+    @Published var isTranslating = false
+    @Published var currentBatchIndex = 0
+    @Published var totalBatchCount = 0
+    @Published var totalCueCount = 0
+    @Published var statusMessage: String? = nil
+    @Published var lastError: String? = nil {
         didSet {
             errorDismissTask?.cancel()
             guard let msg = lastError else { return }
@@ -636,7 +635,7 @@ final class MovieSubtitleTranslator {
     private var movieTitle: String = ""
     private var subtitleFingerprint: String = ""
     private var activeTask: Task<Void, Never>?
-    @ObservationIgnored private var errorDismissTask: Task<Void, Never>?
+    private var errorDismissTask: Task<Void, Never>?
     private var runGeneration: Int = 0
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
 

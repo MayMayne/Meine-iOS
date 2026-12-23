@@ -606,6 +606,8 @@ final class MeineWidgetCommandRouter {
 
 // MARK: - Interactive Home Screen Widget Playback Intents (AudioPlaybackIntent — Non-Launching!)
 
+#if canImport(AppIntents)
+@available(iOS 17.0, *)
 struct MeineTogglePlayPauseIntent: AudioPlaybackIntent {
     static let title: LocalizedStringResource = "Phát hoặc tạm dừng nhạc Meine"
     static let description = IntentDescription("Bật hoặc tạm dừng bài hát đang phát trong Meine.")
@@ -617,12 +619,13 @@ struct MeineTogglePlayPauseIntent: AudioPlaybackIntent {
         await MainActor.run {
             MeineWidgetCommandRouter.shared.dispatch(.togglePlayPause)
         }
-        try? await Task.sleep(for: .milliseconds(220))
+        try? await Task.sleep(nanoseconds: 220_000_000)
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
 }
 
+@available(iOS 17.0, *)
 struct MeineNextTrackIntent: AudioPlaybackIntent {
     static let title: LocalizedStringResource = "Chuyển bài hát tiếp theo"
     static let description = IntentDescription("Phát bài hát kế tiếp trong hàng đợi Meine.")
@@ -634,12 +637,13 @@ struct MeineNextTrackIntent: AudioPlaybackIntent {
         await MainActor.run {
             MeineWidgetCommandRouter.shared.dispatch(.nextTrack)
         }
-        try? await Task.sleep(for: .milliseconds(250))
+        try? await Task.sleep(nanoseconds: 250_000_000)
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
 }
 
+@available(iOS 17.0, *)
 struct MeinePreviousTrackIntent: AudioPlaybackIntent {
     static let title: LocalizedStringResource = "Quay lại bài hát trước"
     static let description = IntentDescription("Phát lại bài hát trước đó trong hàng đợi Meine.")
@@ -651,11 +655,12 @@ struct MeinePreviousTrackIntent: AudioPlaybackIntent {
         await MainActor.run {
             MeineWidgetCommandRouter.shared.dispatch(.previousTrack)
         }
-        try? await Task.sleep(for: .milliseconds(250))
+        try? await Task.sleep(nanoseconds: 250_000_000)
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
 }
+#endif
 
 // MARK: - Dead-Code-Strip Retention Anchor (Called in MeineApp.init)
 
@@ -665,12 +670,17 @@ enum MeineWidgetIntentRegistry {
     @inline(never)
     @discardableResult
     static func registerAll() -> [Any.Type] {
-        let types: [Any.Type] = [
-            MeineTogglePlayPauseIntent.self,
-            MeineNextTrackIntent.self,
-            MeinePreviousTrackIntent.self
-        ]
-        retained = types
-        return types
+        #if canImport(AppIntents)
+        if #available(iOS 17.0, *) {
+            let types: [Any.Type] = [
+                MeineTogglePlayPauseIntent.self,
+                MeineNextTrackIntent.self,
+                MeinePreviousTrackIntent.self
+            ]
+            retained = types
+            return types
+        }
+        #endif
+        return []
     }
 }

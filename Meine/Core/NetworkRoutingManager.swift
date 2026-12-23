@@ -895,7 +895,7 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
 // MARK: - Settings -> Mạng (DNS & VPN)
 
 struct NetworkRoutingSettingsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.openURL) private var openURL
 
     @State private var config: MeineNetworkRoutingConfig = MeineNetworkRoutingManager.shared.config
@@ -921,7 +921,7 @@ struct NetworkRoutingSettingsView: View {
             systemVPNSection
         }
         .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .background(Color.clear)
         .meineTransparentNavigation()
         .navigationTitle("Mạng (DNS & VPN)")
@@ -1053,14 +1053,14 @@ struct NetworkRoutingSettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                    .onChange(of: config.customDoHURL) { _, _ in
+                    .compatOnChange(of: config.customDoHURL) { _, _ in
                         persistChanges(applyImmediately: config.dnsEnabled && config.resolvedDoHURL != nil)
                     }
 
                 TextField("IP dự phòng (tuỳ chọn, cách bởi dấu phẩy)", text: $config.customBootstrapIPs)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .onChange(of: config.customBootstrapIPs) { _, _ in
+                    .compatOnChange(of: config.customBootstrapIPs) { _, _ in
                         persistChanges(applyImmediately: config.dnsEnabled && config.resolvedDoHURL != nil)
                     }
 
@@ -1160,14 +1160,14 @@ struct NetworkRoutingSettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                    .onChange(of: config.workerURL) { _, _ in
+                    .compatOnChange(of: config.workerURL) { _, _ in
                         persistChanges(applyImmediately: config.proxyEnabled && config.isProxyConfigurationValid)
                     }
 
                 SecureField("Mã bảo vệ Token (tuỳ chọn)", text: $workerToken)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .onChange(of: workerToken) { _, _ in
+                    .compatOnChange(of: workerToken) { _, _ in
                         persistChanges(applyImmediately: config.proxyEnabled)
                     }
 
@@ -1183,7 +1183,7 @@ struct NetworkRoutingSettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                    .onChange(of: config.proxyHost) { _, _ in
+                    .compatOnChange(of: config.proxyHost) { _, _ in
                         persistChanges(applyImmediately: false)
                     }
                     .onSubmit {
@@ -1197,7 +1197,7 @@ struct NetworkRoutingSettingsView: View {
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
                         .frame(maxWidth: 110)
-                        .onChange(of: portText) { _, val in
+                        .compatOnChange(of: portText) { _, val in
                             let digits = val.filter(\.isNumber)
                             if digits != val { portText = digits }
                             if let p = Int(digits) {
@@ -1210,14 +1210,14 @@ struct NetworkRoutingSettingsView: View {
                 TextField("Tài khoản (tuỳ chọn)", text: $config.proxyUsername)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .onChange(of: config.proxyUsername) { _, _ in
+                    .compatOnChange(of: config.proxyUsername) { _, _ in
                         persistChanges(applyImmediately: false)
                     }
 
                 SecureField("Mật khẩu (tuỳ chọn)", text: $proxyPassword)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .onChange(of: proxyPassword) { _, _ in
+                    .compatOnChange(of: proxyPassword) { _, _ in
                         persistChanges(applyImmediately: false)
                     }
 
@@ -1248,12 +1248,12 @@ struct NetworkRoutingSettingsView: View {
                     Text("Tên miền bổ sung (sẵn có \(blockedDomainCount) tên miền)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("example.com, domain2.net", text: $config.customProxiedDomains, axis: .vertical)
-                        .lineLimit(2...4)
+                    CompatMultilineTextField("example.com, domain2.net", text: $config.customProxiedDomains)
+                        .compatLineLimit(2...4)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.footnote.monospaced())
-                        .onChange(of: config.customProxiedDomains) { _, _ in
+                        .compatOnChange(of: config.customProxiedDomains) { _, _ in
                             persistChanges(applyImmediately: false)
                         }
                 }

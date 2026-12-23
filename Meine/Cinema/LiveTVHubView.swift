@@ -36,7 +36,7 @@ private struct ChannelEPGPair {
 }
 
 struct LiveTVHubView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     var isEmbeddedInNavigation: Bool = false
@@ -123,7 +123,7 @@ struct LiveTVHubView: View {
             if isEmbeddedInNavigation {
                 hubContent
             } else {
-                NavigationStack {
+                CompatNavigationStack {
                     hubContent
                 }
             }
@@ -158,7 +158,7 @@ struct LiveTVHubView: View {
         .navigationTitle("Truyền hình Trực tuyến")
         .navigationBarTitleDisplayMode(.large)
         .searchable(text: $searchText, prompt: "Tìm kênh TV, VTV, HBO, Thể thao...")
-        .navigationDestination(item: $playingTarget) { target in
+        .compatNavigationDestination(item: $playingTarget) { target in
             PlayerHost(sourceID: target.sourceID, item: target.item)
         }
         .toolbar {
@@ -198,13 +198,13 @@ struct LiveTVHubView: View {
         .onAppear {
             rebuildChannelCaches()
         }
-        .onChange(of: sourceCatalogVersionKey) { _, _ in
+        .compatOnChange(of: sourceCatalogVersionKey) { _, _ in
             rebuildChannelCaches()
         }
-        .onChange(of: selectedCategory) { _, _ in
+        .compatOnChange(of: selectedCategory) { _, _ in
             rebuildFilteredChannels()
         }
-        .onChange(of: searchText) { _, newValue in
+        .compatOnChange(of: searchText) { _, newValue in
             searchDebounceTask?.cancel()
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 debouncedSearch = ""
@@ -212,7 +212,7 @@ struct LiveTVHubView: View {
                 return
             }
             searchDebounceTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(160))
+                try? await Task.compatSleep(milliseconds: 160)
                 guard !Task.isCancelled else { return }
                 debouncedSearch = newValue
                 rebuildFilteredChannels()

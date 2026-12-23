@@ -1,6 +1,6 @@
 import AVKit
 import Foundation
-import Observation
+import Combine
 import SwiftUI
 import UIKit
 
@@ -437,25 +437,24 @@ struct MusicWidgetConfig: Codable, Identifiable, Equatable, Hashable, Sendable {
 // MARK: - Hoisted Persistent Active Lyrics & Track Metadata Session (Survives AudioPlayerView Dismiss!)
 
 @MainActor
-@Observable
-final class ActiveLyricsSession {
-    var trackID: String? = nil
-    var title: String = ""
-    var artist: String = ""
-    var lines: [LyricLine] = []
-    var syncMode: LyricSyncMode = .unsynced
-    var format: LyricFormat = .lrc
-    var aiTranslations: [Int: String] = [:]
-    var showAITranslation: Bool = true
-    var timeOffset: Double = 0
-    var resolvedQuality: MeineMusicQuality? = nil
-    var resolvedProvider: String? = nil
-    var resolvedIsPreview: Bool = false
-    var artworkPalette: [Color] = ArtworkColorExtractor.deterministicPalette(for: "meine")
-    var artworkLuminance: Double = 0.22
-    var isLoadingLyrics: Bool = false
+final class ActiveLyricsSession: ObservableObject {
+    @Published var trackID: String? = nil
+    @Published var title: String = ""
+    @Published var artist: String = ""
+    @Published var lines: [LyricLine] = []
+    @Published var syncMode: LyricSyncMode = .unsynced
+    @Published var format: LyricFormat = .lrc
+    @Published var aiTranslations: [Int: String] = [:]
+    @Published var showAITranslation: Bool = true
+    @Published var timeOffset: Double = 0
+    @Published var resolvedQuality: MeineMusicQuality? = nil
+    @Published var resolvedProvider: String? = nil
+    @Published var resolvedIsPreview: Bool = false
+    @Published var artworkPalette: [Color] = ArtworkColorExtractor.deterministicPalette(for: "meine")
+    @Published var artworkLuminance: Double = 0.22
+    @Published var isLoadingLyrics: Bool = false
 
-    @ObservationIgnored private var backgroundHydrateTask: Task<Void, Never>?
+    private var backgroundHydrateTask: Task<Void, Never>?
 
     var isSynced: Bool {
         syncMode != .unsynced && !lines.isEmpty
@@ -1405,7 +1404,7 @@ private struct MusicWidgetLiveLyricsBody: View {
 // MARK: - Unified Interactive Customizable Music Widget Card
 
 struct MusicWidgetCardView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -2086,7 +2085,7 @@ private struct ConditionalScrollCardModifier: ViewModifier {
 // MARK: - Music Home Flat Widget Shelf (Zero Nested Outer Cards!)
 
 struct MusicWidgetHomeShelfView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     var fallbackSourceID: SourceID?
     var fallbackItem: CatalogItem?
     var accent: Color
@@ -2220,7 +2219,7 @@ struct MusicWidgetHomeShelfView: View {
 // MARK: - Native Inset-Grouped Music Widget Customizer Studio Sheet
 
 struct MusicWidgetStudioSheet: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.dismiss) private var dismiss
 
     var editingWidget: MusicWidgetConfig?
@@ -2250,7 +2249,7 @@ struct MusicWidgetStudioSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             VStack(spacing: 0) {
                 // Pinned live interactive preview header
                 VStack(spacing: 10) {
@@ -2555,7 +2554,7 @@ struct MusicWidgetStudioSheet: View {
                         app.upsertMusicWidget(draft)
                         dismiss()
                     }
-                    .fontWeight(.semibold)
+                    .compatFontWeight(.semibold)
                 }
             }
         }

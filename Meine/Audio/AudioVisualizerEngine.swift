@@ -1256,10 +1256,10 @@ final class AudioVisualizerRuntimeState {
             radarAngle = (radarAngle + dt * (1.35 + midEnergy * 0.55)).truncatingRemainder(dividingBy: .pi * 2.0)
         }
 
-        // Frame-rate independent attack/release coefficients (punchy attack, silky decay)
-        let attackAlpha = Float(1.0 - pow(1.0 - 0.52, stepScale))
-        let releaseAlpha = Float(1.0 - pow(1.0 - 0.15, stepScale))
-        let peakDrop = Float(0.0082 * stepScale)
+        // Frame-rate independent attack/release coefficients (razor-snappy transient attack, silky musical decay)
+        let attackAlpha = Float(1.0 - pow(1.0 - 0.76, stepScale))
+        let releaseAlpha = Float(1.0 - pow(1.0 - 0.19, stepScale))
+        let peakDrop = Float(0.0105 * stepScale)
 
         let srcCount = rawSpectrum.count
         var framePeak: Double = 0.0
@@ -1268,30 +1268,31 @@ final class AudioVisualizerRuntimeState {
                 let v = Double(s)
                 if v > framePeak { framePeak = v }
             }
-            // Fast upward AGC tracking, smooth downward recovery -> rich visuals across quiet ballads & loud EDM
+            // Fast upward AGC tracking, smooth downward recovery -> vivid dynamic contrast across quiet ballads & loud EDM
             if framePeak > agcCeiling {
-                agcCeiling += (framePeak - agcCeiling) * min(1.0, dt * 4.2)
+                agcCeiling += (framePeak - agcCeiling) * min(1.0, dt * 5.4)
             } else {
-                agcCeiling = max(0.18, agcCeiling - dt * 0.24)
+                agcCeiling = max(0.15, agcCeiling - dt * 0.30)
             }
         }
-        let invAGC = 1.0 / max(0.18, agcCeiling)
+        let invAGC = 1.0 / max(0.15, agcCeiling)
 
         // Precompute multi-band musical rhythm envelopes for streaming tracks without live PCM tap
-        let kickPulse = pow(max(0.0, sin(phase * 1.95)), 4.0)
-        let snarePulse = pow(max(0.0, sin(phase * 1.95 - .pi * 0.5)), 6.0)
-        let swell = 0.5 + 0.5 * sin(phase * 0.48)
+        let kickPulse = pow(max(0.0, sin(phase * 2.15)), 5.0)
+        let snarePulse = pow(max(0.0, sin(phase * 2.15 - .pi * 0.5)), 7.0)
+        let swell = 0.5 + 0.5 * sin(phase * 0.55)
 
         var bassSum: Double = 0
         var midSum: Double = 0
         var trebleSum: Double = 0
+        var fluxSum: Double = 0
 
         for i in 0..<Self.binCount {
             let f = Double(i) / Double(Self.binCount - 1)
             let target: Float
             if !isPlaying {
-                target = 0.04
-            } else if srcCount >= 2 && framePeak > 0.008 {
+                target = 0.03
+            } else if srcCount >= 2 && framePeak > 0.006 {
                 let pos = f * Double(srcCount - 1)
                 let i0 = min(Int(pos), srcCount - 1)
                 let i1 = min(i0 + 1, srcCount - 1)
@@ -1299,21 +1300,24 @@ final class AudioVisualizerRuntimeState {
                 // Smooth cosine interpolation across DSP meter -> 64 crisp bins
                 let mu = (1.0 - cos(frac * .pi)) * 0.5
                 let interp = Double(rawSpectrum[i0]) * (1.0 - mu) + Double(rawSpectrum[i1]) * mu
-                // Perceptual treble tilt so high-frequency sparkles stay vivid + AGC dynamic normalization
-                let perceptualTilt = 1.0 + f * 0.44
+                // Perceptual treble & sub-bass contour + high-contrast power curve so beats visibly pop!
+                let perceptualTilt = 1.0 + f * 0.52 + (f < 0.22 ? 0.16 : 0.0)
                 let normalized = min(1.0, max(0.0, interp * invAGC * perceptualTilt))
-                let expressive = pow(normalized, 0.80)
-                let harmonicMicro = 1.0 + 0.05 * sin(phase * 3.2 + Double(i) * 0.58)
-                target = Float(min(max(expressive * harmonicMicro, 0.03), 1.0))
+                let rawCurved = pow(normalized, 1.32)
+                let prevVal = Double(bins[i])
+                let upwardFlux = max(0.0, rawCurved - prevVal)
+                fluxSum += upwardFlux
+                let transientPunch = min(1.0, rawCurved + upwardFlux * 0.58)
+                target = Float(min(max(transientPunch, 0.02), 1.0))
             } else {
-                // Expressive multi-band musical harmonic synthesizer when streaming without raw PCM tap
-                let subBand = exp(-pow((f - 0.11) / 0.14, 2.0)) * (0.24 + 0.66 * kickPulse)
-                let vocalCenter = 0.34 + 0.14 * sin(phase * 0.62)
-                let vocalBand = exp(-pow((f - vocalCenter) / 0.17, 2.0)) * (0.22 + 0.52 * (0.45 + 0.55 * abs(sin(phase * 1.35 + f * 7.5))))
-                let shimmerBand = exp(-pow((f - 0.68) / 0.16, 2.0)) * (0.10 + 0.48 * snarePulse + 0.24 * pow(abs(sin(phase * 3.1 + f * 18.0)), 2.0))
-                let ridgeDetail = 0.72 + 0.28 * sin(f * 26.0 + phase * 2.2)
-                let rawSynth = (subBand + vocalBand * (0.72 + 0.28 * swell) + shimmerBand) * ridgeDetail * (1.0 - f * 0.24)
-                target = Float(min(max(rawSynth, 0.05), 0.95))
+                // Expressive high-contrast musical harmonic synthesizer when streaming without raw PCM tap
+                let subBand = exp(-pow((f - 0.10) / 0.13, 2.0)) * (0.14 + 0.84 * kickPulse)
+                let vocalCenter = 0.34 + 0.15 * sin(phase * 0.68)
+                let vocalBand = exp(-pow((f - vocalCenter) / 0.16, 2.0)) * (0.15 + 0.64 * pow(abs(sin(phase * 1.48 + f * 7.8)), 1.4))
+                let shimmerBand = exp(-pow((f - 0.70) / 0.15, 2.0)) * (0.06 + 0.62 * snarePulse + 0.30 * pow(abs(sin(phase * 3.4 + f * 19.0)), 2.6))
+                let ridgeDetail = 0.64 + 0.36 * sin(f * 28.0 + phase * 2.5)
+                let rawSynth = (subBand + vocalBand * (0.68 + 0.32 * swell) + shimmerBand) * ridgeDetail * (1.0 - f * 0.18)
+                target = Float(min(max(pow(rawSynth, 1.12), 0.03), 1.0))
             }
 
             let prev = bins[i]
@@ -1323,7 +1327,7 @@ final class AudioVisualizerRuntimeState {
 
             if next >= peaks[i] {
                 peaks[i] = next
-                peakHold[i] = 0.28
+                peakHold[i] = 0.30
             } else if peakHold[i] > 0 {
                 peakHold[i] = max(0, peakHold[i] - Float(dt))
             } else {
@@ -1339,21 +1343,27 @@ final class AudioVisualizerRuntimeState {
             }
         }
 
+        let prevOverall = overallEnergy
         bassEnergy = bassSum / 14.0
         midEnergy = midSum / 26.0
         trebleEnergy = trebleSum / 24.0
-        overallEnergy = bassEnergy * 0.45 + midEnergy * 0.35 + trebleEnergy * 0.20
+        overallEnergy = bassEnergy * 0.46 + midEnergy * 0.34 + trebleEnergy * 0.20
 
         let bassDelta = bassEnergy - smoothedBass
-        smoothedBass += bassDelta * min(1.0, dt * 6.5)
+        smoothedBass += bassDelta * min(1.0, dt * 7.5)
+        let overallDelta = overallEnergy - prevOverall
+        let avgFlux = fluxSum / Double(Self.binCount)
 
-        let isTransient = isPlaying && bassDelta > 0.055 && bassEnergy > 0.30 && (phase - lastBurstPhase) > 0.26
+        let isTransient = isPlaying
+            && (phase - lastBurstPhase) > 0.20
+            && ((bassDelta > 0.032 && bassEnergy > 0.22) || (overallDelta > 0.042 && overallEnergy > 0.25) || avgFlux > 0.055)
         if isTransient {
-            beatFlash = min(1.0, beatFlash + 0.68)
+            let punch = min(1.0, 0.55 + max(bassDelta * 4.5, overallDelta * 3.8))
+            beatFlash = min(1.0, max(beatFlash, punch))
             lastBurstPhase = phase
             spawnPulseRing()
         } else {
-            beatFlash = max(0.0, beatFlash - dt * 2.6)
+            beatFlash = max(0.0, beatFlash - dt * 3.1)
         }
 
         // Waveform update (real PCM samples if provided, otherwise phase-coherent harmonic synthesis from FFT)
@@ -1514,24 +1524,32 @@ struct AudioVisualizerCanvasView: View {
 
                 ZStack {
                     if useMetalGPU {
-                        Rectangle()
-                            .fill(colors.bgMid)
-                            .visualEffect { content, proxy in
-                                content.colorEffect(
-                                    ShaderLibrary.meineVisualizerAtmosphere(
-                                        .float2(Float(max(proxy.size.width, 2)), Float(max(proxy.size.height, 2))),
-                                        .float(snap.phase),
-                                        .float(snap.bass),
-                                        .float(snap.mid),
-                                        .float(styleF),
-                                        .color(colors.bgTop),
-                                        .color(colors.bgMid),
-                                        .color(colors.bgBot),
-                                        .color(colors.glowA),
-                                        .color(colors.glowB)
+                        if #available(iOS 17.0, *) {
+                            Rectangle()
+                                .fill(colors.bgMid)
+                                .visualEffect { content, proxy in
+                                    content.colorEffect(
+                                        ShaderLibrary.meineVisualizerAtmosphere(
+                                            .float2(Float(max(proxy.size.width, 2)), Float(max(proxy.size.height, 2))),
+                                            .float(snap.phase),
+                                            .float(snap.bass),
+                                            .float(snap.mid),
+                                            .float(styleF),
+                                            .color(colors.bgTop),
+                                            .color(colors.bgMid),
+                                            .color(colors.bgBot),
+                                            .color(colors.glowA),
+                                            .color(colors.glowB)
+                                        )
                                     )
-                                )
-                            }
+                                }
+                        } else {
+                            LinearGradient(
+                                colors: [colors.bgTop, colors.bgMid, colors.bgBot],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        }
                     }
 
                     Canvas { context, size in
@@ -1560,7 +1578,7 @@ struct AudioVisualizerCanvasView: View {
                 )
             }
             .background(colors.bgBot)
-            .onChange(of: touchTick) { _, _ in
+            .compatOnChange(of: touchTick) {
                 runtime.triggerTouch(at: touchPoint, strength: 1.0)
                 if !isPlaying {
                     shockwaveActive = true
@@ -1623,22 +1641,26 @@ private struct VisualizerMetalOpticalFinishModifier: ViewModifier {
         let tStr = touchStrength
         let tint = touchTint
         if enabled {
-            content
-                .drawingGroup(opaque: false, colorMode: .extendedLinear)
-                .visualEffect { view, proxy in
-                    view.layerEffect(
-                        ShaderLibrary.meineVisualizerOpticalFinish(
-                            .float2(Float(max(proxy.size.width, 2)), Float(max(proxy.size.height, 2))),
-                            .float(bloom),
-                            .float(chroma),
-                            .float(beat),
-                            .float2(Float(tPt.x), Float(tPt.y)),
-                            .float(tStr),
-                            .color(tint)
-                        ),
-                        maxSampleOffset: CGSize(width: 12, height: 12)
-                    )
-                }
+            if #available(iOS 17.0, *) {
+                content
+                    .drawingGroup(opaque: false, colorMode: .extendedLinear)
+                    .visualEffect { view, proxy in
+                        view.layerEffect(
+                            ShaderLibrary.meineVisualizerOpticalFinish(
+                                .float2(Float(max(proxy.size.width, 2)), Float(max(proxy.size.height, 2))),
+                                .float(bloom),
+                                .float(chroma),
+                                .float(beat),
+                                .float2(Float(tPt.x), Float(tPt.y)),
+                                .float(tStr),
+                                .color(tint)
+                            ),
+                            maxSampleOffset: CGSize(width: 12, height: 12)
+                        )
+                    }
+            } else {
+                content
+            }
         } else {
             content
         }
@@ -5754,7 +5776,7 @@ struct AudioVisualizerFullScreenView: View {
                         .lineLimit(2)
                         .shadow(color: .black.opacity(0.82), radius: 8, x: 0, y: 2)
                         .shadow(color: resolved.glowA.opacity(0.45), radius: 14, x: 0, y: 0)
-                        .contentTransition(.opacity)
+                        .compatContentTransitionOpacity()
                         .padding(.horizontal, 28)
                         .padding(.top, showHUD ? 106 : 44)
                         .animation(MeineMotion.quickState, value: lyricLine)
@@ -6094,7 +6116,7 @@ struct AudioVisualizerFullScreenView: View {
                 .onAppear {
                     proxy.scrollTo(preset, anchor: .center)
                 }
-                .onChange(of: preset) { _, newValue in
+                .compatOnChange(of: preset) { _, newValue in
                     withAnimation(MeineMotion.drawerSpring) {
                         proxy.scrollTo(newValue, anchor: .center)
                     }
@@ -6229,7 +6251,7 @@ struct AudioVisualizerGridPickerSheet: View {
     ]
 
     var body: some View {
-        NavigationStack {
+        CompatNavigationStack {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(Array(AudioVisualizerPreset.allCases.enumerated()), id: \.element.id) { index, item in
@@ -6302,6 +6324,6 @@ struct AudioVisualizerGridPickerSheet: View {
             }
         }
         .preferredColorScheme(.dark)
-        .presentationDetents([.large])
+        .compatPresentationDetents([.large])
     }
 }

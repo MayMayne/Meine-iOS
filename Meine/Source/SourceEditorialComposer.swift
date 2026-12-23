@@ -606,7 +606,7 @@ enum SourceEditorialPartitioner {
 // MARK: - Domain-Crafted Multi-Section Editorial Renderer (8+1 Distinct Visual Worlds)
 
 struct SourceEditorialComposerView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var source: SourceManifest
@@ -774,7 +774,7 @@ struct SourceEditorialComposerView: View {
                 }
             }
         }
-        .onChange(of: sessionSignature) { _, newSig in
+        .compatOnChange(of: sessionSignature) { _, newSig in
             lockedSessionKey = newSig
             lockedUpperIDs = [:]
             heroPageSelection = 0
@@ -1058,7 +1058,7 @@ struct SourceEditorialComposerView: View {
                         HStack(spacing: 6) {
                             Image(systemName: heroIcon)
                             Text(heroCTA)
-                                .fontWeight(.bold)
+                                .compatFontWeight(.bold)
                         }
                         .font(.subheadline)
                         .foregroundStyle(app.theme.filledAccentInkColor)
@@ -1510,7 +1510,7 @@ struct SourceEditorialComposerView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "book.fill")
                                 Text("Đọc ngay")
-                                    .fontWeight(.semibold)
+                                    .compatFontWeight(.semibold)
                             }
                             .font(.caption)
                             .foregroundStyle(app.theme.filledAccentInkColor)
@@ -1669,7 +1669,7 @@ struct SourceEditorialComposerView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "headphones")
                             Text("Nghe ngay")
-                                .fontWeight(.semibold)
+                                .compatFontWeight(.semibold)
                         }
                         .font(.caption)
                         .foregroundStyle(app.theme.filledAccentInkColor)
@@ -1792,7 +1792,7 @@ struct SourceEditorialComposerView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "play.fill")
                                 Text("Phát BXH")
-                                    .fontWeight(.bold)
+                                    .compatFontWeight(.bold)
                             }
                             .font(.caption)
                             .foregroundStyle(app.theme.filledAccentInkColor)
@@ -1812,7 +1812,7 @@ struct SourceEditorialComposerView: View {
                                 HStack(spacing: 4) {
                                     Image(systemName: "shuffle")
                                     Text("Trộn")
-                                        .fontWeight(.semibold)
+                                        .compatFontWeight(.semibold)
                                 }
                                 .font(.caption)
                                 .foregroundStyle(app.theme.inkColor)

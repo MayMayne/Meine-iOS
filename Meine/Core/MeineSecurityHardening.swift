@@ -241,7 +241,7 @@ struct MeinePrivacyShieldModifier: ViewModifier {
 // MARK: - Settings -> Bảo mật & Toàn vẹn
 
 struct SecurityHardeningSettingsView: View {
-    @Environment(AppModel.self) private var app
+    @EnvironmentObject private var app: AppModel
     @State private var report: MeineSecurityAuditReport = MeineSecurityHardening.runAudit()
     @AppStorage("meine.security.privacyShield") private var privacyShieldEnabled: Bool = true
 
@@ -301,7 +301,7 @@ struct SecurityHardeningSettingsView: View {
             .meineGlassListRow()
         }
         .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
+        .compatScrollContentBackground(.hidden)
         .navigationTitle("Bảo mật & Toàn vẹn")
         .navigationBarTitleDisplayMode(.inline)
     }

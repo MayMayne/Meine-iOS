@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 import WebKit
@@ -13,47 +14,46 @@ struct WebVideoQualityLevel: Identifiable, Hashable, Sendable {
 /// video (including cross-origin MSE iframes like `streamfree.vip`) to Meine's native Cinema Player HUD
 /// without touching `.page` globals or `MediaSource`/`SourceBuffer`.
 @MainActor
-@Observable
-final class CinemaWebVideoBridge {
+final class CinemaWebVideoBridge: ObservableObject {
     static let bridgeHandlerName = "meineWebBridge"
 
-    var isReady: Bool = false
-    var isPlaying: Bool = false
-    var isBuffering: Bool = false
-    var currentTime: Double = 0
-    var duration: Double = 0
-    var bufferedEnd: Double = 0
-    var playbackRate: Float = 1.0
-    var videoWidth: Int = 0
-    var videoHeight: Int = 0
-    var qualityLevels: [WebVideoQualityLevel] = []
-    var activeQualityIndex: Int = -1
-    var activeCaptionText: String = ""
-    var requiresInteractiveWebControls: Bool = false
-    var chromelessEnabled: Bool = true
-    var aspectMode: CinemaAspectMode = .fit
+    @Published var isReady: Bool = false
+    @Published var isPlaying: Bool = false
+    @Published var isBuffering: Bool = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var bufferedEnd: Double = 0
+    @Published var playbackRate: Float = 1.0
+    @Published var videoWidth: Int = 0
+    @Published var videoHeight: Int = 0
+    @Published var qualityLevels: [WebVideoQualityLevel] = []
+    @Published var activeQualityIndex: Int = -1
+    @Published var activeCaptionText: String = ""
+    @Published var requiresInteractiveWebControls: Bool = false
+    @Published var chromelessEnabled: Bool = true
+    @Published var aspectMode: CinemaAspectMode = .fit
 
-    @ObservationIgnored weak var webView: WKWebView?
-    @ObservationIgnored var activeFrameInfo: WKFrameInfo?
-    @ObservationIgnored var bestFrameScore: Int = -1
-    @ObservationIgnored var pendingResumeSeconds: Double?
-    @ObservationIgnored var didApplyPendingResume: Bool = false
-    @ObservationIgnored var desiredRate: Float = 1.0
-    @ObservationIgnored var suppressNativeCaptions: Bool = false
-    @ObservationIgnored var onPlaybackEnded: (() -> Void)?
-    @ObservationIgnored var onStateUpdated: (() -> Void)?
-    @ObservationIgnored var onChallengeDetected: (() -> Void)?
-    @ObservationIgnored private var pendingSeekContinuation: CheckedContinuation<Void, Never>?
-    @ObservationIgnored private var lastQualityPollAt: Date = .distantPast
+    weak var webView: WKWebView?
+    var activeFrameInfo: WKFrameInfo?
+    var bestFrameScore: Int = -1
+    var pendingResumeSeconds: Double?
+    var didApplyPendingResume: Bool = false
+    var desiredRate: Float = 1.0
+    var suppressNativeCaptions: Bool = false
+    var onPlaybackEnded: (() -> Void)?
+    var onStateUpdated: (() -> Void)?
+    var onChallengeDetected: (() -> Void)?
+    private var pendingSeekContinuation: CheckedContinuation<Void, Never>?
+    private var lastQualityPollAt: Date = .distantPast
     /// v5.46 — "Pristine" mode for anti-tamper MSE embed hosts (`streamfree.vip` / Hydrax / Abyss / short.ink).
     /// Their obfuscated VM freezes `MediaSource`/`SourceBuffer` and silently stops feeding segments (video plays
     /// the first buffered seconds then halts) as soon as it notices foreign DOM/CSS mutations or `.page`-world
     /// calls into its decoy `jwplayer()`. In this mode Meine NEVER touches their DOM/styles/text tracks nor their
     /// page world: control goes exclusively through the native `HTMLMediaElement` API from the isolated
     /// `.defaultClient` world, and aspect/zoom is applied on Meine's own wrapper `<iframe>` from outside.
-    @ObservationIgnored var antiTamperPassive: Bool = false
-    @ObservationIgnored private var didPassiveAutoKick: Bool = false
-    @ObservationIgnored private var lastPassiveAspectSignature: String = ""
+    var antiTamperPassive: Bool = false
+    private var didPassiveAutoKick: Bool = false
+    private var lastPassiveAspectSignature: String = ""
 
     /// True when the active video frame (or the loaded target) belongs to a protected MSE anti-tamper host.
     var isPassiveFrame: Bool {
