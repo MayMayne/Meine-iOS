@@ -4913,7 +4913,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         }
     }
 
-    /// Computes the natural pause at the end of `index` before the next spoken paragraph (0ms on final chapter paragraph).
+    /// Computes the natural Vietnamese broadcaster pause at the end of `index` before the next spoken paragraph (0ms on final chapter paragraph).
     private static func paragraphTrailingPauseMs(for index: Int, in paragraphs: [String]) -> Int {
         guard paragraphs.indices.contains(index) else { return 0 }
         let hasNextSpoken = paragraphs[(index + 1)...].contains { p in
@@ -4923,12 +4923,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         guard hasNextSpoken else { return 0 }
         let trimmed = paragraphs[index].trimmingCharacters(in: .whitespacesAndNewlines)
         if VietnameseIPAEngine.isChapterOrSectionHeading(trimmed) {
-            return 540
+            return 760
         }
         if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") {
-            return 540
+            return 760
         }
-        return 460
+        return 680
     }
 
     /// Strict low-priority (`highPriority: false`) sequential lookahead for Local On-Device TTS.

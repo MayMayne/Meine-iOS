@@ -10178,7 +10178,7 @@ final class MeineLogicTests: XCTestCase {
             }
         }
         XCTAssertEqual(LocalAIModelCatalog.vieNeuNanoVoices.count, 11)
-        XCTAssertEqual(LocalAIModelCatalog.ttsvnVoices.count, 17)
+        XCTAssertEqual(LocalAIModelCatalog.ttsvnVoices.count, 18)
 
         // 2) Compile-time XOR/rotate obfuscated string vault round-trip
         let secret = "https://secure.internal.meine/v1/token?k=9981"
@@ -15838,11 +15838,11 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(ipaClause.contains("14:30"), "Clock times must expand to spoken Vietnamese")
         XCTAssertFalse(ipaClause.contains("°C"), "Temperature symbols must expand to độ C")
 
-        // 6. Giọng Meine v4 Studio release URLs & Studio 5 257h BigVGAN-Snake pack catalog routing
+        // 6. Giọng Meine v6 Broadcaster release URLs & Studio 5 257h BigVGAN-Snake pack catalog routing
         let nang = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-tiktok-vi" })
         let mua = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-nomadland-vi" })
-        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v5") == true)
-        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v5") == true)
+        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v6") == true)
+        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v6") == true)
         XCTAssertTrue(nang?.onnxModelURL?.hasSuffix("/meine_nang.onnx") == true)
         XCTAssertTrue(mua?.onnxModelURL?.hasSuffix("/meine_mua.onnx") == true)
 
@@ -15970,9 +15970,9 @@ final class MeineLogicTests: XCTestCase {
             firstClauseMaxChars: 55
         )
         XCTAssertGreaterThanOrEqual(clauses.count, 4)
-        XCTAssertEqual(clauses[0].pauseMs, 340, "Exclamation clause should pause 340ms")
-        XCTAssertEqual(clauses[1].pauseMs, 340, "Question clause should pause 340ms")
-        XCTAssertEqual(clauses[2].pauseMs, 420, "Ellipsis clause should pause 420ms")
+        XCTAssertEqual(clauses[0].pauseMs, 380, "Exclamation clause should pause 380ms")
+        XCTAssertEqual(clauses[1].pauseMs, 380, "Question clause should pause 380ms")
+        XCTAssertEqual(clauses[2].pauseMs, 520, "Ellipsis clause should pause 520ms")
         for item in clauses {
             guard let last = item.clause.trimmingCharacters(in: .whitespacesAndNewlines).last else {
                 XCTFail("Empty clause emitted")
@@ -15989,8 +15989,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertGreaterThan(questionProsody.noiseWDelta, 0.0)
         XCTAssertLessThan(ellipsisProsody.speedMultiplier, 1.0)
 
-        XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v5"))
-        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v5-studio")
+        XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v6"))
+        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v6-broadcaster")
         XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v3-kaldi")
 
         // 3. Compact, Crisp, Restrained-Bloom Metal GPU Visualizers (24 Presets, 8 Palettes)
@@ -16246,7 +16246,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(EHentaiNativeGalleryResolver.isQuota509Image("https://ehgt.org/g/509.gif"))
         XCTAssertFalse(EHentaiNativeGalleryResolver.isQuota509Image("https://abcd.hath.network/h/xyz/001.jpg"))
 
-        // 2. TTS Newline/Paragraph Breaks, Chapter Headings, Natural Comma Continuity & Dialogue Modulation
+        // 2. Vietnamese Broadcaster Newline/Paragraph Breaks, Chapter Headings, Natural Comma Continuity & Dialogue Modulation
         let multiLineStory = """
         Chương 12: Cơn mưa đầu mùa
         Trời đã sẩm tối, những giọt mưa bắt đầu rơi.
@@ -16255,18 +16255,18 @@ final class MeineLogicTests: XCTestCase {
         """
         let richClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
             multiLineStory,
-            maxChars: 145,
-            firstClauseMaxChars: 90,
+            maxChars: 175,
+            firstClauseMaxChars: 115,
             dialogueModulation: true,
-            trailingParagraphPauseMs: 460
+            trailingParagraphPauseMs: 680
         )
         XCTAssertGreaterThanOrEqual(richClauses.count, 4)
         XCTAssertTrue(richClauses[0].isHeading, "Chapter title must be flagged as heading")
-        XCTAssertEqual(richClauses[0].pauseMs, 500, "Chapter heading followed by single newline should pause 500ms")
+        XCTAssertEqual(richClauses[0].pauseMs, 640, "Chapter heading followed by single newline should pause 640ms")
         XCTAssertEqual(richClauses[1].clause, "Trời đã sẩm tối, những giọt mưa bắt đầu rơi.", "Short/medium sentence with comma must stay fluid and unbroken")
-        XCTAssertEqual(richClauses[1].pauseMs, 560, "Blank line paragraph break (\\n\\n) must pause 560ms")
+        XCTAssertEqual(richClauses[1].pauseMs, 680, "Blank line paragraph break (\\n\\n) must pause 680ms")
         XCTAssertTrue(richClauses.contains(where: { $0.isDialogue && $0.clause.contains("tiếng gió không?") }), "Quoted speech must be tagged as dialogue")
-        XCTAssertEqual(richClauses.last?.pauseMs, 460, "Final clause must honor requested trailingParagraphPauseMs")
+        XCTAssertEqual(richClauses.last?.pauseMs, 680, "Final clause must honor requested trailingParagraphPauseMs")
 
         let singleNewlineClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
             "Dòng thứ nhất kết thúc ở đây.\nDòng thứ hai tiếp nối ngay sau.",
@@ -16274,14 +16274,16 @@ final class MeineLogicTests: XCTestCase {
             trailingParagraphPauseMs: 0
         )
         XCTAssertEqual(singleNewlineClauses.count, 2)
-        XCTAssertEqual(singleNewlineClauses[0].pauseMs, 430, "Single line break (\\n) must pause 430ms")
+        XCTAssertEqual(singleNewlineClauses[0].pauseMs, 480, "Single line break (\\n) must pause 480ms")
 
         let headingProsody = VietnameseIPAEngine.expressiveProsody(for: "Chương mười hai.", isDialogue: false, isHeading: true)
         let dialogueProsody = VietnameseIPAEngine.expressiveProsody(for: "Đi thôi nào!", isDialogue: true, isHeading: false)
-        XCTAssertLessThan(headingProsody.pitchCentsDelta, 0)
-        XCTAssertGreaterThan(dialogueProsody.pitchCentsDelta, 40)
+        XCTAssertEqual(headingProsody.pitchCentsDelta, 0, "Vietnamese tones must NEVER be warped by automatic phase-vocoder pitch shifts")
+        XCTAssertEqual(dialogueProsody.pitchCentsDelta, 0, "Dialogue prosody must preserve pure 6-tone Vietnamese F0 contours")
+        XCTAssertLessThan(headingProsody.speedMultiplier, 1.0)
+        XCTAssertGreaterThan(dialogueProsody.speedMultiplier, 1.0)
 
-        // 3. Studio Vocal Clarity DSP, Deterministic Silence Edge Trim & Calibrated Speed-Scaled Pauses
+        // 3. Zero-THD Transparent Mastering Filter, Soft-Consonant Edge Trim & Calibrated Speed-Scaled Pauses
         let sr = 22_050
         var paddedSignal = [Float](repeating: 0, count: sr / 2) // 500ms leading silence
         for i in 0..<(sr / 2) {
@@ -16291,17 +16293,17 @@ final class MeineLogicTests: XCTestCase {
         paddedSignal.append(contentsOf: repeatElement(Float(0), count: sr / 2)) // 500ms trailing silence
 
         let trimmed = LocalAIRuntimeEngine.trimSpeechSilenceEdges(paddedSignal, sampleRate: sr)
-        XCTAssertLessThan(trimmed.count, Int(Double(sr) * 0.65), "Excess 1000ms leading+trailing dead air must be trimmed tightly")
-        XCTAssertGreaterThan(trimmed.count, Int(Double(sr) * 0.48), "Active speech body must remain intact")
+        XCTAssertLessThan(trimmed.count, Int(Double(sr) * 0.72), "Excess 1000ms leading+trailing dead air must be trimmed cleanly")
+        XCTAssertGreaterThan(trimmed.count, Int(Double(sr) * 0.50), "Active speech body + breathing margins must remain intact")
 
         let clarified = LocalAIRuntimeEngine.applyStudioVocalClarityDSP(trimmed, sampleRate: sr)
         XCTAssertEqual(clarified.count, trimmed.count)
         XCTAssertTrue(clarified.allSatisfy { $0.isFinite })
 
-        let pause1x = LocalAIRuntimeEngine.calibratedPauseSamples(pauseMs: 360, sampleRate: sr, speed: 1.0)
-        let pauseFast = LocalAIRuntimeEngine.calibratedPauseSamples(pauseMs: 360, sampleRate: sr, speed: 1.5)
-        let pauseSlow = LocalAIRuntimeEngine.calibratedPauseSamples(pauseMs: 360, sampleRate: sr, speed: 0.75)
-        XCTAssertEqual(pause1x, Int((Double(sr) * 0.36).rounded()))
+        let pause1x = LocalAIRuntimeEngine.calibratedPauseSamples(pauseMs: 400, sampleRate: sr, speed: 1.0)
+        let pauseFast = LocalAIRuntimeEngine.calibratedPauseSamples(pauseMs: 400, sampleRate: sr, speed: 1.5)
+        let pauseSlow = LocalAIRuntimeEngine.calibratedPauseSamples(pauseMs: 400, sampleRate: sr, speed: 0.75)
+        XCTAssertEqual(pause1x, Int((Double(sr) * 0.40).rounded()))
         XCTAssertLessThan(pauseFast, pause1x)
         XCTAssertGreaterThan(pauseSlow, pause1x)
 
@@ -16311,11 +16313,95 @@ final class MeineLogicTests: XCTestCase {
             prosody: VietnameseIPAEngine.expressiveProsody(for: "Bình thường."),
             userPitchMultiplier: 1.0,
             speed: 1.0,
-            pauseMs: 360
+            pauseMs: 400
         )
-        XCTAssertTrue(polished.allSatisfy { $0.isFinite && abs($0) <= 0.99 })
+        XCTAssertTrue(polished.allSatisfy { $0.isFinite && abs($0) <= 0.95 })
         XCTAssertTrue(polished.suffix(pause1x).allSatisfy { $0 == 0 }, "Calibrated trailing pause silence must be cleanly appended")
     }
+
+    func testV6615ZeroReBroadcasterTTSMasteringAndTone7Cadence() throws {
+        // 1. ALL automatic prosody branches MUST keep pitchCentsDelta == 0 (zero AVAudioUnitTimePitch warble/rè)
+        let samples: [(String, Bool, Bool)] = [
+            ("Chương một: Khởi đầu.", false, true),
+            ("Đêm nay yên tĩnh quá...", false, false),
+            ("Ôi trời ơi, đẹp quá!", true, false),
+            ("Em có nghe thấy không?", true, false),
+            ("Anh vẫn ở ngay đây.", true, false),
+            ("Cô khẽ thở dài trong lặng lẽ.", false, false),
+            ("Bình minh dần ló rạng.", false, false)
+        ]
+        for (txt, dlg, hdg) in samples {
+            let p = VietnameseIPAEngine.expressiveProsody(for: txt, isDialogue: dlg, isHeading: hdg)
+            XCTAssertEqual(p.pitchCentsDelta, 0, "Automatic prosody must NEVER warp Vietnamese pitch for '\(txt)'")
+            XCTAssertLessThanOrEqual(p.noiseScaleDelta, 0.03, "noiseScaleDelta must stay inside buzz-free range")
+        }
+
+        // 2. Exact espeak-ng -v vi clause-final ngang tone-7 cadence (with ə1w exception & unstressed particle lookback)
+        let commaIPA = VietnameseIPAEngine.shared.phonemize("Đêm đã về khuya, con phố nhỏ vắng lặng.")
+        XCTAssertTrue(commaIPA.contains("ɗˈe1m"), "Mid-clause ngang 'đêm' must remain tone 1")
+        XCTAssertTrue(commaIPA.contains("xwˈiə7,"), "Pre-comma ngang 'khuya,' must resolve to broadcaster cadence tone 7")
+
+        let periodIPA = VietnameseIPAEngine.shared.phonemize("Mưa rơi bên hiên.")
+        XCTAssertTrue(periodIPA.contains("bˈe1n hˈiɛ7n."), "Clause-final ngang 'hiên.' must resolve to tone 7")
+
+        let questionIPA = VietnameseIPAEngine.shared.phonemize("Em có nghe thấy tiếng mưa rơi ngoài sân không?")
+        XCTAssertTrue(questionIPA.contains("sˈə7n xˌo1ŋ?"), "Stressed ngang before trailing unstressed 'không?' must resolve to tone 7")
+
+        let exceptionIPA = VietnameseIPAEngine.shared.phonemize("Không sao đâu.")
+        XCTAssertTrue(exceptionIPA.contains("ɗˈə1w."), "Diphthong ə1w ('đâu') must preserve tone 1 matching espeak-ng")
+
+        // 3. Linear peak-safe 0% THD mastering (high-amplitude sine must stay <= 0.88 linearly with zero tanh saturation)
+        let sr = 22_050
+        var loudSine = [Float](repeating: 0, count: sr / 4)
+        for i in loudSine.indices {
+            loudSine[i] = 0.72 * sin(2 * Float.pi * 300 * Float(i) / Float(sr))
+        }
+        let mastered = LocalAIRuntimeEngine.polishSynthesizedClausePCM(
+            loudSine,
+            sampleRate: sr,
+            prosody: VietnameseIPAEngine.expressiveProsody(for: "Tuyệt vời quá!", isDialogue: true),
+            userPitchMultiplier: 1.0,
+            speed: 1.0,
+            pauseMs: 0,
+            applyClarityDSP: false
+        )
+        let maxAbs = mastered.map(abs).max() ?? 0
+        XCTAssertLessThanOrEqual(maxAbs, 0.885, "Linear peak-safe mastering must cap peaks cleanly at 0.88 without tanh distortion")
+        XCTAssertGreaterThan(maxAbs, 0.12, "Mastered signal must remain comfortably audible")
+
+        // 4. Mai Linh Vietnamese Broadcaster voice integration in TTSVN catalog
+        XCTAssertEqual(LocalAIModelCatalog.canonicalTTSVNVoiceID(for: "mai_linh"), "mai_linh")
+        let maiURLs = LocalAIModelCatalog.ttsvnDownloadURLs(for: "mai_linh")
+        XCTAssertTrue(maiURLs.onnxURL.contains("beyoru/MaiLinh-TTS-CoreML"))
+        XCTAssertTrue(maiURLs.onnxURL.hasSuffix("mailinh250626.onnx"))
+        XCTAssertTrue(maiURLs.jsonURL.hasSuffix("mailinh250626.onnx.json"))
+
+        // 5. Transparent lookahead studio noise-floor expander: silences -42 dB inter-syllable hiss while leaving speech untouched
+        var speechWithHiss = [Float](repeating: 0, count: sr) // 1.0s at 22.05 kHz
+        for i in 0..<sr {
+            // Active speech burst in [0.20s .. 0.60s], subtle -42 dBFS hiss across quiet gaps
+            let hiss: Float = 0.008 * sin(2 * Float.pi * 4100 * Float(i) / Float(sr))
+            if i >= sr / 5 && i < (sr * 3) / 5 {
+                speechWithHiss[i] = 0.35 * sin(2 * Float.pi * 240 * Float(i) / Float(sr)) + hiss
+            } else {
+                speechWithHiss[i] = hiss
+            }
+        }
+        let expanded = LocalAIRuntimeEngine.applyTransparentNoiseFloorExpander(speechWithHiss, sampleRate: sr)
+        XCTAssertEqual(expanded.count, speechWithHiss.count)
+        let activeSliceBefore = speechWithHiss[(sr / 4)..<(sr / 2)]
+        let activeSliceAfter = expanded[(sr / 4)..<(sr / 2)]
+        let peakBefore = activeSliceBefore.map(abs).max() ?? 1
+        let peakAfter = activeSliceAfter.map(abs).max() ?? 0
+        XCTAssertGreaterThan(peakAfter / peakBefore, 0.98, "Expander must leave active voiced speech at unity gain (0% loss)")
+
+        let quietTailBefore = speechWithHiss[(sr * 4 / 5)..<sr]
+        let quietTailAfter = expanded[(sr * 4 / 5)..<sr]
+        let rmsBefore = sqrt(quietTailBefore.reduce(0.0) { $0 + Double($1 * $1) } / Double(quietTailBefore.count))
+        let rmsAfter = sqrt(quietTailAfter.reduce(0.0) { $0 + Double($1 * $1) } / Double(quietTailAfter.count))
+        XCTAssertLessThan(rmsAfter, rmsBefore * 0.35, "Expander must strongly attenuate quiet inter-syllable hiss (-10+ dB)")
+    }
 }
+
 
 

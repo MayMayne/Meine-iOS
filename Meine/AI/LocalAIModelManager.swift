@@ -114,8 +114,10 @@ enum LocalAIModelCatalog {
     ]
 
     static let ttsvnBaseURL = "https://huggingface.co/dinhphuongvn/ttsvn/resolve/main"
+    static let maiLinhBaseURL = "https://huggingface.co/beyoru/MaiLinh-TTS-CoreML/resolve/main/Mai%20Linh"
 
     static let ttsvnVoices: [(id: String, displayName: String)] = [
+        ("mai_linh", "Mai Linh (Nữ Phát thanh viên)"),
         ("viet_thao", "Việt Thảo (Nam trầm)"),
         ("ngoc_huyen_new", "Ngọc Huyền (Nữ Bắc)"),
         ("ban_mai", "Ban Mai (Nữ chuẩn)"),
@@ -134,6 +136,21 @@ enum LocalAIModelCatalog {
         ("tai_an", "Tài An"),
         ("thien_tam", "Thiện Tâm")
     ]
+
+    nonisolated static func ttsvnDownloadURLs(for voiceID: String) -> (onnxURL: String, jsonURL: String, expectedBytes: Int64) {
+        if voiceID == "mai_linh" {
+            return (
+                "\(maiLinhBaseURL)/mailinh250626.onnx",
+                "\(maiLinhBaseURL)/mailinh250626.onnx.json",
+                63_516_050
+            )
+        }
+        return (
+            "\(ttsvnBaseURL)/\(voiceID).onnx",
+            "\(ttsvnBaseURL)/\(voiceID).onnx.json",
+            63_516_050
+        )
+    }
 
     static let studio5BaseURL = "https://huggingface.co/CakeByVPBank/piper-pgl-v4-vi_VN-version39_epoch39/resolve/main"
 
@@ -162,14 +179,14 @@ enum LocalAIModelCatalog {
 
     static let voicePacksCDNBaseURL = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/ai-voices"
     static let voicePacksRawFallbackBaseURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/ai-voices"
-    static let voicePacksReleaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v5"
+    static let voicePacksReleaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v6"
 
     /// Strictly on-demand downloadable standalone neural TTS voice models hosted outside the IPA (Giọng Meine).
     static let downloadableVoicePacks: [LocalAIVoicePack] = [
         LocalAIVoicePack(
             id: "voice-tiktok-vi",
             displayName: "Nắng",
-            subtitle: "Studio v5 · Giọng nữ trong trẻo diễn cảm · 22k/24k Offline",
+            subtitle: "Studio v6 · Giọng phát thanh viên nữ trong trẻo không rè · 22k/24k Offline",
             language: "vi",
             gender: "female",
             refText: "Tất cả đều phải tự tranh, tự đoạt và giành lấy. Đừng vì một chút gió sương mà lung lay.",
@@ -185,7 +202,7 @@ enum LocalAIModelCatalog {
         LocalAIVoicePack(
             id: "voice-nomadland-vi",
             displayName: "Mưa",
-            subtitle: "Studio v5 · Giọng nữ trầm ấm tự sự · 22k/24k Offline",
+            subtitle: "Studio v6 · Giọng phát thanh viên nữ trầm ấm không rè · 22k/24k Offline",
             language: "vi",
             gender: "female",
             refText: "Để lại những ấn tượng sâu sắc trong lòng người đọc. Trong đó có câu chuyện về một người phụ nữ sáu mươi tuổi.",
@@ -761,7 +778,7 @@ final class LocalAIModelManager {
         customVoicePacksRootURL.appendingPathComponent(voiceID, isDirectory: true)
     }
 
-    nonisolated static let standaloneVoiceModelVersion = "v5-studio"
+    nonisolated static let standaloneVoiceModelVersion = "v6-broadcaster"
     nonisolated static let vieneuVoiceEmbeddingVersion = "v3-kaldi"
 
     nonisolated static func voicePackStandaloneONNXPaths(for voiceID: String) -> (onnx: URL, json: URL) {
@@ -784,7 +801,7 @@ final class LocalAIModelManager {
               onnxSize > 10_000_000, jsonSize > 256 else {
             return false
         }
-        // Automatically invalidate legacy v1/v2/v3/v4 checkpoints on built-in Nắng/Mưa packs so clients upgrade seamlessly to Studio v5.
+        // Automatically invalidate legacy v1-v5 checkpoints on built-in Nắng/Mưa packs so clients upgrade seamlessly to Studio v6 Broadcaster.
         let isBuiltInStandalone = LocalAIModelCatalog.downloadableVoicePacks.contains(where: { $0.id == voiceID && $0.isStandaloneNeuralModel })
         if isBuiltInStandalone {
             if let marker = try? String(contentsOf: voicePackModelVersionURL(for: voiceID), encoding: .utf8)
@@ -793,7 +810,7 @@ final class LocalAIModelManager {
                 return true
             }
             if let cfgText = try? String(contentsOf: paths.json, encoding: .utf8),
-               cfgText.contains("v5-studio") {
+               cfgText.contains("v6-broadcaster") {
                 return true
             }
             return false
@@ -1171,9 +1188,10 @@ final class LocalAIModelManager {
             defer { voiceDownloadTasks[voiceID] = nil }
             let fm = FileManager.default
             let dir = Self.packDirectory(for: "ttsvn-vi-starter")
+            let urls = LocalAIModelCatalog.ttsvnDownloadURLs(for: voiceID)
             let files: [(rel: String, url: String, expected: Int64)] = [
-                ("\(voiceID).onnx.json", "\(LocalAIModelCatalog.ttsvnBaseURL)/\(voiceID).onnx.json", 4_800),
-                ("\(voiceID).onnx", "\(LocalAIModelCatalog.ttsvnBaseURL)/\(voiceID).onnx", 63_516_050)
+                ("\(voiceID).onnx.json", urls.jsonURL, 4_800),
+                ("\(voiceID).onnx", urls.onnxURL, urls.expectedBytes)
             ]
             do {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1952,9 +1970,9 @@ struct LocalAIModelsView: View {
             korvaVoicesSection(manager)
             customVoicePacksSection(manager)
 
-            Section("Thư viện 17 Giọng TTSVN (Tải lẻ 63.5 MB / giọng)") {
+            Section("Thư viện \(LocalAIModelCatalog.ttsvnVoices.count) Giọng Phát Thanh & TTSVN (Tải lẻ ~63.5 MB)") {
                 DisclosureGroup(
-                    "Quản lý 17 giọng thuyết minh TTSVN (\(manager.installedTTSVNVoiceIDs.count)/17 đã cài)",
+                    "Quản lý \(LocalAIModelCatalog.ttsvnVoices.count) giọng đọc (\(manager.installedTTSVNVoiceIDs.count)/\(LocalAIModelCatalog.ttsvnVoices.count) đã cài)",
                     isExpanded: $showAllTTSVNVoices
                 ) {
                     ForEach(LocalAIModelCatalog.ttsvnVoices, id: \.id) { voice in
