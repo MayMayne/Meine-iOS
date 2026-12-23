@@ -1,0 +1,67 @@
+name: Publish Novel BGM Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Staging branch containing mastered CC0 instrumental BGM .m4a tracks & bgm_manifest.json"
+        required: false
+        default: "novel-bgm-staging"
+        type: string
+      tag:
+        description: "Release tag for novel BGM assets"
+        required: false
+        default: "meine-novel-bgm-v1"
+        type: string
+      title:
+        description: "Release title"
+        required: false
+        default: "Meine Novel Instrumental BGM v1 (11 Genres × 3 CC0 Tracks)"
+        type: string
+      notes:
+        description: "Release notes"
+        required: false
+        default: "33 mastered CC0-1.0 instrumental background music tracks (96 kbps AAC, -22 LUFS, seamless loop fades) across 11 Vietnamese novel genres for Meine Novel TTS."
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-bgm:
+    name: Publish Novel Instrumental BGM Assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout staging branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+
+      - name: Verify BGM assets
+        run: |
+          set -euo pipefail
+          ls -lh bgm_*.m4a bgm_manifest.json
+          COUNT=$(ls -1 bgm_*.m4a | wc -l)
+          echo "Verified $COUNT BGM tracks"
+          test "$COUNT" -eq 33
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          shopt -s nullglob
+          ASSETS=(bgm_*.m4a bgm_manifest.json)
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "${{ github.repository }}"
+            gh release edit "$TAG" --title "${{ inputs.title }}" --notes "${{ inputs.notes }}" --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "${{ github.repository }}" \
+              --target main \
+              --title "${{ inputs.title }}" \
+              --notes "${{ inputs.notes }}"
+          fi

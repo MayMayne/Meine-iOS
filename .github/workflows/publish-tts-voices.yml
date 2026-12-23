@@ -11,17 +11,17 @@ on:
       tag:
         description: "Release tag for standalone voice assets"
         required: false
-        default: "meine-tts-voices-v2"
+        default: "meine-tts-voices-v7"
         type: string
       title:
         description: "Release title"
         required: false
-        default: "Meine Neural TTS Voices v2 Studio — Nắng & Mưa (Zero-Buzz Standalone ONNX)"
+        default: "Meine Neural TTS Voices v7 Podcast Studio — Nắng, Mưa & ducisreal"
         type: string
       notes:
         description: "Release notes"
         required: false
-        default: "Studio v2 fine-tuned Piper 1.5 VITS Vietnamese neural TTS models (22.05 kHz Offline, Resemble-Enhance denoised dataset, frozen HiFi-GAN vocoder & phoneme encoder, natural expressive scales 0.667/0.8)."
+        default: "Studio v7 Vietnamese neural TTS voices (22.05 kHz Offline) trained on clean modern Vietnamese Piper1-GPL base with 48 kHz VieNeu-TTS v3 Turbo podcast curation: Nắng, Mưa, and ducisreal."
         type: string
 
 permissions:
@@ -42,7 +42,7 @@ jobs:
       - name: Verify ONNX assets
         run: |
           set -euo pipefail
-          ls -lh meine_nang.onnx meine_nang.onnx.json meine_mua.onnx meine_mua.onnx.json
+          ls -lh meine_*.onnx meine_*.onnx.json
 
       - name: Create or update GitHub Release
         env:
@@ -50,7 +50,12 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag }}"
-          ASSETS=(meine_nang.onnx meine_nang.onnx.json meine_mua.onnx meine_mua.onnx.json)
+          shopt -s nullglob
+          ASSETS=(meine_*.onnx meine_*.onnx.json)
+          if [ "${#ASSETS[@]}" -lt 4 ]; then
+            echo "ERROR: expected at least 4 ONNX/JSON voice assets, found ${#ASSETS[@]}"
+            exit 1
+          fi
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "${{ github.repository }}"
             gh release edit "$TAG" --title "${{ inputs.title }}" --notes "${{ inputs.notes }}" --repo "${{ github.repository }}"
