@@ -15841,8 +15841,8 @@ final class MeineLogicTests: XCTestCase {
         // 6. Giọng Meine v4 Studio release URLs & Studio 5 257h BigVGAN-Snake pack catalog routing
         let nang = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-tiktok-vi" })
         let mua = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-nomadland-vi" })
-        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v4") == true)
-        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v4") == true)
+        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v5") == true)
+        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v5") == true)
         XCTAssertTrue(nang?.onnxModelURL?.hasSuffix("/meine_nang.onnx") == true)
         XCTAssertTrue(mua?.onnxModelURL?.hasSuffix("/meine_mua.onnx") == true)
 
@@ -15989,8 +15989,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertGreaterThan(questionProsody.noiseWDelta, 0.0)
         XCTAssertLessThan(ellipsisProsody.speedMultiplier, 1.0)
 
-        XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v4"))
-        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v4-studio")
+        XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v5"))
+        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v5-studio")
         XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v3-kaldi")
 
         // 3. Compact, Crisp, Restrained-Bloom Metal GPU Visualizers (24 Presets, 8 Palettes)
@@ -16189,6 +16189,132 @@ final class MeineLogicTests: XCTestCase {
         let lyricifyLines = LyricParser.parseLyricifyLines("[type:LyricifyLines]\n[offset:+500]\n[10000,14000]Hello world")
         XCTAssertEqual(lyricifyLines.count, 1)
         XCTAssertEqual(lyricifyLines[0].time, 9.5, accuracy: 0.01)
+    }
+
+    func testV6614EHentaiLazyResolverAndTTSNaturalPausingClarity() throws {
+        // 1. E-Hentai Instant Lazy Page URL Round-Trip & Native HTML/Quota Parsers
+        let desc = HentaiParkLazyPageDescriptor(
+            sourceKey: "ehentai",
+            workID: "https://e-hentai.org/g/3772202/abcdef0123/",
+            chapterID: "https://e-hentai.org/g/3772202/abcdef0123/",
+            index: 12,
+            token: "12",
+            jmSegments: 1,
+            scriptURL: "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/sources/ehentai.js",
+            headers: ["Referer": "https://e-hentai.org/g/3772202/abcdef0123/"]
+        )
+        let lazyURL = try XCTUnwrap(HentaiParkUpstreamEngine.makeLazyComicPageURL(desc))
+        XCTAssertTrue(HentaiParkUpstreamEngine.isLazyComicPageURL(lazyURL))
+        let decodedDesc = try XCTUnwrap(HentaiParkUpstreamEngine.parseLazyComicPageURL(lazyURL))
+        XCTAssertEqual(decodedDesc, desc)
+        XCTAssertFalse(HentaiParkUpstreamEngine.isLazyComicPageURL("https://example.com/page1.jpg"))
+
+        let gRef = try XCTUnwrap(EHentaiNativeGalleryResolver.parseGalleryRef(from: "https://e-hentai.org/g/3772202/a1b2c3d4e5/"))
+        XCTAssertEqual(gRef.gid, 3772202)
+        XCTAssertEqual(gRef.token, "a1b2c3d4e5")
+        XCTAssertEqual(gRef.base, "https://e-hentai.org")
+
+        let compactRef = try XCTUnwrap(EHentaiNativeGalleryResolver.parseGalleryRef(from: "3772202/a1b2c3d4e5"))
+        XCTAssertEqual(compactRef.gid, 3772202)
+        XCTAssertEqual(compactRef.token, "a1b2c3d4e5")
+
+        let sampleGalleryHTML = """
+        <html><body>
+        <table><tr><td class="gdt1">Length:</td><td class="gdt2">531 pages</td></tr></table>
+        <div id="gdt">
+          <a href="https://e-hentai.org/s/11111aaaa0/3772202-1">p1</a>
+          <a href="https://e-hentai.org/s/22222bbbb0/3772202-2">p2</a>
+        </div>
+        </body></html>
+        """
+        let parsedGallery = EHentaiNativeGalleryResolver.parseGalleryHTML(sampleGalleryHTML, gid: 3772202, base: "https://e-hentai.org")
+        XCTAssertEqual(parsedGallery.totalPages, 531)
+        XCTAssertEqual(parsedGallery.pageLinks[0], "https://e-hentai.org/s/11111aaaa0/3772202-1")
+        XCTAssertEqual(parsedGallery.pageLinks[1], "https://e-hentai.org/s/22222bbbb0/3772202-2")
+
+        let sampleViewerHTML = """
+        <html><body>
+        <script>var showkey="k9876543210";</script>
+        <img id="img" src="https://abcd.hath.network:443/h/xyz/keystamp=123/001.jpg" />
+        <a id="loadfail" onclick="return nl('55667-889900')">Reload</a>
+        </body></html>
+        """
+        let parsedViewer = EHentaiNativeGalleryResolver.parseSingleViewerHTML(sampleViewerHTML)
+        XCTAssertEqual(parsedViewer.url, "https://abcd.hath.network:443/h/xyz/keystamp=123/001.jpg")
+        XCTAssertEqual(parsedViewer.showkey, "k9876543210")
+        XCTAssertEqual(parsedViewer.nl, "55667-889900")
+        XCTAssertTrue(EHentaiNativeGalleryResolver.isQuota509Image("https://ehgt.org/g/509.gif"))
+        XCTAssertFalse(EHentaiNativeGalleryResolver.isQuota509Image("https://abcd.hath.network/h/xyz/001.jpg"))
+
+        // 2. TTS Newline/Paragraph Breaks, Chapter Headings, Natural Comma Continuity & Dialogue Modulation
+        let multiLineStory = """
+        Chương 12: Cơn mưa đầu mùa
+        Trời đã sẩm tối, những giọt mưa bắt đầu rơi.
+
+        Cô khẽ nhìn anh rồi nói: "Cậu có nghe thấy tiếng gió không?"
+        """
+        let richClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            multiLineStory,
+            maxChars: 145,
+            firstClauseMaxChars: 90,
+            dialogueModulation: true,
+            trailingParagraphPauseMs: 460
+        )
+        XCTAssertGreaterThanOrEqual(richClauses.count, 4)
+        XCTAssertTrue(richClauses[0].isHeading, "Chapter title must be flagged as heading")
+        XCTAssertEqual(richClauses[0].pauseMs, 500, "Chapter heading followed by single newline should pause 500ms")
+        XCTAssertEqual(richClauses[1].clause, "Trời đã sẩm tối, những giọt mưa bắt đầu rơi.", "Short/medium sentence with comma must stay fluid and unbroken")
+        XCTAssertEqual(richClauses[1].pauseMs, 560, "Blank line paragraph break (\\n\\n) must pause 560ms")
+        XCTAssertTrue(richClauses.contains(where: { $0.isDialogue && $0.clause.contains("tiếng gió không?") }), "Quoted speech must be tagged as dialogue")
+        XCTAssertEqual(richClauses.last?.pauseMs, 460, "Final clause must honor requested trailingParagraphPauseMs")
+
+        let singleNewlineClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            "Dòng thứ nhất kết thúc ở đây.\nDòng thứ hai tiếp nối ngay sau.",
+            dialogueModulation: true,
+            trailingParagraphPauseMs: 0
+        )
+        XCTAssertEqual(singleNewlineClauses.count, 2)
+        XCTAssertEqual(singleNewlineClauses[0].pauseMs, 430, "Single line break (\\n) must pause 430ms")
+
+        let headingProsody = VietnameseIPAEngine.expressiveProsody(for: "Chương mười hai.", isDialogue: false, isHeading: true)
+        let dialogueProsody = VietnameseIPAEngine.expressiveProsody(for: "Đi thôi nào!", isDialogue: true, isHeading: false)
+        XCTAssertLessThan(headingProsody.pitchCentsDelta, 0)
+        XCTAssertGreaterThan(dialogueProsody.pitchCentsDelta, 40)
+
+        // 3. Studio Vocal Clarity DSP, Deterministic Silence Edge Trim & Calibrated Speed-Scaled Pauses
+        let sr = 22_050
+        var paddedSignal = [Float](repeating: 0, count: sr / 2) // 500ms leading silence
+        for i in 0..<(sr / 2) {
+            let t = Float(i) / Float(sr)
+            paddedSignal.append(0.08 * sin(2 * Float.pi * 440 * t) + 0.04 * sin(2 * Float.pi * 3400 * t))
+        }
+        paddedSignal.append(contentsOf: repeatElement(Float(0), count: sr / 2)) // 500ms trailing silence
+
+        let trimmed = LocalAIRuntimeEngine.trimSpeechSilenceEdges(paddedSignal, sampleRate: sr)
+        XCTAssertLessThan(trimmed.count, Int(Double(sr) * 0.65), "Excess 1000ms leading+trailing dead air must be trimmed tightly")
+        XCTAssertGreaterThan(trimmed.count, Int(Double(sr) * 0.48), "Active speech body must remain intact")
+
+        let clarified = LocalAIRuntimeEngine.applyStudioVocalClarityDSP(trimmed, sampleRate: sr)
+        XCTAssertEqual(clarified.count, trimmed.count)
+        XCTAssertTrue(clarified.allSatisfy { $0.isFinite })
+
+        let pause1x = LocalAIRuntimeEngine.calibratedPauseSamples(pauseMs: 360, sampleRate: sr, speed: 1.0)
+        let pauseFast = LocalAIRuntimeEngine.calibratedPauseSamples(pauseMs: 360, sampleRate: sr, speed: 1.5)
+        let pauseSlow = LocalAIRuntimeEngine.calibratedPauseSamples(pauseMs: 360, sampleRate: sr, speed: 0.75)
+        XCTAssertEqual(pause1x, Int((Double(sr) * 0.36).rounded()))
+        XCTAssertLessThan(pauseFast, pause1x)
+        XCTAssertGreaterThan(pauseSlow, pause1x)
+
+        let polished = LocalAIRuntimeEngine.polishSynthesizedClausePCM(
+            paddedSignal,
+            sampleRate: sr,
+            prosody: VietnameseIPAEngine.expressiveProsody(for: "Bình thường."),
+            userPitchMultiplier: 1.0,
+            speed: 1.0,
+            pauseMs: 360
+        )
+        XCTAssertTrue(polished.allSatisfy { $0.isFinite && abs($0) <= 0.99 })
+        XCTAssertTrue(polished.suffix(pause1x).allSatisfy { $0 == 0 }, "Calibrated trailing pause silence must be cleanly appended")
     }
 }
 

@@ -1185,7 +1185,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         return obj
     }
 
-    /// Swift 6 Sendable wrapper for parallel comic page token resolution.
+    /// Swift 6 Sendable wrapper for comic page token resolution (supports retry > 0 for E-Hentai `nl` server hop).
     func resolveImageToken(
         key: String,
         scriptURL: String,
@@ -1193,14 +1193,15 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         chapterID: String,
         index: Int,
         token: String,
-        timeoutSeconds: TimeInterval = 8.0
+        retry: Int = 0,
+        timeoutSeconds: TimeInterval = 12.0
     ) async -> (url: String, headers: [String: String]?)? {
         guard !Task.isCancelled,
               let rResp = await invoke(
             key: key,
             scriptURL: scriptURL,
             path: "resolveImage",
-            args: [["id": workID, "chapterId": chapterID, "index": index, "token": token, "retry": 0]],
+            args: [["id": workID, "chapterId": chapterID, "index": index, "token": token, "retry": retry]],
             timeoutSeconds: timeoutSeconds
         ),
               (rResp["ok"] as? Bool) == true,
@@ -2524,7 +2525,7 @@ enum HentaiParkUpstreamEngine {
         let chapterID = parsed.subID
         let scriptURL = parsed.scriptURL
 
-        if let nativePages = await tryFastNativeComicPages(key: key, workID: workID) {
+        if let nativePages = await tryFastNativeComicPages(key: key, workID: workID, chapterID: chapterID, scriptURL: scriptURL) {
             return nativePages
         }
 
@@ -2550,16 +2551,7 @@ enum HentaiParkUpstreamEngine {
             return []
         }
 
-        struct RawPageDescriptor: Sendable {
-            let index: Int
-            let directURL: String?
-            let headers: [String: String]?
-            let token: String?
-            let jmSegments: Int
-        }
-
         var orderedSlots = Array<String?>(repeating: nil, count: rawPages.count)
-        var tokenDescriptors: [RawPageDescriptor] = []
         for (idx, p) in rawPages.enumerated() {
             let direct = ((p["url"] as? String) ?? (p["src"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let direct, !direct.isEmpty {
@@ -2571,65 +2563,17 @@ enum HentaiParkUpstreamEngine {
                           (transform["type"] as? String) == "unscramble-strips" else { return 0 }
                     return (transform["segments"] as? Int) ?? Int(stringVal(transform["segments"]) ?? "") ?? 0
                 }()
-                tokenDescriptors.append(RawPageDescriptor(
+                let desc = HentaiParkLazyPageDescriptor(
+                    sourceKey: key,
+                    workID: workID,
+                    chapterID: chapterID,
                     index: idx,
-                    directURL: nil,
-                    headers: p["headers"] as? [String: String],
                     token: token,
-                    jmSegments: segs
-                ))
-            }
-        }
-
-        if !tokenDescriptors.isEmpty {
-            let resolvedTokens: [(Int, String, [String: String]?, Int)] = await withTaskGroup(of: (Int, String, [String: String]?, Int)?.self) { group in
-                let maxConcurrent = 6
-                var nextPos = 0
-                func enqueueNext() {
-                    guard !Task.isCancelled, nextPos < tokenDescriptors.count else { return }
-                    let desc = tokenDescriptors[nextPos]
-                    nextPos += 1
-                    guard let tok = desc.token else { return }
-                    group.addTask {
-                        guard !Task.isCancelled else { return nil }
-                        if let resolved = await host.resolveImageToken(
-                            key: key,
-                            scriptURL: scriptURL,
-                            workID: workID,
-                            chapterID: chapterID,
-                            index: desc.index,
-                            token: tok,
-                            timeoutSeconds: 8.0
-                        ) {
-                            return (desc.index, resolved.url, resolved.headers ?? desc.headers, desc.jmSegments)
-                        }
-                        return nil
-                    }
-                }
-                for _ in 0..<min(maxConcurrent, tokenDescriptors.count) {
-                    if Task.isCancelled { break }
-                    enqueueNext()
-                }
-                var collected: [(Int, String, [String: String]?, Int)] = []
-                collected.reserveCapacity(tokenDescriptors.count)
-                for await item in group {
-                    if Task.isCancelled {
-                        group.cancelAll()
-                        break
-                    }
-                    if let item { collected.append(item) }
-                    enqueueNext()
-                }
-                return collected
-            }
-            if Task.isCancelled { return [] }
-
-            for (idx, resolvedURL, hdrs, jmSegments) in resolvedTokens where orderedSlots.indices.contains(idx) {
-                registerHeadersIfPresent(hdrs ?? defaultHeaders, forURL: resolvedURL)
-                let finalURL = jmSegments > 1
-                    ? CuuTruyenDRMDescrambler.attachDRM("jm_strips:\(jmSegments)", to: resolvedURL)
-                    : resolvedURL
-                orderedSlots[idx] = finalURL
+                    jmSegments: segs,
+                    scriptURL: scriptURL,
+                    headers: (p["headers"] as? [String: String]) ?? (defaultHeaders.isEmpty ? nil : defaultHeaders)
+                )
+                orderedSlots[idx] = makeLazyComicPageURL(desc)
             }
         }
 
@@ -3306,8 +3250,38 @@ enum HentaiParkUpstreamEngine {
         }
     }
 
-    private static func tryFastNativeComicPages(key: String, workID: String) async -> [String]? {
-        guard key.lowercased() == "nhentai",
+    private static func tryFastNativeComicPages(key: String, workID: String, chapterID: String, scriptURL: String) async -> [String]? {
+        let lowKey = key.lowercased()
+        if lowKey == "ehentai" {
+            if let count = await EHentaiNativeGalleryResolver.shared.fetchGalleryPageCountAndPrewarm(workID: workID),
+               count > 0 {
+                let defaultHdrs = [
+                    "Referer": "https://e-hentai.org/",
+                    "User-Agent": LiveMangaSourceEngine.browserUA
+                ]
+                var out: [String] = []
+                out.reserveCapacity(count)
+                for idx in 0..<count {
+                    let desc = HentaiParkLazyPageDescriptor(
+                        sourceKey: key,
+                        workID: workID,
+                        chapterID: chapterID,
+                        index: idx,
+                        token: "\(idx)",
+                        jmSegments: 0,
+                        scriptURL: scriptURL,
+                        headers: defaultHdrs
+                    )
+                    if let lazyURL = makeLazyComicPageURL(desc) {
+                        out.append(lazyURL)
+                    }
+                }
+                return out.isEmpty ? nil : out
+            }
+            return nil
+        }
+
+        guard lowKey == "nhentai",
               let url = URL(string: "https://nhentai.net/api/gallery/\(workID)") else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
@@ -3519,6 +3493,439 @@ enum HentaiParkUpstreamEngine {
         if let i = raw as? Int { return "\(i)" }
         if let n = raw as? NSNumber { return n.stringValue }
         return nil
+    }
+
+    // MARK: - Lazy Comic Page URL Scheme (`meine-hp-page://`)
+
+    static let lazyComicPageSchemePrefix = "meine-hp-page://"
+
+    static func isLazyComicPageURL(_ raw: String) -> Bool {
+        raw.hasPrefix(lazyComicPageSchemePrefix)
+    }
+
+    static func makeLazyComicPageURL(_ descriptor: HentaiParkLazyPageDescriptor) -> String? {
+        guard let data = try? JSONEncoder().encode(descriptor) else { return nil }
+        let b64 = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return lazyComicPageSchemePrefix + b64
+    }
+
+    static func parseLazyComicPageURL(_ raw: String) -> HentaiParkLazyPageDescriptor? {
+        guard isLazyComicPageURL(raw) else { return nil }
+        var b64 = String(raw.dropFirst(lazyComicPageSchemePrefix.count))
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem != 0 { b64 += String(repeating: "=", count: 4 - rem) }
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return try? JSONDecoder().decode(HentaiParkLazyPageDescriptor.self, from: data)
+    }
+
+    /// Resolves a `meine-hp-page://` virtual URL into a direct downloadable image URL (plus optional `#drm=` suffix)
+    /// and registers required HTTP headers on `CloudHTTPAuthRegistry`.
+    static func resolveLazyComicPageURL(_ raw: String, retry: Int = 0) async -> String? {
+        guard let desc = parseLazyComicPageURL(raw) else { return nil }
+        return await HentaiParkLazyPageResolver.shared.resolve(descriptor: desc, rawKey: raw, retry: retry)
+    }
+
+    fileprivate static func registerResolvedHeaders(_ headers: [String: String], forURL rawURL: String) {
+        registerHeadersIfPresent(headers, forURL: rawURL)
+    }
+}
+
+struct HentaiParkLazyPageDescriptor: Codable, Hashable, Sendable {
+    var sourceKey: String
+    var workID: String
+    var chapterID: String
+    var index: Int
+    var token: String
+    var jmSegments: Int
+    var scriptURL: String
+    var headers: [String: String]?
+}
+
+/// High-speed, rate-limit-safe native Swift resolver for E-Hentai / ExHentai galleries.
+/// Avoids blocking on 500+ page galleries upfront, injects `Cookie: nw=1` to bypass Content Warning gates,
+/// caches gallery index pages + `showkey` + `nl` tokens, and auto-hops nodes on retry.
+actor EHentaiNativeGalleryResolver {
+    static let shared = EHentaiNativeGalleryResolver()
+
+    struct GalleryRef: Hashable, Sendable {
+        var gid: Int
+        var token: String
+        var base: String // "https://e-hentai.org" or "https://exhentai.org"
+        var key: String { "\(base)/\(gid)/\(token)" }
+        var apiURL: String { base == "https://exhentai.org" ? "https://exhentai.org/api.php" : "https://api.e-hentai.org/api.php" }
+    }
+
+    private struct GalleryState {
+        var totalPages: Int = 0
+        var perPage: Int = 20
+        var loadedIndexPages: Set<Int> = []
+        var pageLinks: [Int: String] = [:] // 0-based pageIndex -> full `/s/<imgkey>/<gid>-<page>` URL
+        var showkey: String?
+        var nlByPage: [Int: String] = [:]
+    }
+
+    private var galleries: [String: GalleryState] = [:]
+    private var resolvedURLCache: [String: (url: String, headers: [String: String], ts: Date)] = [:]
+    private var lastRequestAt: Date = .distantPast
+    private let minRequestSpacing: TimeInterval = 0.24
+
+    nonisolated static func parseGalleryRef(from workID: String) -> GalleryRef? {
+        let trimmed = workID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let base: String = trimmed.lowercased().contains("exhentai.org") ? "https://exhentai.org" : "https://e-hentai.org"
+        if let rx = try? NSRegularExpression(pattern: #"(?:/g/|^)(\d+)[/_ ]([0-9a-fA-F]{10})(?:/|$)"#),
+           let m = rx.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let r1 = Range(m.range(at: 1), in: trimmed),
+           let r2 = Range(m.range(at: 2), in: trimmed),
+           let gid = Int(trimmed[r1]) {
+            return GalleryRef(gid: gid, token: String(trimmed[r2]).lowercased(), base: base)
+        }
+        return nil
+    }
+
+    nonisolated static func parseGalleryHTML(_ html: String, gid: Int, base: String) -> (totalPages: Int?, pageLinks: [Int: String]) {
+        var totalPages: Int?
+        if let rx = try? NSRegularExpression(pattern: #"Length:\s*</td>\s*<td[^>]*>\s*([\d,]+)\s+pages?\b"#, options: [.caseInsensitive, .dotMatchesLineSeparators]),
+           let m = rx.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+           let r1 = Range(m.range(at: 1), in: html) {
+            totalPages = Int(String(html[r1]).replacingOccurrences(of: ",", with: ""))
+        }
+        var links: [Int: String] = [:]
+        if let rx = try? NSRegularExpression(pattern: #"(?:https?://(?:e-hentai|exhentai)\.org)?(/s/([0-9a-fA-F]{10})/\#(gid)-(\d+))"#) {
+            let ns = html as NSString
+            for m in rx.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+                let path = ns.substring(with: m.range(at: 1))
+                let pageNumStr = ns.substring(with: m.range(at: 3))
+                if let pageNum = Int(pageNumStr), pageNum >= 1 {
+                    links[pageNum - 1] = "\(base)\(path)"
+                }
+            }
+        }
+        return (totalPages, links)
+    }
+
+    nonisolated static func parseSingleViewerHTML(_ html: String) -> (url: String?, showkey: String?, nl: String?) {
+        var imgURL: String?
+        if let rx = try? NSRegularExpression(pattern: #"<img[^>]+id=["']img["'][^>]+src=["']([^"']+)["']"#, options: [.caseInsensitive]),
+           let m = rx.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+           let r1 = Range(m.range(at: 1), in: html) {
+            imgURL = htmlUnescapeBasic(String(html[r1]))
+        } else if let rx = try? NSRegularExpression(pattern: #"<img[^>]+src=["']([^"']+)["'][^>]+id=["']img["']"#, options: [.caseInsensitive]),
+                  let m = rx.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+                  let r1 = Range(m.range(at: 1), in: html) {
+            imgURL = htmlUnescapeBasic(String(html[r1]))
+        }
+        var showkey: String?
+        if let rx = try? NSRegularExpression(pattern: #"showkey\s*=\s*["']([^"']+)["']"#),
+           let m = rx.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+           let r1 = Range(m.range(at: 1), in: html) {
+            showkey = String(html[r1])
+        }
+        var nl: String?
+        if let rx = try? NSRegularExpression(pattern: #"nl\(\s*['"]([^'"]+)['"]\s*\)"#),
+           let m = rx.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+           let r1 = Range(m.range(at: 1), in: html) {
+            nl = String(html[r1])
+        }
+        return (imgURL, showkey, nl)
+    }
+
+    nonisolated private static func htmlUnescapeBasic(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+    }
+
+    nonisolated static func isQuota509Image(_ urlString: String) -> Bool {
+        let lower = urlString.lowercased()
+        return lower.hasSuffix("/509.gif") || lower.hasSuffix("/509s.gif") || lower.contains("/img/509")
+    }
+
+    private func paceRequest() async {
+        let elapsed = Date().timeIntervalSince(lastRequestAt)
+        if elapsed < minRequestSpacing {
+            let waitNs = UInt64((minRequestSpacing - elapsed) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: waitNs)
+        }
+        lastRequestAt = Date()
+    }
+
+    private func buildRequest(url: URL, referer: String?, method: String = "GET", jsonBody: [String: Any]? = nil) -> URLRequest {
+        var req = URLRequest(url: url, timeoutInterval: 14.0)
+        req.httpMethod = method
+        req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        if let referer, !referer.isEmpty {
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        // Merge shared cookies + always include `nw=1` to bypass E-Hentai's Content Warning gate cleanly
+        var cookieMap: [String: String] = ["nw": "1"]
+        if let shared = HTTPCookieStorage.shared.cookies(for: url) {
+            for c in shared {
+                cookieMap[c.name] = c.value
+            }
+        }
+        cookieMap["nw"] = "1"
+        let cookieHeader = cookieMap.keys.sorted().compactMap { k in cookieMap[k].map { "\(k)=\($0)" } }.joined(separator: "; ")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        if let jsonBody, let bodyData = try? JSONSerialization.data(withJSONObject: jsonBody) {
+            req.httpBody = bodyData
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        }
+        CloudHTTPAuthRegistry.shared.apply(to: &req)
+        _ = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+        return req
+    }
+
+    private func loadGalleryIndexPage(ref: GalleryRef, indexPage p: Int) async -> Bool {
+        if let existing = galleries[ref.key], existing.loadedIndexPages.contains(p) { return true }
+        var urlStr = "\(ref.base)/g/\(ref.gid)/\(ref.token)/?nw=always"
+        if p > 0 { urlStr += "&p=\(p)" }
+        guard let url = URL(string: urlStr) else { return false }
+        await paceRequest()
+        if let existing = galleries[ref.key], existing.loadedIndexPages.contains(p) { return true }
+        let req = buildRequest(url: url, referer: "\(ref.base)/")
+        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let html = String(data: data, encoding: .utf8),
+              !html.isEmpty,
+              !html.contains("Your IP address has been temporarily banned") else {
+            return false
+        }
+        let parsed = Self.parseGalleryHTML(html, gid: ref.gid, base: ref.base)
+        guard !parsed.pageLinks.isEmpty || (parsed.totalPages ?? 0) > 0 else {
+            return false
+        }
+        var state = galleries[ref.key] ?? GalleryState()
+        if let total = parsed.totalPages, total > 0 {
+            state.totalPages = total
+        }
+        if p == 0 && !parsed.pageLinks.isEmpty {
+            state.perPage = max(1, parsed.pageLinks.count)
+        }
+        for (idx, link) in parsed.pageLinks {
+            state.pageLinks[idx] = link
+        }
+        state.loadedIndexPages.insert(p)
+        galleries[ref.key] = state
+        if galleries.count > 40 {
+            if let firstKey = galleries.keys.first(where: { $0 != ref.key }) {
+                galleries.removeValue(forKey: firstKey)
+            }
+        }
+        return true
+    }
+
+    func fetchGalleryPageCountAndPrewarm(workID: String) async -> Int? {
+        guard let ref = Self.parseGalleryRef(from: workID) else { return nil }
+        if let existing = galleries[ref.key], existing.totalPages > 0 {
+            return existing.totalPages
+        }
+        guard await loadGalleryIndexPage(ref: ref, indexPage: 0),
+              let state = galleries[ref.key],
+              state.totalPages > 0 else {
+            return nil
+        }
+        return state.totalPages
+    }
+
+    func resolveImageURL(workID: String, index: Int, retry: Int = 0) async -> (url: String, headers: [String: String])? {
+        guard let ref = Self.parseGalleryRef(from: workID), index >= 0 else { return nil }
+        let cacheKey = "\(ref.key)#\(index)"
+        if retry == 0,
+           let cached = resolvedURLCache[cacheKey],
+           Date().timeIntervalSince(cached.ts) < 900 {
+            return (cached.url, cached.headers)
+        }
+        if retry > 0 {
+            resolvedURLCache.removeValue(forKey: cacheKey)
+        }
+
+        if galleries[ref.key] == nil || galleries[ref.key]?.loadedIndexPages.contains(0) == false {
+            guard await loadGalleryIndexPage(ref: ref, indexPage: 0) else { return nil }
+        }
+        guard var state = galleries[ref.key] else { return nil }
+        if state.pageLinks[index] == nil {
+            let p = index / max(1, state.perPage)
+            _ = await loadGalleryIndexPage(ref: ref, indexPage: p)
+            state = galleries[ref.key] ?? state
+        }
+        guard let pageLink = state.pageLinks[index] else { return nil }
+
+        let galleryReferer = "\(ref.base)/g/\(ref.gid)/\(ref.token)/"
+        var parsedResult: (url: String?, showkey: String?, nl: String?) = (nil, nil, nil)
+        var invalidateShowkey = false
+
+        // 1) On retry > 0, prefer `?nl=<token>` to hop away from a slow/broken H@H node
+        if retry > 0, let nl = state.nlByPage[index], !nl.isEmpty {
+            let sep = pageLink.contains("?") ? "&" : "?"
+            if let nlURL = URL(string: "\(pageLink)\(sep)nl=\(nl)") {
+                await paceRequest()
+                let req = buildRequest(url: nlURL, referer: galleryReferer)
+                if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                   (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+                   let html = String(data: data, encoding: .utf8) {
+                    parsedResult = Self.parseSingleViewerHTML(html)
+                }
+            }
+        }
+
+        // 2) Fast JSON `showpage` API when showkey is cached (and retry == 0)
+        if parsedResult.url == nil,
+           retry == 0,
+           let showkey = galleries[ref.key]?.showkey ?? state.showkey, !showkey.isEmpty,
+           let apiURL = URL(string: ref.apiURL),
+           let imgKeyMatch = try? NSRegularExpression(pattern: #"/s/([0-9a-fA-F]{10})/"#)
+                .firstMatch(in: pageLink, range: NSRange(pageLink.startIndex..., in: pageLink)),
+           let keyRange = Range(imgKeyMatch.range(at: 1), in: pageLink) {
+            let imgkey = String(pageLink[keyRange])
+            let prevRef = galleries[ref.key]?.pageLinks[max(0, index - 1)] ?? state.pageLinks[max(0, index - 1)] ?? pageLink
+            await paceRequest()
+            var req = buildRequest(
+                url: apiURL,
+                referer: prevRef,
+                method: "POST",
+                jsonBody: [
+                    "method": "showpage",
+                    "gid": ref.gid,
+                    "page": index + 1,
+                    "imgkey": imgkey,
+                    "showkey": showkey
+                ]
+            )
+            req.setValue(ref.base, forHTTPHeaderField: "Origin")
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let fragment = ((obj["i3"] as? String) ?? "") + ((obj["i6"] as? String) ?? "")
+                let parsed = Self.parseSingleViewerHTML(fragment)
+                if parsed.url != nil {
+                    parsedResult = parsed
+                } else {
+                    invalidateShowkey = true
+                }
+            }
+        }
+
+        // 3) Direct single-page HTML fetch (also initializes `showkey` + `nl` for subsequent pages)
+        if parsedResult.url == nil, let pageURL = URL(string: pageLink) {
+            await paceRequest()
+            let req = buildRequest(url: pageURL, referer: galleryReferer)
+            if let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+               let html = String(data: data, encoding: .utf8) {
+                parsedResult = Self.parseSingleViewerHTML(html)
+            }
+        }
+
+        var latest = galleries[ref.key] ?? state
+        if invalidateShowkey {
+            latest.showkey = nil
+        }
+        if let sk = parsedResult.showkey, !sk.isEmpty {
+            latest.showkey = sk
+        }
+        if let nl = parsedResult.nl, !nl.isEmpty {
+            latest.nlByPage[index] = nl
+        }
+        galleries[ref.key] = latest
+
+        guard let finalURL = parsedResult.url, !finalURL.isEmpty, !Self.isQuota509Image(finalURL) else {
+            return nil
+        }
+        let imgHeaders: [String: String] = [
+            "Referer": "\(ref.base)/",
+            "User-Agent": LiveMangaSourceEngine.browserUA
+        ]
+        resolvedURLCache[cacheKey] = (finalURL, imgHeaders, Date())
+        if resolvedURLCache.count > 600 {
+            let cutoff = Date().addingTimeInterval(-600)
+            resolvedURLCache = resolvedURLCache.filter { $0.value.ts > cutoff }
+        }
+        return (finalURL, imgHeaders)
+    }
+}
+
+/// Coalesces and caches on-demand lazy resolution of `meine-hp-page://` URLs across reader pages and downloads.
+actor HentaiParkLazyPageResolver {
+    static let shared = HentaiParkLazyPageResolver()
+
+    private var cache: [String: (url: String, ts: Date)] = [:]
+    private var inFlight: [String: Task<String?, Never>] = [:]
+
+    func resolve(descriptor: HentaiParkLazyPageDescriptor, rawKey: String, retry: Int) async -> String? {
+        if retry == 0,
+           let hit = cache[rawKey],
+           Date().timeIntervalSince(hit.ts) < 900 {
+            return hit.url
+        }
+        if retry > 0 {
+            cache.removeValue(forKey: rawKey)
+        }
+        let flightKey = "\(rawKey)#r\(retry)"
+        if let existing = inFlight[flightKey] {
+            return await existing.value
+        }
+
+        let task = Task<String?, Never> {
+            let lowKey = descriptor.sourceKey.lowercased()
+            // 1) Native Swift E-Hentai / ExHentai fast path (bypasses WKWebView JS queue & Content Warning blocks)
+            if lowKey == "ehentai",
+               let native = await EHentaiNativeGalleryResolver.shared.resolveImageURL(
+                   workID: descriptor.workID,
+                   index: descriptor.index,
+                   retry: retry
+               ) {
+                HentaiParkUpstreamEngine.registerResolvedHeaders(native.headers, forURL: native.url)
+                return native.url
+            }
+
+            // 2) Generic Hentai-Park JS plugin lazy token resolution (`ehentai.js`, `jm.js`, `pica.js`, etc.)
+            let host = await MainActor.run { ParkJSRuntimeHost.shared }
+            if let resolved = await host.resolveImageToken(
+                key: descriptor.sourceKey,
+                scriptURL: descriptor.scriptURL,
+                workID: descriptor.workID,
+                chapterID: descriptor.chapterID,
+                index: descriptor.index,
+                token: descriptor.token,
+                retry: retry,
+                timeoutSeconds: 14.0
+            ) {
+                if lowKey == "ehentai" && EHentaiNativeGalleryResolver.isQuota509Image(resolved.url) {
+                    return nil
+                }
+                let hdrs = resolved.headers ?? descriptor.headers ?? [:]
+                if !hdrs.isEmpty {
+                    HentaiParkUpstreamEngine.registerResolvedHeaders(hdrs, forURL: resolved.url)
+                }
+                return descriptor.jmSegments > 1
+                    ? CuuTruyenDRMDescrambler.attachDRM("jm_strips:\(descriptor.jmSegments)", to: resolved.url)
+                    : resolved.url
+            }
+            return nil
+        }
+
+        inFlight[flightKey] = task
+        let result = await task.value
+        inFlight.removeValue(forKey: flightKey)
+        if let result, !result.isEmpty {
+            cache[rawKey] = (result, Date())
+            if cache.count > 800 {
+                let cutoff = Date().addingTimeInterval(-600)
+                cache = cache.filter { $0.value.ts > cutoff }
+            }
+        }
+        return result
     }
 }
 

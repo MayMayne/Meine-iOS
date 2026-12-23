@@ -4913,6 +4913,24 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         }
     }
 
+    /// Computes the natural pause at the end of `index` before the next spoken paragraph (0ms on final chapter paragraph).
+    private static func paragraphTrailingPauseMs(for index: Int, in paragraphs: [String]) -> Int {
+        guard paragraphs.indices.contains(index) else { return 0 }
+        let hasNextSpoken = paragraphs[(index + 1)...].contains { p in
+            let t = p.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !t.isEmpty && !t.hasPrefix("[MEINE_IMG]")
+        }
+        guard hasNextSpoken else { return 0 }
+        let trimmed = paragraphs[index].trimmingCharacters(in: .whitespacesAndNewlines)
+        if VietnameseIPAEngine.isChapterOrSectionHeading(trimmed) {
+            return 540
+        }
+        if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") {
+            return 540
+        }
+        return 460
+    }
+
     /// Strict low-priority (`highPriority: false`) sequential lookahead for Local On-Device TTS.
     /// ONLY runs AFTER the active foreground paragraph finishes all clauses — never stealing WASM CPU from the active paragraph!
     /// Prefetches upcoming paragraphs until at least ~260 characters (up to 4 short paragraphs) are buffered ahead.
@@ -4927,10 +4945,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices") || lowerBase.contains("meine-voices")
         let preferKorva = lowerModel.contains("korva") || lowerBase.contains("korva")
         let preferVieNeu = lowerModel.contains("vieneu") || lowerBase.contains("vieneu")
+        let preferStudio = lowerModel.contains("studio5") || lowerModel.contains("piper-studio") || lowerBase.contains("studio5")
         let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
         let voiceArg: String? = rawVoice.isEmpty ? nil : rawVoice
         let spd = speed
         let ptc = pitch
+        let dlgMod = dialogueModulation
         let rules = phoneticRules
         let allParas = paragraphs
 
@@ -4954,6 +4974,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                 let trimmed = allParas[idx].trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty, !trimmed.hasPrefix("[MEINE_IMG]") else { continue }
                 let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: rules)
+                let trailingPause = Self.paragraphTrailingPauseMs(for: idx, in: allParas)
                 var collected: [LocalTTSPCMClauseChunk] = []
                 do {
                     let stream = LocalAIRuntimeEngine.shared.synthesizeTTSClauseStream(
@@ -4964,7 +4985,10 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                         pitch: ptc,
                         highPriority: false,
                         preferKorva: preferKorva,
-                        preferMeineClone: preferMeineClone
+                        preferMeineClone: preferMeineClone,
+                        preferStudio: preferStudio,
+                        dialogueModulation: dlgMod,
+                        trailingParagraphPauseMs: trailingPause
                     )
                     for try await chunk in stream {
                         guard !Task.isCancelled, self.isSpeaking else { return }
@@ -5047,11 +5071,14 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                 let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices") || lowerBase.contains("meine-voices")
                 let preferKorva = lowerModel.contains("korva") || lowerBase.contains("korva")
                 let preferVieNeu = lowerModel.contains("vieneu") || lowerBase.contains("vieneu")
+                let preferStudio = lowerModel.contains("studio5") || lowerModel.contains("piper-studio") || lowerBase.contains("studio5")
                 let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
                 let voiceArg: String? = rawVoice.isEmpty ? nil : rawVoice
                 let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: phoneticRules)
                 let spd = speed
                 let ptc = pitch
+                let dlgMod = dialogueModulation
+                let trailingPause = Self.paragraphTrailingPauseMs(for: currentIdx, in: paragraphs)
 
                 gatewayTask = Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -5076,7 +5103,10 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                             pitch: ptc,
                             highPriority: true,
                             preferKorva: preferKorva,
-                            preferMeineClone: preferMeineClone
+                            preferMeineClone: preferMeineClone,
+                            preferStudio: preferStudio,
+                            dialogueModulation: dlgMod,
+                            trailingParagraphPauseMs: trailingPause
                         )
                         for try await chunk in stream {
                             guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }

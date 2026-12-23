@@ -1654,6 +1654,7 @@ actor AIGatewayClient {
             let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices") || lowerBase.contains("meine-voices")
             let preferKorva = lowerModel.contains("korva") || lowerBase.contains("korva")
             let preferVieNeu = lowerModel.contains("vieneu") || lowerBase.contains("vieneu")
+            let preferStudio = lowerModel.contains("studio5") || lowerModel.contains("piper-studio") || lowerBase.contains("studio5")
             let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
             do {
                 return try await LocalAIRuntimeEngine.shared.synthesizeTTS(
@@ -1664,7 +1665,8 @@ actor AIGatewayClient {
                     pitch: pitch,
                     highPriority: highPriority,
                     preferKorva: preferKorva,
-                    preferMeineClone: preferMeineClone
+                    preferMeineClone: preferMeineClone,
+                    preferStudio: preferStudio
                 )
             } catch is CancellationError {
                 throw CancellationError()

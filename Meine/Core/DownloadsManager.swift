@@ -1518,13 +1518,31 @@ final class OfflineDownloadManager {
             var results: [(Int, String, Data)] = []
             results.reserveCapacity(total)
             var nextIdx = 0
-            let maxParallel = min(4, total)
+            let hasLazyPages = rawPages.contains(where: { HentaiParkUpstreamEngine.isLazyComicPageURL($0) })
+            let maxParallel = min(hasLazyPages ? 2 : 4, total)
 
             func enqueue(_ idx: Int, into group: inout TaskGroup<(Int, String, Data)?>) {
                 let rawPage = rawPages[idx]
                 group.addTask {
                     guard !Task.isCancelled else { return nil }
-                    let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawPage)
+                    let resolvedRawPage: String
+                    if HentaiParkUpstreamEngine.isLazyComicPageURL(rawPage) {
+                        let lazySegs = HentaiParkUpstreamEngine.parseLazyComicPageURL(rawPage)?.jmSegments ?? 0
+                        if lazySegs <= 1,
+                           let cached = MangaPageDiskCache.read(for: rawPage),
+                           MangaPageDiskCache.isValidImageData(cached) {
+                            let entryName = String(format: "%04d.jpg", idx + 1)
+                            return (idx, entryName, cached)
+                        }
+                        guard let resolved = await HentaiParkUpstreamEngine.resolveLazyComicPageURL(rawPage, retry: 0)
+                            ?? (await HentaiParkUpstreamEngine.resolveLazyComicPageURL(rawPage, retry: 1)) else {
+                            return nil
+                        }
+                        resolvedRawPage = resolved
+                    } else {
+                        resolvedRawPage = rawPage
+                    }
+                    let (cleanURLString, drmToken) = CuuTruyenDRMDescrambler.splitURLAndDRM(resolvedRawPage)
                     guard let url = MediaLocator.url(for: cleanURLString) else { return nil }
 
                     let extRaw = url.pathExtension.lowercased()

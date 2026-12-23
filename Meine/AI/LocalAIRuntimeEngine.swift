@@ -274,32 +274,116 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         "là", "không", "đã", "nhưng", "chưa", "như"
     ]
 
-    /// Expressive prosody multipliers derived from sentence-final punctuation (`!`, `?`, `...`, `.`, `,`).
-    struct ExpressiveClauseProsody: Sendable {
+    /// Expressive prosody contour derived from punctuation (`!`, `?`, `...`, `.`, `,`), quoted dialogue, chapter headings, and soft/whisper cues.
+    struct ExpressiveClauseProsody: Sendable, Equatable {
         var speedMultiplier: Double   // applied to speed (or inverse lengthScale)
-        var noiseScaleDelta: Double   // vocal expressiveness / energy variation
-        var noiseWDelta: Double       // rhythm / duration dynamism
+        var noiseScaleDelta: Double   // vocal expressiveness / pitch liveliness
+        var noiseWDelta: Double       // rhythmic cadence variation
+        var pitchCentsDelta: Float    // expressive pitch contour in cents (+45 dialogue, +55 !, +40 ?, -28 ...)
+        var gainMultiplier: Float     // gentle dynamic volume nuance
     }
 
-    static func expressiveProsody(for clause: String) -> ExpressiveClauseProsody {
+    struct SynthesisClauseItem: Sendable, Equatable {
+        var clause: String
+        var pauseMs: Int
+        var isDialogue: Bool
+        var isHeading: Bool
+    }
+
+    private static let softToneKeywords: [String] = [
+        "thì thầm", "khẽ nói", "khẽ bảo", "khẽ thở dài", "nhỏ giọng", "lặng lẽ", "êm đềm", "yên tĩnh", "dịu dàng"
+    ]
+
+    static func isChapterOrSectionHeading(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, t.count <= 68 else { return false }
+        let lower = t.lowercased()
+        let prefixes = ["chương ", "hồi ", "phần ", "quyển ", "tập ", "mở đầu", "lời mở đầu", "ngoại truyện", "kết thúc", "chapter ", "prologue", "epilogue"]
+        if prefixes.contains(where: { lower.hasPrefix($0) }) {
+            return true
+        }
+        return false
+    }
+
+    static func expressiveProsody(
+        for clause: String,
+        isDialogue: Bool = false,
+        isHeading: Bool = false
+    ) -> ExpressiveClauseProsody {
         let t = clause.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = t.lowercased()
+        let isSoft = softToneKeywords.contains(where: { lower.contains($0) })
+
+        if isHeading {
+            return ExpressiveClauseProsody(
+                speedMultiplier: 0.94,
+                noiseScaleDelta: -0.02,
+                noiseWDelta: 0.02,
+                pitchCentsDelta: -18,
+                gainMultiplier: 1.03
+            )
+        }
         if t.hasSuffix("...") || t.hasSuffix("…") {
-            return ExpressiveClauseProsody(speedMultiplier: 0.94, noiseScaleDelta: -0.04, noiseWDelta: 0.04)
+            return ExpressiveClauseProsody(
+                speedMultiplier: isSoft ? 0.90 : 0.92,
+                noiseScaleDelta: -0.03,
+                noiseWDelta: 0.05,
+                pitchCentsDelta: isDialogue ? 10 : -28,
+                gainMultiplier: 0.94
+            )
         }
         if t.hasSuffix("!") {
-            return ExpressiveClauseProsody(speedMultiplier: 1.04, noiseScaleDelta: 0.07, noiseWDelta: 0.05)
+            return ExpressiveClauseProsody(
+                speedMultiplier: 1.05,
+                noiseScaleDelta: 0.08,
+                noiseWDelta: 0.07,
+                pitchCentsDelta: isDialogue ? 65 : 42,
+                gainMultiplier: 1.05
+            )
         }
         if t.hasSuffix("?") {
-            return ExpressiveClauseProsody(speedMultiplier: 1.01, noiseScaleDelta: 0.04, noiseWDelta: 0.07)
+            return ExpressiveClauseProsody(
+                speedMultiplier: 1.01,
+                noiseScaleDelta: 0.06,
+                noiseWDelta: 0.08,
+                pitchCentsDelta: isDialogue ? 55 : 38,
+                gainMultiplier: 1.01
+            )
         }
-        return ExpressiveClauseProsody(speedMultiplier: 1.0, noiseScaleDelta: 0.0, noiseWDelta: 0.0)
+        if isDialogue {
+            return ExpressiveClauseProsody(
+                speedMultiplier: isSoft ? 0.93 : 0.97,
+                noiseScaleDelta: 0.06,
+                noiseWDelta: 0.07,
+                pitchCentsDelta: isSoft ? 18 : 45,
+                gainMultiplier: isSoft ? 0.96 : 1.02
+            )
+        }
+        if isSoft {
+            return ExpressiveClauseProsody(
+                speedMultiplier: 0.95,
+                noiseScaleDelta: 0.01,
+                noiseWDelta: 0.04,
+                pitchCentsDelta: -20,
+                gainMultiplier: 0.95
+            )
+        }
+        return ExpressiveClauseProsody(
+            speedMultiplier: 1.0,
+            noiseScaleDelta: 0.02,
+            noiseWDelta: 0.03,
+            pitchCentsDelta: 0,
+            gainMultiplier: 1.0
+        )
     }
 
-    func normalizeVietnameseText(_ raw: String) -> String {
+    func normalizeVietnameseText(_ raw: String, preserveNewlines: Bool = false) -> String {
         var s = Self.expandVietnameseAcronyms(raw.precomposedStringWithCanonicalMapping)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
             .replacingOccurrences(of: "\u{00A0}", with: " ")
             .replacingOccurrences(of: "…", with: "...")
-            .replacingOccurrences(of: "—", with: ", ")
+            .replacingOccurrences(of: "—", with: preserveNewlines ? " — " : ", ")
             .replacingOccurrences(of: "–", with: " - ")
             .replacingOccurrences(of: "°C", with: " độ xê ")
             .replacingOccurrences(of: "°c", with: " độ xê ")
@@ -394,6 +478,13 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             }
         }
 
+        if preserveNewlines {
+            s = s.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+            s = s.replacingOccurrences(of: #" *\n *"#, with: "\n", options: .regularExpression)
+            s = s.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
         return s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -409,79 +500,242 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         return trimmed + String(fallback)
     }
 
+    private static let dialogueQuoteRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"([“"«「][^”"»」\n]+[”"»」])"#
+    )
+    private static let quoteEdgeTrimSet = CharacterSet(charactersIn: "“”\"«»「」—- ").union(.whitespacesAndNewlines)
+
+    /// Rich audiobook clause splitter preserving line breaks (`\n`), paragraph breaks (`\n\n`),
+    /// chapter headings, quoted character dialogue, and natural Vietnamese comma continuity (never chopping short sentences at `,`).
+    func splitIntoRichSynthesisClauses(
+        _ raw: String,
+        maxChars: Int = 145,
+        firstClauseMaxChars: Int = 90,
+        dialogueModulation: Bool = true,
+        trailingParagraphPauseMs: Int = 0
+    ) -> [SynthesisClauseItem] {
+        let cleaned = normalizeVietnameseText(raw, preserveNewlines: true)
+        guard !cleaned.isEmpty else { return [] }
+
+        let safeMax = max(40, maxChars)
+        let safeFirstMax = max(36, min(safeMax, firstClauseMaxChars))
+        var results: [SynthesisClauseItem] = []
+
+        func appendSpan(_ spanText: String, isDialogue: Bool, isHeading: Bool, endPauseMs: Int) {
+            let trimmedSpan = spanText
+                .replacingOccurrences(of: "—", with: ", ")
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "“”\"«»「」 ").union(.whitespacesAndNewlines))
+            guard !trimmedSpan.isEmpty else { return }
+
+            var buffer = ""
+
+            func flushBuffer(pauseMs: Int, terminalFallback: Character = ".") {
+                let t = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                buffer = ""
+                guard !t.isEmpty else { return }
+                let activeLimit = results.isEmpty ? safeFirstMax : safeMax
+                if t.count <= activeLimit {
+                    results.append(SynthesisClauseItem(
+                        clause: Self.ensureClauseTerminalPunctuation(t, fallback: terminalFallback),
+                        pauseMs: pauseMs,
+                        isDialogue: isDialogue,
+                        isHeading: isHeading
+                    ))
+                    return
+                }
+                // Word-wrap overly long clauses cleanly, preferring natural comma breakpoints first
+                let words = t.split(separator: " ")
+                var sub = ""
+                for w in words {
+                    let currentLimit = results.isEmpty ? safeFirstMax : safeMax
+                    if !sub.isEmpty && sub.count + 1 + w.count > currentLimit {
+                        let subPause = sub.hasSuffix(",") ? 165 : 105
+                        results.append(SynthesisClauseItem(
+                            clause: Self.ensureClauseTerminalPunctuation(sub, fallback: ","),
+                            pauseMs: subPause,
+                            isDialogue: isDialogue,
+                            isHeading: isHeading
+                        ))
+                        sub = String(w)
+                    } else {
+                        sub = sub.isEmpty ? String(w) : "\(sub) \(w)"
+                    }
+                }
+                if !sub.isEmpty {
+                    results.append(SynthesisClauseItem(
+                        clause: Self.ensureClauseTerminalPunctuation(sub, fallback: terminalFallback),
+                        pauseMs: pauseMs,
+                        isDialogue: isDialogue,
+                        isHeading: isHeading
+                    ))
+                }
+            }
+
+            let chars = Array(trimmedSpan)
+            var i = 0
+            while i < chars.count {
+                let ch = chars[i]
+                // Preserve multi-dot ellipsis "..." as an expressive reflective boundary (420ms pause!)
+                if ch == "." && i + 2 < chars.count && chars[i + 1] == "." && chars[i + 2] == "." {
+                    buffer.append("...")
+                    i += 3
+                    while i < chars.count && chars[i] == "." { i += 1 }
+                    let isTail = i >= chars.count
+                    flushBuffer(pauseMs: isTail ? max(420, endPauseMs) : 420)
+                    continue
+                }
+                buffer.append(ch)
+                let isFirstClause = results.isEmpty
+                let activeLimit = isFirstClause ? safeFirstMax : safeMax
+
+                if ch == "!" || ch == "?" {
+                    let isTail = (i + 1 >= chars.count)
+                    flushBuffer(pauseMs: isTail ? max(340, endPauseMs) : 340)
+                } else if ch == "." {
+                    let isTail = (i + 1 >= chars.count)
+                    flushBuffer(pauseMs: isTail ? max(360, endPauseMs) : 360)
+                } else if ch == ";" || ch == ":" {
+                    let remaining = chars.count - (i + 1)
+                    if !isHeading && remaining >= 12 && (!isFirstClause || buffer.count >= 24) {
+                        flushBuffer(pauseMs: 240, terminalFallback: ",")
+                    }
+                } else if ch == "," {
+                    // Natural comma continuity: keep short/medium commas INSIDE one fluid sentence arc!
+                    // Only split at `,` when the whole sentence exceeds `activeLimit` or buffer is already long enough
+                    // AND enough words remain to avoid a choppy fragment!
+                    var distToStrongStop = 0
+                    var k = i + 1
+                    while k < chars.count {
+                        let c = chars[k]
+                        if c == "." || c == "!" || c == "?" { break }
+                        distToStrongStop += 1
+                        k += 1
+                    }
+                    let minCommaSplit = isFirstClause ? 44 : 68
+                    let wholeSentenceTooLong = (buffer.count + distToStrongStop) > activeLimit
+                    if buffer.count >= minCommaSplit && distToStrongStop >= 18 && (wholeSentenceTooLong || buffer.count >= 76) {
+                        flushBuffer(pauseMs: 165, terminalFallback: ",")
+                    }
+                }
+                i += 1
+            }
+            flushBuffer(pauseMs: endPauseMs, terminalFallback: ".")
+        }
+
+        // Split input into logical lines while tracking single (`\n` -> 430ms) vs blank-line (`\n\n` -> 560ms) breaks!
+        let nsCleaned = cleaned as NSString
+        var lineSegments: [(text: String, breakAfterMs: Int)] = []
+        var lineStart = 0
+        var scanIdx = 0
+        while scanIdx < nsCleaned.length {
+            if nsCleaned.character(at: scanIdx) == 10 { // '\n'
+                let lineText = nsCleaned.substring(with: NSRange(location: lineStart, length: scanIdx - lineStart))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                var nlCount = 0
+                while scanIdx < nsCleaned.length && nsCleaned.character(at: scanIdx) == 10 {
+                    nlCount += 1
+                    scanIdx += 1
+                }
+                if !lineText.isEmpty {
+                    let isHeading = Self.isChapterOrSectionHeading(lineText)
+                    let breakMs = nlCount >= 2 ? 560 : (isHeading ? 500 : 430)
+                    lineSegments.append((lineText, breakMs))
+                }
+                lineStart = scanIdx
+            } else {
+                scanIdx += 1
+            }
+        }
+        if lineStart < nsCleaned.length {
+            let tail = nsCleaned.substring(from: lineStart).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                lineSegments.append((tail, trailingParagraphPauseMs))
+            }
+        } else if !lineSegments.isEmpty {
+            lineSegments[lineSegments.count - 1].breakAfterMs = trailingParagraphPauseMs
+        }
+
+        for (lineIdx, lineSeg) in lineSegments.enumerated() {
+            let isLastLine = (lineIdx == lineSegments.count - 1)
+            let linePause = isLastLine ? trailingParagraphPauseMs : lineSeg.breakAfterMs
+            let text = lineSeg.text
+            let isHeading = Self.isChapterOrSectionHeading(text)
+            let startsWithDialogueDash = text.hasPrefix("—") || text.hasPrefix("- ") || text.hasPrefix("– ")
+
+            if dialogueModulation && !isHeading,
+               let rx = Self.dialogueQuoteRegex {
+                let nsLine = text as NSString
+                let matches = rx.matches(in: text, range: NSRange(location: 0, length: nsLine.length))
+                if !matches.isEmpty {
+                    var cursor = 0
+                    for (mIdx, match) in matches.enumerated() {
+                        let isLastPart = (mIdx == matches.count - 1) && (match.range.location + match.range.length >= nsLine.length)
+                        if match.range.location > cursor {
+                            let narr = nsLine.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !narr.isEmpty {
+                                // Smooth 210ms breath between narrative intro ("Cô khẽ nói:") and spoken quote
+                                appendSpan(narr, isDialogue: false, isHeading: false, endPauseMs: 210)
+                            }
+                        }
+                        let quoted = nsLine.substring(with: match.range)
+                            .trimmingCharacters(in: Self.quoteEdgeTrimSet)
+                        if !quoted.isEmpty {
+                            appendSpan(quoted, isDialogue: true, isHeading: false, endPauseMs: isLastPart ? linePause : 260)
+                        }
+                        cursor = match.range.location + match.range.length
+                    }
+                    if cursor < nsLine.length {
+                        let rest = nsLine.substring(from: cursor).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !rest.isEmpty {
+                            appendSpan(rest, isDialogue: false, isHeading: false, endPauseMs: linePause)
+                        }
+                    }
+                    continue
+                }
+            }
+
+            let strippedLine = startsWithDialogueDash
+                ? text.trimmingCharacters(in: CharacterSet(charactersIn: "—–- "))
+                : text
+            appendSpan(
+                strippedLine,
+                isDialogue: dialogueModulation && startsWithDialogueDash,
+                isHeading: isHeading,
+                endPauseMs: linePause
+            )
+        }
+
+        // Guarantee final clause carries exact requested trailingParagraphPauseMs (0 when standalone/end of chapter)
+        if !results.isEmpty && trailingParagraphPauseMs == 0 && lineSegments.count == 1 {
+            // Preserve non-zero pause only if caller asked for paragraph pause; for single-line standalone split keep existing behavior
+            if results.last?.pauseMs == 360 || results.last?.pauseMs == 340 || results.last?.pauseMs == 420 {
+                // Keep exact boundary pause metadata when caller splits multi-sentence text; trailing pause on final element stays 0
+                if results.count > 1 || results[0].clause.hasSuffix(".") {
+                    // Only clear if last element wasn't explicitly terminated by !/?/...
+                    let lastClause = results[results.count - 1].clause
+                    if !lastClause.hasSuffix("!") && !lastClause.hasSuffix("?") && !lastClause.hasSuffix("...") {
+                        results[results.count - 1].pauseMs = 0
+                    }
+                }
+            }
+        }
+        return results
+    }
+
     func splitIntoSynthesisClauses(
         _ raw: String,
         maxChars: Int = 145,
         firstClauseMaxChars: Int = 90
     ) -> [(clause: String, pauseMs: Int)] {
-        let cleaned = normalizeVietnameseText(raw)
-        guard !cleaned.isEmpty else { return [] }
-
-        let safeMax = max(40, maxChars)
-        let safeFirstMax = max(36, min(safeMax, firstClauseMaxChars))
-        var results: [(clause: String, pauseMs: Int)] = []
-        var buffer = ""
-
-        func flushBuffer(pauseMs: Int, terminalFallback: Character = ".") {
-            let t = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
-            buffer = ""
-            guard !t.isEmpty else { return }
-            let activeLimit = results.isEmpty ? safeFirstMax : safeMax
-            if t.count <= activeLimit {
-                results.append((Self.ensureClauseTerminalPunctuation(t, fallback: terminalFallback), pauseMs))
-                return
-            }
-            // Word-wrap long clauses cleanly and append trailing `,` to intermediate wraps so the final syllable is never clipped!
-            let words = t.split(separator: " ")
-            var sub = ""
-            for w in words {
-                let currentLimit = results.isEmpty ? safeFirstMax : safeMax
-                if !sub.isEmpty && sub.count + 1 + w.count > currentLimit {
-                    results.append((Self.ensureClauseTerminalPunctuation(sub, fallback: ","), 110))
-                    sub = String(w)
-                } else {
-                    sub = sub.isEmpty ? String(w) : "\(sub) \(w)"
-                }
-            }
-            if !sub.isEmpty {
-                results.append((Self.ensureClauseTerminalPunctuation(sub, fallback: terminalFallback), pauseMs))
-            }
-        }
-
-        let chars = Array(cleaned)
-        var i = 0
-        while i < chars.count {
-            let ch = chars[i]
-            // Preserve multi-dot ellipsis "..." as an expressive reflective boundary (420ms pause!)
-            if ch == "." && i + 2 < chars.count && chars[i + 1] == "." && chars[i + 2] == "." {
-                buffer.append("...")
-                i += 3
-                while i < chars.count && chars[i] == "." { i += 1 }
-                flushBuffer(pauseMs: 420)
-                continue
-            }
-            buffer.append(ch)
-            let isFirstClause = results.isEmpty
-            let minCommaBreak = isFirstClause ? 28 : 48
-            if ch == "!" || ch == "?" {
-                flushBuffer(pauseMs: 340)
-            } else if ch == "." || ch == "\n" {
-                flushBuffer(pauseMs: 300)
-            } else if ch == ";" || ch == ":" {
-                if !isFirstClause || buffer.count >= 28 {
-                    flushBuffer(pauseMs: 230, terminalFallback: ",")
-                }
-            } else if ch == "," && buffer.count >= minCommaBreak {
-                flushBuffer(pauseMs: 155, terminalFallback: ",")
-            } else if ch == "-" && isFirstClause && buffer.count >= 28
-                        && i > 0 && chars[i - 1] == " "
-                        && i + 1 < chars.count && chars[i + 1] == " " {
-                flushBuffer(pauseMs: 165, terminalFallback: ",")
-            }
-            i += 1
-        }
-        flushBuffer(pauseMs: 0, terminalFallback: ".")
-        return results
+        splitIntoRichSynthesisClauses(
+            raw,
+            maxChars: maxChars,
+            firstClauseMaxChars: firstClauseMaxChars,
+            dialogueModulation: false,
+            trailingParagraphPauseMs: 0
+        ).map { ($0.clause, $0.pauseMs) }
     }
 
     // MARK: Syllable -> Espeak Vietnamese IPA
@@ -2439,7 +2693,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         modelID: String,
         voicePresetID: String?,
         speed: Double = 1.0,
-        highPriority: Bool = true
+        highPriority: Bool = true,
+        dialogueModulation: Bool = true,
+        trailingParagraphPauseMs: Int = 0
     ) async throws -> Data {
         let lowerModel = modelID.lowercased()
         let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices")
@@ -2455,7 +2711,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             highPriority: highPriority,
             preferKorva: preferKorva,
             preferMeineClone: preferMeineClone,
-            preferStudio: preferStudio
+            preferStudio: preferStudio,
+            dialogueModulation: dialogueModulation,
+            trailingParagraphPauseMs: trailingParagraphPauseMs
         )
     }
 
@@ -2468,12 +2726,16 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         highPriority: Bool = true,
         preferKorva: Bool = false,
         preferMeineClone: Bool = false,
-        preferStudio: Bool = false
+        preferStudio: Bool = false,
+        dialogueModulation: Bool = true,
+        trailingParagraphPauseMs: Int = 0
     ) async throws -> Data {
-        let clauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(
+        let clauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
             text,
             maxChars: 145,
-            firstClauseMaxChars: 90
+            firstClauseMaxChars: 90,
+            dialogueModulation: dialogueModulation,
+            trailingParagraphPauseMs: trailingParagraphPauseMs
         )
         guard !clauses.isEmpty else {
             throw LocalAIRuntimeError.emptyInput
@@ -2487,23 +2749,38 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             preferStudio: preferStudio
         )
         let clampedSpeed = max(0.5, min(2.0, speed))
+        let safeTrailingPause = max(0, trailingParagraphPauseMs)
+
+        func effectivePauseMs(for item: VietnameseIPAEngine.SynthesisClauseItem, index: Int, total: Int) -> Int {
+            if index < total - 1 {
+                return max(0, item.pauseMs)
+            }
+            return safeTrailingPause > 0 ? max(item.pauseMs, safeTrailingPause) : 0
+        }
 
         switch target {
         case .vieNeu(let voiceName):
             var combinedPCM = Data()
             let sampleRate = 24_000
+            let total = clauses.count
             for (idx, item) in clauses.enumerated() {
                 try Task.checkCancellation()
                 let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
                 let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
                 guard ids.count > 2 else { continue }
+                let prosody = VietnameseIPAEngine.expressiveProsody(
+                    for: item.clause,
+                    isDialogue: item.isDialogue,
+                    isHeading: item.isHeading
+                )
+                let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                 let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                 let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                     "runVieNeu",
                     payload: [
                         "voice": voiceName,
                         "ids": ids,
-                        "speed": clampedSpeed,
+                        "speed": clauseSpeed,
                         "steps": 12,
                         "cfg": 3.0,
                         "sway": 0.0,
@@ -2512,12 +2789,18 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                     priority: jobPriority
                 )
                 if let b64 = resp["pcm16Base64"] as? String,
-                   let pcmChunk = Data(base64Encoded: b64) {
-                    combinedPCM.append(pcmChunk)
-                    if idx < clauses.count - 1 && item.pauseMs > 0 {
-                        let silenceSamples = (sampleRate * item.pauseMs) / 1_000
-                        combinedPCM.append(Data(count: silenceSamples * 2))
-                    }
+                   let pcmChunk = Data(base64Encoded: b64),
+                   pcmChunk.count >= 2 {
+                    let rawFloat = Self.pcm16DataToFloatSamples(pcmChunk)
+                    let polished = Self.polishSynthesizedClausePCM(
+                        rawFloat,
+                        sampleRate: sampleRate,
+                        prosody: prosody,
+                        userPitchMultiplier: pitch,
+                        speed: clampedSpeed,
+                        pauseMs: effectivePauseMs(for: item, index: idx, total: total)
+                    )
+                    combinedPCM.append(Self.floatSamplesToPCM16Data(polished))
                 }
             }
             guard !combinedPCM.isEmpty else {
@@ -2527,11 +2810,20 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
         case .ttsvn(let resolvedTTSVNID, let voiceCfg):
             var combinedPCM = Data()
+            let total = clauses.count
             for (idx, item) in clauses.enumerated() {
                 try Task.checkCancellation()
                 let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
                 let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
                 guard ids.count > 3 else { continue }
+                let prosody = VietnameseIPAEngine.expressiveProsody(
+                    for: item.clause,
+                    isDialogue: item.isDialogue,
+                    isHeading: item.isHeading
+                )
+                let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
+                let clauseNoiseScale = max(0.45, min(0.92, voiceCfg.noiseScale + prosody.noiseScaleDelta))
+                let clauseNoiseW = max(0.55, min(1.02, voiceCfg.noiseW + prosody.noiseWDelta))
                 let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                 let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                     "runTTSVN",
@@ -2539,19 +2831,25 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         "voiceID": resolvedTTSVNID,
                         "ids": ids,
                         "sampleRate": voiceCfg.sampleRate,
-                        "noiseScale": voiceCfg.noiseScale,
-                        "lengthScale": voiceCfg.lengthScale / clampedSpeed,
-                        "noiseW": voiceCfg.noiseW
+                        "noiseScale": clauseNoiseScale,
+                        "lengthScale": clauseLengthScale,
+                        "noiseW": clauseNoiseW
                     ],
                     priority: jobPriority
                 )
                 if let b64 = resp["pcm16Base64"] as? String,
-                   let pcmChunk = Data(base64Encoded: b64) {
-                    combinedPCM.append(pcmChunk)
-                    if idx < clauses.count - 1 && item.pauseMs > 0 {
-                        let silenceSamples = (voiceCfg.sampleRate * item.pauseMs) / 1_000
-                        combinedPCM.append(Data(count: silenceSamples * 2))
-                    }
+                   let pcmChunk = Data(base64Encoded: b64),
+                   pcmChunk.count >= 2 {
+                    let rawFloat = Self.pcm16DataToFloatSamples(pcmChunk)
+                    let polished = Self.polishSynthesizedClausePCM(
+                        rawFloat,
+                        sampleRate: voiceCfg.sampleRate,
+                        prosody: prosody,
+                        userPitchMultiplier: pitch,
+                        speed: clampedSpeed,
+                        pauseMs: effectivePauseMs(for: item, index: idx, total: total)
+                    )
+                    combinedPCM.append(Self.floatSamplesToPCM16Data(polished))
                 }
             }
             guard !combinedPCM.isEmpty else {
@@ -2562,11 +2860,20 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         case .piperStudio(let voiceID, let speakerID, let voiceCfg):
             var combinedPCM = Data()
             let modelURL = "\(LocalONNXSchemeHandler.scheme)://models/piper-vi-studio-5/vi_VN-csa-voice-piper-v3-medium.onnx"
+            let total = clauses.count
             for (idx, item) in clauses.enumerated() {
                 try Task.checkCancellation()
                 let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
                 let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
                 guard ids.count > 3 else { continue }
+                let prosody = VietnameseIPAEngine.expressiveProsody(
+                    for: item.clause,
+                    isDialogue: item.isDialogue,
+                    isHeading: item.isHeading
+                )
+                let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
+                let clauseNoiseScale = max(0.45, min(0.92, voiceCfg.noiseScale + prosody.noiseScaleDelta))
+                let clauseNoiseW = max(0.55, min(1.02, voiceCfg.noiseW + prosody.noiseWDelta))
                 let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                 let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                     "runTTSVN",
@@ -2576,19 +2883,25 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         "speakerID": speakerID,
                         "sampleRate": voiceCfg.sampleRate,
                         "ids": ids,
-                        "noiseScale": voiceCfg.noiseScale,
-                        "lengthScale": voiceCfg.lengthScale / clampedSpeed,
-                        "noiseW": voiceCfg.noiseW
+                        "noiseScale": clauseNoiseScale,
+                        "lengthScale": clauseLengthScale,
+                        "noiseW": clauseNoiseW
                     ],
                     priority: jobPriority
                 )
                 if let b64 = resp["pcm16Base64"] as? String,
-                   let pcmChunk = Data(base64Encoded: b64) {
-                    combinedPCM.append(pcmChunk)
-                    if idx < clauses.count - 1 && item.pauseMs > 0 {
-                        let silenceSamples = (voiceCfg.sampleRate * item.pauseMs) / 1_000
-                        combinedPCM.append(Data(count: silenceSamples * 2))
-                    }
+                   let pcmChunk = Data(base64Encoded: b64),
+                   pcmChunk.count >= 2 {
+                    let rawFloat = Self.pcm16DataToFloatSamples(pcmChunk)
+                    let polished = Self.polishSynthesizedClausePCM(
+                        rawFloat,
+                        sampleRate: voiceCfg.sampleRate,
+                        prosody: prosody,
+                        userPitchMultiplier: pitch,
+                        speed: clampedSpeed,
+                        pauseMs: effectivePauseMs(for: item, index: idx, total: total)
+                    )
+                    combinedPCM.append(Self.floatSamplesToPCM16Data(polished))
                 }
             }
             guard !combinedPCM.isEmpty else {
@@ -2599,8 +2912,15 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         case .korva(let voiceName):
             var combinedPCM = Data()
             var sampleRate = 44_100
+            let total = clauses.count
             for (idx, item) in clauses.enumerated() {
                 try Task.checkCancellation()
+                let prosody = VietnameseIPAEngine.expressiveProsody(
+                    for: item.clause,
+                    isDialogue: item.isDialogue,
+                    isHeading: item.isHeading
+                )
+                let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                 let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                 let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                     "runKorvaTTS",
@@ -2608,7 +2928,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         "text": item.clause,
                         "voice": voiceName,
                         "lang": "vi",
-                        "speed": clampedSpeed,
+                        "speed": clauseSpeed,
                         "totalSteps": 24
                     ],
                     priority: jobPriority
@@ -2617,12 +2937,18 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                     sampleRate = sr
                 }
                 if let b64 = resp["pcm16Base64"] as? String,
-                   let pcmChunk = Data(base64Encoded: b64) {
-                    combinedPCM.append(pcmChunk)
-                    if idx < clauses.count - 1 && item.pauseMs > 0 {
-                        let silenceSamples = (sampleRate * item.pauseMs) / 1_000
-                        combinedPCM.append(Data(count: silenceSamples * 2))
-                    }
+                   let pcmChunk = Data(base64Encoded: b64),
+                   pcmChunk.count >= 2 {
+                    let rawFloat = Self.pcm16DataToFloatSamples(pcmChunk)
+                    let polished = Self.polishSynthesizedClausePCM(
+                        rawFloat,
+                        sampleRate: sampleRate,
+                        prosody: prosody,
+                        userPitchMultiplier: pitch,
+                        speed: clampedSpeed,
+                        pauseMs: effectivePauseMs(for: item, index: idx, total: total)
+                    )
+                    combinedPCM.append(Self.floatSamplesToPCM16Data(polished))
                 }
             }
             guard !combinedPCM.isEmpty else {
@@ -2639,12 +2965,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             if vieNeuReady, await LocalAIModelManager.ensureVieNeuEmbeddingIfAvailable(for: pack) != nil {
                 var combinedPCM = Data()
                 let sampleRate = 24_000
+                let total = clauses.count
                 for (idx, item) in clauses.enumerated() {
                     try Task.checkCancellation()
                     let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
                     let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
                     guard ids.count > 2 else { continue }
-                    let prosody = VietnameseIPAEngine.expressiveProsody(for: item.clause)
+                    let prosody = VietnameseIPAEngine.expressiveProsody(
+                        for: item.clause,
+                        isDialogue: item.isDialogue,
+                        isHeading: item.isHeading
+                    )
                     let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                     let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
@@ -2662,12 +2993,18 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         priority: jobPriority
                     )
                     if let b64 = resp["pcm16Base64"] as? String,
-                       let pcmChunk = Data(base64Encoded: b64) {
-                        combinedPCM.append(pcmChunk)
-                        if idx < clauses.count - 1 && item.pauseMs > 0 {
-                            let silenceSamples = (sampleRate * item.pauseMs) / 1_000
-                            combinedPCM.append(Data(count: silenceSamples * 2))
-                        }
+                       let pcmChunk = Data(base64Encoded: b64),
+                       pcmChunk.count >= 2 {
+                        let rawFloat = Self.pcm16DataToFloatSamples(pcmChunk)
+                        let polished = Self.polishSynthesizedClausePCM(
+                            rawFloat,
+                            sampleRate: sampleRate,
+                            prosody: prosody,
+                            userPitchMultiplier: pitch,
+                            speed: clampedSpeed,
+                            pauseMs: effectivePauseMs(for: item, index: idx, total: total)
+                        )
+                        combinedPCM.append(Self.floatSamplesToPCM16Data(polished))
                     }
                 }
                 if !combinedPCM.isEmpty {
@@ -2675,21 +3012,26 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 }
             }
 
-            // STANDALONE STUDIO v3 PATH: Dedicated on-device VITS ONNX model (`meine_nang.onnx` / `meine_mua.onnx`)
+            // STANDALONE STUDIO v5 PATH: Dedicated on-device VITS ONNX model (`meine_nang.onnx` / `meine_mua.onnx`)
             if let standalonePaths = await LocalAIModelManager.ensureStandaloneONNXIfAvailable(for: pack),
                let voiceCfg = try? loadPiperVoiceConfig(jsonURL: standalonePaths.json, cacheKey: "meine:\(pack.id)") {
                 var combinedPCM = Data()
                 let safePackID = pack.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pack.id
                 let modelURL = "\(LocalONNXSchemeHandler.scheme)://voices/\(safePackID)/model.onnx"
+                let total = clauses.count
                 for (idx, item) in clauses.enumerated() {
                     try Task.checkCancellation()
                     let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
                     let ids = VietnameseIPAEngine.shared.encodeForTTSVN(ipa: ipa, phonemeIDMap: voiceCfg.phonemeIDMap)
                     guard ids.count > 3 else { continue }
-                    let prosody = VietnameseIPAEngine.expressiveProsody(for: item.clause)
+                    let prosody = VietnameseIPAEngine.expressiveProsody(
+                        for: item.clause,
+                        isDialogue: item.isDialogue,
+                        isHeading: item.isHeading
+                    )
                     let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
-                    let clauseNoiseScale = max(0.45, min(0.85, voiceCfg.noiseScale + prosody.noiseScaleDelta))
-                    let clauseNoiseW = max(0.55, min(0.95, voiceCfg.noiseW + prosody.noiseWDelta))
+                    let clauseNoiseScale = max(0.45, min(0.92, voiceCfg.noiseScale + prosody.noiseScaleDelta))
+                    let clauseNoiseW = max(0.55, min(1.02, voiceCfg.noiseW + prosody.noiseWDelta))
                     let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                         "runTTSVN",
@@ -2705,12 +3047,18 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         priority: jobPriority
                     )
                     if let b64 = resp["pcm16Base64"] as? String,
-                       let pcmChunk = Data(base64Encoded: b64) {
-                        combinedPCM.append(pcmChunk)
-                        if idx < clauses.count - 1 && item.pauseMs > 0 {
-                            let silenceSamples = (voiceCfg.sampleRate * item.pauseMs) / 1_000
-                            combinedPCM.append(Data(count: silenceSamples * 2))
-                        }
+                       let pcmChunk = Data(base64Encoded: b64),
+                       pcmChunk.count >= 2 {
+                        let rawFloat = Self.pcm16DataToFloatSamples(pcmChunk)
+                        let polished = Self.polishSynthesizedClausePCM(
+                            rawFloat,
+                            sampleRate: voiceCfg.sampleRate,
+                            prosody: prosody,
+                            userPitchMultiplier: pitch,
+                            speed: clampedSpeed,
+                            pauseMs: effectivePauseMs(for: item, index: idx, total: total)
+                        )
+                        combinedPCM.append(Self.floatSamplesToPCM16Data(polished))
                     }
                 }
                 guard !combinedPCM.isEmpty else {
@@ -2722,12 +3070,19 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             let signature = referenceVoiceSignature(for: pack)
             var combinedPCM = Data()
             var outputSampleRate = 24_000
+            let total = clauses.count
             for (idx, item) in clauses.enumerated() {
                 try Task.checkCancellation()
+                let prosody = VietnameseIPAEngine.expressiveProsody(
+                    for: item.clause,
+                    isDialogue: item.isDialogue,
+                    isHeading: item.isHeading
+                )
+                let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                 let base = try await synthesizeBaseClauseForMeineClone(
                     clause: item.clause,
                     pack: pack,
-                    speed: clampedSpeed,
+                    speed: clauseSpeed,
                     highPriority: highPriority && idx == 0
                 )
                 outputSampleRate = base.sampleRate
@@ -2738,11 +3093,16 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                     signature: signature,
                     pitchMultiplier: pitch
                 )
-                combinedPCM.append(Self.floatSamplesToPCM16Data(styled))
-                if idx < clauses.count - 1 && item.pauseMs > 0 {
-                    let silenceSamples = (outputSampleRate * item.pauseMs) / 1_000
-                    combinedPCM.append(Data(count: silenceSamples * 2))
-                }
+                let polished = Self.polishSynthesizedClausePCM(
+                    styled,
+                    sampleRate: base.sampleRate,
+                    prosody: prosody,
+                    userPitchMultiplier: 1.0,
+                    speed: clampedSpeed,
+                    pauseMs: effectivePauseMs(for: item, index: idx, total: total),
+                    applyClarityDSP: false
+                )
+                combinedPCM.append(Self.floatSamplesToPCM16Data(polished))
             }
             guard !combinedPCM.isEmpty else {
                 throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Meine (\(pack.displayName)) không tạo ra dữ liệu âm thanh.")
@@ -2757,7 +3117,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         modelID: String,
         voicePresetID: String?,
         speed: Double = 1.0,
-        highPriority: Bool = true
+        highPriority: Bool = true,
+        dialogueModulation: Bool = true,
+        trailingParagraphPauseMs: Int = 0
     ) -> AsyncThrowingStream<LocalTTSPCMClauseChunk, Error> {
         let lowerModel = modelID.lowercased()
         let preferMeineClone = lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices")
@@ -2773,7 +3135,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             highPriority: highPriority,
             preferKorva: preferKorva,
             preferMeineClone: preferMeineClone,
-            preferStudio: preferStudio
+            preferStudio: preferStudio,
+            dialogueModulation: dialogueModulation,
+            trailingParagraphPauseMs: trailingParagraphPauseMs
         )
     }
 
@@ -2786,15 +3150,19 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         highPriority: Bool = true,
         preferKorva: Bool = false,
         preferMeineClone: Bool = false,
-        preferStudio: Bool = false
+        preferStudio: Bool = false,
+        dialogueModulation: Bool = true,
+        trailingParagraphPauseMs: Int = 0
     ) -> AsyncThrowingStream<LocalTTSPCMClauseChunk, Error> {
         return AsyncThrowingStream { continuation in
             let worker = Task {
                 do {
-                    let rawClauses = VietnameseIPAEngine.shared.splitIntoSynthesisClauses(
+                    let rawClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
                         text,
                         maxChars: 145,
-                        firstClauseMaxChars: 90
+                        firstClauseMaxChars: 90,
+                        dialogueModulation: dialogueModulation,
+                        trailingParagraphPauseMs: trailingParagraphPauseMs
                     )
                     guard !rawClauses.isEmpty else {
                         throw LocalAIRuntimeError.emptyInput
@@ -2808,17 +3176,25 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         preferStudio: preferStudio
                     )
                     let clampedSpeed = max(0.5, min(2.0, speed))
+                    let safeTrailingPause = max(0, trailingParagraphPauseMs)
+
+                    func effectivePauseMs(pauseMs: Int, index: Int, total: Int) -> Int {
+                        if index < total - 1 {
+                            return max(0, pauseMs)
+                        }
+                        return safeTrailingPause > 0 ? max(pauseMs, safeTrailingPause) : 0
+                    }
 
                     switch target {
                     case .vieNeu(let voiceName):
                         let sampleRate = 24_000
-                        var prepared: [(ids: [Int], pauseMs: Int)] = []
+                        var prepared: [(ids: [Int], item: VietnameseIPAEngine.SynthesisClauseItem)] = []
                         prepared.reserveCapacity(rawClauses.count)
                         for item in rawClauses {
                             let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
                             let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
                             if ids.count > 2 {
-                                prepared.append((ids, item.pauseMs))
+                                prepared.append((ids, item))
                             }
                         }
                         guard !prepared.isEmpty else {
@@ -2827,13 +3203,19 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         let total = prepared.count
                         for (idx, entry) in prepared.enumerated() {
                             try Task.checkCancellation()
+                            let prosody = VietnameseIPAEngine.expressiveProsody(
+                                for: entry.item.clause,
+                                isDialogue: entry.item.isDialogue,
+                                isHeading: entry.item.isHeading
+                            )
+                            let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                             let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                             let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                 "runVieNeu",
                                 payload: [
                                     "voice": voiceName,
                                     "ids": entry.ids,
-                                    "speed": clampedSpeed,
+                                    "speed": clauseSpeed,
                                     "steps": 12,
                                     "cfg": 3.0,
                                     "sway": 0.0,
@@ -2847,15 +3229,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                   pcmData.count >= 2 else {
                                 throw LocalAIRuntimeError.bridgeExecutionFailed("VieNeu-TTS không tạo ra dữ liệu âm thanh.")
                             }
-                            let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
-                                ? (sampleRate * entry.pauseMs) / 1_000
-                                : 0
-                            let floatPCM = Self.pcm16DataToFloatSamples(
-                                pcmData,
-                                trailingSilenceSamples: trailingSilence
+                            let rawFloat = Self.pcm16DataToFloatSamples(pcmData)
+                            let polished = Self.polishSynthesizedClausePCM(
+                                rawFloat,
+                                sampleRate: sampleRate,
+                                prosody: prosody,
+                                userPitchMultiplier: pitch,
+                                speed: clampedSpeed,
+                                pauseMs: effectivePauseMs(pauseMs: entry.item.pauseMs, index: idx, total: total)
                             )
                             continuation.yield(LocalTTSPCMClauseChunk(
-                                pcmSamples: floatPCM,
+                                pcmSamples: polished,
                                 sampleRate: sampleRate,
                                 clauseIndex: idx,
                                 totalClauses: total
@@ -2865,7 +3249,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
                     case .ttsvn(let resolvedTTSVNID, let voiceCfg):
                         let sampleRate = voiceCfg.sampleRate
-                        var prepared: [(ids: [Int], pauseMs: Int)] = []
+                        var prepared: [(ids: [Int], item: VietnameseIPAEngine.SynthesisClauseItem)] = []
                         prepared.reserveCapacity(rawClauses.count)
                         for item in rawClauses {
                             let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
@@ -2874,7 +3258,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                 phonemeIDMap: voiceCfg.phonemeIDMap
                             )
                             if ids.count > 3 {
-                                prepared.append((ids, item.pauseMs))
+                                prepared.append((ids, item))
                             }
                         }
                         guard !prepared.isEmpty else {
@@ -2883,6 +3267,14 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         let total = prepared.count
                         for (idx, entry) in prepared.enumerated() {
                             try Task.checkCancellation()
+                            let prosody = VietnameseIPAEngine.expressiveProsody(
+                                for: entry.item.clause,
+                                isDialogue: entry.item.isDialogue,
+                                isHeading: entry.item.isHeading
+                            )
+                            let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
+                            let clauseNoiseScale = max(0.45, min(0.92, voiceCfg.noiseScale + prosody.noiseScaleDelta))
+                            let clauseNoiseW = max(0.55, min(1.02, voiceCfg.noiseW + prosody.noiseWDelta))
                             let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                             let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                 "runTTSVN",
@@ -2890,9 +3282,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     "voiceID": resolvedTTSVNID,
                                     "ids": entry.ids,
                                     "sampleRate": voiceCfg.sampleRate,
-                                    "noiseScale": voiceCfg.noiseScale,
-                                    "lengthScale": voiceCfg.lengthScale / clampedSpeed,
-                                    "noiseW": voiceCfg.noiseW
+                                    "noiseScale": clauseNoiseScale,
+                                    "lengthScale": clauseLengthScale,
+                                    "noiseW": clauseNoiseW
                                 ],
                                 priority: jobPriority
                             )
@@ -2902,15 +3294,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                   pcmData.count >= 2 else {
                                 throw LocalAIRuntimeError.bridgeExecutionFailed("TTSVN không tạo ra dữ liệu âm thanh.")
                             }
-                            let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
-                                ? (sampleRate * entry.pauseMs) / 1_000
-                                : 0
-                            let floatPCM = Self.pcm16DataToFloatSamples(
-                                pcmData,
-                                trailingSilenceSamples: trailingSilence
+                            let rawFloat = Self.pcm16DataToFloatSamples(pcmData)
+                            let polished = Self.polishSynthesizedClausePCM(
+                                rawFloat,
+                                sampleRate: sampleRate,
+                                prosody: prosody,
+                                userPitchMultiplier: pitch,
+                                speed: clampedSpeed,
+                                pauseMs: effectivePauseMs(pauseMs: entry.item.pauseMs, index: idx, total: total)
                             )
                             continuation.yield(LocalTTSPCMClauseChunk(
-                                pcmSamples: floatPCM,
+                                pcmSamples: polished,
                                 sampleRate: sampleRate,
                                 clauseIndex: idx,
                                 totalClauses: total
@@ -2921,7 +3315,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                     case .piperStudio(let voiceID, let speakerID, let voiceCfg):
                         let sampleRate = voiceCfg.sampleRate
                         let modelURL = "\(LocalONNXSchemeHandler.scheme)://models/piper-vi-studio-5/vi_VN-csa-voice-piper-v3-medium.onnx"
-                        var prepared: [(ids: [Int], pauseMs: Int)] = []
+                        var prepared: [(ids: [Int], item: VietnameseIPAEngine.SynthesisClauseItem)] = []
                         prepared.reserveCapacity(rawClauses.count)
                         for item in rawClauses {
                             let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
@@ -2930,7 +3324,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                 phonemeIDMap: voiceCfg.phonemeIDMap
                             )
                             if ids.count > 3 {
-                                prepared.append((ids, item.pauseMs))
+                                prepared.append((ids, item))
                             }
                         }
                         guard !prepared.isEmpty else {
@@ -2939,6 +3333,14 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         let total = prepared.count
                         for (idx, entry) in prepared.enumerated() {
                             try Task.checkCancellation()
+                            let prosody = VietnameseIPAEngine.expressiveProsody(
+                                for: entry.item.clause,
+                                isDialogue: entry.item.isDialogue,
+                                isHeading: entry.item.isHeading
+                            )
+                            let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
+                            let clauseNoiseScale = max(0.45, min(0.92, voiceCfg.noiseScale + prosody.noiseScaleDelta))
+                            let clauseNoiseW = max(0.55, min(1.02, voiceCfg.noiseW + prosody.noiseWDelta))
                             let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                             let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                 "runTTSVN",
@@ -2948,9 +3350,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     "speakerID": speakerID,
                                     "sampleRate": voiceCfg.sampleRate,
                                     "ids": entry.ids,
-                                    "noiseScale": voiceCfg.noiseScale,
-                                    "lengthScale": voiceCfg.lengthScale / clampedSpeed,
-                                    "noiseW": voiceCfg.noiseW
+                                    "noiseScale": clauseNoiseScale,
+                                    "lengthScale": clauseLengthScale,
+                                    "noiseW": clauseNoiseW
                                 ],
                                 priority: jobPriority
                             )
@@ -2960,15 +3362,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                   pcmData.count >= 2 else {
                                 throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Studio 5 không tạo ra dữ liệu âm thanh.")
                             }
-                            let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
-                                ? (sampleRate * entry.pauseMs) / 1_000
-                                : 0
-                            let floatPCM = Self.pcm16DataToFloatSamples(
-                                pcmData,
-                                trailingSilenceSamples: trailingSilence
+                            let rawFloat = Self.pcm16DataToFloatSamples(pcmData)
+                            let polished = Self.polishSynthesizedClausePCM(
+                                rawFloat,
+                                sampleRate: sampleRate,
+                                prosody: prosody,
+                                userPitchMultiplier: pitch,
+                                speed: clampedSpeed,
+                                pauseMs: effectivePauseMs(pauseMs: entry.item.pauseMs, index: idx, total: total)
                             )
                             continuation.yield(LocalTTSPCMClauseChunk(
-                                pcmSamples: floatPCM,
+                                pcmSamples: polished,
                                 sampleRate: sampleRate,
                                 clauseIndex: idx,
                                 totalClauses: total
@@ -2980,6 +3384,12 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         let total = rawClauses.count
                         for (idx, item) in rawClauses.enumerated() {
                             try Task.checkCancellation()
+                            let prosody = VietnameseIPAEngine.expressiveProsody(
+                                for: item.clause,
+                                isDialogue: item.isDialogue,
+                                isHeading: item.isHeading
+                            )
+                            let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                             let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                             let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                 "runKorvaTTS",
@@ -2987,7 +3397,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     "text": item.clause,
                                     "voice": voiceName,
                                     "lang": "vi",
-                                    "speed": clampedSpeed,
+                                    "speed": clauseSpeed,
                                     "totalSteps": 24
                                 ],
                                 priority: jobPriority
@@ -2999,15 +3409,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                 throw LocalAIRuntimeError.bridgeExecutionFailed("KorvaTTS không tạo ra dữ liệu âm thanh.")
                             }
                             let sampleRate = ((resp["sampleRate"] as? NSNumber)?.intValue).flatMap { $0 > 8_000 ? $0 : nil } ?? 44_100
-                            let trailingSilence = (idx < total - 1 && item.pauseMs > 0)
-                                ? (sampleRate * item.pauseMs) / 1_000
-                                : 0
-                            let floatPCM = Self.pcm16DataToFloatSamples(
-                                pcmData,
-                                trailingSilenceSamples: trailingSilence
+                            let rawFloat = Self.pcm16DataToFloatSamples(pcmData)
+                            let polished = Self.polishSynthesizedClausePCM(
+                                rawFloat,
+                                sampleRate: sampleRate,
+                                prosody: prosody,
+                                userPitchMultiplier: pitch,
+                                speed: clampedSpeed,
+                                pauseMs: effectivePauseMs(pauseMs: item.pauseMs, index: idx, total: total)
                             )
                             continuation.yield(LocalTTSPCMClauseChunk(
-                                pcmSamples: floatPCM,
+                                pcmSamples: polished,
                                 sampleRate: sampleRate,
                                 clauseIndex: idx,
                                 totalClauses: total
@@ -3022,16 +3434,20 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         }
                         if vieNeuReady, await LocalAIModelManager.ensureVieNeuEmbeddingIfAvailable(for: pack) != nil {
                             let sampleRate = 24_000
-                            let prepared: [(ids: [Int], pauseMs: Int, clause: String)] = rawClauses.compactMap { item in
+                            let prepared: [(ids: [Int], item: VietnameseIPAEngine.SynthesisClauseItem)] = rawClauses.compactMap { item in
                                 let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
                                 let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
-                                return ids.count > 2 ? (ids: ids, pauseMs: item.pauseMs, clause: item.clause) : nil
+                                return ids.count > 2 ? (ids: ids, item: item) : nil
                             }
                             if !prepared.isEmpty {
                                 let total = prepared.count
                                 for (idx, entry) in prepared.enumerated() {
                                     try Task.checkCancellation()
-                                    let prosody = VietnameseIPAEngine.expressiveProsody(for: entry.clause)
+                                    let prosody = VietnameseIPAEngine.expressiveProsody(
+                                        for: entry.item.clause,
+                                        isDialogue: entry.item.isDialogue,
+                                        isHeading: entry.item.isHeading
+                                    )
                                     let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                                     let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
@@ -3054,15 +3470,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                           pcmData.count >= 2 else {
                                         throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Meine (\(pack.displayName)) không tạo ra dữ liệu âm thanh.")
                                     }
-                                    let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
-                                        ? (sampleRate * entry.pauseMs) / 1_000
-                                        : 0
-                                    let floatPCM = Self.pcm16DataToFloatSamples(
-                                        pcmData,
-                                        trailingSilenceSamples: trailingSilence
+                                    let rawFloat = Self.pcm16DataToFloatSamples(pcmData)
+                                    let polished = Self.polishSynthesizedClausePCM(
+                                        rawFloat,
+                                        sampleRate: sampleRate,
+                                        prosody: prosody,
+                                        userPitchMultiplier: pitch,
+                                        speed: clampedSpeed,
+                                        pauseMs: effectivePauseMs(pauseMs: entry.item.pauseMs, index: idx, total: total)
                                     )
                                     continuation.yield(LocalTTSPCMClauseChunk(
-                                        pcmSamples: floatPCM,
+                                        pcmSamples: polished,
                                         sampleRate: sampleRate,
                                         clauseIndex: idx,
                                         totalClauses: total
@@ -3073,13 +3491,13 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             }
                         }
 
-                        // STANDALONE STUDIO v3 PATH: Dedicated on-device VITS ONNX model (`meine_nang.onnx` / `meine_mua.onnx`)
+                        // STANDALONE STUDIO v5 PATH: Dedicated on-device VITS ONNX model (`meine_nang.onnx` / `meine_mua.onnx`)
                         if let standalonePaths = await LocalAIModelManager.ensureStandaloneONNXIfAvailable(for: pack),
                            let voiceCfg = try? self.loadPiperVoiceConfig(jsonURL: standalonePaths.json, cacheKey: "meine:\(pack.id)") {
                             let sampleRate = voiceCfg.sampleRate
                             let safePackID = pack.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pack.id
                             let modelURL = "\(LocalONNXSchemeHandler.scheme)://voices/\(safePackID)/model.onnx"
-                            var prepared: [(ids: [Int], pauseMs: Int, clause: String)] = []
+                            var prepared: [(ids: [Int], item: VietnameseIPAEngine.SynthesisClauseItem)] = []
                             prepared.reserveCapacity(rawClauses.count)
                             for item in rawClauses {
                                 let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
@@ -3088,17 +3506,21 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     phonemeIDMap: voiceCfg.phonemeIDMap
                                 )
                                 if ids.count > 3 {
-                                    prepared.append((ids, item.pauseMs, item.clause))
+                                    prepared.append((ids, item))
                                 }
                             }
                             if !prepared.isEmpty {
                                 let total = prepared.count
                                 for (idx, entry) in prepared.enumerated() {
                                     try Task.checkCancellation()
-                                    let prosody = VietnameseIPAEngine.expressiveProsody(for: entry.clause)
+                                    let prosody = VietnameseIPAEngine.expressiveProsody(
+                                        for: entry.item.clause,
+                                        isDialogue: entry.item.isDialogue,
+                                        isHeading: entry.item.isHeading
+                                    )
                                     let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
-                                    let clauseNoiseScale = max(0.45, min(0.85, voiceCfg.noiseScale + prosody.noiseScaleDelta))
-                                    let clauseNoiseW = max(0.55, min(0.95, voiceCfg.noiseW + prosody.noiseWDelta))
+                                    let clauseNoiseScale = max(0.45, min(0.92, voiceCfg.noiseScale + prosody.noiseScaleDelta))
+                                    let clauseNoiseW = max(0.55, min(1.02, voiceCfg.noiseW + prosody.noiseWDelta))
                                     let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
                                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                         "runTTSVN",
@@ -3119,15 +3541,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                           pcmData.count >= 2 else {
                                         throw LocalAIRuntimeError.bridgeExecutionFailed("Giọng Meine (\(pack.displayName)) không tạo ra dữ liệu âm thanh.")
                                     }
-                                    let trailingSilence = (idx < total - 1 && entry.pauseMs > 0)
-                                        ? (sampleRate * entry.pauseMs) / 1_000
-                                        : 0
-                                    let floatPCM = Self.pcm16DataToFloatSamples(
-                                        pcmData,
-                                        trailingSilenceSamples: trailingSilence
+                                    let rawFloat = Self.pcm16DataToFloatSamples(pcmData)
+                                    let polished = Self.polishSynthesizedClausePCM(
+                                        rawFloat,
+                                        sampleRate: sampleRate,
+                                        prosody: prosody,
+                                        userPitchMultiplier: pitch,
+                                        speed: clampedSpeed,
+                                        pauseMs: effectivePauseMs(pauseMs: entry.item.pauseMs, index: idx, total: total)
                                     )
                                     continuation.yield(LocalTTSPCMClauseChunk(
-                                        pcmSamples: floatPCM,
+                                        pcmSamples: polished,
                                         sampleRate: sampleRate,
                                         clauseIndex: idx,
                                         totalClauses: total
@@ -3142,26 +3566,37 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         let total = rawClauses.count
                         for (idx, item) in rawClauses.enumerated() {
                             try Task.checkCancellation()
+                            let prosody = VietnameseIPAEngine.expressiveProsody(
+                                for: item.clause,
+                                isDialogue: item.isDialogue,
+                                isHeading: item.isHeading
+                            )
+                            let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                             let base = try await self.synthesizeBaseClauseForMeineClone(
                                 clause: item.clause,
                                 pack: pack,
-                                speed: clampedSpeed,
+                                speed: clauseSpeed,
                                 highPriority: highPriority && idx == 0
                             )
                             try Task.checkCancellation()
-                            var styled = Self.applyMeineCloneTimbre(
+                            let styled = Self.applyMeineCloneTimbre(
                                 samples: base.samples,
                                 sampleRate: base.sampleRate,
                                 pack: pack,
                                 signature: signature,
                                 pitchMultiplier: pitch
                             )
-                            if idx < total - 1 && item.pauseMs > 0 {
-                                let silenceSamples = (base.sampleRate * item.pauseMs) / 1_000
-                                styled.append(contentsOf: repeatElement(Float(0), count: silenceSamples))
-                            }
+                            let polished = Self.polishSynthesizedClausePCM(
+                                styled,
+                                sampleRate: base.sampleRate,
+                                prosody: prosody,
+                                userPitchMultiplier: 1.0,
+                                speed: clampedSpeed,
+                                pauseMs: effectivePauseMs(pauseMs: item.pauseMs, index: idx, total: total),
+                                applyClarityDSP: false
+                            )
                             continuation.yield(LocalTTSPCMClauseChunk(
-                                pcmSamples: styled,
+                                pcmSamples: polished,
                                 sampleRate: base.sampleRate,
                                 clauseIndex: idx,
                                 totalClauses: total
@@ -3981,6 +4416,350 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             }
         }
         return out
+    }
+
+    // MARK: - Studio Vocal Clarity DSP, Exact Silence Edge Trimming & Expressive Pitch/Pause Polish
+
+    private struct StudioBiquadFilter {
+        let b0: Double
+        let b1: Double
+        let b2: Double
+        let a1: Double
+        let a2: Double
+        var z1: Double = 0.0
+        var z2: Double = 0.0
+
+        init(b0: Double, b1: Double, b2: Double, a0: Double, a1: Double, a2: Double) {
+            let invA0 = abs(a0) > 1e-12 ? (1.0 / a0) : 1.0
+            self.b0 = b0 * invA0
+            self.b1 = b1 * invA0
+            self.b2 = b2 * invA0
+            self.a1 = a1 * invA0
+            self.a2 = a2 * invA0
+        }
+
+        mutating func process(_ x: Double) -> Double {
+            let y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            return y
+        }
+
+        static func highPass(fs: Double, fc: Double, q: Double = 0.70710678) -> StudioBiquadFilter {
+            let safeFc = max(20.0, min(fs * 0.45, fc))
+            let w0 = 2.0 * Double.pi * safeFc / fs
+            let cosw = cos(w0)
+            let alpha = sin(w0) / (2.0 * max(0.1, q))
+            return StudioBiquadFilter(
+                b0: (1.0 + cosw) * 0.5,
+                b1: -(1.0 + cosw),
+                b2: (1.0 + cosw) * 0.5,
+                a0: 1.0 + alpha,
+                a1: -2.0 * cosw,
+                a2: 1.0 - alpha
+            )
+        }
+
+        static func lowPass(fs: Double, fc: Double, q: Double = 0.70710678) -> StudioBiquadFilter {
+            let safeFc = max(20.0, min(fs * 0.45, fc))
+            let w0 = 2.0 * Double.pi * safeFc / fs
+            let cosw = cos(w0)
+            let alpha = sin(w0) / (2.0 * max(0.1, q))
+            return StudioBiquadFilter(
+                b0: (1.0 - cosw) * 0.5,
+                b1: 1.0 - cosw,
+                b2: (1.0 - cosw) * 0.5,
+                a0: 1.0 + alpha,
+                a1: -2.0 * cosw,
+                a2: 1.0 - alpha
+            )
+        }
+
+        static func peaking(fs: Double, fc: Double, gainDB: Double, q: Double) -> StudioBiquadFilter {
+            let safeFc = max(20.0, min(fs * 0.45, fc))
+            let A = pow(10.0, gainDB / 40.0)
+            let w0 = 2.0 * Double.pi * safeFc / fs
+            let cosw = cos(w0)
+            let alpha = sin(w0) / (2.0 * max(0.1, q))
+            return StudioBiquadFilter(
+                b0: 1.0 + alpha * A,
+                b1: -2.0 * cosw,
+                b2: 1.0 - alpha * A,
+                a0: 1.0 + alpha / A,
+                a1: -2.0 * cosw,
+                a2: 1.0 - alpha / A
+            )
+        }
+
+        static func highShelf(fs: Double, fc: Double, gainDB: Double, slope: Double = 0.8) -> StudioBiquadFilter {
+            let safeFc = max(20.0, min(fs * 0.45, fc))
+            let A = pow(10.0, gainDB / 40.0)
+            let w0 = 2.0 * Double.pi * safeFc / fs
+            let cosw = cos(w0)
+            let sinw = sin(w0)
+            let safeSlope = max(0.1, min(1.0, slope))
+            let alpha = (sinw * 0.5) * sqrt(max(0.0, (A + 1.0 / A) * (1.0 / safeSlope - 1.0) + 2.0))
+            let twoSqrtAAlpha = 2.0 * sqrt(A) * alpha
+            return StudioBiquadFilter(
+                b0: A * ((A + 1.0) + (A - 1.0) * cosw + twoSqrtAAlpha),
+                b1: -2.0 * A * ((A - 1.0) + (A + 1.0) * cosw),
+                b2: A * ((A + 1.0) + (A - 1.0) * cosw - twoSqrtAAlpha),
+                a0: (A + 1.0) - (A - 1.0) * cosw + twoSqrtAAlpha,
+                a1: 2.0 * ((A - 1.0) - (A + 1.0) * cosw),
+                a2: (A + 1.0) - (A - 1.0) * cosw - twoSqrtAAlpha
+            )
+        }
+    }
+
+    /// Trims variable leading/trailing dead air from neural TTS clauses so pause timings (`.`, `,`, `\n`, `\n\n`) are deterministic,
+    /// while preserving soft initial Vietnamese breaths (`h`, `kh`, `ph`, `th`, `s`, `x`) and smooth raised-cosine edge fades.
+    nonisolated static func trimSpeechSilenceEdges(_ samples: [Float], sampleRate: Int) -> [Float] {
+        guard !samples.isEmpty, sampleRate > 0 else { return samples }
+        let frameSize = max(64, sampleRate / 100) // 10 ms frames
+        let frameCount = samples.count / frameSize
+        guard frameCount >= 6 else { return samples }
+
+        var frameRMS = [Float](repeating: 0, count: frameCount)
+        var firstActive: Int?
+        var lastActive: Int?
+        let primaryThreshold: Float = 0.0055 // ~ -45.2 dBFS
+        let softConsonantThreshold: Float = 0.0018
+
+        for f in 0..<frameCount {
+            let s0 = f * frameSize
+            let s1 = s0 + frameSize
+            var sumSq: Float = 0
+            for i in s0..<s1 {
+                let v = samples[i].isFinite ? samples[i] : 0
+                sumSq += v * v
+            }
+            let rms = sqrt(sumSq / Float(frameSize))
+            frameRMS[f] = rms
+            if rms >= primaryThreshold {
+                if firstActive == nil { firstActive = f }
+                lastActive = f
+            }
+        }
+
+        guard var startFrame = firstActive, var endFrame = lastActive, endFrame >= startFrame else {
+            return samples
+        }
+
+        // Preserve leading breathy initial consonants up to 40ms ahead of vowel onset
+        var lookback = 0
+        while startFrame > 0 && lookback < 4 && frameRMS[startFrame - 1] >= softConsonantThreshold {
+            startFrame -= 1
+            lookback += 1
+        }
+        // Preserve soft final release tails up to 30ms after last active frame
+        var lookahead = 0
+        while endFrame + 1 < frameCount && lookahead < 3 && frameRMS[endFrame + 1] >= softConsonantThreshold {
+            endFrame += 1
+            lookahead += 1
+        }
+
+        let leadIn = Int(Double(sampleRate) * 0.018)
+        let tailOut = Int(Double(sampleRate) * 0.032)
+        let startIdx = max(0, startFrame * frameSize - leadIn)
+        let endIdx = min(samples.count, (endFrame + 1) * frameSize + tailOut)
+        guard endIdx > startIdx + 32 else { return samples }
+
+        var trimmed = Array(samples[startIdx..<endIdx])
+        let n = trimmed.count
+        let fadeIn = min(max(32, Int(Double(sampleRate) * 0.006)), n / 6)
+        let fadeOut = min(max(48, Int(Double(sampleRate) * 0.012)), n / 6)
+        if fadeIn > 1 {
+            let inv = Float.pi / Float(fadeIn)
+            for i in 0..<fadeIn {
+                trimmed[i] *= 0.5 * (1.0 - cos(Float(i) * inv))
+            }
+        }
+        if fadeOut > 1 {
+            let inv = Float.pi / Float(fadeOut)
+            for i in 0..<fadeOut {
+                let idx = n - 1 - i
+                trimmed[idx] *= 0.5 * (1.0 - cos(Float(i) * inv))
+            }
+        }
+        return trimmed
+    }
+
+    /// Studio Crystal-Clarity Biquad EQ ("trong trẻo"): clears 80 Hz rumble & 270 Hz boxy congestion,
+    /// lifts 3.4 kHz vocal articulation & 6.4 kHz silky air, and guards against high-band vocoder aliasing.
+    nonisolated static func applyStudioVocalClarityDSP(_ samples: [Float], sampleRate: Int) -> [Float] {
+        guard samples.count >= 64, sampleRate >= 8_000 else { return samples }
+        let fs = Double(sampleRate)
+        var hp80 = StudioBiquadFilter.highPass(fs: fs, fc: 80.0, q: 0.70710678)
+        var deMud = StudioBiquadFilter.peaking(fs: fs, fc: 270.0, gainDB: -1.2, q: 1.1)
+        var presence = fs > 8_500.0 ? StudioBiquadFilter.peaking(fs: fs, fc: 3_400.0, gainDB: 1.2, q: 1.15) : nil
+        var airShelf = fs >= 20_000.0 ? StudioBiquadFilter.highShelf(fs: fs, fc: 6_400.0, gainDB: 0.9, slope: 0.8) : nil
+        var buzzGuardLP = fs >= 22_000.0
+            ? StudioBiquadFilter.lowPass(fs: fs, fc: fs >= 32_000.0 ? 13_500.0 : 9_400.0, q: 0.70710678)
+            : nil
+
+        var out = [Float](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let raw = samples[i]
+            var y = raw.isFinite ? Double(raw) : 0.0
+            y = hp80.process(y)
+            y = deMud.process(y)
+            if presence != nil { y = presence!.process(y) }
+            if airShelf != nil { y = airShelf!.process(y) }
+            if buzzGuardLP != nil { y = buzzGuardLP!.process(y) }
+            out[i] = y.isFinite ? Float(y) : 0.0
+        }
+        return out
+    }
+
+    /// Phase-clean offline pitch modulation via `AVAudioUnitTimePitch` (skipped at 0 cost when `abs(cents) < 10`).
+    nonisolated static func applyExpressivePitchCents(_ samples: [Float], sampleRate: Int, cents: Float) -> [Float] {
+        let clampedCents = max(-600.0, min(600.0, cents))
+        guard abs(clampedCents) >= 10.0,
+              samples.count >= 256,
+              sampleRate >= 8_000,
+              let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1),
+              let inputBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let dst = inputBuffer.floatChannelData?[0] else {
+            return samples
+        }
+        inputBuffer.frameLength = AVAudioFrameCount(samples.count)
+        for i in 0..<samples.count {
+            dst[i] = samples[i].isFinite ? samples[i] : 0
+        }
+
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let timePitch = AVAudioUnitTimePitch()
+        timePitch.pitch = clampedCents
+        timePitch.rate = 1.0
+        timePitch.overlap = 8.0
+
+        engine.attach(player)
+        engine.attach(timePitch)
+        engine.connect(player, to: timePitch, format: format)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+
+        let maxBlock: AVAudioFrameCount = 4096
+        do {
+            try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: maxBlock)
+            try engine.start()
+        } catch {
+            return samples
+        }
+
+        player.scheduleBuffer(inputBuffer, at: nil, options: [], completionHandler: nil)
+        player.play()
+
+        let tailFrames = Int(Double(sampleRate) * 0.045)
+        let targetTotal = samples.count + tailFrames
+        var output: [Float] = []
+        output.reserveCapacity(targetTotal)
+
+        guard let renderBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: maxBlock) else {
+            engine.stop()
+            return samples
+        }
+
+        while output.count < targetTotal {
+            let remaining = targetTotal - output.count
+            let toRender = AVAudioFrameCount(min(Int(maxBlock), remaining))
+            do {
+                let status = try engine.renderOffline(toRender, to: renderBuffer)
+                if status == .success, let ptr = renderBuffer.floatChannelData?[0] {
+                    let n = Int(renderBuffer.frameLength)
+                    if n == 0 { break }
+                    for i in 0..<n { output.append(ptr[i]) }
+                } else {
+                    break
+                }
+            } catch {
+                break
+            }
+        }
+        player.stop()
+        engine.stop()
+
+        return output.isEmpty ? samples : output
+    }
+
+    /// Speed-scaled inter-clause / inter-paragraph silence length (gently adapts pauses to user playback speed).
+    nonisolated static func calibratedPauseSamples(pauseMs: Int, sampleRate: Int, speed: Double) -> Int {
+        guard pauseMs > 0, sampleRate > 0 else { return 0 }
+        let safeSpeed = max(0.5, min(2.0, speed))
+        let speedScale = max(0.55, min(1.45, 1.0 / pow(safeSpeed, 0.72)))
+        let effectiveMs = Double(pauseMs) * speedScale
+        return max(0, Int((Double(sampleRate) * effectiveMs / 1_000.0).rounded()))
+    }
+
+    /// Unified post-synthesis mastering for ALL local neural TTS voices:
+    /// Studio Vocal Clarity EQ -> expressive + user pitch modulation -> deterministic edge trim + cosine fades
+    /// -> broadcast RMS loudness leveling + soft-knee limiter -> exact speed-scaled pause silence.
+    nonisolated static func polishSynthesizedClausePCM(
+        _ rawSamples: [Float],
+        sampleRate: Int,
+        prosody: VietnameseIPAEngine.ExpressiveClauseProsody = VietnameseIPAEngine.ExpressiveClauseProsody(
+            speedMultiplier: 1.0,
+            noiseScaleDelta: 0.0,
+            noiseWDelta: 0.0,
+            pitchCentsDelta: 0.0,
+            gainMultiplier: 1.0
+        ),
+        userPitchMultiplier: Double = 1.0,
+        speed: Double = 1.0,
+        pauseMs: Int = 0,
+        applyClarityDSP: Bool = true
+    ) -> [Float] {
+        guard !rawSamples.isEmpty, sampleRate > 0 else { return rawSamples }
+
+        var work = applyClarityDSP ? applyStudioVocalClarityDSP(rawSamples, sampleRate: sampleRate) : rawSamples
+
+        let safeUserPitch = max(0.65, min(1.5, userPitchMultiplier))
+        let userCents = Float(1200.0 * log2(safeUserPitch))
+        let totalCents = max(-600.0, min(600.0, userCents + prosody.pitchCentsDelta))
+        if abs(totalCents) >= 10.0 {
+            work = applyExpressivePitchCents(work, sampleRate: sampleRate, cents: totalCents)
+        }
+
+        work = trimSpeechSilenceEdges(work, sampleRate: sampleRate)
+
+        // Broadcast active-RMS leveling + smooth soft-knee true-peak limiter (zero digital clipping)
+        var activeSqSum: Double = 0.0
+        var activeCount = 0
+        for s in work {
+            let v = s.isFinite ? s : 0.0
+            if abs(v) > 0.008 {
+                activeSqSum += Double(v * v)
+                activeCount += 1
+            }
+        }
+        var gain: Float = 1.0
+        if activeCount > 64 {
+            let activeRMS = Float(sqrt(activeSqSum / Double(activeCount)))
+            let targetRMS: Float = 0.132 * max(0.82, min(1.18, prosody.gainMultiplier))
+            if activeRMS > 0.005 {
+                gain = max(0.65, min(1.85, targetRMS / activeRMS))
+            }
+        }
+
+        let knee: Float = 0.84
+        let head: Float = 0.10
+        for i in work.indices {
+            var v = (work[i].isFinite ? work[i] : 0.0) * gain
+            let av = abs(v)
+            if av > knee {
+                let limited = knee + head * tanh((av - knee) / head)
+                v = v < 0 ? -limited : limited
+            }
+            if v > 0.985 { v = 0.985 }
+            else if v < -0.985 { v = -0.985 }
+            work[i] = v
+        }
+
+        let silenceCount = calibratedPauseSamples(pauseMs: pauseMs, sampleRate: sampleRate, speed: speed)
+        if silenceCount > 0 {
+            work.append(contentsOf: repeatElement(Float(0), count: silenceCount))
+        }
+        return work
     }
 
     func invalidateVoiceConfigCache(cacheKey: String) {

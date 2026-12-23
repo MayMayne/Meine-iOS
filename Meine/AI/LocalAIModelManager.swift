@@ -162,14 +162,14 @@ enum LocalAIModelCatalog {
 
     static let voicePacksCDNBaseURL = "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/ai-voices"
     static let voicePacksRawFallbackBaseURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/ai-voices"
-    static let voicePacksReleaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v4"
+    static let voicePacksReleaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v5"
 
     /// Strictly on-demand downloadable standalone neural TTS voice models hosted outside the IPA (Giọng Meine).
     static let downloadableVoicePacks: [LocalAIVoicePack] = [
         LocalAIVoicePack(
             id: "voice-tiktok-vi",
             displayName: "Nắng",
-            subtitle: "Studio v4 · Giọng nữ sáng rõ · 22k/24k Offline",
+            subtitle: "Studio v5 · Giọng nữ trong trẻo diễn cảm · 22k/24k Offline",
             language: "vi",
             gender: "female",
             refText: "Tất cả đều phải tự tranh, tự đoạt và giành lấy. Đừng vì một chút gió sương mà lung lay.",
@@ -185,7 +185,7 @@ enum LocalAIModelCatalog {
         LocalAIVoicePack(
             id: "voice-nomadland-vi",
             displayName: "Mưa",
-            subtitle: "Studio v4 · Giọng nữ trầm ấm tự sự · 22k/24k Offline",
+            subtitle: "Studio v5 · Giọng nữ trầm ấm tự sự · 22k/24k Offline",
             language: "vi",
             gender: "female",
             refText: "Để lại những ấn tượng sâu sắc trong lòng người đọc. Trong đó có câu chuyện về một người phụ nữ sáu mươi tuổi.",
@@ -761,7 +761,7 @@ final class LocalAIModelManager {
         customVoicePacksRootURL.appendingPathComponent(voiceID, isDirectory: true)
     }
 
-    nonisolated static let standaloneVoiceModelVersion = "v4-studio"
+    nonisolated static let standaloneVoiceModelVersion = "v5-studio"
     nonisolated static let vieneuVoiceEmbeddingVersion = "v3-kaldi"
 
     nonisolated static func voicePackStandaloneONNXPaths(for voiceID: String) -> (onnx: URL, json: URL) {
@@ -784,7 +784,7 @@ final class LocalAIModelManager {
               onnxSize > 10_000_000, jsonSize > 256 else {
             return false
         }
-        // Automatically invalidate legacy v1/v2/v3 checkpoints on built-in Nắng/Mưa packs so clients upgrade seamlessly to Studio v4.
+        // Automatically invalidate legacy v1/v2/v3/v4 checkpoints on built-in Nắng/Mưa packs so clients upgrade seamlessly to Studio v5.
         let isBuiltInStandalone = LocalAIModelCatalog.downloadableVoicePacks.contains(where: { $0.id == voiceID && $0.isStandaloneNeuralModel })
         if isBuiltInStandalone {
             if let marker = try? String(contentsOf: voicePackModelVersionURL(for: voiceID), encoding: .utf8)
@@ -793,7 +793,7 @@ final class LocalAIModelManager {
                 return true
             }
             if let cfgText = try? String(contentsOf: paths.json, encoding: .utf8),
-               cfgText.contains("v4-studio") {
+               cfgText.contains("v5-studio") {
                 return true
             }
             return false

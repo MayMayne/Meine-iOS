@@ -1066,6 +1066,27 @@ actor MangaRingBufferCache {
             }
             return
         }
+        if HentaiParkUpstreamEngine.isLazyComicPageURL(rawURL) {
+            if let diskData = MangaPageDiskCache.read(for: rawURL),
+               MangaPageDiskCache.isValidImageData(diskData) {
+                return
+            }
+            for attempt in 0...1 {
+                guard !Task.isCancelled else { return }
+                guard let resolvedRaw = await HentaiParkUpstreamEngine.resolveLazyComicPageURL(rawURL, retry: attempt) else { continue }
+                let (cleanResolved, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(resolvedRaw)
+                guard let url = MediaLocator.url(for: cleanResolved), !url.isFileURL else { continue }
+                if let data = await MangaPageDownloadCoordinator.shared.fetch(
+                    urlString: cleanResolved,
+                    url: url,
+                    highPriority: highPriority
+                ), !Task.isCancelled, MangaPageDiskCache.isValidImageData(data) {
+                    MangaPageDiskCache.write(data, for: rawURL)
+                    return
+                }
+            }
+            return
+        }
         let (cleanURLString, _) = CuuTruyenDRMDescrambler.splitURLAndDRM(rawURL)
         guard !cleanURLString.isEmpty,
               !LazyZIPArchiveEngine.isLazyZIPURL(cleanURLString),
@@ -1264,7 +1285,9 @@ actor MangaRingBufferCache {
     /// Downloads raw compressed image bytes ahead into `MangaPageDiskCache` beyond the decoded bitmap cap
     /// so mega-strip chapters never stall on HTTP when scrolling forward while RAM stays tightly bounded!
     private func scheduleRawDiskPrefetch(around safe: Int, decodedHigh: Int, count: Int) {
-        let rawHigh = min(count - 1, safe + effectiveRawPrefetchAhead)
+        let isLazyGallery = pageURLs.first.map { HentaiParkUpstreamEngine.isLazyComicPageURL($0) } ?? false
+        let effectiveAhead = isLazyGallery ? min(effectiveRawPrefetchAhead, 2) : effectiveRawPrefetchAhead
+        let rawHigh = min(count - 1, safe + effectiveAhead)
         let rawRange = (decodedHigh + 1)...max(decodedHigh + 1, rawHigh)
         for (key, entry) in rawPrefetchTasks where key <= decodedHigh || key > rawHigh {
             entry.task.cancel()
@@ -1401,6 +1424,41 @@ actor MangaRingBufferCache {
                               !Task.isCancelled {
                         fetchedBytes = data
                         writeVerifiedRawKey = rawURL
+                    }
+                } else if HentaiParkUpstreamEngine.isLazyComicPageURL(rawURL) {
+                    if bypassDiskCache {
+                        MangaPageDiskCache.remove(for: rawURL)
+                    }
+                    let lazyDRM: String? = {
+                        if let desc = HentaiParkUpstreamEngine.parseLazyComicPageURL(rawURL), desc.jmSegments > 1 {
+                            return "jm_strips:\(desc.jmSegments)"
+                        }
+                        return nil
+                    }()
+                    if !bypassDiskCache,
+                       let diskData = MangaPageDiskCache.read(for: rawURL),
+                       MangaPageDiskCache.isValidImageData(diskData) {
+                        fetchedBytes = diskData
+                        effectiveDRM = lazyDRM
+                        readFromDiskKey = rawURL
+                    } else {
+                        let startAttempt = bypassDiskCache ? 1 : 0
+                        for attempt in startAttempt...1 {
+                            guard !Task.isCancelled else { break }
+                            guard let resolvedRaw = await HentaiParkUpstreamEngine.resolveLazyComicPageURL(rawURL, retry: attempt) else { continue }
+                            let (cleanResolved, drmTok) = CuuTruyenDRMDescrambler.splitURLAndDRM(resolvedRaw)
+                            guard let url = MediaLocator.url(for: cleanResolved) else { continue }
+                            if let data = await MangaPageDownloadCoordinator.shared.fetch(
+                                urlString: cleanResolved,
+                                url: url,
+                                highPriority: highPriority
+                            ), !Task.isCancelled, MangaPageDiskCache.isValidImageData(data) {
+                                fetchedBytes = data
+                                effectiveDRM = drmTok ?? lazyDRM
+                                writeVerifiedRawKey = rawURL
+                                break
+                            }
+                        }
                     }
                 } else if rawURL.lowercased().hasPrefix("file://") || rawURL.hasPrefix("/") {
                     let localFileURL: URL? = rawURL.hasPrefix("/")
