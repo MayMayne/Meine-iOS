@@ -2260,8 +2260,8 @@ struct OfflineVideoToolsView: View {
 
     @ToolbarContentBuilder
     private var dismissToolbarContent: some ToolbarContent {
-        if showsDismissButton {
-            ToolbarItem(placement: .cancellationAction) {
+        ToolbarItem(placement: .cancellationAction) {
+            if showsDismissButton {
                 Button("Đóng") {
                     processingTask?.cancel()
                     dismiss()

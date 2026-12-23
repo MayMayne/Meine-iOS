@@ -58,7 +58,10 @@ final class PikPakAuthSession: @unchecked Sendable {
 
     @MainActor
     func persistentWebDataStore() -> WKWebsiteDataStore {
-        WKWebsiteDataStore(forIdentifier: Self.webDataStoreUUID)
+        if #available(iOS 17.0, *) {
+            return WKWebsiteDataStore(forIdentifier: Self.webDataStoreUUID)
+        }
+        return .default()
     }
 
     var hasSignedInSession: Bool {

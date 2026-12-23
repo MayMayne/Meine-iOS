@@ -3086,7 +3086,10 @@ enum GoogleDriveWebDataStoreHelper {
     static let desktopSafariUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
     static func dataStore() -> WKWebsiteDataStore {
-        WKWebsiteDataStore(forIdentifier: GoogleDriveAuthSession.webDataStoreUUID)
+        if #available(iOS 17.0, *) {
+            return WKWebsiteDataStore(forIdentifier: GoogleDriveAuthSession.webDataStoreUUID)
+        }
+        return .default()
     }
 
     @discardableResult
@@ -3097,7 +3100,14 @@ enum GoogleDriveWebDataStoreHelper {
 
     static func clearWebDataStoreAndSignOut() async {
         GoogleDriveAuthSession.shared.signOut()
-        try? await WKWebsiteDataStore.remove(forIdentifier: GoogleDriveAuthSession.webDataStoreUUID)
+        if #available(iOS 17.0, *) {
+            try? await WKWebsiteDataStore.remove(forIdentifier: GoogleDriveAuthSession.webDataStoreUUID)
+        } else {
+            await WKWebsiteDataStore.default().removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                modifiedSince: .distantPast
+            )
+        }
     }
 }
 

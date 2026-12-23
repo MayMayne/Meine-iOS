@@ -1564,8 +1564,8 @@ struct ReaderBookmarksManagerSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { dismiss() }
                 }
-                if let cid = currentChapterID {
-                    ToolbarItem(placement: .primaryAction) {
+                ToolbarItem(placement: .primaryAction) {
+                    if let cid = currentChapterID {
                         Button {
                             let added = store.togglePageBookmark(
                                 workKey: workKey,

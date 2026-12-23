@@ -391,8 +391,8 @@ struct NovelReaderView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { showChapterSummarySheet = false }
                 }
-                if let summary = chapterSummaryText, !summary.isEmpty {
-                    ToolbarItem(placement: .confirmationAction) {
+                ToolbarItem(placement: .confirmationAction) {
+                    if let summary = chapterSummaryText, !summary.isEmpty {
                         Button("Lưu vào bối cảnh") {
                             if storySynopsisDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 storySynopsisDraft = summary

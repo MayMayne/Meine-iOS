@@ -880,8 +880,8 @@ struct MeineMediaFilePickerSheet: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Đóng") { dismiss() }
                 }
-                if allowsMultiple {
-                    ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if allowsMultiple {
                         Button("Chọn (\(pickedPaths.count))") {
                             let selected = items.filter { pickedPaths.contains($0.id) }.map(\.url)
                             onConfirm(selected)

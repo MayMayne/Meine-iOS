@@ -1032,8 +1032,8 @@ struct SourceDetailManagementView: View {
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
         .toolbar {
-            if isPresentedInSheet {
-                ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                if isPresentedInSheet {
                     Button("Xong") { dismiss() }
                         .compatFontWeight(.semibold)
                 }

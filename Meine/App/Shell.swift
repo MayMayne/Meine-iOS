@@ -9680,8 +9680,8 @@ struct RecentsView: View {
 
     @ToolbarContentBuilder
     private func recentsToolbar(for recentList: [ResolvedRecentEntry], hasAnyHistory: Bool) -> some ToolbarContent {
-        if isSelecting {
-            ToolbarItem(placement: .navigationBarLeading) {
+        ToolbarItem(placement: .navigationBarLeading) {
+            if isSelecting {
                 let allSelected = !recentList.isEmpty && selectedKeys.count >= recentList.count
                 Button(allSelected ? "Bỏ chọn" : "Chọn hết") {
                     HapticTap.selection()
@@ -9692,7 +9692,9 @@ struct RecentsView: View {
                     }
                 }
             }
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
+        }
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
+            if isSelecting {
                 Button(role: .destructive) {
                     deleteSelected(from: recentList)
                 } label: {
@@ -9707,9 +9709,7 @@ struct RecentsView: View {
                     selectedKeys.removeAll()
                 }
                 .compatFontWeight(.semibold)
-            }
-        } else {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
+            } else {
                 if !recentList.isEmpty {
                     Button("Chọn") {
                         HapticTap.selection()
@@ -10446,8 +10446,8 @@ private struct SourceGenrePickerSheet: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Đóng") { dismiss() }
                 }
-                if !draftGenreKeys.isEmpty {
-                    ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if !draftGenreKeys.isEmpty {
                         Button("Xoá bộ lọc") {
                             HapticTap.selection()
                             draftGenreKeys.removeAll()

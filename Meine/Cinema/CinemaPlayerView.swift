@@ -6971,8 +6971,8 @@ struct CinemaPlayerView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { activeModal = nil }
                 }
-                if !isLiveChannel && editionPool.count >= 4 {
-                    ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if !isLiveChannel && editionPool.count >= 4 {
                         Button {
                             HapticTap.selection()
                             episodeDrawerGridMode.toggle()

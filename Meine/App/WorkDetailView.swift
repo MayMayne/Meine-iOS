@@ -146,9 +146,9 @@ struct WorkDetailView: View {
         .compatToolbarBackground(.hidden, forNavigationBar: true)
         .compatToolbarColorScheme(scheme, forNavigationBar: true)
         .toolbar {
-            if let work, let webURL = UpstreamRunner.webURL(forWork: work, in: source) {
-                let authInfo = VaxUpstreamEngine.lastAuthChallenge(forURL: webURL)
-                ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                if let work, let webURL = UpstreamRunner.webURL(forWork: work, in: source) {
+                    let authInfo = VaxUpstreamEngine.lastAuthChallenge(forURL: webURL)
                     Button {
                         HapticTap.light()
                         let openURL = (detailLoadFailed ? authInfo?.loginURL : nil) ?? webURL

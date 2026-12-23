@@ -5222,7 +5222,12 @@ struct FastCodeTextView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeUIView(context: Context) -> LargePasteGuardedTextView {
-        let tv = LargePasteGuardedTextView(usingTextLayoutManager: false)
+        let tv: LargePasteGuardedTextView
+        if #available(iOS 16.0, *) {
+            tv = LargePasteGuardedTextView(usingTextLayoutManager: false)
+        } else {
+            tv = LargePasteGuardedTextView()
+        }
         tv.delegate = context.coordinator
         tv.onLargePaste = onLargePaste
         tv.isScrollEnabled = true
@@ -5236,7 +5241,9 @@ struct FastCodeTextView: UIViewRepresentable {
         tv.smartQuotesType = .no
         tv.smartDashesType = .no
         tv.smartInsertDeleteType = .no
-        tv.inlinePredictionType = .no
+        if #available(iOS 17.0, *) {
+            tv.inlinePredictionType = .no
+        }
         tv.dataDetectorTypes = []
         tv.textContainerInset = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
         tv.text = text

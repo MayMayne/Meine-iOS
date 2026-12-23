@@ -1734,8 +1734,8 @@ struct ShortsFeedView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { activeModal = nil }
                 }
-                if lockedSeriesTitle != nil && initialLockedSeriesTitle == nil {
-                    ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if lockedSeriesTitle != nil && initialLockedSeriesTitle == nil {
                         Button("Về Đề xuất") {
                             returnToContinuousFeed()
                             activeModal = nil
