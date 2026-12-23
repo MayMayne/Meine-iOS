@@ -1735,7 +1735,7 @@ struct ShortsFeedView: View {
                     Button("Đóng") { activeModal = nil }
                 }
                 if lockedSeriesTitle != nil && initialLockedSeriesTitle == nil {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .navigationBarTrailing) {
                         Button("Về Đề xuất") {
                             returnToContinuousFeed()
                             activeModal = nil
@@ -2853,7 +2853,7 @@ struct ShortsFeedView: View {
             playbackClockState.seconds = 0
             return
         }
-        let playing = (entry.item.duration ?? 0) > 0 ? Duration.seconds(entry.item.duration ?? 0) : nil
+        let playing = (entry.item.duration ?? 0) > 0 ? CompatDuration.seconds(entry.item.duration ?? 0) : nil
         let decision = ResumePolicy.decide(snapshot: snapshot, nowPlayingDuration: playing)
         switch decision.action {
         case .resume(let from, _):

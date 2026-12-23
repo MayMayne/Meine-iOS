@@ -1533,7 +1533,7 @@ struct HomeView: View {
             .navigationTitle(navTitleText)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
                     IconButton(
                         systemName: searchExpanded ? "xmark" : "magnifyingglass",
                         tooltip: searchExpanded ? "Đóng tìm kiếm" : "Tìm kiếm",
@@ -1806,7 +1806,7 @@ private struct HomeScrollContentView: View {
             .padding(.top, 6)
             .padding(.bottom, 24)
         }
-        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { _, newWidth in
+        .compatOnWidthChange { newWidth in
             if newWidth > 0 && abs(newWidth - viewportWidth) > 1 {
                 viewportWidth = newWidth
             }
@@ -8551,7 +8551,7 @@ struct VaultView: View {
             .navigationTitle("Thư viện")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
                     IconButton(
                         systemName: app.privateVaultUnlocked ? "lock.open.fill" : BiometricAuth.symbolName,
                         tooltip: app.privateVaultUnlocked ? "Khóa kho riêng tư" : "Mở kho riêng tư",
@@ -9245,7 +9245,7 @@ struct CollectionDetailView: View {
         .hidesMeineTabBar()
         .navigationTitle(col.title)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if !col.items.isEmpty {
                     EditButton()
                 }
@@ -9681,7 +9681,7 @@ struct RecentsView: View {
     @ToolbarContentBuilder
     private func recentsToolbar(for recentList: [ResolvedRecentEntry], hasAnyHistory: Bool) -> some ToolbarContent {
         if isSelecting {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: .navigationBarLeading) {
                 let allSelected = !recentList.isEmpty && selectedKeys.count >= recentList.count
                 Button(allSelected ? "Bỏ chọn" : "Chọn hết") {
                     HapticTap.selection()
@@ -9692,7 +9692,7 @@ struct RecentsView: View {
                     }
                 }
             }
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button(role: .destructive) {
                     deleteSelected(from: recentList)
                 } label: {
@@ -9709,7 +9709,7 @@ struct RecentsView: View {
                 .compatFontWeight(.semibold)
             }
         } else {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if !recentList.isEmpty {
                     Button("Chọn") {
                         HapticTap.selection()
@@ -10172,10 +10172,10 @@ private struct SourceSitePickerSheet: View {
             .navigationTitle("Chọn trang & API")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Đóng") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     if let source = app.source(byID: sourceID) {
                         let activeUps = source.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: source.id))
                         let foldedQ = GenreSlugHelper.fold(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -10443,11 +10443,11 @@ private struct SourceGenrePickerSheet: View {
             .navigationTitle("Thể loại & Quốc gia")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Đóng") { dismiss() }
                 }
                 if !draftGenreKeys.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .navigationBarTrailing) {
                         Button("Xoá bộ lọc") {
                             HapticTap.selection()
                             draftGenreKeys.removeAll()

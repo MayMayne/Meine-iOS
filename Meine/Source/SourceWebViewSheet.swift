@@ -2143,7 +2143,7 @@ struct SourceWebViewSheet: View {
             .navigationTitle(controller.pageTitle.isEmpty ? title : controller.pageTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Xong") {
                         let hosts = activeHosts
                         didNotifyOnClose = true
@@ -2163,7 +2163,7 @@ struct SourceWebViewSheet: View {
                     .compatFontWeight(.semibold)
                 }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
                     if chapters.count > 1 {
                         Button {
                             HapticTap.light()
@@ -3258,7 +3258,7 @@ struct GoogleDriveSignInSheet: View {
             .navigationTitle("Đăng nhập Google Drive")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Xong") {
                         Task {
                             let ok = await GoogleDriveWebDataStoreHelper.syncCookiesToSession()
@@ -3272,7 +3272,7 @@ struct GoogleDriveSignInSheet: View {
                     .compatFontWeight(.semibold)
                 }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button {
                         controller.toggleDesktopUA()
                     } label: {
@@ -3380,12 +3380,12 @@ struct GoogleDrivePreviewPlayerSheet: View {
             .navigationTitle(title.isEmpty ? "Trình phát Google Drive" : title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Xong") { dismiss() }
                         .compatFontWeight(.semibold)
                 }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button {
                         showSignIn = true
                     } label: {

@@ -740,7 +740,7 @@ struct SourceImportSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         HapticTap.light()
                         activePicker = .guide
@@ -796,7 +796,7 @@ struct SourceImportSheet: View {
                             .navigationTitle("Hướng dẫn cấu trúc nguồn")
                             .navigationBarTitleDisplayMode(.inline)
                             .toolbar {
-                                ToolbarItem(placement: .topBarTrailing) {
+                                ToolbarItem(placement: .navigationBarTrailing) {
                                     Button("Đóng") { activePicker = nil }
                                 }
                             }
@@ -5545,7 +5545,7 @@ struct HentaiParkRepoBrowserSheet: View {
             .navigationTitle("Kho nguồn Hentai-Park")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Đóng") {
                         dismiss()
                         onFinished(false)
@@ -5887,7 +5887,7 @@ struct VaxRepoBrowserSheet: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Đóng") {
                         dismiss()
                         onFinished(false)
@@ -6202,7 +6202,7 @@ struct MeineMusicRepoBrowserSheet: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Đóng") {
                         dismiss()
                         onFinished(false)

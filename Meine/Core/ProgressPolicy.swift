@@ -2,7 +2,7 @@ import Foundation
 
 struct ResumeDecision: Equatable, Sendable {
     enum Action: Equatable, Sendable {
-        case resume(from: Duration, toast: String)
+        case resume(from: CompatDuration, toast: String)
         case restart
         case restoreMangaPaged(Int)
         case restoreWebtoon(yOffset: Double)
@@ -18,7 +18,7 @@ enum ResumePolicy {
     static let minResumeSeconds: TimeInterval = 10
     static let completionRatio: Double = 0.90
 
-    static func decide(snapshot: ProgressSnapshot, nowPlayingDuration: Duration?) -> ResumeDecision {
+    static func decide(snapshot: ProgressSnapshot, nowPlayingDuration: CompatDuration?) -> ResumeDecision {
         switch snapshot.payload {
         case .cinema(let current, let storedDuration, let completed):
             let duration = nowPlayingDuration ?? storedDuration
@@ -60,7 +60,7 @@ enum ResumePolicy {
         return current / duration >= effectiveAudioCompletionRatio(forDuration: duration)
     }
 
-    private static func seconds(_ duration: Duration) -> Double {
+    private static func seconds(_ duration: CompatDuration) -> Double {
         let parts = duration.components
         return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
     }
@@ -83,7 +83,7 @@ enum TimeCodes {
         return String(format: "%02d:%02d", m, s)
     }
 
-    static func format(_ duration: Duration) -> String {
+    static func format(_ duration: CompatDuration) -> String {
         let parts = duration.components
         let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
         return format(seconds)

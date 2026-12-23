@@ -1404,7 +1404,7 @@ struct LyricsEditorSheet: View {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Đóng") { dismiss() }
                         }
-                        ToolbarItem(placement: .topBarTrailing) {
+                        ToolbarItem(placement: .navigationBarTrailing) {
                             Picker("Chế độ", selection: $editorMode) {
                                 ForEach(EditorMode.allCases) { m in
                                     Text(m.rawValue).tag(m)

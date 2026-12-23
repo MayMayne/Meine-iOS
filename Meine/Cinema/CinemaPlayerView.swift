@@ -1597,7 +1597,7 @@ struct CinemaPlayerView: View {
             nextEpisode: nextEpisode,
             hudCyan: hudCyan,
             successColor: app.theme.successColor,
-            pillShape: AnyShape(app.theme.uiTemplate.pillShape()),
+            pillShape: CompatAnyShape(app.theme.uiTemplate.pillShape()),
             reduceMotion: reduceMotion,
             chrome: chrome,
             insets: insets,
@@ -6972,7 +6972,7 @@ struct CinemaPlayerView: View {
                     Button("Đóng") { activeModal = nil }
                 }
                 if !isLiveChannel && editionPool.count >= 4 {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .navigationBarTrailing) {
                         Button {
                             HapticTap.selection()
                             episodeDrawerGridMode.toggle()
@@ -8602,7 +8602,7 @@ struct CinemaPlayerView: View {
         }
         let ref = app.mediaRef(sourceID: sourceID, item: target)
         guard let snapshot = app.progress(for: ref) else { return nil }
-        let playing = clock.length > 0 ? Duration.seconds(clock.length) : nil
+        let playing = clock.length > 0 ? CompatDuration.seconds(clock.length) : nil
         let decision = ResumePolicy.decide(snapshot: snapshot, nowPlayingDuration: playing)
         switch decision.action {
         case .resume(let from, let toast):
@@ -11336,7 +11336,7 @@ private struct CinemaFloatingSkipOverlay: View {
     var nextEpisode: CatalogItem?
     var hudCyan: Color
     var successColor: Color
-    var pillShape: AnyShape
+    var pillShape: CompatAnyShape
     var reduceMotion: Bool
     var chrome: Bool
     var insets: EdgeInsets

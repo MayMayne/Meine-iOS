@@ -418,13 +418,13 @@ struct LyricsVideoStudioView: View {
     }
 
     private var canvasPinchGesture: some Gesture {
-        MagnifyGesture()
+        MagnificationGesture()
             .onChanged { val in
                 if pinchStartScale == nil {
                     pinchStartScale = activeCanvasScale
                 }
                 let start = pinchStartScale ?? 1.0
-                let scaled = start * Double(val.magnification)
+                let scaled = start * Double(val)
                 switch canvasTarget {
                 case .lyrics:
                     project.lyricsScale = min(max(scaled, 0.45), 2.2)
@@ -445,14 +445,14 @@ struct LyricsVideoStudioView: View {
     }
 
     private var canvasRotateGesture: some Gesture {
-        RotateGesture()
+        RotationGesture()
             .onChanged { val in
                 guard canvasTarget == .overlay, let idx = selectedOverlayIndex else { return }
                 if rotateStartDeg == nil {
                     rotateStartDeg = project.overlays[idx].rotationDeg
                 }
                 let base = rotateStartDeg ?? 0
-                var deg = base + val.rotation.degrees
+                var deg = base + val.degrees
                 let snapped = (deg / 45.0).rounded() * 45.0
                 if abs(deg - snapped) < 3.0 { deg = snapped }
                 project.overlays[idx].rotationDeg = max(-180, min(180, deg))
@@ -1642,7 +1642,7 @@ struct LyricsVideoStudioView: View {
             .navigationTitle("Xuất Lyrics Video")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     if !isExporting {
                         Button("Xong") { showExportSheet = false }
                     }

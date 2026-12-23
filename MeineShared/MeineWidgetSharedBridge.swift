@@ -1,4 +1,6 @@
+#if canImport(AppIntents)
 import AppIntents
+#endif
 import CoreFoundation
 import Foundation
 import WidgetKit

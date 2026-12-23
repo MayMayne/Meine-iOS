@@ -572,7 +572,7 @@ enum OfflineAudioProcessor {
             guard let exporter = AVAssetExportSession(asset: cafAsset, presetName: AVAssetExportPresetAppleM4A) else {
                 throw OfflineMediaConverterError.exportFailed("Không khởi tạo được bộ nén AAC M4A.")
             }
-            try await exporter.export(to: destURL, as: .m4a)
+            try await exporter.compatExport(to: destURL, as: .m4a)
             finalURL = destURL
         } else {
             finalURL = dspOutcome.readyURL
@@ -747,15 +747,9 @@ enum OfflineAudioProcessor {
             guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
                 throw OfflineMediaConverterError.exportFailed("Thiết bị không khởi tạo được bộ xuất M4A.")
             }
-            let monitor = Task {
-                for await state in exporter.states(updateInterval: 0.12) {
-                    if case .exporting(let p) = state {
-                        progress?(min(0.98, max(0.04, p.fractionCompleted)))
-                    }
-                }
+            try await exporter.compatExport(to: destURL, as: .m4a) { frac in
+                progress?(min(0.98, max(0.04, frac)))
             }
-            defer { monitor.cancel() }
-            try await exporter.export(to: destURL, as: .m4a)
             progress?(1.0)
             return destURL
         }
@@ -960,16 +954,9 @@ enum OfflineAudioProcessor {
         try? FileManager.default.removeItem(at: destURL)
         exporter.shouldOptimizeForNetworkUse = true
 
-        let monitor = Task {
-            for await state in exporter.states(updateInterval: 0.12) {
-                if case .exporting(let p) = state {
-                    progress?(min(0.98, max(0.03, p.fractionCompleted)))
-                }
-            }
+        try await exporter.compatExport(to: destURL, as: fileType) { frac in
+            progress?(min(0.98, max(0.03, frac)))
         }
-        defer { monitor.cancel() }
-
-        try await exporter.export(to: destURL, as: fileType)
         progress?(1.0)
         return destURL
     }

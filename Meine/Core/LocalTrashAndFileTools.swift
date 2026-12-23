@@ -1660,7 +1660,7 @@ struct TrashBinView: View {
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
                 Button(role: .destructive) {
                     HapticTap.warning()
                     showEmptyConfirm = true
@@ -1870,7 +1870,7 @@ struct FileChecksumSheet: View {
             .navigationTitle("Mã kiểm tra (Checksum)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Xong") { dismiss() }
                         .compatFontWeight(.semibold)
                 }
@@ -2239,7 +2239,7 @@ struct LocalFileManagerView: View {
             TrashBinView()
         }
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
                     HapticTap.light()
                     showHiddenFiles.toggle()

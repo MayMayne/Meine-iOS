@@ -62,7 +62,7 @@ struct TranslationHubView: View {
             .navigationBarTitleDisplayMode(.large)
             .meineTransparentNavigation()
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         Button {
                             pickerInitialKind = .movie
@@ -730,7 +730,7 @@ private struct TranslationHubResultSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         UIPasteboard.general.string = contentText
                         copied = true

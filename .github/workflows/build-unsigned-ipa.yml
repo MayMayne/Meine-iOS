@@ -261,6 +261,14 @@ jobs:
             echo "ERROR: default.metallib missing!" >&2
             exit 1
           fi
+          MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP_DIR/Info.plist" 2>/dev/null || echo "UNKNOWN")
+          echo "=== Verified MinimumOSVersion: $MIN_OS ==="
+          if [ "$MIN_OS" != "15.0" ]; then
+            echo "ERROR: Expected MinimumOSVersion 15.0, got $MIN_OS" >&2
+            exit 1
+          fi
+          echo "=== Linked frameworks (otool -L) ==="
+          otool -L "$APP_DIR/Meine" | head -60 || true
 
           cd "$RUNNER_TEMP/export"
           zip -qry9 Meine-v2-unsigned.ipa Payload

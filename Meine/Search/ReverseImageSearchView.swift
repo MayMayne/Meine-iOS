@@ -101,13 +101,13 @@ struct ReverseImageSearchView: View {
             .navigationTitle(initialTitle ?? "Tìm kiếm bằng hình ảnh")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Đóng") {
                         searchTask?.cancel()
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         sauceNAOKeyDraft = ReverseSearchCredentialsStore.loadSauceNAOKey()
                         activeSheet = .sauceNAOKey
@@ -724,7 +724,7 @@ struct ReverseImageSearchView: View {
             .navigationTitle("Thông tin ảnh")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Đóng") { activeSheet = nil }
                 }
             }
@@ -1119,10 +1119,10 @@ private struct ReverseSearchInteractiveWebView: View {
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
+                    ToolbarItem(placement: .navigationBarLeading) {
                         Button("Đóng") { dismiss() }
                     }
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .navigationBarTrailing) {
                         Link(destination: url) {
                             Image(systemName: "safari")
                         }

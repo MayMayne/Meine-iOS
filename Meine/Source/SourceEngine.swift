@@ -15709,7 +15709,7 @@ enum MovieGenreNormalizer {
 /// instant browse-tab SWR painting, and remembered CMS/mirror winners across app restarts.
 enum SourceDiskSnapshotStore {
     private static let ioQueue = DispatchQueue(label: "meine.source.snapshot.io", qos: .utility)
-    private static let dirCacheLock = OSAllocatedUnfairLock<[String: URL]>(initialState: [:])
+    private static let dirCacheLock = CompatLockedState<[String: URL]>(initialState: [:])
 
     private static func baseDirectory(namespace: String, createIfMissing: Bool) -> URL? {
         if let cached = dirCacheLock.withLock({ $0[namespace] }) {

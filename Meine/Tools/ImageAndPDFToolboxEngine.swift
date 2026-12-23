@@ -2898,7 +2898,7 @@ enum GIFStudioEngine {
         for idx in 0..<frameCount {
             let t = startSeconds + (Double(idx) / Double(clampedFPS))
             let cmTime = CMTime(seconds: t, preferredTimescale: 600)
-            if let result = try? await generator.image(at: cmTime) {
+            if let result = try? await generator.compatImage(at: cmTime) {
                 extractedCGImages.append(result.image)
             }
             onProgress(Double(idx + 1) / Double(frameCount) * 0.75)

@@ -4,7 +4,6 @@ import CommonCrypto
 import Foundation
 import Combine
 import Speech
-import Synchronization
 import UIKit
 
 // MARK: - Live Audio-to-Subtitle Engine (Zero-Mic Stream Lookahead + Internal Tap + Cloud/Local AI + Speech VAD)
@@ -1446,9 +1445,9 @@ private final class SpeechRequestFeeder: @unchecked Sendable {
     private var rawScratch: [Float] = [Float](repeating: 0, count: 8192)
     private var downsampledScratch: [Float] = [Float](repeating: 0, count: 4096)
     private var vadHangoverRemainingMs: Double = 0
-    private let isPlaybackActiveFlag = Atomic<Bool>(true)
-    private let lastVoiceTimestampNs = Atomic<UInt64>(0)
-    private let isDrainingActive = Atomic<Bool>(false)
+    private let isPlaybackActiveFlag = CompatAtomic<Bool>(true)
+    private let lastVoiceTimestampNs = CompatAtomic<UInt64>(0)
+    private let isDrainingActive = CompatAtomic<Bool>(false)
 
     func setRequest(_ req: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock()
@@ -3375,7 +3374,7 @@ final class LiveAudioSubtitleEngine: ObservableObject {
         let latestBox = LatestAppleSpeechSnapshotBox()
 
         return await withCheckedContinuation { cont in
-            let resumed = Atomic<Bool>(false)
+            let resumed = CompatAtomic<Bool>(false)
             let task = recognizer.recognitionTask(with: req) { result, error in
                 if let result {
                     let text = result.bestTranscription.formattedString

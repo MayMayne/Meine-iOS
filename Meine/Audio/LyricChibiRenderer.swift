@@ -584,7 +584,7 @@ struct ActiveKineticLyricRowView: View {
                             )
                             .weight(displayStyle == .bilingualFocus ? .semibold : .medium)
                         )
-                        .italic(displayStyle == .editorialWave)
+                        .compatItalic(displayStyle == .editorialWave)
                         .foregroundStyle(
                             (displayStyle == .karaokeSweep || displayStyle == .karaokeNeonBounce || displayStyle == .enhancedWordCascade || displayStyle == .waveRipple || displayStyle == .typewriterGlow || displayStyle == .cometSweep || displayStyle == .bilingualFocus)
                                 ? accent.opacity(0.94)

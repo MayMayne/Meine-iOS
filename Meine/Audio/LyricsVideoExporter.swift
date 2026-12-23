@@ -4703,7 +4703,7 @@ enum LyricsVideoExporter {
                 )
             }
             do {
-                try await exporter.export(to: transcodeURL, as: .m4a)
+                try await exporter.compatExport(to: transcodeURL, as: .m4a)
             } catch {
                 if Task.isCancelled { throw LyricsVideoExportError.cancelled }
                 tierErrors.append("T4\(applyTrim ? "-trim" : ""): \(formatAVError(error, stage: "AppleM4A", extHint: asset.url.pathExtension))")

@@ -5084,7 +5084,7 @@ struct CrossServerCopySheet: View {
             .navigationTitle("Chuyển giữa Máy chủ")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Đóng") { dismiss() }
                         .compatFontWeight(.semibold)
                 }

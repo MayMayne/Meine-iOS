@@ -1033,7 +1033,7 @@ struct SourceDetailManagementView: View {
         .hidesMeineTabBar()
         .toolbar {
             if isPresentedInSheet {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Xong") { dismiss() }
                         .compatFontWeight(.semibold)
                 }
@@ -4910,7 +4910,7 @@ struct TabMenuOrderSettingsView: View {
         .navigationTitle("Thứ tự & Ẩn/Hiện Tab")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
                 EditButton()
             }
         }

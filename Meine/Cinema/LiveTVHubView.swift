@@ -162,7 +162,7 @@ struct LiveTVHubView: View {
             PlayerHost(sourceID: target.sourceID, item: target.item)
         }
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if !cachedChannels.isEmpty {
                     Button {
                         refreshIPTVSources()

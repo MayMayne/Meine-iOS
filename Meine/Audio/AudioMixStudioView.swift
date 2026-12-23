@@ -248,7 +248,7 @@ enum AudioStudioEngine {
             throw NSError(domain: "MeineStudio", code: 3, userInfo: [NSLocalizedDescriptionKey: "Thiết bị không hỗ trợ xuất M4A"])
         }
         exporter.audioMix = audioMix
-        try await exporter.export(to: destURL, as: .m4a)
+        try await exporter.compatExport(to: destURL, as: .m4a)
         return destURL
     }
 
@@ -341,7 +341,7 @@ enum AudioStudioEngine {
         guard let exporter = AVAssetExportSession(asset: cafAsset, presetName: AVAssetExportPresetAppleM4A) else {
             throw NSError(domain: "MeineStudio", code: 6, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ nén M4A"])
         }
-        try await exporter.export(to: destURL, as: .m4a)
+        try await exporter.compatExport(to: destURL, as: .m4a)
         return destURL
     }
 

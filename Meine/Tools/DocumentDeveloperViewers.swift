@@ -379,7 +379,7 @@ struct JSONViewerToolView: View {
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Menu {
                     Button {
                         showFileImporter = true
@@ -1849,7 +1849,7 @@ struct MarkdownKaTeXViewerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
                 Menu {
                     Button {
                         showFileImporter = true
@@ -2400,7 +2400,7 @@ struct SQLiteBrowserToolView: View {
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
                     showFileImporter = true
                 } label: {

@@ -1091,7 +1091,7 @@ enum AudioExperienceOverride: String, Codable, Sendable, Hashable, CaseIterable 
 }
 
 enum ProgressPayload: Equatable, Codable, Sendable {
-    case cinema(current: Duration, duration: Duration, completed: Bool)
+    case cinema(current: CompatDuration, duration: CompatDuration, completed: Bool)
     case music(seconds: Double, trackID: String, repeatMode: RepeatMode, shuffle: Bool, duration: Double? = nil)
     case mangaPaged(page: Int, total: Int)
     case mangaWebtoon(yOffset: Double)

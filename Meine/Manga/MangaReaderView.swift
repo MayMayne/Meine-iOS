@@ -781,7 +781,7 @@ struct MangaReaderView: View {
                 .navigationTitle("Soi khung thoại")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .navigationBarTrailing) {
                         Button("Đóng") { inspectedBubble = nil }
                     }
                 }
@@ -1933,7 +1933,7 @@ struct MangaReaderView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Đóng") { activeModal = nil }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         HapticTap.selection()
                         chapterListDescending.toggle()
@@ -4657,7 +4657,7 @@ struct MangaFontRoleStudioSheet: View {
             .navigationTitle("Font dịch truyện")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Xong") { dismiss() }
                         .compatFontWeight(.semibold)
                 }

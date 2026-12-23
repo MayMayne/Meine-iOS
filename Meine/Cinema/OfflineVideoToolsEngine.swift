@@ -497,7 +497,7 @@ enum OfflineVideoToolsEngine {
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
 
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        guard let result = try? await generator.image(at: target) else { return nil }
+        guard let result = try? await generator.compatImage(at: target) else { return nil }
         return UIImage(cgImage: result.image)
     }
 
@@ -1010,18 +1010,11 @@ enum OfflineVideoToolsEngine {
 
         onProgress?(0.10, "Đang ghép và xuất \(inputURLs.count) video (\(container.title))…")
 
-        let progressTask = Task {
-            for await state in exporter.states(updateInterval: 0.15) {
-                if case .exporting(let progress) = state {
-                    let frac = 0.10 + 0.88 * min(1.0, max(0.0, progress.fractionCompleted))
-                    onProgress?(frac, "Đang ghép video… \(Int((progress.fractionCompleted * 100).rounded()))%")
-                }
-            }
-        }
-        defer { progressTask.cancel() }
-
         do {
-            try await exporter.export(to: outputURL, as: container.fileType)
+            try await exporter.compatExport(to: outputURL, as: container.fileType) { rawFrac in
+                let frac = 0.10 + 0.88 * min(1.0, max(0.0, rawFrac))
+                onProgress?(frac, "Đang ghép video… \(Int((rawFrac * 100).rounded()))%")
+            }
         } catch is CancellationError {
             try? FileManager.default.removeItem(at: outputURL)
             throw OfflineVideoToolError.cancelled
@@ -1398,7 +1391,7 @@ enum OfflineVideoToolsEngine {
         guard let exporter = AVAssetExportSession(asset: cafAsset, presetName: AVAssetExportPresetAppleM4A) else {
             throw OfflineVideoToolError.exportFailed("Không khởi tạo được bộ mã hóa âm thanh AAC.")
         }
-        try await exporter.export(to: m4aURL, as: .m4a)
+        try await exporter.compatExport(to: m4aURL, as: .m4a)
         onProgress?(1.0)
         return m4aURL
     }
@@ -1435,7 +1428,7 @@ enum OfflineVideoToolsEngine {
             throw OfflineVideoToolError.exportFailed("Không khởi tạo được trình ghép passthrough.")
         }
         exporter.shouldOptimizeForNetworkUse = true
-        try await exporter.export(to: outputURL, as: fileType)
+        try await exporter.compatExport(to: outputURL, as: fileType)
     }
 
     // MARK: - 4. Compress Video (Configurable Resolution, Codec, Bitrate/Quality + Size Estimation)
@@ -1707,7 +1700,7 @@ enum OfflineVideoToolsEngine {
         imageGen.requestedTimeToleranceAfter = CMTime(seconds: 0.04, preferredTimescale: 600)
         let keyResult: (image: CGImage, actualTime: CMTime)
         do {
-            keyResult = try await imageGen.image(at: CMTime(seconds: clampedKeyTime, preferredTimescale: 600))
+            keyResult = try await imageGen.compatImage(at: CMTime(seconds: clampedKeyTime, preferredTimescale: 600))
         } catch {
             throw OfflineVideoToolError.livePhotoFailed("Không trích xuất được khung hình ảnh chính: \(error.localizedDescription)")
         }

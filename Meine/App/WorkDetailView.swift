@@ -148,7 +148,7 @@ struct WorkDetailView: View {
         .toolbar {
             if let work, let webURL = UpstreamRunner.webURL(forWork: work, in: source) {
                 let authInfo = VaxUpstreamEngine.lastAuthChallenge(forURL: webURL)
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         HapticTap.light()
                         let openURL = (detailLoadFailed ? authInfo?.loginURL : nil) ?? webURL

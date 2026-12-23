@@ -1,5 +1,7 @@
+import AVFoundation
 import Combine
 import Foundation
+import os
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -1210,6 +1212,10 @@ extension Text {
     func compatItalic() -> Text {
         self.italic()
     }
+
+    func compatItalic(_ isActive: Bool) -> Text {
+        isActive ? self.italic() : self
+    }
 }
 
 enum CompatScrollPhase: Equatable, Hashable, Sendable {
@@ -1302,5 +1308,308 @@ enum CompatViewSnapshotter {
         return renderer.image { _ in
             host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
         }
+    }
+}
+
+// MARK: - iOS 15+ CompatDuration (Wire-Compatible Drop-In for Swift.Duration)
+
+struct CompatDuration: Equatable, Hashable, Comparable, Codable, Sendable {
+    let secondsPart: Int64
+    let attosecondsPart: Int64
+
+    var components: (seconds: Int64, attoseconds: Int64) {
+        (secondsPart, attosecondsPart)
+    }
+
+    static let zero = CompatDuration(seconds: 0, attoseconds: 0)
+
+    init(seconds: Int64, attoseconds: Int64 = 0) {
+        self.secondsPart = seconds
+        self.attosecondsPart = attoseconds
+    }
+
+    static func seconds(_ value: Double) -> CompatDuration {
+        guard value.isFinite else { return .zero }
+        let whole = Int64(value.rounded(.towardZero))
+        let frac = value - Double(whole)
+        let attos = Int64((frac * 1e18).rounded())
+        return CompatDuration(seconds: whole, attoseconds: attos)
+    }
+
+    static func seconds(_ value: Int) -> CompatDuration {
+        CompatDuration(seconds: Int64(value), attoseconds: 0)
+    }
+
+    static func seconds(_ value: Int64) -> CompatDuration {
+        CompatDuration(seconds: value, attoseconds: 0)
+    }
+
+    static func < (lhs: CompatDuration, rhs: CompatDuration) -> Bool {
+        if lhs.secondsPart != rhs.secondsPart {
+            return lhs.secondsPart < rhs.secondsPart
+        }
+        return lhs.attosecondsPart < rhs.attosecondsPart
+    }
+
+    init(from decoder: Decoder) throws {
+        // Matches Swift.Duration's official Codable wire representation: [seconds, attoseconds]
+        if var unkeyed = try? decoder.unkeyedContainer() {
+            let s = try unkeyed.decode(Int64.self)
+            let a = (try? unkeyed.decode(Int64.self)) ?? 0
+            self.secondsPart = s
+            self.attosecondsPart = a
+            return
+        }
+        if let single = try? decoder.singleValueContainer(),
+           let d = try? single.decode(Double.self) {
+            self = CompatDuration.seconds(d)
+            return
+        }
+        enum CodingKeys: String, CodingKey {
+            case seconds, attoseconds, secondsPart, attosecondsPart
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let s = try container.decodeIfPresent(Int64.self, forKey: .seconds)
+            ?? container.decodeIfPresent(Int64.self, forKey: .secondsPart)
+            ?? 0
+        let a = try container.decodeIfPresent(Int64.self, forKey: .attoseconds)
+            ?? container.decodeIfPresent(Int64.self, forKey: .attosecondsPart)
+            ?? 0
+        self.secondsPart = s
+        self.attosecondsPart = a
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.unkeyedContainer()
+        try container.encode(secondsPart)
+        try container.encode(attosecondsPart)
+    }
+}
+
+// MARK: - iOS 15+ CompatAnyShape (Replaces iOS 16 AnyShape)
+
+struct CompatAnyShape: Shape {
+    private let makePath: (CGRect) -> Path
+
+    init<S: Shape>(_ shape: S) {
+        self.makePath = { rect in shape.path(in: rect) }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        makePath(rect)
+    }
+}
+
+// MARK: - iOS 15+ Width Geometry Observer (Replaces iOS 16 onGeometryChange)
+
+private struct CompatViewportWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func compatOnWidthChange(_ action: @escaping (CGFloat) -> Void) -> some View {
+        if #available(iOS 16.0, *) {
+            self.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { _, newWidth in
+                action(newWidth)
+            }
+        } else {
+            self
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: CompatViewportWidthKey.self, value: proxy.size.width)
+                    }
+                )
+                .onPreferenceChange(CompatViewportWidthKey.self, perform: action)
+        }
+    }
+}
+
+// MARK: - iOS 15+ Synchronization Replacements (CompatAtomic & CompatLockedState)
+
+enum CompatAtomicOrdering {
+    case relaxed
+    case acquiring
+    case releasing
+    case acquiringAndReleasing
+    case sequentiallyConsistent
+}
+
+final class CompatAtomic<Value>: @unchecked Sendable {
+    private let lockPtr: UnsafeMutablePointer<os_unfair_lock>
+    private var storage: Value
+
+    init(_ initialValue: Value) {
+        self.lockPtr = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        self.lockPtr.initialize(to: os_unfair_lock())
+        self.storage = initialValue
+    }
+
+    deinit {
+        lockPtr.deinitialize(count: 1)
+        lockPtr.deallocate()
+    }
+
+    @inline(__always)
+    func load(ordering: CompatAtomicOrdering = .relaxed) -> Value {
+        os_unfair_lock_lock(lockPtr)
+        let v = storage
+        os_unfair_lock_unlock(lockPtr)
+        return v
+    }
+
+    @inline(__always)
+    func store(_ value: Value, ordering: CompatAtomicOrdering = .relaxed) {
+        os_unfair_lock_lock(lockPtr)
+        storage = value
+        os_unfair_lock_unlock(lockPtr)
+    }
+
+    @inline(__always)
+    func exchange(_ desired: Value, ordering: CompatAtomicOrdering = .acquiringAndReleasing) -> Value {
+        os_unfair_lock_lock(lockPtr)
+        let old = storage
+        storage = desired
+        os_unfair_lock_unlock(lockPtr)
+        return old
+    }
+
+    @inline(__always)
+    func mutate<R>(_ body: (inout Value) -> R) -> R {
+        os_unfair_lock_lock(lockPtr)
+        let res = body(&storage)
+        os_unfair_lock_unlock(lockPtr)
+        return res
+    }
+}
+
+extension CompatAtomic where Value: FixedWidthInteger {
+    @inline(__always)
+    func wrappingAdd(_ delta: Value, ordering: CompatAtomicOrdering = .relaxed) -> (oldValue: Value, newValue: Value) {
+        mutate { val in
+            let old = val
+            val = val &+ delta
+            return (old, val)
+        }
+    }
+}
+
+extension CompatAtomic where Value: Equatable {
+    @inline(__always)
+    func compareExchange(
+        expected: Value,
+        desired: Value,
+        ordering: CompatAtomicOrdering = .acquiringAndReleasing
+    ) -> (exchanged: Bool, original: Value) {
+        mutate { val in
+            let original = val
+            if val == expected {
+                val = desired
+                return (true, original)
+            }
+            return (false, original)
+        }
+    }
+}
+
+final class CompatLockedState<State>: @unchecked Sendable {
+    private let lockPtr: UnsafeMutablePointer<os_unfair_lock>
+    private var state: State
+
+    init(initialState: State) {
+        self.lockPtr = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        self.lockPtr.initialize(to: os_unfair_lock())
+        self.state = initialState
+    }
+
+    deinit {
+        lockPtr.deinitialize(count: 1)
+        lockPtr.deallocate()
+    }
+
+    func withLock<R>(_ body: (inout State) throws -> R) rethrows -> R {
+        os_unfair_lock_lock(lockPtr)
+        defer { os_unfair_lock_unlock(lockPtr) }
+        return try body(&state)
+    }
+}
+
+// MARK: - iOS 15+ AVFoundation Async Export & Image Generation Wrappers
+
+extension AVAssetExportSession {
+    func compatExport(
+        to outputURL: URL,
+        as fileType: AVFileType,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws {
+        if #available(iOS 18.0, *) {
+            let monitorTask: Task<Void, Never>? = onProgress.map { callback in
+                Task {
+                    for await state in self.states(updateInterval: 0.12) {
+                        if case .exporting(let prog) = state {
+                            callback(prog.fractionCompleted)
+                        }
+                    }
+                }
+            }
+            defer { monitorTask?.cancel() }
+            try await self.export(to: outputURL, as: fileType)
+            return
+        }
+
+        self.outputURL = outputURL
+        self.outputFileType = fileType
+
+        let pollTask: Task<Void, Never>? = onProgress.map { callback in
+            nonisolated(unsafe) let session = self
+            return Task {
+                while !Task.isCancelled {
+                    let frac = Double(session.progress)
+                    if frac > 0 {
+                        callback(min(1.0, max(0.0, frac)))
+                    }
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                }
+            }
+        }
+        defer { pollTask?.cancel() }
+
+        nonisolated(unsafe) let session = self
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                session.exportAsynchronously {
+                    switch session.status {
+                    case .completed:
+                        continuation.resume(returning: ())
+                    case .cancelled:
+                        continuation.resume(throwing: CancellationError())
+                    default:
+                        let err = session.error ?? NSError(
+                            domain: "AVAssetExportSession",
+                            code: Int(session.status.rawValue),
+                            userInfo: [NSLocalizedDescriptionKey: "Xuất media thất bại (mã \(session.status.rawValue))."]
+                        )
+                        continuation.resume(throwing: err)
+                    }
+                }
+            }
+        } onCancel: {
+            session.cancelExport()
+        }
+    }
+}
+
+extension AVAssetImageGenerator {
+    func compatImage(at requestedTime: CMTime) async throws -> (image: CGImage, actualTime: CMTime) {
+        if #available(iOS 16.0, *) {
+            return try await self.image(at: requestedTime)
+        }
+        var actual = CMTime.zero
+        let cg = try self.copyCGImage(at: requestedTime, actualTime: &actual)
+        return (cg, actual)
     }
 }

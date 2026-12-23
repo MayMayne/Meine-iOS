@@ -2,7 +2,6 @@ import AVFoundation
 import Foundation
 import MediaToolbox
 import os
-import Synchronization
 
 // MARK: - Lock-Free SPSC Float32 Ring Buffer (Zero Allocation on CoreAudio Real-Time Thread)
 
@@ -12,10 +11,10 @@ final class SpeechAudioRingBuffer: @unchecked Sendable {
     let capacity: Int
     private let mask: Int
     private let storage: UnsafeMutablePointer<Float>
-    private let writeCursor = Atomic<Int>(0)
-    private let readCursor = Atomic<Int>(0)
-    private let framesWrittenCounter = Atomic<UInt64>(0)
-    private let sampleRateHz = Atomic<Int>(48_000)
+    private let writeCursor = CompatAtomic<Int>(0)
+    private let readCursor = CompatAtomic<Int>(0)
+    private let framesWrittenCounter = CompatAtomic<UInt64>(0)
+    private let sampleRateHz = CompatAtomic<Int>(48_000)
 
     /// Capacity is rounded up to a power of two (default 262,144 samples ~= 5.4s @ 48kHz).
     init(powerOfTwoCapacity: Int = 262_144) {
@@ -251,7 +250,7 @@ final class CinemaAudioDSPProcessor: @unchecked Sendable {
     private var surroundChannelGain: Double = 1.0
 
     let speechRing = SpeechAudioRingBuffer()
-    private let speechCaptureEnabled = Atomic<Bool>(false)
+    private let speechCaptureEnabled = CompatAtomic<Bool>(false)
 
     func setSpeechCaptureEnabled(_ enabled: Bool) {
         if enabled {

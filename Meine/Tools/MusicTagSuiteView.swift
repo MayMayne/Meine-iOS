@@ -633,7 +633,7 @@ enum MusicTagFileEngine {
 
         exporter.metadata = items
         do {
-            try await exporter.export(to: tmpURL, as: outFileType)
+            try await exporter.compatExport(to: tmpURL, as: outFileType)
             _ = try FileManager.default.replaceItemAt(url, withItemAt: tmpURL)
         } catch {
             try? FileManager.default.removeItem(at: tmpURL)
@@ -877,11 +877,11 @@ struct MeineMediaFilePickerSheet: View {
             .navigationTitle(kind == .audio ? "Kho nhạc Meine" : "Kho video Meine")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Đóng") { dismiss() }
                 }
                 if allowsMultiple {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .navigationBarTrailing) {
                         Button("Chọn (\(pickedPaths.count))") {
                             let selected = items.filter { pickedPaths.contains($0.id) }.map(\.url)
                             onConfirm(selected)
@@ -1611,7 +1611,16 @@ private final class ShazamAutoMatchCoordinator: NSObject, SHSessionDelegate, Obs
             return
         }
         Task {
-            let granted = await AVAudioApplication.requestRecordPermission()
+            let granted: Bool
+            if #available(iOS 17.0, *) {
+                granted = await AVAudioApplication.requestRecordPermission()
+            } else {
+                granted = await withCheckedContinuation { continuation in
+                    AVAudioSession.sharedInstance().requestRecordPermission { ok in
+                        continuation.resume(returning: ok)
+                    }
+                }
+            }
             guard granted else {
                 statusText = "Chưa cấp quyền Micro trong Cài đặt iPhone."
                 return
@@ -2151,7 +2160,7 @@ struct MusicLibraryCheckupView: View {
         .navigationBarTitleDisplayMode(.inline)
         .hidesMeineTabBar()
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
                     HapticTap.light()
                     Task { await runScan() }
@@ -2169,7 +2178,7 @@ struct MusicLibraryCheckupView: View {
             CompatNavigationStack {
                 MusicTagEditorView(preselectedURLs: [wrapped.url])
                     .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
+                        ToolbarItem(placement: .navigationBarTrailing) {
                             Button("Xong") {
                                 editingURL = nil
                                 Task { await runScan() }
@@ -2553,7 +2562,7 @@ struct VideoAudioExtractorView: View {
                     throw MusicTagFileError.exportFailed("Không thể tạo AVAssetExportSession M4A")
                 }
                 exporter.timeRange = trimRange
-                try await exporter.export(to: outURL, as: .m4a)
+                try await exporter.compatExport(to: outURL, as: .m4a)
             }
 
             exportedAudioURL = outURL

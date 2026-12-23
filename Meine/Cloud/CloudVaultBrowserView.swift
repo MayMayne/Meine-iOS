@@ -106,7 +106,7 @@ struct CloudVaultBrowserView: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: .navigationBarLeading) {
                 Menu {
                     Button {
                         HapticTap.light()
@@ -174,7 +174,7 @@ struct CloudVaultBrowserView: View {
             CompatNavigationStack {
                 LinkedStorageSettingsView()
                     .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
+                        ToolbarItem(placement: .navigationBarTrailing) {
                             Button("Xong") { showManageStorageSheet = false }
                                 .compatFontWeight(.semibold)
                         }
@@ -197,7 +197,7 @@ struct CloudVaultBrowserView: View {
                     }
                 }
                 .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
+                    ToolbarItem(placement: .navigationBarLeading) {
                         Button("Đóng") { activeToolSheet = nil }
                             .compatFontWeight(.semibold)
                     }
