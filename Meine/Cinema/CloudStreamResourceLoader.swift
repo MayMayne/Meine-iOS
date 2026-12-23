@@ -5341,7 +5341,9 @@ final class CloudStreamResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
                         infoReq.isByteRangeAccessSupported = true
                     } else {
                         infoReq.isByteRangeAccessSupported = false
-                        infoReq.isEntireLengthAvailableOnDemand = true
+                        if #available(iOS 16.0, *) {
+                            infoReq.isEntireLengthAvailableOnDemand = true
+                        }
                     }
                 }
             },

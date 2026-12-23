@@ -2540,7 +2540,7 @@ struct MusicWidgetStudioSheet: View {
                         }
                     }
                 }
-                .formStyle(.grouped)
+                .compatFormStyleGrouped()
             }
             .navigationTitle("Tùy chỉnh Widget")
             .navigationBarTitleDisplayMode(.inline)

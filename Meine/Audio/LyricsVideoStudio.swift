@@ -189,7 +189,7 @@ struct LyricsVideoStudioView: View {
         .compatOnChange(of: project.backgroundBlur) { _, _ in
             rebuildBlurredCaches(immediate: false)
         }
-        .onChange(of: project.mediaClips.map(\.id)) { _, _ in
+        .compatOnChange(of: project.mediaClips.map(\.id)) { _, _ in
             rebuildBlurredCaches(immediate: true)
         }
         .sheet(isPresented: $showFontImporter) {

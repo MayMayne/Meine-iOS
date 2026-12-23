@@ -881,6 +881,15 @@ extension View {
     }
 
     @ViewBuilder
+    func compatFormStyleGrouped() -> some View {
+        if #available(iOS 16.0, *) {
+            self.formStyle(.grouped)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
     func compatScrollDismissesKeyboardInteractively() -> some View {
         if #available(iOS 16.0, *) {
             self.scrollDismissesKeyboard(.interactively)

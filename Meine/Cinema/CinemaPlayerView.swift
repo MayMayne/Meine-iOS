@@ -12404,8 +12404,14 @@ final class CinemaOCRGeneratorBox: @unchecked Sendable {
         guard let gen else { return nil }
         let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
         return await withCheckedContinuation { cont in
-            gen.generateCGImageAsynchronously(for: time) { cgImage, _, _ in
-                cont.resume(returning: cgImage)
+            if #available(iOS 16.0, *) {
+                gen.generateCGImageAsynchronously(for: time) { cgImage, _, _ in
+                    cont.resume(returning: cgImage)
+                }
+            } else {
+                gen.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, cgImage, _, _, _ in
+                    cont.resume(returning: cgImage)
+                }
             }
         }
     }
@@ -13364,10 +13370,10 @@ final class CinemaPlaybackHost: ObservableObject {
         } else {
             let customUA = customHdrs.first(where: { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame })?.value
             var baseOpts: [String: Any] = [
-                AVURLAssetHTTPUserAgentKey: customUA ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+                "AVURLAssetHTTPUserAgentKey": customUA ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
             ]
             if let mime = CinemaFormatSupport.mimeType(forBadge: badge, url: headerLookupURL, contentType: contentType) {
-                baseOpts[AVURLAssetOverrideMIMETypeKey] = mime
+                baseOpts["AVURLAssetOverrideMIMETypeKey"] = mime
             }
             // NEVER inject ambient `HTTPCookieStorage.shared` cookies onto cookie-free `workspacevideo` URLs;
             // ONLY attach explicit `Cookie` header registered in `CloudHTTPAuthRegistry` (e.g. Tier-2 `DRIVE_STREAM` cookie!).
@@ -13654,10 +13660,19 @@ final class CinemaPlaybackHost: ObservableObject {
         }
         let box = colorGradeBox
         do {
-            let comp = try await AVVideoComposition.videoComposition(with: currentItem.asset) { request in
-                let src = request.sourceImage
-                let graded = box.apply(to: src).cropped(to: src.extent)
-                request.finish(with: graded, context: CinemaColorGradeBox.sharedMetalContext)
+            let comp: AVVideoComposition
+            if #available(iOS 16.0, *) {
+                comp = try await AVVideoComposition.videoComposition(with: currentItem.asset) { request in
+                    let src = request.sourceImage
+                    let graded = box.apply(to: src).cropped(to: src.extent)
+                    request.finish(with: graded, context: CinemaColorGradeBox.sharedMetalContext)
+                }
+            } else {
+                comp = AVMutableVideoComposition(asset: currentItem.asset) { request in
+                    let src = request.sourceImage
+                    let graded = box.apply(to: src).cropped(to: src.extent)
+                    request.finish(with: graded, context: CinemaColorGradeBox.sharedMetalContext)
+                }
             }
             guard UIApplication.shared.applicationState == .active,
                   player.currentItem === currentItem,
@@ -14498,7 +14513,7 @@ final class CinemaPlaybackHost: ObservableObject {
         } else {
             let customUA = loadedCustomHeaders.first(where: { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame })?.value
             var baseOpts: [String: Any] = [
-                AVURLAssetHTTPUserAgentKey: customUA ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+                "AVURLAssetHTTPUserAgentKey": customUA ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
             ]
             var collectedCookies: [HTTPCookie] = HTTPCookieStorage.shared.cookies(for: lookupURL) ?? []
             if let rawCookie = loadedCustomHeaders.first(where: { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame })?.value,

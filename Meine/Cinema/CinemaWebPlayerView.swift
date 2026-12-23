@@ -1834,7 +1834,9 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        config.preferences.isElementFullscreenEnabled = true
+        if #available(iOS 15.4, *) {
+            config.preferences.isElementFullscreenEnabled = true
+        }
 
         let refererStr = Self.candidateRefererString(from: candidate)
         let pristine = Self.candidateIsProtectedEmbed(candidate)

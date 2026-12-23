@@ -2316,7 +2316,7 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
             options["AVURLAssetHTTPHeaderFieldsKey"] = safeHeaders
         }
         if let ua = effectiveHeaders.first(where: { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame })?.value, !ua.isEmpty {
-            options[AVURLAssetHTTPUserAgentKey] = ua
+            options["AVURLAssetHTTPUserAgentKey"] = ua
         }
         var collectedCookies: [HTTPCookie] = isInline ? [] : (HTTPCookieStorage.shared.cookies(for: upstreamURL) ?? [])
         if let rawCookie = effectiveHeaders.first(where: { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame })?.value,

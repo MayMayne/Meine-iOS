@@ -8864,7 +8864,7 @@ struct AudioPlayerView: View {
                 } else if let remoteURL = rawStreamURL, !isRemoteCloudURL, !HLSAdCleaner.isHLSURL(remoteURL) {
                     var baseOpts: [String: Any] = [:]
                     if let mime = AudioFormatSupport.mimeType(forBadge: track.badge, url: remoteURL) {
-                        baseOpts[AVURLAssetOverrideMIMETypeKey] = mime
+                        baseOpts["AVURLAssetOverrideMIMETypeKey"] = mime
                     }
                     let opts = CloudHTTPAuthRegistry.shared.avAssetOptions(for: remoteURL, base: baseOpts)
                     asset = AVURLAsset(url: remoteURL, options: opts.isEmpty ? nil : opts)
@@ -13518,10 +13518,10 @@ final class AudioPlaybackEngine: ObservableObject {
             return (asset, true)
         }
         var baseOptions: [String: Any] = [
-            AVURLAssetHTTPUserAgentKey: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+            "AVURLAssetHTTPUserAgentKey": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
         ]
         if let mime = AudioFormatSupport.mimeType(forBadge: badge, url: url) {
-            baseOptions[AVURLAssetOverrideMIMETypeKey] = mime
+            baseOptions["AVURLAssetOverrideMIMETypeKey"] = mime
         }
         var collectedCookies: [HTTPCookie] = HTTPCookieStorage.shared.cookies(for: url) ?? []
         let lowerHost = (url.host ?? "").lowercased()
