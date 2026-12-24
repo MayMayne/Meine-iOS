@@ -40,7 +40,7 @@ workflows:
             ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOLS=NO \
             ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
-            IPHONEOS_DEPLOYMENT_TARGET=18.0
+            IPHONEOS_DEPLOYMENT_TARGET=15.0
       - name: Package IPA
         script: |
           set -euo pipefail

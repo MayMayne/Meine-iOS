@@ -16417,11 +16417,11 @@ final class MeineLogicTests: XCTestCase {
             "Lãng mạn", "Hài hước", "Tình cảm", "Buồn", "Trinh thám",
             "Giật gân", "Bí Ẩn", "Kinh dị", "Sâu lắng", "Nhẹ nhàng", "Tươi sáng"
         ]
-        XCTAssertEqual(Set(NovelBGMGenre.allCases.map(\.title)), expectedGenreTitles)
+        XCTAssertEqual(Set(NovelBGMGenre.allCases.map(\.displayName)), expectedGenreTitles)
         XCTAssertEqual(NovelBGMCatalog.tracks.count, 33)
         for genre in NovelBGMGenre.allCases {
             let tracks = NovelBGMCatalog.tracks(for: genre)
-            XCTAssertEqual(tracks.count, 3, "Genre \(genre.title) must have 3 instrumental BGM tracks")
+            XCTAssertEqual(tracks.count, 3, "Genre \(genre.displayName) must have 3 instrumental BGM tracks")
             for tr in tracks {
                 XCTAssertTrue(tr.remoteURL.absoluteString.contains("meine-novel-bgm-v1"), "Track \(tr.id) must reference meine-novel-bgm-v1 release")
             }
@@ -16448,10 +16448,10 @@ final class MeineLogicTests: XCTestCase {
             MangaTranslatorV2.joinLinesDeHyphenated(["EMBAR-", "RASSING"], isVertical: false),
             "EMBARRASSING"
         )
-        XCTAssertTrue(MangaTranslatorV2.isMeaninglessVocalizationOrInterjection("くるっ"))
-        XCTAssertTrue(MangaTranslatorV2.isMeaninglessVocalizationOrInterjection("カァァ"))
-        XCTAssertTrue(MangaTranslatorV2.isMeaninglessVocalizationOrInterjection("ジズズ"))
-        XCTAssertFalse(MangaTranslatorV2.isMeaninglessVocalizationOrInterjection("Xin chào cậu!"))
+        XCTAssertTrue(MangaDialogueDetectorV2.isMeaninglessVocalizationOrInterjection("くるっ"))
+        XCTAssertTrue(MangaDialogueDetectorV2.isMeaninglessVocalizationOrInterjection("カァァ"))
+        XCTAssertTrue(MangaDialogueDetectorV2.isMeaninglessVocalizationOrInterjection("ジズズ"))
+        XCTAssertFalse(MangaDialogueDetectorV2.isMeaninglessVocalizationOrInterjection("Xin chào cậu!"))
 
         // 4. Ổ Dịch Thuật Root Tab & SRT/LRC Background Translation Parser
         XCTAssertEqual(MeineRootTab.tools.title, "Ổ dịch thuật")

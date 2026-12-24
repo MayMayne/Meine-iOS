@@ -1,0 +1,29 @@
+{
+  "id": "voice-ducisreal-vi",
+  "displayName": "ducisreal",
+  "language": "vi",
+  "gender": "male",
+  "version": "v7-podcast",
+  "sampleRate": 22050,
+  "durationSeconds": 6.8,
+  "refText": "Cậu lái chiếc xe hơi quen thuộc đến trường, trong sự háo hức, pha lẫn chút hồi hộp. Cậu không quen biết ai ở đây cả.",
+  "refAudioFile": "ref.wav",
+  "previewAudioFile": "preview.wav",
+  "onnxModelURL": "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v7/meine_ducisreal.onnx",
+  "onnxConfigURL": "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v7/meine_ducisreal.onnx.json",
+  "standaloneModel": true,
+  "architecture": "piper-vits-medium-vi-studio-v7-podcast",
+  "modelSizeBytes": 63513443,
+  "evalWhisperWER": 0.2805,
+  "evalF0Hz": 101.0,
+  "targetF0Hz": 104.5,
+  "xvectorSimilarity": 0.583,
+  "hnrDb": 3.16,
+  "buzz6kRatio": 0.0061,
+  "recommendedEngines": [
+    "meine-standalone-onnx",
+    "meine-clone-tts"
+  ],
+  "notes": "Mô hình TTS Studio v7 Podcast Nam trầm ấm (22.05 kHz Offline, fine-tune từ studio male baritone HiFi-GAN vocoder với dữ liệu 48 kHz VieNeu-TTS v3 Turbo từ giọng @ducisreal, F0 101 Hz, Kaldi 0.583, HNR 3.16 dB) — kể chuyện sâu lắng, chắc giọng, không rè.",
+  "vieneuVoiceFile": "vieneu_voice.json"
+}

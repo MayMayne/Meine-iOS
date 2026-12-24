@@ -269,8 +269,10 @@ final class SubtitleTTSDriver: ObservableObject {
         var updated = baseConfig
         if lowerModel.contains("meine-clone") || lowerModel.contains("meine-voices") || lowerBase.contains("meine-voices") {
             let installedPacks = LocalAIModelManager.shared.installedVoicePackIDs
-            let targetPack = classified.isFemale ? "voice-tiktok-vi" : "voice-nomadland-vi"
-            if installedPacks.contains(targetPack) {
+            let candidates = classified.isFemale
+                ? ["voice-tiktok-vi", "voice-nomadland-vi"]
+                : ["voice-ducisreal-vi", "voice-nomadland-vi"]
+            if let targetPack = candidates.first(where: { installedPacks.contains($0) }) {
                 updated.ttsVoiceID = LocalAIModelCatalog.meineVoiceToken(for: targetPack)
             }
             return updated
