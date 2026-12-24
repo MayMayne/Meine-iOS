@@ -2029,13 +2029,48 @@ enum HentaiParkUpstreamEngine {
         }
     }
 
+    /// Formats creator queries into site-native artist/tag syntax so Danbooru/Yande.re/nHentai/E-Hentai
+    /// return exact author/artist works instead of 0 hits on space-separated names like `nagita tooko`.
+    static func formatCreatorSearchQuery(_ rawQuery: String, siteKey: String, role: CreatorRole?) -> String {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let role else { return trimmed }
+        let lowerKey = siteKey.lowercased()
+        let lowerQ = trimmed.lowercased()
+        if lowerQ.contains(":") { return trimmed }
+
+        switch lowerKey {
+        case "danbooru", "yandere", "gelbooru", "rule34", "safebooru", "konachan", "sankaku":
+            let normalized = lowerQ
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: "_")
+            return normalized.isEmpty ? trimmed : normalized
+        case "nhentai":
+            if role == .author || role == .artist || role == .studio {
+                let ns = role == .studio ? "group" : "artist"
+                let escaped = trimmed.replacingOccurrences(of: "\"", with: "")
+                return "\(ns):\"\(escaped)\""
+            }
+            return trimmed
+        case "ehentai", "exhentai", "e-hentai", "e_hentai":
+            if role == .author || role == .artist || role == .studio {
+                let ns = role == .studio ? "group" : "artist"
+                let escaped = trimmed.replacingOccurrences(of: "\"", with: "")
+                return "\(ns):\"\(escaped)\"$"
+            }
+            return trimmed
+        default:
+            return trimmed
+        }
+    }
+
     static func fetchCatalogPage(
         upstreamID: String,
         config: JSONValue,
         sort: SourceBrowseSort,
         page: Int,
         query: String? = nil,
-        genre: SourceGenre? = nil
+        genre: SourceGenre? = nil,
+        creatorRole: CreatorRole? = nil
     ) async -> CatalogPageResult {
         let key = config["key"]?.string ?? ""
         let scriptURL = config["scriptURL"]?.string ?? defaultScriptURL(for: key)
@@ -2054,10 +2089,11 @@ enum HentaiParkUpstreamEngine {
         }
         let hasDomainOverride = HentaiParkDomainOverrideRegistry.shared.overrideURL(forKey: key) != nil
 
-        let effectiveQuery = [query, genre?.name]
+        let rawEffectiveQuery = [query, genre?.name]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " ")
+        let effectiveQuery = Self.formatCreatorSearchQuery(rawEffectiveQuery, siteKey: key, role: creatorRole)
 
         // 1) Fast Native Swift Flagship Paths (Zero-WebKit latency for Danbooru, Yande.re, nHentai — bypassed when user swaps domain)
         if !hasDomainOverride,
@@ -2067,7 +2103,9 @@ enum HentaiParkUpstreamEngine {
             scriptURL: scriptURL,
             upstreamID: upstreamID,
             page: page,
-            query: effectiveQuery
+            query: effectiveQuery,
+            rawQuery: rawEffectiveQuery,
+            creatorRole: creatorRole
         ) {
             return nativePage
         }
@@ -2087,18 +2125,33 @@ enum HentaiParkUpstreamEngine {
             nextCursorByFeedPage["\(scopeKey)|\(clampedPage)"]
         } : nil
 
-        let rawResponse: [String: Any]?
-        if !effectiveQuery.isEmpty {
-            var searchReq: [String: Any] = ["keyword": effectiveQuery, "page": clampedPage, "filters": [:]]
+        func invokeParkSearch(keyword: String) async -> [String: Any]? {
+            var searchReq: [String: Any] = ["keyword": keyword, "page": clampedPage, "filters": [:]]
             if let savedCursor, !savedCursor.isEmpty {
                 searchReq["cursor"] = savedCursor
             }
-            rawResponse = await host.invoke(
+            return await host.invoke(
                 key: key,
                 scriptURL: scriptURL,
                 path: "search",
                 args: [searchReq]
             )
+        }
+
+        var usedStructuredCreatorQuery = (creatorRole != nil && effectiveQuery != rawEffectiveQuery)
+        var rawResponse: [String: Any]?
+        if !effectiveQuery.isEmpty {
+            rawResponse = await invokeParkSearch(keyword: effectiveQuery)
+            if usedStructuredCreatorQuery,
+               let resp = rawResponse,
+               (resp["ok"] as? Bool) == true,
+               let val = resp["value"] as? [String: Any] {
+                let directItems = (val["items"] as? [[String: Any]]) ?? []
+                if directItems.isEmpty && !rawEffectiveQuery.isEmpty {
+                    usedStructuredCreatorQuery = false
+                    rawResponse = await invokeParkSearch(keyword: rawEffectiveQuery)
+                }
+            }
         } else {
             var feedReq: [String: Any] = ["page": clampedPage]
             if let savedCursor, !savedCursor.isEmpty {
@@ -2156,7 +2209,7 @@ enum HentaiParkUpstreamEngine {
         var mapped: [CatalogItem] = []
         mapped.reserveCapacity(rawItems.count)
         for entry in rawItems {
-            if let item = mapWorkItem(
+            if var item = mapWorkItem(
                 entry,
                 sourceKey: key,
                 siteName: siteName,
@@ -2165,6 +2218,15 @@ enum HentaiParkUpstreamEngine {
                 defaultKind: kind,
                 category: categoryHint
             ), seenItemIDs.insert(item.id).inserted {
+                if usedStructuredCreatorQuery && !rawEffectiveQuery.isEmpty {
+                    if (item.author?.isEmpty ?? true) && (item.artist?.isEmpty ?? true) {
+                        item.author = rawEffectiveQuery
+                        item.artist = rawEffectiveQuery
+                    }
+                    if !item.tags.contains("meine:creator-hit") {
+                        item.tags.append("meine:creator-hit")
+                    }
+                }
                 mapped.append(item)
             }
         }
@@ -2180,9 +2242,17 @@ enum HentaiParkUpstreamEngine {
         upstreamID: String,
         config: JSONValue,
         query: String,
-        page: Int = 1
+        page: Int = 1,
+        creatorRole: CreatorRole? = nil
     ) async -> (items: [CatalogItem], error: String?) {
-        let res = await fetchCatalogPage(upstreamID: upstreamID, config: config, sort: .popular, page: page, query: query)
+        let res = await fetchCatalogPage(
+            upstreamID: upstreamID,
+            config: config,
+            sort: .popular,
+            page: page,
+            query: query,
+            creatorRole: creatorRole
+        )
         return (res.items, res.error)
     }
 
@@ -3073,18 +3143,42 @@ enum HentaiParkUpstreamEngine {
         scriptURL: String,
         upstreamID: String,
         page: Int,
-        query: String
+        query: String,
+        rawQuery: String = "",
+        creatorRole: CreatorRole? = nil
     ) async -> CatalogPageResult? {
+        func reversedTwoWordBooruTag(_ raw: String) -> String? {
+            let parts = raw.lowercased().split(whereSeparator: { $0.isWhitespace || $0 == "_" }).map(String.init)
+            guard parts.count == 2, parts[0] != parts[1] else { return nil }
+            return "\(parts[1])_\(parts[0])"
+        }
+
         switch key.lowercased() {
         case "danbooru":
-            let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            let urlStr = "https://danbooru.donmai.us/posts.json?limit=24&page=\(max(1, page))" + (enc.isEmpty ? "" : "&tags=\(enc)")
-            guard let url = URL(string: urlStr) else { return nil }
-            var req = URLRequest(url: url, timeoutInterval: 10)
-            req.setValue("Meine/5.22 (iOS)", forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                  (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let posts = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+            func fetchDanbooru(tagQuery: String) async -> [[String: Any]]? {
+                var comps = URLComponents(string: "https://danbooru.donmai.us/posts.json")
+                var qItems = [
+                    URLQueryItem(name: "limit", value: "24"),
+                    URLQueryItem(name: "page", value: "\(max(1, page))")
+                ]
+                if !tagQuery.isEmpty {
+                    qItems.append(URLQueryItem(name: "tags", value: tagQuery))
+                }
+                comps?.queryItems = qItems
+                guard let url = comps?.url else { return nil }
+                var req = URLRequest(url: url, timeoutInterval: 8)
+                req.setValue("Meine/6.9 (iOS)", forHTTPHeaderField: "User-Agent")
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let posts = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+                return posts
+            }
+            guard var posts = await fetchDanbooru(tagQuery: query) else { return nil }
+            if posts.isEmpty, creatorRole != nil, let rev = reversedTwoWordBooruTag(rawQuery.isEmpty ? query : rawQuery), rev != query {
+                if let revPosts = await fetchDanbooru(tagQuery: rev), !revPosts.isEmpty {
+                    posts = revPosts
+                }
+            }
             let items: [CatalogItem] = posts.compactMap { p in
                 guard let idNum = p["id"] else { return nil }
                 let idStr = "\(idNum)"
@@ -3094,7 +3188,8 @@ enum HentaiParkUpstreamEngine {
                 let artist = (p["tag_string_artist"] as? String)?.replacingOccurrences(of: "_", with: " ")
                 let chars = (p["tag_string_character"] as? String)?.replacingOccurrences(of: "_", with: " ")
                 let title = (chars?.isEmpty == false ? chars! : "Danbooru #\(idStr)")
-                let tags = ((p["tag_string_general"] as? String) ?? "").split(separator: " ").prefix(8).map(String.init)
+                var tags = ((p["tag_string_general"] as? String) ?? "").split(separator: " ").prefix(8).map(String.init)
+                if creatorRole != nil { tags.append("meine:creator-hit") }
                 return CatalogItem(
                     id: "\(upstreamID)::danbooru::\(idStr)",
                     title: title,
@@ -3102,11 +3197,11 @@ enum HentaiParkUpstreamEngine {
                     kind: .manga,
                     symbol: MediaKind.manga.symbol,
                     coverURL: cover,
-                    author: artist,
+                    author: artist ?? (creatorRole != nil && !rawQuery.isEmpty ? rawQuery : nil),
                     badge: "DANBOORU",
                     tags: tags,
                     pageURLs: full.map { [$0] } ?? [cover],
-                    artist: artist,
+                    artist: artist ?? (creatorRole != nil && !rawQuery.isEmpty ? rawQuery : nil),
                     seriesID: "\(upstreamID)::danbooru::\(idStr)",
                     seriesTitle: title,
                     detailURL: makeDetailScheme(sourceKey: "danbooru", workID: idStr, scriptURL: scriptURL)
@@ -3115,23 +3210,40 @@ enum HentaiParkUpstreamEngine {
             return CatalogPageResult(items: items, hasNextPage: items.count >= 16, nextPage: page + 1, error: nil)
 
         case "yandere":
-            let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            let urlStr = "https://yande.re/post.json?limit=24&page=\(max(1, page))" + (enc.isEmpty ? "" : "&tags=\(enc)")
-            guard let url = URL(string: urlStr) else { return nil }
-            var req = URLRequest(url: url, timeoutInterval: 10)
-            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                  (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let posts = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+            func fetchYandere(tagQuery: String) async -> [[String: Any]]? {
+                var comps = URLComponents(string: "https://yande.re/post.json")
+                var qItems = [
+                    URLQueryItem(name: "limit", value: "24"),
+                    URLQueryItem(name: "page", value: "\(max(1, page))")
+                ]
+                if !tagQuery.isEmpty {
+                    qItems.append(URLQueryItem(name: "tags", value: tagQuery))
+                }
+                comps?.queryItems = qItems
+                guard let url = comps?.url else { return nil }
+                var req = URLRequest(url: url, timeoutInterval: 8)
+                req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let posts = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+                return posts
+            }
+            guard var posts = await fetchYandere(tagQuery: query) else { return nil }
+            if posts.isEmpty, creatorRole != nil, let rev = reversedTwoWordBooruTag(rawQuery.isEmpty ? query : rawQuery), rev != query {
+                if let revPosts = await fetchYandere(tagQuery: rev), !revPosts.isEmpty {
+                    posts = revPosts
+                }
+            }
             let items: [CatalogItem] = posts.compactMap { p in
                 guard let idNum = p["id"] else { return nil }
                 let idStr = "\(idNum)"
                 let cover = (p["sample_url"] as? String) ?? (p["preview_url"] as? String) ?? (p["file_url"] as? String)
                 let full = (p["file_url"] as? String) ?? cover
                 guard let cover, !cover.isEmpty else { return nil }
-                let tags = ((p["tags"] as? String) ?? "").split(separator: " ").prefix(8).map(String.init)
+                var tags = ((p["tags"] as? String) ?? "").split(separator: " ").prefix(8).map(String.init)
                 let title = tags.prefix(2).joined(separator: " · ").isEmpty ? "Yande.re #\(idStr)" : tags.prefix(2).joined(separator: " · ")
-                let author = p["author"] as? String
+                let author = (creatorRole != nil && !rawQuery.isEmpty) ? rawQuery : (p["author"] as? String)
+                if creatorRole != nil { tags.append("meine:creator-hit") }
                 return CatalogItem(
                     id: "\(upstreamID)::yandere::\(idStr)",
                     title: title,
@@ -3152,18 +3264,37 @@ enum HentaiParkUpstreamEngine {
             return CatalogPageResult(items: items, hasNextPage: items.count >= 16, nextPage: page + 1, error: nil)
 
         case "nhentai":
-            let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            let urlStr = enc.isEmpty
-                ? "https://nhentai.net/api/galleries/all?page=\(max(1, page))"
-                : "https://nhentai.net/api/galleries/search?query=\(enc)&page=\(max(1, page))"
-            guard let url = URL(string: urlStr) else { return nil }
-            var req = URLRequest(url: url, timeoutInterval: 10)
-            req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
-                  (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let galleries = root["result"] as? [[String: Any]] else { return nil }
-            let items: [CatalogItem] = galleries.compactMap { g in
+            func fetchNHentai(q: String) async -> (galleries: [[String: Any]], numPages: Int)? {
+                let url: URL?
+                if q.isEmpty {
+                    url = URL(string: "https://nhentai.net/api/galleries/all?page=\(max(1, page))")
+                } else {
+                    var comps = URLComponents(string: "https://nhentai.net/api/galleries/search")
+                    comps?.queryItems = [
+                        URLQueryItem(name: "query", value: q),
+                        URLQueryItem(name: "page", value: "\(max(1, page))")
+                    ]
+                    url = comps?.url
+                }
+                guard let url else { return nil }
+                var req = URLRequest(url: url, timeoutInterval: 8)
+                req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
+                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let galleries = root["result"] as? [[String: Any]] else { return nil }
+                let numPages = (root["num_pages"] as? Int) ?? (page + 1)
+                return (galleries, numPages)
+            }
+            guard var fetched = await fetchNHentai(q: query) else { return nil }
+            var usedCreatorSyntax = (creatorRole != nil && query != rawQuery)
+            if fetched.galleries.isEmpty, usedCreatorSyntax, !rawQuery.isEmpty {
+                if let fallback = await fetchNHentai(q: rawQuery) {
+                    fetched = fallback
+                    usedCreatorSyntax = false
+                }
+            }
+            let items: [CatalogItem] = fetched.galleries.compactMap { g in
                 guard let idNum = g["id"], let mediaID = g["media_id"] else { return nil }
                 let idStr = "\(idNum)"
                 let titles = g["title"] as? [String: Any] ?? [:]
@@ -3173,8 +3304,10 @@ enum HentaiParkUpstreamEngine {
                 let ext = nhentaiExt(coverObj["t"] as? String)
                 let coverURL = "https://t3.nhentai.net/galleries/\(mediaID)/cover.\(ext)"
                 let rawTags = g["tags"] as? [[String: Any]] ?? []
-                let tags = rawTags.filter { ($0["type"] as? String) == "tag" }.compactMap { $0["name"] as? String }
+                var tags = Array(rawTags.filter { ($0["type"] as? String) == "tag" }.compactMap { $0["name"] as? String }.prefix(12))
                 let artist = rawTags.first(where: { ($0["type"] as? String) == "artist" })?["name"] as? String
+                    ?? (usedCreatorSyntax && !rawQuery.isEmpty ? rawQuery : nil)
+                if usedCreatorSyntax { tags.append("meine:creator-hit") }
                 return CatalogItem(
                     id: "\(upstreamID)::nhentai::\(idStr)",
                     title: title,
@@ -3184,15 +3317,14 @@ enum HentaiParkUpstreamEngine {
                     coverURL: coverURL,
                     author: artist,
                     badge: "NHENTAI",
-                    tags: Array(tags.prefix(12)),
+                    tags: tags,
                     artist: artist,
                     seriesID: "\(upstreamID)::nhentai::\(idStr)",
                     seriesTitle: title,
                     detailURL: makeDetailScheme(sourceKey: "nhentai", workID: idStr, scriptURL: scriptURL)
                 )
             }
-            let numPages = (root["num_pages"] as? Int) ?? (page + 1)
-            return CatalogPageResult(items: items, hasNextPage: page < numPages, nextPage: page + 1, error: nil)
+            return CatalogPageResult(items: items, hasNextPage: page < fetched.numPages, nextPage: page + 1, error: nil)
 
         default:
             return nil

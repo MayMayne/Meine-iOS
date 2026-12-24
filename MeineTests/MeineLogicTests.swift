@@ -12758,9 +12758,11 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(cb.shouldAllow("test_ep", now: t0.addingTimeInterval(5)), "401 must open circuit immediately")
         XCTAssertTrue(cb.shouldAllow("test_ep", now: t0.addingTimeInterval(1805)), "Circuit must close after cooldown")
         cb.recordHTTPStatus(503, for: "soft_ep", now: t0)
-        XCTAssertTrue(cb.shouldAllow("soft_ep", now: t0), "Single 503 allows 1 retry")
+        XCTAssertTrue(cb.shouldAllow("soft_ep", now: t0), "Single 503 allows retry")
         cb.recordHTTPStatus(503, for: "soft_ep", now: t0)
-        XCTAssertFalse(cb.shouldAllow("soft_ep", now: t0.addingTimeInterval(10)), "Second 503 trips circuit")
+        XCTAssertTrue(cb.shouldAllow("soft_ep", now: t0), "Second 503 still allows 1 final retry")
+        cb.recordHTTPStatus(503, for: "soft_ep", now: t0)
+        XCTAssertFalse(cb.shouldAllow("soft_ep", now: t0.addingTimeInterval(10)), "Third consecutive 503 trips circuit")
         cb.recordHTTPStatus(200, for: "soft_ep", now: t0.addingTimeInterval(20))
         XCTAssertTrue(cb.shouldAllow("soft_ep", now: t0.addingTimeInterval(21)), "200 resets circuit")
 
@@ -13814,9 +13816,10 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(LyricsVideoTrackCardStyle.allCases.contains(.vinyl))
         XCTAssertTrue(LyricsVideoTrackCardStyle.allCases.contains(.cassette))
         XCTAssertTrue(LyricsVideoTrackCardStyle.allCases.contains(.iphoneNowPlaying))
-        XCTAssertEqual(LyricsVideoVisualizerStyle.allCases.count, 9)
+        XCTAssertEqual(LyricsVideoVisualizerStyle.allCases.count, 10)
         XCTAssertTrue(LyricsVideoVisualizerStyle.allCases.contains(.circleRadial))
         XCTAssertTrue(LyricsVideoVisualizerStyle.allCases.contains(.flatLine))
+        XCTAssertTrue(LyricsVideoVisualizerStyle.allCases.contains(.paperCut))
 
         var proj = LyricsVideoProject()
         proj.baseFont.fontSize = 40
@@ -13876,7 +13879,7 @@ final class MeineLogicTests: XCTestCase {
         // 1) Lyrics Video Studio v4 counts & unchanged legacy invariants
         XCTAssertEqual(LyricsVideoTemplate.all.count, 21)
         XCTAssertEqual(LyricsVideoTrackCardStyle.allCases.count, 12)
-        XCTAssertEqual(LyricsVideoVisualizerStyle.allCases.count, 9)
+        XCTAssertEqual(LyricsVideoVisualizerStyle.allCases.count, 10)
         XCTAssertEqual(LyricsVideoTextFillMode.allCases.count, 19)
         XCTAssertEqual(LyricsVideoMotionStyle.allCases.count, 27)
         XCTAssertEqual(LyricsVideoCanvasTarget.allCases.count, 4)
@@ -13955,12 +13958,21 @@ final class MeineLogicTests: XCTestCase {
         let mvIntroScore = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
             targetTitle: "Lạc Trôi",
             targetArtist: "Sơn Tùng M-TP",
+            targetDuration: 251,
+            candidateTitle: "Lạc Trôi",
+            candidateArtist: "Sơn Tùng M-TP",
+            candidateDuration: 233
+        )
+        XCTAssertNotNil(mvIntroScore, "18s exact-match MV intro delta should still pass tightened ±22s gate")
+        let severeDriftScore = MeineNativeMusicEngine.strictLyricsTrackMatchScore(
+            targetTitle: "Lạc Trôi",
+            targetArtist: "Sơn Tùng M-TP",
             targetDuration: 272,
             candidateTitle: "Lạc Trôi",
             candidateArtist: "Sơn Tùng M-TP",
             candidateDuration: 233
         )
-        XCTAssertNotNil(mvIntroScore, "39s MV intro delta should still pass relaxed ±45s gate")
+        XCTAssertNil(severeDriftScore, "39s duration mismatch must be rejected to prevent severe synced lyrics drift")
 
         // 5) KPoe / LyricsPlus JSON & LyricifyLines parsers
         let kpoeRaw = """
@@ -14717,7 +14729,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(srtOut.contains("Xin chào"))
 
         // 2) Audio Visualizer (24 presets + 8 palettes) & LRC Editor + Saved Store + Binary MP3 ID3v2 USLT Writer
-        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 24)
+        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 25)
         XCTAssertEqual(AudioVisualizerPalette.allCases.count, 8)
         let shifted = LRCTimestampTools.shiftTimestamps(in: "[00:10.00]Hello\n[00:15.50]World", by: 1.5)
         XCTAssertTrue(shifted.contains("[00:11.50]Hello"))
@@ -15065,7 +15077,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(app.isInMediaPlayer)
 
         // 5) Verify all 24 Music Visualizer presets & 8 palettes render cleanly inside UIHostingController without crash
-        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 24)
+        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 25)
         for palette in AudioVisualizerPalette.allCases {
             let resolved = palette.resolve(accentColors: [.cyan, .purple, .pink])
             _ = resolved.interpolatedColor(at: 0.0)
@@ -15738,7 +15750,7 @@ final class MeineLogicTests: XCTestCase {
     @MainActor
     func testV6610FilesoGradeVisualizerGPUWorldsAndAGC() {
         // 1. All 24 presets have bespoke signature worlds, restored Chân trời gương title, and calibrated GPU shader metadata
-        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 24)
+        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 25)
         XCTAssertEqual(AudioVisualizerPreset.mirrorHorizon.title, "Chân trời gương")
         for preset in AudioVisualizerPreset.allCases {
             let world = preset.signatureWorld(accentColors: [.cyan, .pink])
@@ -15831,11 +15843,11 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(texels.count, 512)
         XCTAssertTrue(texels.contains(where: { $0 != 0 }))
 
-        // 4. All 24 presets map uniquely to shader indices 0...23
+        // 4. All 25 presets map uniquely to shader indices 0...24
         let indices = Set(AudioVisualizerPreset.allCases.map(\.metalShaderIndex))
-        XCTAssertEqual(indices.count, 24)
+        XCTAssertEqual(indices.count, 25)
         XCTAssertEqual(indices.min(), 0)
-        XCTAssertEqual(indices.max(), 23)
+        XCTAssertEqual(indices.max(), 24)
 
         // 5. VietnameseIPAEngine Studio v2 prosody (function-word secondary stress ˌ, clock time, Roman numerals, single-stress loanwords)
         let ipaClause = VietnameseIPAEngine.shared.phonemize("Chương IV lúc 14:30 và không có 25°C")
@@ -15975,10 +15987,9 @@ final class MeineLogicTests: XCTestCase {
             maxChars: 65,
             firstClauseMaxChars: 55
         )
-        XCTAssertGreaterThanOrEqual(clauses.count, 4)
-        XCTAssertEqual(clauses[0].pauseMs, 235, "Exclamation clause should pause 235ms (v7 broadcaster cadence)")
-        XCTAssertEqual(clauses[1].pauseMs, 235, "Question clause should pause 235ms (v7 broadcaster cadence)")
-        XCTAssertEqual(clauses[2].pauseMs, 340, "Ellipsis clause should pause 340ms (v7 broadcaster cadence)")
+        XCTAssertGreaterThanOrEqual(clauses.count, 3)
+        XCTAssertTrue(clauses[0].clause.contains("Ôi trời đẹp quá! Bạn có nghe thấy không?"), "Short consecutive sentences should merge fluidly into one neural arc")
+        XCTAssertEqual(clauses[0].pauseMs, 115, "Strong punctuation stop should use crisp 115ms cadence without sluggish dead air")
         for item in clauses {
             guard let last = item.clause.trimmingCharacters(in: .whitespacesAndNewlines).last else {
                 XCTFail("Empty clause emitted")
@@ -16000,7 +16011,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k")
 
         // 3. Compact, Crisp, Restrained-Bloom Metal GPU Visualizers (24 Presets, 8 Palettes)
-        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 24)
+        XCTAssertEqual(AudioVisualizerPreset.allCases.count, 25)
         XCTAssertEqual(AudioVisualizerPalette.allCases.count, 8)
         for preset in AudioVisualizerPreset.allCases {
             XCTAssertGreaterThanOrEqual(preset.gpuBloomStrength, 0.30, "\(preset.rawValue) bloom too dim")
@@ -16268,9 +16279,9 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertGreaterThanOrEqual(richClauses.count, 4)
         XCTAssertTrue(richClauses[0].isHeading, "Chapter title must be flagged as heading")
-        XCTAssertEqual(richClauses[0].pauseMs, 380, "Chapter heading followed by single newline should pause 380ms (natural podcast cadence)")
+        XCTAssertEqual(richClauses[0].pauseMs, 260, "Chapter heading followed by single newline should pause 260ms (crisp audiobook cadence)")
         XCTAssertEqual(richClauses[1].clause, "Trời đã sẩm tối, những giọt mưa bắt đầu rơi.", "Short/medium sentence with comma must stay fluid and unbroken")
-        XCTAssertEqual(richClauses[1].pauseMs, 320, "Blank line paragraph break (\\n\\n) must pause 320ms (eliminating long dead-air stalls)")
+        XCTAssertEqual(richClauses[1].pauseMs, 190, "Blank line paragraph break (\\n\\n) must pause 190ms (eliminating long dead-air stalls)")
         XCTAssertTrue(richClauses.contains(where: { $0.isDialogue && $0.clause.contains("tiếng gió không?") }), "Quoted speech must be tagged as dialogue")
         XCTAssertEqual(richClauses.last?.pauseMs, 680, "Final clause must honor requested trailingParagraphPauseMs")
 
@@ -16280,7 +16291,7 @@ final class MeineLogicTests: XCTestCase {
             trailingParagraphPauseMs: 0
         )
         XCTAssertEqual(singleNewlineClauses.count, 2)
-        XCTAssertEqual(singleNewlineClauses[0].pauseMs, 275, "Single line break (\\n) must pause 275ms")
+        XCTAssertEqual(singleNewlineClauses[0].pauseMs, 145, "Single line break (\\n) must pause 145ms")
 
         let headingProsody = VietnameseIPAEngine.expressiveProsody(for: "Chương mười hai.", isDialogue: false, isHeading: true)
         let dialogueProsody = VietnameseIPAEngine.expressiveProsody(for: "Đi thôi nào!", isDialogue: true, isHeading: false)
@@ -16422,7 +16433,7 @@ final class MeineLogicTests: XCTestCase {
             let tracks = NovelBGMCatalog.tracks(for: genre)
             XCTAssertEqual(tracks.count, 3, "Genre \(genre.displayName) must have 3 instrumental BGM tracks")
             for tr in tracks {
-                XCTAssertTrue(tr.remoteURL.absoluteString.contains("meine-novel-bgm-v1"), "Track \(tr.id) must reference meine-novel-bgm-v1 release")
+                XCTAssertTrue(tr.remoteURL.absoluteString.contains("meine-novel-bgm-v2"), "Track \(tr.id) must reference meine-novel-bgm-v2 studio audiobook release")
             }
         }
 
@@ -16431,8 +16442,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Nắng"), "voice-tiktok-vi")
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Mưa"), "voice-nomadland-vi")
         let sampleParas = ["Chương 1: Khởi đầu", "Cơn gió nhẹ thổi qua hiên nhà.", "Đoạn cuối cùng."]
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: sampleParas), 390)
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 1, in: sampleParas), 310)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: sampleParas), 270)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 1, in: sampleParas), 185)
         XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 2, in: sampleParas), 0)
 
         // 3. Surgical Manga Typography Unification, De-Hyphenation & Floating SFX Filtering
@@ -16645,6 +16656,225 @@ final class MeineLogicTests: XCTestCase {
             creator: "Sơn Tùng"
         )
         XCTAssertEqual(restored?.text, customLRC)
+    }
+
+    @MainActor
+    func testV690SevenPillarsVerification() throws {
+        // 1. Pillar 1: Lyrics DNS-ON multi-resolver failover, instant HTTP/1.1 framing, footer [offset:], 6-digit LRC & timing-first ranking
+        let routesOnCF = MeineLyricsDoHTransport.preferredFallbackRoutes(globalDNSEnabled: true, globalProvider: .cloudflare)
+        XCTAssertEqual(routesOnCF, [.googleDoH, .directSystem])
+        let routesOnAdGuard = MeineLyricsDoHTransport.preferredFallbackRoutes(globalDNSEnabled: true, globalProvider: .adguard)
+        XCTAssertEqual(routesOnAdGuard, [.googleDoH, .cloudflareDoH, .directSystem])
+        let routesOff = MeineLyricsDoHTransport.preferredFallbackRoutes(globalDNSEnabled: false, globalProvider: .cloudflare)
+        XCTAssertEqual(routesOff, [.googleDoH, .cloudflareDoH])
+
+        let completeCL = Data("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".utf8)
+        let partialCL = Data("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello".utf8)
+        let completeChunked = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".utf8)
+        XCTAssertTrue(MeineLyricsDoHTransport.isHTTP11ResponseComplete(completeCL))
+        XCTAssertFalse(MeineLyricsDoHTransport.isHTTP11ResponseComplete(partialCL))
+        XCTAssertTrue(MeineLyricsDoHTransport.isHTTP11ResponseComplete(completeChunked))
+
+        let footerOffsetLRC = "[00:10.500000]Câu đầu tiên\n[00:15.2500]Câu thứ hai\n[offset:+500]"
+        let parsedOffset = LyricParser.parseWithMode(footerOffsetLRC, formatHint: .lrc)
+        XCTAssertEqual(parsedOffset.lines.count, 2)
+        XCTAssertEqual(parsedOffset.lines[0].time, 10.0, accuracy: 0.02, "Footer [offset:+500] must pre-apply to all preceding timestamps")
+        XCTAssertEqual(parsedOffset.lines[1].time, 14.75, accuracy: 0.02, "4-6 fractional digit timestamps must parse accurately")
+
+        let tightDiffCand = MeineResolvedLyricCandidate(
+            id: "tight-dur",
+            provider: "LRCLIB",
+            label: "Tight Line Sync",
+            formatRaw: "lrc",
+            text: "[00:10.00]Mưa rơi nhẹ\n[00:25.00]Đêm dài",
+            isWordSynced: false,
+            hasTranslation: false,
+            priority: 65,
+            matchScore: 108,
+            durationDiff: 0.8
+        )
+        let driftedWordCand = MeineResolvedLyricCandidate(
+            id: "drifted-word",
+            provider: "NetEase",
+            label: "Drifted Word Sync",
+            formatRaw: "lrc",
+            text: "[00:10.00]<00:10.00>Mưa <00:10.40>rơi\n[00:25.00]<00:25.00>Đêm <00:25.50>dài",
+            isWordSynced: true,
+            hasTranslation: false,
+            priority: 85,
+            matchScore: 108,
+            durationDiff: 9.5
+        )
+        let rankedByTiming = MeineMusicUpstreamEngine.dedupeAndRankLyricsCandidates(
+            [driftedWordCand, tightDiffCand],
+            duration: 210,
+            enforceTiming: true
+        )
+        XCTAssertEqual(rankedByTiming.first?.id, "tight-dur", "Tight duration match (<=2.5s) must beat 9.5s-drifted word-synced lyrics")
+
+        // 2. Pillar 2: Creator Search site-native syntax, WP homepage dump detection & verified credit matching
+        XCTAssertEqual(HentaiParkUpstreamEngine.formatCreatorSearchQuery("Nagita Tooko", siteKey: "danbooru", role: .author), "nagita_tooko")
+        XCTAssertEqual(HentaiParkUpstreamEngine.formatCreatorSearchQuery("Nagita Tooko", siteKey: "nhentai", role: .author), "artist:\"Nagita Tooko\"")
+        XCTAssertEqual(HentaiParkUpstreamEngine.formatCreatorSearchQuery("Nagita Tooko", siteKey: "ehentai", role: .author), "artist:\"Nagita Tooko\"$")
+
+        let junkItems = (1...12).map { i in
+            CatalogItem(
+                id: "wp-\(i)",
+                title: "Truyện Ngẫu Nhiên Số \(i)",
+                subtitle: "Chương 1",
+                kind: .manga,
+                symbol: "book.closed",
+                accentHex: "#445566"
+            )
+        }
+        XCTAssertTrue(
+            LiveMangaSourceEngine.isLikelyWPHomepageDump(items: junkItems, query: "Nagita Tooko", creatorRole: .author),
+            "12 unrelated WP homepage cards with 0% overlap must be flagged as a homepage dump"
+        )
+        let realCreatorWork = CatalogWork(
+            id: "work-real",
+            title: "Tác phẩm bí ẩn",
+            subtitle: "Manga",
+            kind: .manga,
+            symbol: "book.closed",
+            accentHex: "#445566",
+            author: "Nagita Tooko",
+            episodes: [junkItems[0]]
+        )
+        let unrelatedWork = CatalogWork(
+            id: "work-other",
+            title: "Truyện Không Liên Quan",
+            subtitle: "Manga",
+            kind: .manga,
+            symbol: "book.closed",
+            accentHex: "#445566",
+            author: "Ai Đó Khác",
+            episodes: [junkItems[1]]
+        )
+        XCTAssertTrue(CreatorExploreView.isVerifiedCreatorWork(realCreatorWork, creatorName: "Nagita Tooko"))
+        XCTAssertFalse(CreatorExploreView.isVerifiedCreatorWork(unrelatedWork, creatorName: "Nagita Tooko"))
+
+        // 3. Pillar 3: Persistent Background Whole-Chapter & Multi-Chapter Manga Translation Payload
+        let ch1 = CatalogItem(id: "bg-ch-1-\(UUID().uuidString)", title: "Chương 1", subtitle: "", kind: .manga, symbol: "book", accentHex: "#112233")
+        let ch2 = CatalogItem(id: "bg-ch-2-\(UUID().uuidString)", title: "Chương 2", subtitle: "", kind: .manga, symbol: "book", accentHex: "#112233")
+        let mangaPayload = MangaTranslationJobPayload(
+            sourceID: "src.test",
+            seriesTitle: "Thử Nghiệm Batch",
+            chapters: [
+                MangaTranslationChapterSpec(chapterIndex: 0, item: ch1, seriesTitle: "Thử Nghiệm Batch"),
+                MangaTranslationChapterSpec(chapterIndex: 1, item: ch2, seriesTitle: "Thử Nghiệm Batch")
+            ],
+            targetLanguageCode: "vi",
+            targetLanguageName: "Tiếng Việt",
+            backendRaw: MangaTranslateBackend.googleWeb.rawValue,
+            ocrSpeedRaw: MangaOCRSpeed.fast.rawValue,
+            sourceLanguageRaw: MangaSourceLanguage.auto.rawValue,
+            autoCrop: false,
+            isRTLPage: false,
+            preferLocalOnDeviceAI: false,
+            storyContext: nil,
+            customFontHints: [MangaFontHintDTO(id: "UEE-CCPulpFictionMedium", role: "dialogue", name: "Pulp")],
+            colabOCRServerURL: "",
+            maskStyleRaw: MangaMaskStyle.tightTextFit.rawValue,
+            maskBorderPaddingPx: 1.5,
+            startPageIndex: 0,
+            completedChapterIDs: []
+        )
+        let encodedMangaPayload = try JSONEncoder().encode(mangaPayload)
+        let decodedMangaPayload = try JSONDecoder().decode(MangaTranslationJobPayload.self, from: encodedMangaPayload)
+        XCTAssertEqual(decodedMangaPayload.chapters.count, 2)
+        XCTAssertEqual(decodedMangaPayload.seriesTitle, "Thử Nghiệm Batch")
+
+        let hub = TranslationHubManager.shared
+        let batchJob = hub.enqueueMangaChapters(
+            sourceID: "src.test",
+            seriesTitle: "Thử Nghiệm Batch",
+            chapters: mangaPayload.chapters,
+            targetLanguage: .forCode("vi"),
+            backend: .googleWeb,
+            ocrSpeed: .fast,
+            sourceLanguage: .auto,
+            autoCrop: false,
+            isRTLPage: false,
+            preferLocalOnDeviceAI: false,
+            storyContext: nil,
+            customFontHints: [],
+            colabOCRServerURL: "",
+            maskStyle: .tightTextFit,
+            maskBorderPaddingPx: 1.5
+        )
+        defer {
+            hub.cancelJob(id: batchJob.id)
+            hub.deleteJob(id: batchJob.id)
+        }
+        XCTAssertEqual(batchJob.totalUnits, 2)
+        XCTAssertEqual(batchJob.effectiveUnitLabel, "chương")
+        XCTAssertEqual(hub.activeMangaJob(forChapterID: ch2.id)?.id, batchJob.id)
+
+        // 4. Pillar 4: Audiobook Studio BGM v2 + Real-Time Speech Ducking Gain Curve
+        let speechGain = NovelBackgroundMusicEngine.computeEffectiveLinearGain(
+            sliderVolume: 0.25,
+            isPreviewing: false,
+            isSpeechActive: true,
+            autoDuck: true
+        )
+        let pauseGain = NovelBackgroundMusicEngine.computeEffectiveLinearGain(
+            sliderVolume: 0.25,
+            isPreviewing: false,
+            isSpeechActive: false,
+            autoDuck: true
+        )
+        let previewGain = NovelBackgroundMusicEngine.computeEffectiveLinearGain(
+            sliderVolume: 0.25,
+            isPreviewing: true,
+            isSpeechActive: false,
+            autoDuck: true
+        )
+        XCTAssertLessThan(speechGain, pauseGain, "Active speech must duck audiobook BGM cleanly below inter-paragraph level")
+        XCTAssertLessThan(pauseGain, previewGain, "Preview mode should audition audibly louder than background accompaniment")
+
+        // 5. Pillar 5: Paper Cut Music Visualizer (Preset #24 + Lyrics Video Studio)
+        XCTAssertEqual(AudioVisualizerPreset.paperCut.metalShaderIndex, 24)
+        XCTAssertEqual(AudioVisualizerPreset.paperCut.title, "Giấy cắt Paper Cut")
+        XCTAssertEqual(LyricsVideoVisualizerStyle.paperCut.label, "Giấy cắt")
+
+        // 6. Pillar 6: Minimalist, Consistent Manga Translation (Strict Spiky Shout, Rectangular FramePath, Uniform Scale)
+        let ovalHeavySig = MangaSourceFontSignature.classify(
+            profile: FontVisualProfile(strokeStyle: .comicHand, weight: .heavy, isAllCaps: true, hasOutline: false),
+            shape: .oval,
+            role: .shout,
+            isEnclosedBalloon: true
+        )
+        XCTAssertNotEqual(ovalHeavySig, .shoutBrush, "Ordinary oval balloon must never flip to jarring shoutBrush font")
+        let spikyShoutSig = MangaSourceFontSignature.classify(
+            profile: FontVisualProfile(strokeStyle: .comicHand, weight: .heavy, isAllCaps: true, hasOutline: false),
+            shape: .spiky,
+            role: .shout,
+            isEnclosedBalloon: true
+        )
+        XCTAssertEqual(spikyShoutSig, .shoutBrush)
+
+        let boxRect = CGRect(x: 0, y: 0, width: 120, height: 180)
+        let pathBounds = MangaCoreTextTypesetterV2.framePath(for: boxRect, shape: .oval).boundingBoxOfPath
+        XCTAssertEqual(pathBounds.width, boxRect.width, accuracy: 0.5)
+        XCTAssertEqual(pathBounds.height, boxRect.height, accuracy: 0.5)
+
+        // 7. Pillar 7: TTS Fluency (Vietnamese thousands vs decimals, CJK punctuation, inline quote preservation, crisp pauses)
+        let normNums = VietnameseIPAEngine.shared.normalizeVietnameseText("Giá là 1.500 đồng và 3.14 mét。")
+        XCTAssertTrue(normNums.contains("một nghìn năm trăm"), "Vietnamese thousands '1.500' must expand naturally, got: \(normNums)")
+        XCTAssertTrue(normNums.contains("phẩy"), "Decimal '3.14' must expand with 'phẩy', got: \(normNums)")
+
+        let inlineQuoteClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            "Hắn tung ra chiêu \"Thiên Lôi Trảm\" về phía trước.",
+            dialogueModulation: true,
+            trailingParagraphPauseMs: 0
+        )
+        XCTAssertEqual(inlineQuoteClauses.count, 1, "Short inline quoted skill name must stay unbroken inside one fluid sentence")
+
+        let dialogueParas = ["\"Không sao đâu!\"", "Đoạn cuối cùng."]
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: dialogueParas), 145)
+        let ellipsisParas = ["Cơn gió lặng lẽ trôi...", "Đoạn tiếp theo."]
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: ellipsisParas), 220)
     }
 }
 

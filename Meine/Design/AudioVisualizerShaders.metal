@@ -2076,7 +2076,234 @@ static inline float3 viz23_classicVU(float2 uv, float2 pn, constant VisualizerUn
 }
 
 // ============================================================================
-// PASS 1: FULL-RES FP16 HDR SCENE FRAGMENT SHADER (DISPATCHES ALL 24 PRESETS)
+// PRESET 24: 3D LAYERED PAPER CUT LIGHTBOX DIORAMA (Tactile Cut-Paper Craft)
+// Stacked 300gsm textured paper silhouettes with crisp backlit bevel rims,
+// physical cast drop shadows, ambient occlusion, warm lightbox sun medallion,
+// scalloped floating clouds, and audio-reactive harmonic ridges.
+// ============================================================================
+static inline float paperCutRidgeHeight(
+    float x,
+    int layerIdx,
+    float t,
+    float bass,
+    float mid,
+    float treble,
+    texture1d<float> audioTex
+) {
+    float fl = float(layerIdx);
+    // Depth-ordered base horizon from distant sky-ridge (top) down to foreground frame (bottom)
+    float baseY = 0.44f + fl * 0.088f;
+
+    // Sample smooth FFT across symmetric arch so peaks stay musical & centered
+    float symX = abs(x - 0.5f) * 1.92f;
+    float bandOffset = clamp(0.62f - fl * 0.11f, 0.03f, 0.72f);
+    float specA = sampleFFT(audioTex, clamp(bandOffset + symX * 0.34f, 0.02f, 0.94f));
+    float specB = sampleFFT(audioTex, clamp(bandOffset + symX * 0.18f + 0.08f, 0.02f, 0.94f));
+    float spec = (specA * 0.65f + specB * 0.35f);
+
+    // Sculpted layered papercraft terrain: smooth organic hills + undulating music wave
+    float drift = t * (0.045f + fl * 0.016f) * (layerIdx % 2 == 0 ? 1.0f : -1.0f);
+    float freq1 = 2.6f + fl * 0.72f;
+    float freq2 = 5.4f + fl * 1.15f;
+    float ridge = sin(x * kTau * 0.85f * (1.0f + fl * 0.14f) + fl * 1.73f + drift) * 0.036f
+                + cos(x * kTau * 1.65f - fl * 2.11f + drift * 0.6f) * 0.019f
+                + (vizValueNoise(float2(x * freq1 + fl * 3.7f, fl * 2.1f + t * 0.08f)) - 0.5f) * 0.045f;
+
+    // Audio-reactive elevation: far layers shimmer on treble/mids, front layers swell on bass
+    float energyMix = (layerIdx <= 1) ? (treble * 0.55f + mid * 0.45f)
+                    : ((layerIdx <= 3) ? (mid * 0.65f + bass * 0.35f) : (bass * 0.78f + mid * 0.22f));
+    float bellEnv = 0.42f + 0.58f * exp(-pow((x - 0.5f) * 2.35f, 2.0f));
+    float audioLift = (spec * 0.068f + energyMix * 0.028f) * bellEnv * (0.78f + fl * 0.09f);
+
+    // Gentle side framing swoop on frontmost layers for classic shadowbox theater depth
+    float sideFrame = (layerIdx >= 4) ? (pow(abs(x - 0.5f) * 2.0f, 2.4f) * (0.055f + (fl - 4.0f) * 0.035f)) : 0.0f;
+
+    return baseY - ridge - audioLift - sideFrame;
+}
+
+static inline float paperCutCloudSDF(float2 uv, float2 center, float2 rad, float t, float seed) {
+    float2 q = uv - center;
+    float d = length(q / rad) - 1.0f;
+    // Scalloped hand-cut cloud lobes
+    float d1 = length((q - float2(-rad.x * 0.56f, rad.y * 0.18f)) / (rad * float2(0.58f, 0.74f))) - 1.0f;
+    float d2 = length((q - float2( rad.x * 0.54f, rad.y * 0.14f)) / (rad * float2(0.62f, 0.72f))) - 1.0f;
+    float d3 = length((q - float2( rad.x * 0.12f, -rad.y * 0.38f)) / (rad * float2(0.55f, 0.68f))) - 1.0f;
+    float lobes = min(min(d, d1), min(d2, d3));
+    float flatBase = (q.y - rad.y * 0.42f) / max(rad.y, 1e-4f);
+    return max(lobes, flatBase) * min(rad.x, rad.y);
+}
+
+static inline float3 viz24_paperCut(
+    float2 uv,
+    float2 pn,
+    constant VisualizerUniforms &u,
+    texture1d<float> audioTex
+) {
+    float t = u.viewportAndTime.z;
+    float bass = clamp(u.audioEnergy.x, 0.0f, 1.2f);
+    float mid = clamp(u.audioEnergy.y, 0.0f, 1.2f);
+    float treble = clamp(u.audioEnergy.z, 0.0f, 1.2f);
+    float beat = clamp(u.fxParams.x, 0.0f, 1.0f);
+    float ptY = vizPtY(u);
+    float ptN = vizPtN(u);
+
+    // 1. Warm backlit paper-lightbox sky backdrop with tactile cotton fiber grain
+    float fiberCoarse = vizFBM(uv * float2(11.0f, 18.0f) + float2(2.3f, 5.1f));
+    float fiberFine = vizValueNoise(uv * u.viewportAndTime.xy * 0.16f);
+    float paperGrain = (fiberCoarse - 0.5f) * 0.045f + (fiberFine - 0.5f) * 0.022f;
+
+    float3 skyTop = mix(u.bgTop.rgb, u.stop4.rgb * 0.36f, 0.35f);
+    float3 skyMid = mix(u.bgMid.rgb, u.stop1.rgb * 0.58f, 0.42f);
+    float3 skyHorizon = mix(u.highlight.rgb * 0.85f, u.stop0.rgb, 0.55f);
+    float3 col = mix(skyTop, skyMid, smoothstep(0.0f, 0.38f, uv.y));
+    col = mix(col, skyHorizon, smoothstep(0.24f, 0.62f, uv.y));
+
+    // 2. Backlit Die-Cut Sun / Moon Lightbox Medallion + Concentric Cut Paper Halos
+    float2 sunCenter = float2(0.0f, -0.22f + bass * 0.012f);
+    float2 dSun = pn - sunCenter;
+    float sunDist = length(dSun);
+    float sunAngle = atan2(dSun.y, dSun.x);
+    float sunSpec = sampleFFT(audioTex, clamp(abs(sin(sunAngle * 3.0f)) * 0.45f + 0.05f, 0.02f, 0.90f));
+    float sunR = 0.125f + bass * 0.022f + beat * 0.012f;
+
+    // Warm lightbox backlight glow spilling through cut concentric rings
+    float backLight = exp(-sunDist * 2.7f) * (0.55f + bass * 0.28f + beat * 0.18f);
+    col += mix(u.highlight.rgb, u.stop0.rgb, 0.45f) * backLight * 0.72f;
+
+    // 3 concentric scalloped cut-paper ring frames around the sun (cast crisp ring drop shadows!)
+    for (int r = 2; r >= 0; --r) {
+        float fr = float(r);
+        float scallop = sin(sunAngle * (10.0f + fr * 4.0f) + t * (0.18f - fr * 0.06f) * (r % 2 == 0 ? 1.0f : -1.0f))
+                      * (0.005f + sunSpec * 0.007f);
+        float ringR = sunR + (fr + 1.0f) * 0.048f + scallop + bass * 0.009f * (fr + 1.0f);
+        float ringSDF = sunDist - ringR;
+        // Soft shadow cast inward from the cut paper ring opening
+        float ringShadow = smoothstep(-0.026f, 0.004f, ringSDF) * (1.0f - smoothstep(0.0f, 0.005f, ringSDF));
+        col *= (1.0f - ringShadow * (0.24f - fr * 0.04f));
+        // Subtle translucent lit ring paper tint
+        float ringBand = smoothstep(0.0f, 0.004f, ringSDF) * (1.0f - smoothstep(0.028f, 0.036f, ringSDF));
+        float3 ringTint = mix(u.stop0.rgb, u.stop1.rgb, fr * 0.42f) * (0.86f - fr * 0.08f) + paperGrain;
+        col = mix(col, ringTint, ringBand * 0.44f);
+        // Crisp 1.2pt sunlit paper edge bevel
+        float bevel = exp(-abs(ringSDF) / max(ptN * 1.4f, 0.0022f));
+        col += mix(u.highlight.rgb, float3(1.0f), 0.55f) * bevel * 0.16f;
+    }
+
+    // Glowing paper-cut sun disc itself (creamy HDR core for soft warm lightbox bloom)
+    float sunMask = smoothstep(sunR + ptN * 1.6f, sunR - ptN * 1.2f, sunDist);
+    float3 sunPaper = mix(u.highlight.rgb, float3(1.0f, 0.96f, 0.88f), 0.62f) * (1.12f + beat * 0.22f) + paperGrain * 0.4f;
+    col = mix(col, sunPaper, sunMask);
+
+    // 3. Hand-Cut Floating Paper Clouds in Upper Sky (with directional cast shadows!)
+    float2 cloudPos[3] = {
+        float2(fract(0.18f + t * 0.009f) * 1.32f - 0.16f, 0.16f - treble * 0.012f),
+        float2(fract(0.76f - t * 0.007f) * 1.32f - 0.16f, 0.22f + mid * 0.010f),
+        float2(fract(0.46f + t * 0.005f) * 1.32f - 0.16f, 0.11f - bass * 0.008f)
+    };
+    float2 cloudRad[3] = {
+        float2(0.115f, 0.036f),
+        float2(0.135f, 0.042f),
+        float2(0.088f, 0.028f)
+    };
+    for (int c = 0; c < 3; ++c) {
+        float shD = paperCutCloudSDF(uv - float2(0.004f, 0.014f), cloudPos[c], cloudRad[c], t, float(c));
+        float shMask = smoothstep(0.022f, -0.004f, shD);
+        col *= (1.0f - shMask * 0.26f);
+
+        float cd = paperCutCloudSDF(uv, cloudPos[c], cloudRad[c], t, float(c));
+        float cMask = smoothstep(ptY * 1.6f, -ptY * 1.2f, cd);
+        float3 cTint = mix(u.highlight.rgb, u.stop0.rgb, 0.28f + float(c) * 0.14f) * (0.95f - float(c) * 0.06f) + paperGrain;
+        // Top rim light on cut cloud
+        float cRim = smoothstep(-0.010f, 0.0f, cd) * cMask;
+        cTint += float3(0.10f) * cRim;
+        col = mix(col, cTint, cMask);
+    }
+
+    // 4. Tiny Cut-Paper Diamond Stars Twinkling in Upper Sky
+    for (int s = 0; s < 10; ++s) {
+        float fs = float(s);
+        float2 starUV = float2(
+            0.09f + vizHash11(fs * 19.31f + 3.1f) * 0.82f,
+            0.07f + vizHash11(fs * 41.73f + 7.7f) * 0.30f
+        );
+        float2 ds = (uv - starUV) * float2(max(u.viewportAndTime.w, 0.5f), 1.0f);
+        float diamond = abs(ds.x) + abs(ds.y);
+        float twinkle = 0.55f + 0.45f * sin(t * (2.2f + fs * 0.4f) + fs * 2.1f);
+        float sz = (0.0065f + treble * 0.004f) * twinkle;
+        float starMask = smoothstep(sz + ptY * 1.4f, sz * 0.35f, diamond);
+        col = mix(col, mix(u.highlight.rgb, float3(1.0f), 0.7f) * 1.15f, starMask * 0.88f);
+    }
+
+    // 5. Six Stacked 3D Cut-Paper Landscape & Spectrum Wave Layers (Back -> Front)
+    // Curated depth progression: bright backlit pastel cardstock in back -> deep velvet shadowbox cardstock in front
+    float3 layerColors[6] = {
+        mix(u.stop0.rgb, u.highlight.rgb, 0.24f) * 0.92f,
+        mix(u.stop0.rgb, u.stop1.rgb, 0.58f) * 0.80f,
+        mix(u.stop1.rgb, u.stop2.rgb, 0.52f) * 0.66f,
+        mix(u.stop2.rgb, u.stop3.rgb, 0.56f) * 0.50f,
+        mix(u.stop3.rgb, u.stop4.rgb, 0.62f) * 0.34f,
+        mix(u.stop4.rgb, u.bgBot.rgb, 0.55f) * 0.22f
+    };
+
+    for (int i = 0; i < 6; ++i) {
+        float fi = float(i);
+        // Subtle parallax horizontal shift on bass breathing
+        float parallaxX = clamp(uv.x + sin(t * 0.32f + fi * 1.1f) * 0.006f * (1.0f + bass * 0.5f), 0.0f, 1.0f);
+        float ridgeY = paperCutRidgeHeight(parallaxX, i, t, bass, mid, treble, audioTex);
+        float signedDist = uv.y - ridgeY; // > 0 means inside this paper sheet
+
+        // (A) Physical Shadowbox Cast Drop Shadow onto the layer BEHIND this sheet!
+        // Shadow extends slightly upward (rim AO) and downward/angled as paper floats above rear layer
+        float shadowReach = 0.036f + fi * 0.0045f + bass * 0.012f;
+        float castShadow = smoothstep(-shadowReach, 0.002f, signedDist) * (1.0f - smoothstep(0.0f, 0.004f, signedDist));
+        // Stronger contact AO right beside the cut contour
+        float contactAO = exp(-max(-signedDist, 0.0f) / max(0.011f + bass * 0.004f, 1e-4f)) * step(signedDist, 0.0f);
+        col *= (1.0f - castShadow * (0.28f + fi * 0.035f) - contactAO * 0.26f);
+
+        // (B) Crisp Anti-Aliased Paper Cut Edge
+        float sheetMask = smoothstep(-ptY * 1.35f, ptY * 1.15f, signedDist);
+
+        // (C) Tactile 300gsm Cardstock Shading: subtle vertical gradient + cotton fiber grain + warm sunlit top bevel
+        float depthInSheet = clamp(signedDist / max(0.32f, 1e-4f), 0.0f, 1.0f);
+        float3 basePaper = layerColors[i];
+        // Slight warm lighting near top cut edge, richer shadow deeper down the sheet
+        float3 shadedPaper = basePaper * mix(1.08f, 0.78f, smoothstep(0.0f, 0.85f, depthInSheet));
+        // Unique grain offset per physical paper layer
+        float layerGrain = (vizFBM(uv * float2(14.0f, 22.0f) + float2(fi * 7.31f, fi * 4.17f)) - 0.5f) * 0.055f
+                         + (fiberFine - 0.5f) * 0.025f;
+        shadedPaper += layerGrain;
+
+        // Crisp 1.3pt sunlit cardstock cut-edge bevel (gives unmistakable physical paper thickness!)
+        float cutBevel = exp(-abs(signedDist - ptY * 0.6f) / max(ptY * 1.45f, 0.0014f));
+        float3 bevelTint = mix(basePaper * 1.45f + float3(0.08f), u.highlight.rgb, 0.52f);
+        shadedPaper += bevelTint * cutBevel * (0.28f - fi * 0.025f + beat * 0.08f);
+
+        // Subtle embossed wave crease inside middle layers synced to live waveform
+        float waveL = sampleWaveL(audioTex, uv.x);
+        float creaseY = ridgeY + 0.034f + waveL * 0.010f;
+        float crease = exp(-abs(uv.y - creaseY) / max(ptY * 1.8f, 0.002f)) * step(0.008f, signedDist);
+        shadedPaper += basePaper * crease * 0.14f;
+
+        col = mix(col, max(shadedPaper, float3(0.0f)), sheetMask);
+    }
+
+    // 6. Subtle Paper-Cut Shadowbox Frame Corners (top-left & top-right organic cardstock curtains)
+    float cornerL = length((uv - float2(-0.04f, -0.02f)) * float2(1.0f, 1.35f)) - (0.20f + bass * 0.015f);
+    float cornerR = length((uv - float2( 1.04f, -0.02f)) * float2(1.0f, 1.35f)) - (0.20f + bass * 0.015f);
+    float frameSDF = min(cornerL, cornerR);
+    float frameShadow = smoothstep(0.045f, -0.002f, frameSDF) * step(0.0f, frameSDF);
+    col *= (1.0f - frameShadow * 0.34f);
+    float frameMask = smoothstep(ptY * 1.5f, -ptY * 1.2f, frameSDF);
+    float3 framePaper = mix(u.stop4.rgb, u.bgBot.rgb, 0.68f) * 0.24f + paperGrain * 0.7f;
+    float frameBevel = exp(-abs(frameSDF) / max(ptY * 1.6f, 0.0018f));
+    framePaper += mix(u.stop2.rgb, u.highlight.rgb, 0.4f) * frameBevel * 0.18f;
+    col = mix(col, max(framePaper, float3(0.0f)), frameMask);
+
+    return col;
+}
+
+// ============================================================================
+// PASS 1: FULL-RES FP16 HDR SCENE FRAGMENT SHADER (DISPATCHES ALL 25 PRESETS)
 // ============================================================================
 fragment float4 visualizerSceneFragment(
     VizVertexOut in [[stage_in]],
@@ -2117,6 +2344,7 @@ fragment float4 visualizerSceneFragment(
         case 21: col = viz21_blackHole(uv, pn, u, audioTex); break;
         case 22: col = viz22_orbitRings(uv, pn, u, audioTex); break;
         case 23: col = viz23_classicVU(uv, pn, u, audioTex); break;
+        case 24: col = viz24_paperCut(uv, pn, u, audioTex); break;
         default: col = viz00_audioTunnel(uv, pn, u, audioTex); break;
     }
 
@@ -2227,9 +2455,12 @@ fragment float4 visualizerCompositeFragment(
     float beat = clamp(u.fxParams.x, 0.0f, 1.0f);
     float bass = clamp(u.audioEnergy.x, 0.0f, 1.0f);
 
-    // Subtle cinema anamorphic micro-chromatic edge shimmer strictly on bass transients (0 when calm!)
+    // Subtle cinema anamorphic micro-chromatic edge shimmer strictly on bass transients (0 for tactile Paper Cut / hardware!)
+    int presetIdx = int(round(u.fxParams.z));
     float2 radDir = uv - 0.5f;
-    float caOffset = (beat * 0.0028f + bass * 0.0008f) * length(radDir);
+    float caOffset = (presetIdx == 24 || presetIdx == 23 || presetIdx == 13 || presetIdx == 14)
+        ? 0.0f
+        : (beat * 0.0028f + bass * 0.0008f) * length(radDir);
     float3 scene;
     if (caOffset > 0.00015f) {
         float2 shift = radDir * caOffset;

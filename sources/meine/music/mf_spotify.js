@@ -77,9 +77,11 @@ async function resolveViaNetEaseHiFi(title, artist, targetDur, quality) {
       if (nArtist && (sa.indexOf(nArtist) >= 0 || nArtist.indexOf(sa) >= 0)) sc += 30;
       if (targetDur > 0 && dur > 0) {
         var diff = Math.abs(dur - targetDur);
-        if (diff <= 10) sc += 25;
-        else if (diff <= 25) sc += 10;
-        else if (diff > 55) sc -= 45;
+        if (diff <= 5) sc += 38;
+        else if (diff <= 12) sc += 20;
+        else if (diff <= 20) sc -= 10;
+        else if (diff <= 35) sc -= 45;
+        else sc -= 95;
       }
       if (sc > bestScore) { bestScore = sc; best = s; }
     }
@@ -202,10 +204,11 @@ async function resolveViaSoundCloudFull(title, artist, targetDur) {
       if (!wantRemix && /\b(karaoke|beat|instrumental|sped up|slowed|nightcore|8d|1 hour|nonstop|mashup|dj mix|cover)\b/.test(tNorm)) score -= 50;
       if (targetDur > 0) {
         var diff = Math.abs(durSec - targetDur);
-        if (diff <= 12) score += 35;
-        else if (diff <= 25) score += 15;
-        else if (durSec > targetDur * 1.55) score -= 70;
-        else if (diff > 55) score -= 30;
+        if (diff <= 5) score += 42;
+        else if (diff <= 12) score += 24;
+        else if (diff <= 20) score -= 12;
+        else if (durSec > targetDur * 1.45 || diff > 35) score -= 85;
+        else score -= 40;
       } else if (durSec > 480) score -= 35;
       if (score > bestScore) { bestScore = score; best = pick; }
     }

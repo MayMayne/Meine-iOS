@@ -994,6 +994,57 @@ enum LyricsVideoWidgetsRenderer {
                 ctx.addPath(LyricsVideoRenderCache.roundedRectPath(CGRect(x: size.width - len, y: y, width: len, height: bh), radius: radius))
             }
             ctx.fillPath()
+
+        case .paperCut:
+            // 4 stacked die-cut paper wave ribbons with warm drop shadows & crisp backlit rims
+            let layers = 4
+            let width = size.width * 0.88 * userScale
+            let totalH = 92 * s * userScale
+            let originX = -width * 0.5
+            let bottomY = totalH * 0.52
+            let samplePts = 44
+            for layer in 0..<layers {
+                let fl = Double(layer)
+                let depth = fl / Double(max(1, layers - 1))
+                let baseY = -totalH * 0.24 + CGFloat(depth) * totalH * 0.52
+                let path = CGMutablePath()
+                path.move(to: CGPoint(x: originX, y: bottomY))
+                for p in 0...samplePts {
+                    let u = Double(p) / Double(samplePts)
+                    let x = originX + CGFloat(u) * width
+                    let bell = 0.35 + 0.65 * sin(u * .pi)
+                    let w1 = sin(u * .pi * (2.6 + fl * 0.9) + time * (1.1 + fl * 0.35) * (layer.isMultiple(of: 2) ? 1.0 : -1.0) + fl * 1.4)
+                    let w2 = cos(u * .pi * (5.2 + fl * 1.1) - time * 0.8 + fl)
+                    let amp = (12.0 + 18.0 * waveSample(i: p + layer * 5, time: time, e: e)) * bell * Double(s * userScale)
+                    let y = baseY - CGFloat((w1 * 0.68 + w2 * 0.32) * amp)
+                    path.addLine(to: CGPoint(x: x, y: y))
+                }
+                path.addLine(to: CGPoint(x: originX + width, y: bottomY))
+                path.closeSubpath()
+
+                let tintMix = LyricsVideoRGBA(
+                    r: baseColor.r * (1.0 - depth * 0.52) + project.activeColor.r * (depth * 0.38),
+                    g: baseColor.g * (1.0 - depth * 0.52) + project.activeColor.g * (depth * 0.38),
+                    b: baseColor.b * (1.0 - depth * 0.52) + project.activeColor.b * (depth * 0.38),
+                    a: 0.94
+                )
+                ctx.saveGState()
+                ctx.setShadow(
+                    offset: CGSize(width: 0, height: -4.0 * s),
+                    blur: (9.0 + CGFloat(layer) * 2.0) * s,
+                    color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.42)
+                )
+                ctx.setFillColor(LyricsVideoRenderCache.cgColor(from: tintMix))
+                ctx.addPath(path)
+                ctx.fillPath()
+                ctx.restoreGState()
+
+                // Crisp sunlit cut-paper rim bevel
+                ctx.setStrokeColor(CGColor(red: 1, green: 0.97, blue: 0.92, alpha: 0.36 * (1.0 - depth * 0.4)))
+                ctx.setLineWidth(1.3 * s * thick)
+                ctx.addPath(path)
+                ctx.strokePath()
+            }
         }
         ctx.restoreGState()
     }

@@ -65,20 +65,21 @@ enum NovelBGMGenre: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
-    /// Subtle offline harmonic chord (Hz) used ONLY while downloading or when completely offline.
+    /// Warm low-register offline velvet chord (Hz, strictly below human speech formants)
+    /// used ONLY while downloading or when completely offline.
     var fallbackChordHz: [Double] {
         switch self {
-        case .romantic: return [220.0, 277.18, 329.63, 415.30]
-        case .comedy: return [261.63, 329.63, 392.00, 493.88]
-        case .emotional: return [196.00, 246.94, 293.66, 369.99]
-        case .sad: return [174.61, 207.65, 261.63, 311.13]
-        case .detective: return [146.83, 174.61, 220.00, 261.63]
-        case .thriller: return [130.81, 155.56, 185.00, 233.08]
-        case .mystery: return [164.81, 196.00, 246.94, 311.13]
-        case .horror: return [110.00, 116.54, 155.56, 220.00]
-        case .deep: return [130.81, 196.00, 246.94, 293.66]
-        case .gentle: return [220.00, 261.63, 329.63, 392.00]
-        case .bright: return [293.66, 369.99, 440.00, 554.37]
+        case .romantic: return [110.00, 138.59, 164.81, 207.65]
+        case .comedy: return [130.81, 164.81, 196.00, 246.94]
+        case .emotional: return [98.00, 123.47, 146.83, 185.00]
+        case .sad: return [110.00, 130.81, 164.81, 196.00]
+        case .detective: return [98.00, 116.54, 146.83, 174.61]
+        case .thriller: return [92.50, 110.00, 138.59, 164.81]
+        case .mystery: return [110.00, 130.81, 164.81, 220.00]
+        case .horror: return [82.41, 98.00, 123.47, 146.83]
+        case .deep: return [98.00, 146.83, 196.00, 220.00]
+        case .gentle: return [130.81, 164.81, 196.00, 220.00]
+        case .bright: return [146.83, 185.00, 220.00, 261.63]
         }
     }
 }
@@ -96,63 +97,63 @@ struct NovelBGMTrack: Identifiable, Codable, Hashable, Sendable {
 }
 
 enum NovelBGMCatalog {
-    static let releaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-novel-bgm-v1"
+    static let releaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-novel-bgm-v2"
 
     static let tracks: [NovelBGMTrack] = [
-        // 1. Lãng mạn
-        NovelBGMTrack(id: "bgm_romantic_1", genre: .romantic, title: "Cảm Hứng Lãng Mạn", fileName: "bgm_romantic_1.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_romantic_2", genre: .romantic, title: "Điệu Waltz Dưới Ánh Trăng", fileName: "bgm_romantic_2.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_romantic_3", genre: .romantic, title: "Đêm Dịu Êm Thành Venice", fileName: "bgm_romantic_3.m4a", durationSeconds: 68.0),
+        // 1. Lãng mạn — Voice-first felt piano, acoustic guitar & harp beds
+        NovelBGMTrack(id: "bgm_romantic_1", genre: .romantic, title: "Ánh Nến Dịu Êm", fileName: "bgm_romantic_1.m4a", durationSeconds: 58.2),
+        NovelBGMTrack(id: "bgm_romantic_2", genre: .romantic, title: "Gió Đêm Ban Công", fileName: "bgm_romantic_2.m4a", durationSeconds: 60.0),
+        NovelBGMTrack(id: "bgm_romantic_3", genre: .romantic, title: "Hương Hoa Dạ Thảo", fileName: "bgm_romantic_3.m4a", durationSeconds: 61.9),
 
-        // 2. Hài hước
-        NovelBGMTrack(id: "bgm_comedy_1", genre: .comedy, title: "Nghịch Ngợm Vui Nhộn", fileName: "bgm_comedy_1.m4a", durationSeconds: 42.7),
-        NovelBGMTrack(id: "bgm_comedy_2", genre: .comedy, title: "Rắc Rối Đáng Yêu", fileName: "bgm_comedy_2.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_comedy_3", genre: .comedy, title: "Bước Nhảy Hóm Hỉnh", fileName: "bgm_comedy_3.m4a", durationSeconds: 68.0),
+        // 2. Hài hước — Cozy café acoustic guitar & warm kalimba (zero cartoon percussion)
+        NovelBGMTrack(id: "bgm_comedy_1", genre: .comedy, title: "Quán Cà Phê Sáng", fileName: "bgm_comedy_1.m4a", durationSeconds: 70.2),
+        NovelBGMTrack(id: "bgm_comedy_2", genre: .comedy, title: "Chuyện Nhỏ Vui Vẻ", fileName: "bgm_comedy_2.m4a", durationSeconds: 68.6),
+        NovelBGMTrack(id: "bgm_comedy_3", genre: .comedy, title: "Nắng Góc Phố Nhỏ", fileName: "bgm_comedy_3.m4a", durationSeconds: 72.0),
 
         // 3. Tình cảm
-        NovelBGMTrack(id: "bgm_emotional_1", genre: .emotional, title: "Khúc Piano Dịu Dàng", fileName: "bgm_emotional_1.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_emotional_2", genre: .emotional, title: "Bên Nhau Bình Yên", fileName: "bgm_emotional_2.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_emotional_3", genre: .emotional, title: "Chuyện Tình Kể Lại", fileName: "bgm_emotional_3.m4a", durationSeconds: 68.0),
+        NovelBGMTrack(id: "bgm_emotional_1", genre: .emotional, title: "Khúc Piano Dịu Dàng", fileName: "bgm_emotional_1.m4a", durationSeconds: 61.9),
+        NovelBGMTrack(id: "bgm_emotional_2", genre: .emotional, title: "Bên Nhau Bình Yên", fileName: "bgm_emotional_2.m4a", durationSeconds: 64.0),
+        NovelBGMTrack(id: "bgm_emotional_3", genre: .emotional, title: "Chuyện Tình Kể Lại", fileName: "bgm_emotional_3.m4a", durationSeconds: 64.0),
 
         // 4. Buồn
-        NovelBGMTrack(id: "bgm_sad_1", genre: .sad, title: "Hoài Niệm Mưa Rơi", fileName: "bgm_sad_1.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_sad_2", genre: .sad, title: "Độc Thoại Cô Đơn", fileName: "bgm_sad_2.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_sad_3", genre: .sad, title: "Hành Trình Lạnh Giá", fileName: "bgm_sad_3.m4a", durationSeconds: 68.0),
+        NovelBGMTrack(id: "bgm_sad_1", genre: .sad, title: "Hoài Niệm Mưa Rơi", fileName: "bgm_sad_1.m4a", durationSeconds: 68.6),
+        NovelBGMTrack(id: "bgm_sad_2", genre: .sad, title: "Độc Thoại Đêm Khuya", fileName: "bgm_sad_2.m4a", durationSeconds: 71.1),
+        NovelBGMTrack(id: "bgm_sad_3", genre: .sad, title: "Khoảng Lặng Mùa Đông", fileName: "bgm_sad_3.m4a", durationSeconds: 68.6),
 
         // 5. Trinh thám
-        NovelBGMTrack(id: "bgm_detective_1", genre: .detective, title: "Phố Khuya 3 Giờ Sáng", fileName: "bgm_detective_1.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_detective_2", genre: .detective, title: "Dấu Vết Trong Đêm Noir", fileName: "bgm_detective_2.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_detective_3", genre: .detective, title: "Phi Vụ Bí Mật", fileName: "bgm_detective_3.m4a", durationSeconds: 68.0),
+        NovelBGMTrack(id: "bgm_detective_1", genre: .detective, title: "Phố Khuya Ba Giờ Sáng", fileName: "bgm_detective_1.m4a", durationSeconds: 58.2),
+        NovelBGMTrack(id: "bgm_detective_2", genre: .detective, title: "Dấu Vết Trong Màn Sương", fileName: "bgm_detective_2.m4a", durationSeconds: 60.0),
+        NovelBGMTrack(id: "bgm_detective_3", genre: .detective, title: "Hồ Sơ Chưa Khép", fileName: "bgm_detective_3.m4a", durationSeconds: 56.5),
 
         // 6. Giật gân
-        NovelBGMTrack(id: "bgm_thriller_1", genre: .thriller, title: "Căng Thẳng Leo Thang", fileName: "bgm_thriller_1.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_thriller_2", genre: .thriller, title: "Truy Đuổi Nghẹt Thở", fileName: "bgm_thriller_2.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_thriller_3", genre: .thriller, title: "Nguy Hiểm Rình Rập", fileName: "bgm_thriller_3.m4a", durationSeconds: 68.0),
+        NovelBGMTrack(id: "bgm_thriller_1", genre: .thriller, title: "Nhịp Thở Kịch Tính", fileName: "bgm_thriller_1.m4a", durationSeconds: 51.9),
+        NovelBGMTrack(id: "bgm_thriller_2", genre: .thriller, title: "Bóng Đêm Rình Rập", fileName: "bgm_thriller_2.m4a", durationSeconds: 53.3),
+        NovelBGMTrack(id: "bgm_thriller_3", genre: .thriller, title: "Phút Cận Kề", fileName: "bgm_thriller_3.m4a", durationSeconds: 50.5),
 
         // 7. Bí Ẩn
-        NovelBGMTrack(id: "bgm_mystery_1", genre: .mystery, title: "Bí Mật Trên Gác Mái", fileName: "bgm_mystery_1.m4a", durationSeconds: 66.3),
-        NovelBGMTrack(id: "bgm_mystery_2", genre: .mystery, title: "Sự Thật Bị Chôn Giấu", fileName: "bgm_mystery_2.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_mystery_3", genre: .mystery, title: "Ánh Sáng Kỳ Bí", fileName: "bgm_mystery_3.m4a", durationSeconds: 68.0),
+        NovelBGMTrack(id: "bgm_mystery_1", genre: .mystery, title: "Bí Mật Trên Gác Mái", fileName: "bgm_mystery_1.m4a", durationSeconds: 64.0),
+        NovelBGMTrack(id: "bgm_mystery_2", genre: .mystery, title: "Sương Mù Cổ Tự", fileName: "bgm_mystery_2.m4a", durationSeconds: 66.2),
+        NovelBGMTrack(id: "bgm_mystery_3", genre: .mystery, title: "Ánh Đèn Mờ Ảo", fileName: "bgm_mystery_3.m4a", durationSeconds: 64.0),
 
         // 8. Kinh dị
-        NovelBGMTrack(id: "bgm_horror_1", genre: .horror, title: "Hành Lang Tối Đen", fileName: "bgm_horror_1.m4a", durationSeconds: 46.9),
-        NovelBGMTrack(id: "bgm_horror_2", genre: .horror, title: "Tiếng Bước Chân Nửa Đêm", fileName: "bgm_horror_2.m4a", durationSeconds: 55.0),
-        NovelBGMTrack(id: "bgm_horror_3", genre: .horror, title: "Rùng Rợn Kinh Hoàng", fileName: "bgm_horror_3.m4a", durationSeconds: 68.0),
+        NovelBGMTrack(id: "bgm_horror_1", genre: .horror, title: "Hành Lang Tối Đen", fileName: "bgm_horror_1.m4a", durationSeconds: 73.8),
+        NovelBGMTrack(id: "bgm_horror_2", genre: .horror, title: "Đêm Rừng Hoang Vắng", fileName: "bgm_horror_2.m4a", durationSeconds: 76.8),
+        NovelBGMTrack(id: "bgm_horror_3", genre: .horror, title: "Lời Thì Thầm Nửa Đêm", fileName: "bgm_horror_3.m4a", durationSeconds: 73.8),
 
         // 9. Sâu lắng
-        NovelBGMTrack(id: "bgm_deep_1", genre: .deep, title: "Trầm Lắng Nội Tâm", fileName: "bgm_deep_1.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_deep_2", genre: .deep, title: "Dòng Sông Tĩnh Lặng", fileName: "bgm_deep_2.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_deep_3", genre: .deep, title: "Bình Yên Sâu Thẳm", fileName: "bgm_deep_3.m4a", durationSeconds: 68.0),
+        NovelBGMTrack(id: "bgm_deep_1", genre: .deep, title: "Trầm Lắng Nội Tâm", fileName: "bgm_deep_1.m4a", durationSeconds: 68.6),
+        NovelBGMTrack(id: "bgm_deep_2", genre: .deep, title: "Dòng Sông Tĩnh Lặng", fileName: "bgm_deep_2.m4a", durationSeconds: 66.2),
+        NovelBGMTrack(id: "bgm_deep_3", genre: .deep, title: "Đêm Đọc Sách Yên Bình", fileName: "bgm_deep_3.m4a", durationSeconds: 68.6),
 
         // 10. Nhẹ nhàng
-        NovelBGMTrack(id: "bgm_gentle_1", genre: .gentle, title: "Giai Điệu Kalimba Êm Dịu", fileName: "bgm_gentle_1.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_gentle_2", genre: .gentle, title: "Thư Giãn Đọc Sách", fileName: "bgm_gentle_2.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_gentle_3", genre: .gentle, title: "Bản Ballad Nhẹ Nhàng", fileName: "bgm_gentle_3.m4a", durationSeconds: 68.0),
+        NovelBGMTrack(id: "bgm_gentle_1", genre: .gentle, title: "Khúc Nhạc Đọc Truyện", fileName: "bgm_gentle_1.m4a", durationSeconds: 60.0),
+        NovelBGMTrack(id: "bgm_gentle_2", genre: .gentle, title: "Giai Điệu Kalimba Êm Dịu", fileName: "bgm_gentle_2.m4a", durationSeconds: 58.2),
+        NovelBGMTrack(id: "bgm_gentle_3", genre: .gentle, title: "Trà Chiều Tĩnh Tại", fileName: "bgm_gentle_3.m4a", durationSeconds: 61.9),
 
         // 11. Tươi sáng
-        NovelBGMTrack(id: "bgm_bright_1", genre: .bright, title: "Đón Ánh Nắng Mai", fileName: "bgm_bright_1.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_bright_2", genre: .bright, title: "Ukulele Rạng Rỡ", fileName: "bgm_bright_2.m4a", durationSeconds: 68.0),
-        NovelBGMTrack(id: "bgm_bright_3", genre: .bright, title: "Nắng Sớm Phố Đông", fileName: "bgm_bright_3.m4a", durationSeconds: 68.0),
+        NovelBGMTrack(id: "bgm_bright_1", genre: .bright, title: "Đón Ánh Nắng Mai", fileName: "bgm_bright_1.m4a", durationSeconds: 50.5),
+        NovelBGMTrack(id: "bgm_bright_2", genre: .bright, title: "Ban Mai Trong Trẻo", fileName: "bgm_bright_2.m4a", durationSeconds: 51.9),
+        NovelBGMTrack(id: "bgm_bright_3", genre: .bright, title: "Gió Nhẹ Đồng Cỏ", fileName: "bgm_bright_3.m4a", durationSeconds: 73.8),
     ]
 
     static func tracks(for genre: NovelBGMGenre) -> [NovelBGMTrack] {
@@ -164,9 +165,10 @@ enum NovelBGMCatalog {
     }
 }
 
-/// Seamless looping instrumental background music mixer for Novel TTS reading.
-/// Downloads CC0-1.0 tracks on demand into Application Support cache, loops smoothly with fade-in/out,
-/// auto-ducks gently under spoken TTS voices, and provides an instant offline warm ambient fallback.
+/// Voice-first audiobook background music engine for Novel TTS reading.
+/// Streams studio-composed acoustic beds through an `AVAudioEngine` + 3-band vocal-pocket `AVAudioUnitEQ`
+/// (HPF 70 Hz, midrange scoop -5 dB @ 1.55 kHz, warm LPF 4.2 kHz), perceptual volume scaling,
+/// and real-time voice-activity auto-ducking (-9 dB under active narration, gentle swell on pauses).
 @MainActor
 final class NovelBackgroundMusicEngine: ObservableObject {
     static let shared = NovelBackgroundMusicEngine()
@@ -177,6 +179,7 @@ final class NovelBackgroundMusicEngine: ObservableObject {
         static let trackID = "meine.novel.bgm.trackID"
         static let volume = "meine.novel.bgm.volume"
         static let autoDuck = "meine.novel.bgm.autoDuck"
+        static let migratedV2 = "meine.novel.bgm.migratedV2"
     }
 
     @Published var isEnabled: Bool {
@@ -185,7 +188,7 @@ final class NovelBackgroundMusicEngine: ObservableObject {
             if !isEnabled {
                 stop(fadeDuration: 0.35)
             } else if isTTSSessionActive {
-                playCurrentTrackIfEnabled(ducked: isTTSSpeaking)
+                playCurrentTrackIfEnabled(ducked: isSpeechVoiceActive)
             }
         }
     }
@@ -207,20 +210,20 @@ final class NovelBackgroundMusicEngine: ObservableObject {
                 selectedGenre = t.genre
             }
             if isEnabled && (isTTSSessionActive || isPreviewing) {
-                playCurrentTrackIfEnabled(ducked: isTTSSpeaking && !isPreviewing)
+                playCurrentTrackIfEnabled(ducked: isSpeechVoiceActive && !isPreviewing)
             }
         }
     }
 
     @Published var volume: Double {
         didSet {
-            let clamped = max(0.05, min(0.75, volume))
+            let clamped = max(0.05, min(0.65, volume))
             if abs(clamped - volume) > 0.0001 {
                 volume = clamped
                 return
             }
             UserDefaults.standard.set(clamped, forKey: Keys.volume)
-            applyCurrentVolume(fadeDuration: 0.15)
+            applyCurrentVolume(fadeDuration: 0.16)
         }
     }
 
@@ -237,24 +240,41 @@ final class NovelBackgroundMusicEngine: ObservableObject {
     @Published private(set) var cachedTrackIDs: Set<String> = []
     @Published private(set) var lastError: String?
 
-    private var player: AVAudioPlayer?
+    // Voice-first EQ audio graph (AVAudioPlayerNode -> 3-band Vocal-Pocket EQ -> MainMixer)
+    private var audioEngine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var vocalPocketEQ: AVAudioUnitEQ?
+    private var activeBuffer: AVAudioPCMBuffer?
+    private var currentLinearGain: Float = 0.0
+    private var volumeFadeTask: Task<Void, Never>?
+
+    // Fallback AVAudioPlayer if AVAudioEngine fails to start on simulator/route change
+    private var fallbackPlayer: AVAudioPlayer?
+
     private var downloadTask: Task<Void, Never>?
     private var previewAutoStopTask: Task<Void, Never>?
     private var isTTSSessionActive = false
-    private var isTTSSpeaking = false
+    private var isSpeechVoiceActive = false
     private var activeLoadedTrackID: String?
     private var activeIsFallback = false
 
     private init() {
         let ud = UserDefaults.standard
+        if !ud.bool(forKey: Keys.migratedV2) {
+            // Remove legacy v1 cache directory (old stock tracks) cleanly once.
+            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            try? FileManager.default.removeItem(at: base.appendingPathComponent("MeineNovelBGM", isDirectory: true))
+            ud.set(true, forKey: Keys.migratedV2)
+        }
         self.isEnabled = ud.bool(forKey: Keys.enabled)
         let savedGenre = ud.string(forKey: Keys.genre).flatMap(NovelBGMGenre.init(rawValue:)) ?? .gentle
         self.selectedGenre = savedGenre
         let fallbackTrack = NovelBGMCatalog.tracks(for: savedGenre).first?.id ?? "bgm_gentle_1"
         let savedTrack = ud.string(forKey: Keys.trackID) ?? fallbackTrack
         self.selectedTrackID = NovelBGMCatalog.track(id: savedTrack) != nil ? savedTrack : fallbackTrack
-        let savedVol = ud.object(forKey: Keys.volume) as? Double ?? 0.24
-        self.volume = max(0.05, min(0.75, savedVol))
+        let savedVol = ud.object(forKey: Keys.volume) as? Double ?? 0.20
+        self.volume = max(0.05, min(0.65, savedVol))
         self.autoDuckUnderSpeech = ud.object(forKey: Keys.autoDuck) as? Bool ?? true
         refreshCachedTrackIDs()
     }
@@ -268,7 +288,7 @@ final class NovelBackgroundMusicEngine: ObservableObject {
     nonisolated static var cacheDirectoryURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("MeineNovelBGM", isDirectory: true)
+        return base.appendingPathComponent("MeineNovelBGM_v2", isDirectory: true)
     }
 
     nonisolated static func cachedFileURL(for track: NovelBGMTrack) -> URL {
@@ -293,14 +313,24 @@ final class NovelBackgroundMusicEngine: ObservableObject {
 
     func notifyTTSSessionStarted() {
         isTTSSessionActive = true
-        isTTSSpeaking = true
+        isSpeechVoiceActive = true
         isPreviewing = false
         previewAutoStopTask?.cancel()
         playCurrentTrackIfEnabled(ducked: true)
     }
 
+    /// Real-time voice-activity ducking signal from the TTS playback loop:
+    /// `true` while narrator clauses are actively speaking -> ducks smoothly by -9 dB;
+    /// `false` during natural inter-paragraph pauses -> gently blooms up while session remains active.
+    func notifyTTSSpeechActivity(_ active: Bool) {
+        guard isTTSSessionActive, !isPreviewing else { return }
+        if isSpeechVoiceActive == active { return }
+        isSpeechVoiceActive = active
+        applyCurrentVolume(fadeDuration: active ? 0.16 : 0.45)
+    }
+
     func notifyTTSSpeakingChanged(_ speaking: Bool) {
-        isTTSSpeaking = speaking
+        isSpeechVoiceActive = speaking
         if !speaking {
             isTTSSessionActive = false
             if !isPreviewing {
@@ -312,6 +342,14 @@ final class NovelBackgroundMusicEngine: ObservableObject {
             previewAutoStopTask?.cancel()
             playCurrentTrackIfEnabled(ducked: true)
         }
+    }
+
+    /// Ensures exiting NovelReaderView never leaves a preview track playing in the background.
+    func stopAllForReaderExit() {
+        isTTSSessionActive = false
+        isSpeechVoiceActive = false
+        isPreviewing = false
+        stop(fadeDuration: 0.25)
     }
 
     func togglePreview(for track: NovelBGMTrack) {
@@ -349,24 +387,56 @@ final class NovelBackgroundMusicEngine: ObservableObject {
         previewAutoStopTask?.cancel()
         previewAutoStopTask = nil
         isPreviewing = false
-        guard let currentPlayer = player else {
-            isPlaying = false
-            return
-        }
-        if fadeDuration > 0.05 && currentPlayer.isPlaying {
-            currentPlayer.setVolume(0, fadeDuration: fadeDuration)
-            let pToStop = currentPlayer
-            player = nil
-            activeLoadedTrackID = nil
-            isPlaying = false
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: UInt64(fadeDuration * 1_000_000_000))
-                pToStop.stop()
+        volumeFadeTask?.cancel()
+        volumeFadeTask = nil
+
+        if let engine = audioEngine, let node = playerNode, isPlaying {
+            if fadeDuration > 0.05 {
+                let capturedNode = node
+                let capturedEngine = engine
+                let startGain = currentLinearGain
+                volumeFadeTask = Task { @MainActor [weak self] in
+                    let steps = 10
+                    let stepNs = UInt64((fadeDuration / Double(steps)) * 1_000_000_000)
+                    for i in 1...steps {
+                        if Task.isCancelled { return }
+                        let frac = Float(steps - i) / Float(steps)
+                        let g = startGain * frac
+                        capturedNode.volume = g
+                        self?.currentLinearGain = g
+                        try? await Task.sleep(nanoseconds: stepNs)
+                    }
+                    capturedNode.stop()
+                    capturedEngine.pause()
+                }
+            } else {
+                node.volume = 0
+                currentLinearGain = 0
+                node.stop()
+                engine.pause()
             }
-        } else {
-            currentPlayer.stop()
-            player = nil
             activeLoadedTrackID = nil
+            isPlaying = false
+        }
+
+        if let fp = fallbackPlayer {
+            if fadeDuration > 0.05 && fp.isPlaying {
+                fp.setVolume(0, fadeDuration: fadeDuration)
+                let pToStop = fp
+                fallbackPlayer = nil
+                activeLoadedTrackID = nil
+                isPlaying = false
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(fadeDuration * 1_000_000_000))
+                    pToStop.stop()
+                }
+            } else {
+                fp.stop()
+                fallbackPlayer = nil
+                activeLoadedTrackID = nil
+                isPlaying = false
+            }
+        } else if audioEngine == nil {
             isPlaying = false
         }
     }
@@ -377,18 +447,70 @@ final class NovelBackgroundMusicEngine: ObservableObject {
         cachedTrackIDs = []
     }
 
-    private func effectiveTargetVolume(ducked: Bool) -> Float {
-        let base = Float(max(0.05, min(0.75, volume)))
-        if ducked && autoDuckUnderSpeech {
-            return max(0.03, base * 0.62)
+    /// Perceptual audiobook gain mapping:
+    /// - Slider `0.20` (default) -> quiet, warm studio bed well underneath `-19.5 dBFS` narrator TTS.
+    /// - Active speech with `autoDuckUnderSpeech == true` ducks smoothly by ~`-9.1 dB` (`0.35×`).
+    /// - Inter-paragraph pause gently rises to `0.78×` without ever jumping loud.
+    nonisolated static func computeEffectiveLinearGain(
+        sliderVolume: Double,
+        isPreviewing: Bool,
+        isSpeechActive: Bool,
+        autoDuck: Bool
+    ) -> Float {
+        let clamped = max(0.05, min(0.65, sliderVolume))
+        // Perceptual curve keeps low/mid settings silky quiet while retaining headroom at max.
+        let perceptual = pow(clamped / 0.65, 1.55) * 0.46 + 0.025
+        if isPreviewing {
+            return Float(min(0.60, perceptual * 1.45))
         }
-        return base
+        if isSpeechActive && autoDuck {
+            return Float(max(0.014, perceptual * 0.36))
+        }
+        return Float(max(0.022, perceptual * 0.78))
+    }
+
+    private func effectiveTargetVolume(ducked: Bool) -> Float {
+        Self.computeEffectiveLinearGain(
+            sliderVolume: volume,
+            isPreviewing: isPreviewing,
+            isSpeechActive: ducked,
+            autoDuck: autoDuckUnderSpeech
+        )
     }
 
     private func applyCurrentVolume(fadeDuration: TimeInterval) {
-        guard let player else { return }
-        let target = effectiveTargetVolume(ducked: isTTSSpeaking && !isPreviewing)
-        player.setVolume(target, fadeDuration: fadeDuration)
+        let target = effectiveTargetVolume(ducked: isSpeechVoiceActive && !isPreviewing)
+        if let fp = fallbackPlayer {
+            fp.setVolume(target, fadeDuration: fadeDuration)
+        }
+        if let node = playerNode {
+            rampEngineGain(node: node, to: target, duration: fadeDuration)
+        }
+    }
+
+    private func rampEngineGain(node: AVAudioPlayerNode, to target: Float, duration: TimeInterval) {
+        volumeFadeTask?.cancel()
+        let start = currentLinearGain
+        if duration <= 0.03 || abs(target - start) < 0.001 {
+            node.volume = target
+            currentLinearGain = target
+            return
+        }
+        volumeFadeTask = Task { @MainActor [weak self] in
+            let steps = max(4, min(18, Int((duration / 0.028).rounded())))
+            let stepNs = UInt64((duration / Double(steps)) * 1_000_000_000)
+            for i in 1...steps {
+                if Task.isCancelled { return }
+                let t = Float(i) / Float(steps)
+                let smooth = t * t * (3.0 - 2.0 * t)
+                let g = start + (target - start) * smooth
+                node.volume = g
+                self?.currentLinearGain = g
+                try? await Task.sleep(nanoseconds: stepNs)
+            }
+            node.volume = target
+            self?.currentLinearGain = target
+        }
     }
 
     private func playCurrentTrackIfEnabled(ducked: Bool) {
@@ -401,13 +523,8 @@ final class NovelBackgroundMusicEngine: ObservableObject {
 
     private func startTrack(_ track: NovelBGMTrack, ducked: Bool) {
         lastError = nil
-        if activeLoadedTrackID == track.id, !activeIsFallback, let existing = player {
-            if !existing.isPlaying {
-                existing.volume = 0
-                existing.play()
-            }
-            existing.setVolume(effectiveTargetVolume(ducked: ducked), fadeDuration: 0.4)
-            isPlaying = true
+        if activeLoadedTrackID == track.id, !activeIsFallback, isPlaying {
+            applyCurrentVolume(fadeDuration: 0.35)
             return
         }
 
@@ -416,9 +533,9 @@ final class NovelBackgroundMusicEngine: ObservableObject {
             return
         }
 
-        // Immediate gentle offline ambient pad while downloading (~820 KB) so playback starts without silence.
+        // Immediate ultra-warm low-register offline velvet pad while downloading (~700 KB).
         if let padData = Self.makeWarmAmbientPadWAV(chordHz: track.genre.fallbackChordHz) {
-            playAudioData(padData, trackID: track.id, isFallback: true, ducked: ducked)
+            playFallbackWAVData(padData, trackID: track.id, isFallback: true, ducked: ducked)
         }
 
         downloadTask?.cancel()
@@ -434,7 +551,7 @@ final class NovelBackgroundMusicEngine: ObservableObject {
                       (self.isEnabled && self.isTTSSessionActive) || self.isPreviewing else {
                     return
                 }
-                self.playLocalFile(localURL, trackID: track.id, isFallback: false, ducked: self.isTTSSpeaking && !self.isPreviewing)
+                self.playLocalFile(localURL, trackID: track.id, isFallback: false, ducked: self.isSpeechVoiceActive && !self.isPreviewing)
             } catch {
                 guard !Task.isCancelled else { return }
                 self.downloadingTrackID = nil
@@ -443,26 +560,115 @@ final class NovelBackgroundMusicEngine: ObservableObject {
         }
     }
 
+    private func ensureAudioGraph(for format: AVAudioFormat) throws -> (AVAudioEngine, AVAudioPlayerNode) {
+        if let existingEngine = audioEngine, let existingNode = playerNode {
+            if !existingEngine.isRunning {
+                try existingEngine.start()
+            }
+            return (existingEngine, existingNode)
+        }
+
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        // 3-band Voice-First Audiobook Vocal-Pocket EQ:
+        // 0: HPF 70 Hz (remove sub-mud)
+        // 1: Midrange vocal pocket scoop (-5.0 dB @ 1550 Hz, 1.4 oct) so Vietnamese narrator shines
+        // 2: Warm LPF 4200 Hz (silky smooth highs, zero clash with consonant sibilants)
+        let eq = AVAudioUnitEQ(numberOfBands: 3)
+        eq.bands[0].filterType = .highPass
+        eq.bands[0].frequency = 70.0
+        eq.bands[0].bypass = false
+
+        eq.bands[1].filterType = .parametric
+        eq.bands[1].frequency = 1_550.0
+        eq.bands[1].bandwidth = 1.4
+        eq.bands[1].gain = -5.0
+        eq.bands[1].bypass = false
+
+        eq.bands[2].filterType = .lowPass
+        eq.bands[2].frequency = 4_200.0
+        eq.bands[2].bypass = false
+
+        engine.attach(node)
+        engine.attach(eq)
+        engine.connect(node, to: eq, format: format)
+        engine.connect(eq, to: engine.mainMixerNode, format: format)
+        engine.prepare()
+        try engine.start()
+
+        self.audioEngine = engine
+        self.playerNode = node
+        self.vocalPocketEQ = eq
+        return (engine, node)
+    }
+
     private func playLocalFile(_ url: URL, trackID: String, isFallback: Bool, ducked: Bool) {
+        // Stop any legacy fallback player cleanly
+        if let fp = fallbackPlayer {
+            fp.setVolume(0, fadeDuration: 0.25)
+            let p = fp
+            fallbackPlayer = nil
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 280_000_000)
+                p.stop()
+            }
+        }
+
         do {
-            let newPlayer = try AVAudioPlayer(contentsOf: url)
-            swapPlayer(newPlayer, trackID: trackID, isFallback: isFallback, ducked: ducked)
+            let file = try AVAudioFile(forReading: url)
+            let frameCapacity = AVAudioFrameCount(max(1, file.length))
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCapacity) else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            try file.read(into: buffer)
+            // Rebuild audio graph cleanly if sample rate / channels changed
+            if let existingNode = playerNode,
+               existingNode.outputFormat(forBus: 0).sampleRate != buffer.format.sampleRate ||
+               existingNode.outputFormat(forBus: 0).channelCount != buffer.format.channelCount {
+                existingNode.stop()
+                audioEngine?.stop()
+                audioEngine = nil
+                playerNode = nil
+                vocalPocketEQ = nil
+            }
+            let (_, node) = try ensureAudioGraph(for: buffer.format)
+            node.stop()
+            node.volume = 0
+            currentLinearGain = 0
+            activeBuffer = buffer
+            node.scheduleBuffer(buffer, at: nil, options: [.loops], completionHandler: nil)
+            node.play()
+            let target = effectiveTargetVolume(ducked: ducked)
+            rampEngineGain(node: node, to: target, duration: 0.55)
+            activeLoadedTrackID = trackID
+            activeIsFallback = isFallback
+            isPlaying = true
         } catch {
-            lastError = error.localizedDescription
+            // Safe fallback to plain AVAudioPlayer if engine cannot start on current route
+            do {
+                let newPlayer = try AVAudioPlayer(contentsOf: url)
+                swapFallbackPlayer(newPlayer, trackID: trackID, isFallback: isFallback, ducked: ducked)
+            } catch {
+                lastError = error.localizedDescription
+            }
         }
     }
 
-    private func playAudioData(_ data: Data, trackID: String, isFallback: Bool, ducked: Bool) {
+    private func playFallbackWAVData(_ data: Data, trackID: String, isFallback: Bool, ducked: Bool) {
         do {
             let newPlayer = try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue)
-            swapPlayer(newPlayer, trackID: trackID, isFallback: isFallback, ducked: ducked)
+            swapFallbackPlayer(newPlayer, trackID: trackID, isFallback: isFallback, ducked: ducked)
         } catch {
             lastError = error.localizedDescription
         }
     }
 
-    private func swapPlayer(_ newPlayer: AVAudioPlayer, trackID: String, isFallback: Bool, ducked: Bool) {
-        let oldPlayer = player
+    private func swapFallbackPlayer(_ newPlayer: AVAudioPlayer, trackID: String, isFallback: Bool, ducked: Bool) {
+        if let node = playerNode {
+            node.stop()
+            audioEngine?.pause()
+        }
+        let oldPlayer = fallbackPlayer
         if let oldPlayer {
             oldPlayer.setVolume(0, fadeDuration: 0.35)
             Task { @MainActor in
@@ -475,7 +681,7 @@ final class NovelBackgroundMusicEngine: ObservableObject {
         newPlayer.prepareToPlay()
         newPlayer.play()
         newPlayer.setVolume(effectiveTargetVolume(ducked: ducked), fadeDuration: 0.50)
-        player = newPlayer
+        fallbackPlayer = newPlayer
         activeLoadedTrackID = trackID
         activeIsFallback = isFallback
         isPlaying = true
@@ -502,7 +708,8 @@ final class NovelBackgroundMusicEngine: ObservableObject {
         return dest
     }
 
-    /// Generates a seamless 8-second stereo warm harmonic pad loop (22.05 kHz PCM-16 WAV) for instant offline playback.
+    /// Generates an ultra-soft, warm low-register stereo velvet pad loop (22.05 kHz PCM-16 WAV)
+    /// filtered strictly below 450 Hz so it NEVER competes with narrator speech while downloading or offline.
     nonisolated static func makeWarmAmbientPadWAV(chordHz: [Double]) -> Data? {
         let sr = 22_050
         let durationSec = 8.0
@@ -532,29 +739,39 @@ final class NovelBackgroundMusicEngine: ObservableObject {
         wav.append(contentsOf: "data".utf8)
         appendLE(UInt32(dataSize))
 
-        // Lock every tone to integer cycles over 8s for click-free loop boundaries.
+        // Quantize to integer cycles over 8s for zero-click loop boundaries; keep warm below 350 Hz.
         let quantized = chordHz.map { hz -> Double in
-            max(1.0, (hz * durationSec).rounded()) / durationSec
+            let low = hz > 320.0 ? hz * 0.5 : hz
+            return max(1.0, (low * durationSec).rounded()) / durationSec
         }
         let invCount = 1.0 / Double(quantized.count)
         let twoPi = 2.0 * Double.pi
+        // Gentle 1-pole low-pass (~420 Hz) for velvety warmth
+        let alpha = 0.11
+        var lpL = 0.0
+        var lpR = 0.0
 
         for i in 0..<frameCount {
             let t = Double(i) / Double(sr)
-            let breathL = 0.78 + 0.22 * sin(twoPi * 0.125 * t)
-            let breathR = 0.78 + 0.22 * cos(twoPi * 0.125 * t)
+            let breathL = 0.80 + 0.20 * sin(twoPi * 0.125 * t)
+            let breathR = 0.80 + 0.20 * cos(twoPi * 0.125 * t)
             var sumL = 0.0
             var sumR = 0.0
             for (idx, f) in quantized.enumerated() {
                 let phase = twoPi * f * t
                 let detune = twoPi * (f + (idx.isMultiple(of: 2) ? 0.125 : -0.125)) * t
-                let tone = sin(phase) * 0.72 + sin(phase * 2.0) * 0.18 + sin(phase * 0.5) * 0.10
-                let toneR = sin(detune) * 0.72 + sin(detune * 2.0) * 0.18 + sin(detune * 0.5) * 0.10
-                sumL += tone
+                // Pure warm fundamental + soft sub-octave (zero piercing upper harmonics)
+                let toneL = sin(phase) * 0.82 + sin(phase * 0.5) * 0.18
+                let toneR = sin(detune) * 0.82 + sin(detune * 0.5) * 0.18
+                sumL += toneL
                 sumR += toneR
             }
-            let sampleL = max(-0.9, min(0.9, sumL * invCount * breathL * 0.22))
-            let sampleR = max(-0.9, min(0.9, sumR * invCount * breathR * 0.22))
+            let rawL = sumL * invCount * breathL * 0.16
+            let rawR = sumR * invCount * breathR * 0.16
+            lpL += alpha * (rawL - lpL)
+            lpR += alpha * (rawR - lpR)
+            let sampleL = max(-0.85, min(0.85, lpL))
+            let sampleR = max(-0.85, min(0.85, lpR))
             appendLE(Int16(sampleL * 32_767.0))
             appendLE(Int16(sampleR * 32_767.0))
         }

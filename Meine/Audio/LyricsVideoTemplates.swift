@@ -207,6 +207,7 @@ enum LyricsVideoVisualizerStyle: String, CaseIterable, Identifiable, Codable, Se
     case dots
     case capsuleSpectrum
     case dualEdge
+    case paperCut
 
     var id: String { rawValue }
     var title: String {
@@ -220,6 +221,7 @@ enum LyricsVideoVisualizerStyle: String, CaseIterable, Identifiable, Codable, Se
         case .dots: return "Hạt chấm"
         case .capsuleSpectrum: return "Viên thuốc"
         case .dualEdge: return "2 viền"
+        case .paperCut: return "Giấy cắt"
         }
     }
     var symbol: String {
@@ -233,6 +235,7 @@ enum LyricsVideoVisualizerStyle: String, CaseIterable, Identifiable, Codable, Se
         case .dots: return "ellipsis"
         case .capsuleSpectrum: return "align.vertical.bottom.fill"
         case .dualEdge: return "arrow.left.and.right"
+        case .paperCut: return "square.stack.3d.up.fill"
         }
     }
 }

@@ -139,10 +139,17 @@ async function resolveViaNetEaseHiFi(title, artist, targetDur, quality) {
         var st = normText(s.name);
         var sc = (st === nTitle) ? 65 : (nTitle && (st.indexOf(nTitle) >= 0 || nTitle.indexOf(st) >= 0) ? 40 : 15);
         var dur = Math.round(Number(s.dt || s.duration || 0) / 1000);
-        if (targetDur > 0 && dur > 0 && Math.abs(dur - targetDur) <= 25) sc += 20;
+        if (targetDur > 0 && dur > 0) {
+          var diff = Math.abs(dur - targetDur);
+          if (diff <= 5) sc += 38;
+          else if (diff <= 12) sc += 20;
+          else if (diff <= 20) sc -= 10;
+          else if (diff <= 35) sc -= 45;
+          else sc -= 95;
+        }
         if (sc > bestScore) { bestScore = sc; best = s; }
       }
-      if (!best) continue;
+      if (!best || bestScore < 25) continue;
       var wyId = String(best.id);
       var kQuals = (quality === "super" || quality === "flac") ? ["flac", "320k"] : ["320k", "128k"];
       for (var k = 0; k < kQuals.length; k++) {

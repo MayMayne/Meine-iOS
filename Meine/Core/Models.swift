@@ -665,6 +665,7 @@ struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
     var hasTranslation: Bool
     var previewLine: String?
     var matchScore: Double?
+    var durationDiff: Double?
 
     init(
         id: String,
@@ -677,7 +678,8 @@ struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
         isWordSynced: Bool = false,
         hasTranslation: Bool = false,
         previewLine: String? = nil,
-        matchScore: Double? = nil
+        matchScore: Double? = nil,
+        durationDiff: Double? = nil
     ) {
         self.id = id
         self.label = label
@@ -690,11 +692,12 @@ struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
         self.hasTranslation = hasTranslation
         self.previewLine = previewLine
         self.matchScore = matchScore
+        self.durationDiff = durationDiff
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, label, formatRaw, url, inlineText, isEmbedded
-        case providerName, isWordSynced, hasTranslation, previewLine, matchScore
+        case providerName, isWordSynced, hasTranslation, previewLine, matchScore, durationDiff
     }
 
     init(from decoder: Decoder) throws {
@@ -710,6 +713,7 @@ struct LyricTrackOption: Codable, Hashable, Sendable, Identifiable {
         self.hasTranslation = try c.decodeIfPresent(Bool.self, forKey: .hasTranslation) ?? false
         self.previewLine = try c.decodeIfPresent(String.self, forKey: .previewLine)
         self.matchScore = try c.decodeIfPresent(Double.self, forKey: .matchScore)
+        self.durationDiff = try c.decodeIfPresent(Double.self, forKey: .durationDiff)
     }
 }
 

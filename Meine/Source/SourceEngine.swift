@@ -521,6 +521,7 @@ enum MeineNetwork {
     private static var _apiSession: URLSession?
     private static var _imageSession: URLSession?
     private static var _mangaPageSession: URLSession?
+    private static var _ephemeralSession: URLSession?
 
     private static func makeAPISession() -> URLSession {
         let cfg = URLSessionConfiguration.default
@@ -574,6 +575,20 @@ enum MeineNetwork {
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }
 
+    private static func makeEphemeralSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 120
+        cfg.waitsForConnectivity = false
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
+        return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
+    }
+
     /// Gracefully retires a replaced `URLSession` after a 15-second drain window so concurrent callers
     /// holding a local session reference can never crash in `-[__NSURLSessionLocal taskForClassInfo:]`
     /// with `NSInvalidArgumentException` ("Task created in a session that has been invalidated").
@@ -584,13 +599,14 @@ enum MeineNetwork {
         }
     }
 
-    /// Gracefully retires cached source sessions so subsequent requests pick up updated proxy routing immediately.
+    /// Gracefully retires cached source sessions so subsequent requests pick up updated proxy/DNS routing immediately.
     static func rebuildSessionsForRoutingChange() {
         let retired: [URLSession] = sessionLock.withLock {
-            let old = [_apiSession, _imageSession, _mangaPageSession].compactMap { $0 }
+            let old = [_apiSession, _imageSession, _mangaPageSession, _ephemeralSession].compactMap { $0 }
             _apiSession = nil
             _imageSession = nil
             _mangaPageSession = nil
+            _ephemeralSession = nil
             return old
         }
         for session in retired {
@@ -608,14 +624,13 @@ enum MeineNetwork {
         }
     }
 
-    /// Lyrics-scoped HTTPS transport: uses normal `apiSession` first and automatically falls back to
-    /// an isolated per-connection DoH (`1.1.1.1` / `8.8.8.8`) socket when global in-app DNS is OFF and
-    /// an ISP DNS block/timeout drops a lyrics API host (e.g. `lrclib.net`, `lyricsplus.binimum.org`, `simpmusic.org`).
+    /// Lyrics-scoped HTTPS transport: uses `apiSession` first and automatically falls back to
+    /// `MeineLyricsDoHTransport` (Google `8.8.8.8` ECS-aware DoH / Cloudflare `1.1.1.1` / direct system rescue)
+    /// under BOTH global DNS ON and global DNS OFF whenever a lyrics host is DNS-blocked, stalled, or filtered.
     static func fetchLyricsData(for request: URLRequest) async throws -> (Data, URLResponse) {
-        let globalDNSOn = MeineNetworkRoutingManager.shared.config.dnsEnabled
+        let isHTTPS = request.url?.scheme?.lowercased() == "https"
         let host = request.url?.host?.lowercased() ?? ""
-        if !globalDNSOn,
-           request.url?.scheme?.lowercased() == "https",
+        if isHTTPS,
            !host.isEmpty,
            MeineLyricsDoHTransport.shared.isKnownBlockedHost(host) {
             if let dohResult = try? await MeineLyricsDoHTransport.shared.fetch(request: request) {
@@ -623,10 +638,21 @@ enum MeineNetwork {
             }
         }
         do {
-            return try await apiSession.data(for: request)
+            let (data, resp) = try await apiSession.data(for: request)
+            if isHTTPS,
+               let http = resp as? HTTPURLResponse,
+               (http.statusCode == 403 || http.statusCode == 451 || (520...530).contains(http.statusCode)),
+               let dohResult = try? await MeineLyricsDoHTransport.shared.fetch(request: request),
+               let dohHTTP = dohResult.1 as? HTTPURLResponse,
+               (200..<300).contains(dohHTTP.statusCode) {
+                if !host.isEmpty {
+                    MeineLyricsDoHTransport.shared.markBlockedHost(host)
+                }
+                return dohResult
+            }
+            return (data, resp)
         } catch {
-            if !globalDNSOn,
-               request.url?.scheme?.lowercased() == "https",
+            if isHTTPS,
                MeineLyricsDoHTransport.shouldFallbackToDoH(for: error) {
                 if let dohResult = try? await MeineLyricsDoHTransport.shared.fetch(request: request) {
                     if !host.isEmpty {
@@ -660,19 +686,14 @@ enum MeineNetwork {
     }
 
     /// Zero-disk, zero-cookie ephemeral session for AI APIs, OAuth tokens, Alist login, and Linked Cloud Storage uploads.
-    static let ephemeralSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.httpCookieStorage = nil
-        cfg.httpShouldSetCookies = false
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.httpMaximumConnectionsPerHost = 8
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 120
-        cfg.waitsForConnectivity = false
-        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
-        return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
-    }()
+    static var ephemeralSession: URLSession {
+        sessionLock.withLock {
+            if let existing = _ephemeralSession { return existing }
+            let created = makeEphemeralSession()
+            _ephemeralSession = created
+            return created
+        }
+    }
 }
 
 /// Process-isolated, Keychain-persisted Google Drive cookie session shared exclusively across signed-in
@@ -11789,7 +11810,9 @@ enum UpstreamRunner {
         upstreamID: String? = nil,
         upstreamIDs: Set<String> = [],
         genres: [SourceGenre] = [],
-        genreMatchAll: Bool = false
+        genreMatchAll: Bool = false,
+        creatorRole: CreatorRole? = nil,
+        onPartialBatch: (@Sendable ([CatalogItem]) async -> Void)? = nil
     ) async -> (items: [CatalogItem], error: String?) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ([], nil) }
@@ -11819,6 +11842,7 @@ enum UpstreamRunner {
             }
         }()
         guard !activeList.isEmpty else { return ([], nil) }
+        let isFastFanOut = activeList.count > 4
 
         @Sendable
         func runSearchUpstream(idx: Int, upstream: UpstreamDescriptor) async -> SearchBatch {
@@ -11831,7 +11855,9 @@ enum UpstreamRunner {
                     query: trimmed,
                     includeNSFW: includeNSFW,
                     genres: genres,
-                    genreMatchAll: genreMatchAll
+                    genreMatchAll: genreMatchAll,
+                    creatorRole: creatorRole,
+                    skipWebViewFallback: isFastFanOut
                 )
                 return SearchBatch(index: idx, items: res.items, error: res.error)
 
@@ -11840,7 +11866,13 @@ enum UpstreamRunner {
                 return SearchBatch(index: idx, items: res.items, error: res.error)
 
             case .hentaiPark:
-                let res = await HentaiParkUpstreamEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
+                let res = await HentaiParkUpstreamEngine.search(
+                    upstreamID: upstream.id,
+                    config: upstream.config,
+                    query: trimmed,
+                    page: page,
+                    creatorRole: creatorRole
+                )
                 return SearchBatch(index: idx, items: res.items, error: res.error)
 
             case .vaxJS:
@@ -11848,7 +11880,13 @@ enum UpstreamRunner {
                 return SearchBatch(index: idx, items: res.items, error: res.error)
 
             case .meineMusic:
-                let res = await MeineMusicUpstreamEngine.search(upstreamID: upstream.id, config: upstream.config, query: trimmed, page: page)
+                let res = await MeineMusicUpstreamEngine.search(
+                    upstreamID: upstream.id,
+                    config: upstream.config,
+                    query: trimmed,
+                    page: page,
+                    creatorRole: creatorRole
+                )
                 return SearchBatch(index: idx, items: res.items, error: res.error)
 
             case .stremioAddon:
@@ -11972,7 +12010,8 @@ enum UpstreamRunner {
             }
         }
 
-        let maxConcurrent = 8
+        let maxConcurrent = isFastFanOut ? 12 : 8
+        let perUpstreamTimeout: TimeInterval = isFastFanOut ? 6.0 : 10.0
         let batches: [SearchBatch] = await withTaskGroup(of: SearchBatch.self) { group in
             var nextIdx = 0
             func enqueueNext() {
@@ -11982,7 +12021,7 @@ enum UpstreamRunner {
                 nextIdx += 1
                 group.addTask {
                     await UpstreamRunner.withHardTimeout(
-                        seconds: 12.0,
+                        seconds: perUpstreamTimeout,
                         fallback: SearchBatch(index: idx, items: [], error: nil)
                     ) {
                         await runSearchUpstream(idx: idx, upstream: upstream)
@@ -11996,6 +12035,9 @@ enum UpstreamRunner {
             out.reserveCapacity(activeList.count)
             for await b in group {
                 out.append(b)
+                if !b.items.isEmpty, let onPartialBatch {
+                    await onPartialBatch(b.items)
+                }
                 enqueueNext()
             }
             return out.sorted { $0.index < $1.index }
@@ -15919,6 +15961,14 @@ actor WorkDetailCache {
         }
     }
 
+    nonisolated static func allSyncCachedWorks() -> [CatalogWork] {
+        let now = Date()
+        syncLock.lock()
+        let works = syncEntries.values.compactMap { $0.expiresAt > now ? $0.work : nil }
+        syncLock.unlock()
+        return works
+    }
+
     nonisolated func peekSync(_ key: String) -> (work: CatalogWork, isStale: Bool)? {
         let now = Date()
         Self.syncLock.lock()
@@ -17840,13 +17890,25 @@ enum LiveMangaSourceEngine {
         query: String,
         includeNSFW: Bool = false,
         genres: [SourceGenre] = [],
-        genreMatchAll: Bool = false
+        genreMatchAll: Bool = false,
+        creatorRole: CreatorRole? = nil,
+        skipWebViewFallback: Bool = false
     ) async -> (items: [CatalogItem], error: String?) {
         let allowNSFW = includeNSFW || (config["includeNSFW"]?.bool == true)
         switch kind {
         case .mangadex:
             let base = config["baseURL"]?.string
             let lang = config["lang"]?.string ?? "vi"
+            if creatorRole != nil {
+                let authorItems = await searchMangaDexByAuthor(
+                    upstreamID: upstreamID,
+                    baseURL: base,
+                    lang: lang,
+                    authorQuery: query,
+                    includeNSFW: allowNSFW
+                )
+                return (authorItems, nil)
+            }
             async let titleTask = fetchMangaDexList(
                 upstreamID: upstreamID,
                 baseURL: base,
@@ -17903,6 +17965,16 @@ enum LiveMangaSourceEngine {
             }
             if bases.contains(where: { isMangaDexHost($0) }) {
                 let lang = config["lang"]?.string ?? "vi"
+                if creatorRole != nil {
+                    let authorItems = await searchMangaDexByAuthor(
+                        upstreamID: upstreamID,
+                        baseURL: "https://api.mangadex.org",
+                        lang: lang,
+                        authorQuery: query,
+                        includeNSFW: allowNSFW
+                    )
+                    return (authorItems, nil)
+                }
                 async let titleTask = fetchMangaDexList(
                     upstreamID: upstreamID,
                     baseURL: "https://api.mangadex.org",
@@ -17946,14 +18018,23 @@ enum LiveMangaSourceEngine {
                     return (bloggerHit.items, bloggerHit.error)
                 }
             }
-            let res = await fetchWPMangaList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: genres.first)
+            let res = await fetchWPMangaList(
+                upstreamID: upstreamID,
+                config: config,
+                query: query,
+                sort: .latest,
+                page: 1,
+                genre: genres.first,
+                creatorRole: creatorRole,
+                skipWebViewFallback: skipWebViewFallback
+            )
             return (res.items, res.error)
         default:
             return ([], nil)
         }
     }
 
-    /// Resolves matching author/artist UUIDs via MangaDex `/author?name=` and fetches their manga works.
+    /// Resolves matching author/artist UUIDs via MangaDex `/author?name=` and fetches their manga works across BOTH `authors[]` and `artists[]`.
     private static func searchMangaDexByAuthor(
         upstreamID: String,
         baseURL: String?,
@@ -17967,50 +18048,62 @@ enum LiveMangaSourceEngine {
         guard var authorComp = URLComponents(string: "\(apiBase)/author") else { return [] }
         authorComp.queryItems = [
             URLQueryItem(name: "name", value: trimmed),
-            URLQueryItem(name: "limit", value: "3")
+            URLQueryItem(name: "limit", value: "4")
         ]
         guard let authorURL = authorComp.url else { return [] }
-        var aReq = URLRequest(url: authorURL, timeoutInterval: 8)
-        aReq.setValue("Meine/6.8", forHTTPHeaderField: "User-Agent")
-        guard let (aData, aResp) = try? await MeineNetwork.ephemeralSession.data(for: aReq),
+        var aReq = URLRequest(url: authorURL, timeoutInterval: 7)
+        aReq.setValue("Meine/6.9", forHTTPHeaderField: "User-Agent")
+        guard let (aData, aResp) = try? await MeineNetwork.apiSession.data(for: aReq),
               let aHttp = aResp as? HTTPURLResponse, (200...299).contains(aHttp.statusCode),
               let aRoot = try? JSONSerialization.jsonObject(with: aData) as? [String: Any],
               let aRows = aRoot["data"] as? [[String: Any]] else {
             return []
         }
-        let authorIDs = aRows.compactMap { $0["id"] as? String }.prefix(3)
+        let authorIDs = Array(aRows.compactMap { $0["id"] as? String }.prefix(4))
         guard !authorIDs.isEmpty else { return [] }
 
-        guard var mComp = URLComponents(string: "\(apiBase)/manga") else { return [] }
-        var qItems: [URLQueryItem] = [
-            URLQueryItem(name: "limit", value: "20"),
-            URLQueryItem(name: "includes[]", value: "cover_art"),
-            URLQueryItem(name: "includes[]", value: "author"),
-            URLQueryItem(name: "includes[]", value: "artist"),
-            URLQueryItem(name: "contentRating[]", value: "safe"),
-            URLQueryItem(name: "contentRating[]", value: "suggestive")
-        ]
-        if includeNSFW {
-            qItems.append(URLQueryItem(name: "contentRating[]", value: "erotica"))
-            qItems.append(URLQueryItem(name: "contentRating[]", value: "pornographic"))
+        @Sendable
+        func fetchMangaRows(paramName: String) async -> [[String: Any]] {
+            guard var mComp = URLComponents(string: "\(apiBase)/manga") else { return [] }
+            var qItems: [URLQueryItem] = [
+                URLQueryItem(name: "limit", value: "20"),
+                URLQueryItem(name: "includes[]", value: "cover_art"),
+                URLQueryItem(name: "includes[]", value: "author"),
+                URLQueryItem(name: "includes[]", value: "artist"),
+                URLQueryItem(name: "contentRating[]", value: "safe"),
+                URLQueryItem(name: "contentRating[]", value: "suggestive")
+            ]
+            if includeNSFW {
+                qItems.append(URLQueryItem(name: "contentRating[]", value: "erotica"))
+                qItems.append(URLQueryItem(name: "contentRating[]", value: "pornographic"))
+            }
+            for aid in authorIDs {
+                qItems.append(URLQueryItem(name: paramName, value: aid))
+            }
+            mComp.queryItems = qItems
+            guard let mURL = mComp.url else { return [] }
+            var mReq = URLRequest(url: mURL, timeoutInterval: 8)
+            mReq.setValue("Meine/6.9", forHTTPHeaderField: "User-Agent")
+            guard let (mData, mResp) = try? await MeineNetwork.apiSession.data(for: mReq),
+                  let mHttp = mResp as? HTTPURLResponse, (200...299).contains(mHttp.statusCode),
+                  let mRoot = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
+                  let rows = mRoot["data"] as? [[String: Any]] else {
+                return []
+            }
+            return rows
         }
-        for aid in authorIDs {
-            qItems.append(URLQueryItem(name: "authors[]", value: aid))
-        }
-        mComp.queryItems = qItems
-        guard let mURL = mComp.url else { return [] }
-        var mReq = URLRequest(url: mURL, timeoutInterval: 10)
-        mReq.setValue("Meine/6.8", forHTTPHeaderField: "User-Agent")
-        guard let (mData, mResp) = try? await MeineNetwork.ephemeralSession.data(for: mReq),
-              let mHttp = mResp as? HTTPURLResponse, (200...299).contains(mHttp.statusCode),
-              let mRoot = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
-              let rows = mRoot["data"] as? [[String: Any]] else {
-            return []
-        }
+
+        async let byAuthor = fetchMangaRows(paramName: "authors[]")
+        async let byArtist = fetchMangaRows(paramName: "artists[]")
+        let allRows = await byAuthor + (await byArtist)
+        guard !allRows.isEmpty else { return [] }
+
         let normLang = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let upTag = "up:\(upstreamID)"
-        return rows.compactMap { row -> CatalogItem? in
+        var seenMIDs = Set<String>()
+        return allRows.compactMap { row -> CatalogItem? in
             guard let mid = row["id"] as? String,
+                  seenMIDs.insert(mid).inserted,
                   let attrs = row["attributes"] as? [String: Any] else { return nil }
             let titles = attrs["title"] as? [String: String] ?? [:]
             let title = titles[normLang] ?? titles["vi"] ?? titles["en"] ?? titles.values.first ?? ""
@@ -18039,13 +18132,13 @@ enum LiveMangaSourceEngine {
                 let names = ta?["name"] as? [String: String] ?? [:]
                 return names[normLang] ?? names["en"] ?? names.values.first
             }
-            let authorStr = authorNames.isEmpty ? nil : authorNames.joined(separator: ", ")
+            let authorStr = authorNames.isEmpty ? trimmed : authorNames.joined(separator: ", ")
             let artistStr = artistNames.isEmpty ? nil : artistNames.joined(separator: ", ")
             let detailURL = "mangadex://manga/\(mid)?lang=\(normLang)&base=\(apiBase.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiBase)"
             return CatalogItem(
                 id: "mdex-\(mid)",
                 title: title,
-                subtitle: authorStr ?? genres.prefix(2).joined(separator: " · "),
+                subtitle: authorStr,
                 kind: .manga,
                 symbol: "book.pages.fill",
                 streamURL: nil,
@@ -18056,7 +18149,7 @@ enum LiveMangaSourceEngine {
                 author: authorStr,
                 genres: genres,
                 badge: "MangaDex",
-                tags: [upTag] + genres,
+                tags: [upTag, "meine:creator-hit"] + genres,
                 artist: artistStr,
                 seriesID: "mdex-\(mid)",
                 seriesTitle: title,
@@ -21145,7 +21238,8 @@ enum LiveMangaSourceEngine {
         upstreamID: String,
         sourceName: String,
         isAnime: Bool = false,
-        parsedDoc: HTMLNode? = nil
+        parsedDoc: HTMLNode? = nil,
+        isSearchQuery: Bool = false
     ) -> [CatalogItem] {
         let cms = fingerprintCMS(html: html, url: targetURL)
         let doc = parsedDoc ?? HTMLParser.parse(html, baseURL: targetURL)
@@ -21417,11 +21511,45 @@ enum LiveMangaSourceEngine {
             return finalized
         }
 
+        func isInsideSidebarOrChrome(_ node: HTMLNode) -> Bool {
+            var cur: HTMLNode? = node
+            var hops = 0
+            while let el = cur, hops < 10 {
+                let tag = el.tagName.lowercased()
+                if tag == "aside" || tag == "footer" || tag == "nav" || tag == "header" {
+                    return true
+                }
+                let cls = (el.attributes["class"] ?? "").lowercased()
+                let idAttr = (el.attributes["id"] ?? "").lowercased()
+                let meta = cls + " " + idAttr
+                if meta.contains("sidebar")
+                    || meta.contains("widget")
+                    || meta.contains("ranking")
+                    || meta.contains("popular-sidebar")
+                    || meta.contains("hot-manga")
+                    || meta.contains("top-month")
+                    || meta.contains("top-week")
+                    || meta.contains("top-day")
+                    || meta.contains("recommend")
+                    || meta.contains("related")
+                    || meta.contains("slider")
+                    || meta.contains("carousel") {
+                    return true
+                }
+                cur = el.parent
+                hops += 1
+            }
+            return false
+        }
+
         var bestItems: [CatalogItem] = []
         var bestScore: Double = -Double.infinity
 
         for cardSel in cardSelectors {
-            let cards = doc.select(cardSel)
+            var cards = doc.select(cardSel)
+            if isSearchQuery {
+                cards = cards.filter { !isInsideSidebarOrChrome($0) }
+            }
             guard !cards.isEmpty else { continue }
             let candidateItems = evaluateCardCluster(cards, isGlobalAnchorPhase: false)
             guard !candidateItems.isEmpty else { continue }
@@ -21436,8 +21564,9 @@ enum LiveMangaSourceEngine {
             }
         }
 
-        // Phase 2: Global `a[href]` same-URL coalescer evaluated whenever Phase 1 is empty or weak (`< 8` items or low score)
-        if bestItems.count < 8 || bestScore < 42.0 {
+        // Phase 2: Global `a[href]` same-URL coalescer ONLY for browse pages — NEVER on search pages!
+        // On 0-result search pages, global anchor scraping vacuums up sidebar/trending/hot-carousel comics as false positives.
+        if !isSearchQuery && (bestItems.count < 8 || bestScore < 42.0) {
             let allAnchors = doc.select("a[href]")
             if !allAnchors.isEmpty {
                 let phase2Items = evaluateCardCluster(allAnchors, isGlobalAnchorPhase: true)
@@ -21486,13 +21615,49 @@ enum LiveMangaSourceEngine {
         case empty
     }
 
+    /// Detects false-positive WPCOMICS bulk homepage/sidebar dumps returned when a site ignores `?s=` or redirects
+    /// an unmatched search/creator query onto a generic catalog grid (0% token overlap and missing creator metadata).
+    static func isLikelyWPHomepageDump(
+        items: [CatalogItem],
+        query: String,
+        creatorRole: CreatorRole?
+    ) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, items.count >= 8 else { return false }
+        let foldedQuery = SearchRelevanceScorer.fold(trimmed)
+        let tokens = foldedQuery.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { $0.count >= 2 }
+        guard !tokens.isEmpty else { return false }
+
+        var anyOverlap = false
+        for item in items {
+            let haystack = SearchRelevanceScorer.fold(
+                [item.title, item.author ?? "", item.artist ?? "", item.director ?? "", item.cast ?? "", item.subtitle]
+                    .joined(separator: " ")
+            )
+            if haystack.contains(foldedQuery) || tokens.allSatisfy({ haystack.contains($0) }) {
+                anyOverlap = true
+                break
+            }
+            if creatorRole == nil && tokens.contains(where: { $0.count >= 3 && haystack.contains($0) }) {
+                anyOverlap = true
+                break
+            }
+        }
+        if anyOverlap { return false }
+        // If NO item out of >= 8 (creator search) or >= 14 (general search) shares any token with the query,
+        // the site returned an unfiltered homepage/trending listing!
+        return creatorRole != nil ? (items.count >= 8) : (items.count >= 14)
+    }
+
     private static func fetchWPMangaList(
         upstreamID: String,
         config: JSONValue,
         query: String?,
         sort: SourceBrowseSort,
         page: Int,
-        genre: SourceGenre?
+        genre: SourceGenre?,
+        creatorRole: CreatorRole? = nil,
+        skipWebViewFallback: Bool = false
     ) async -> CatalogPageResult {
         let bases = rewrittenBases(from: config)
         guard let firstBase = bases.first, let firstOrigin = URL(string: firstBase) else {
@@ -21695,16 +21860,27 @@ enum LiveMangaSourceEngine {
                     return .cloudflareOrSPA(http.url ?? targetURL)
                 }
                 guard (200..<300).contains(http.statusCode) else { return .empty }
-                if hasGenreFilter, let finalURL = http.url {
+                let isSearchReq = !trimmedQuery.isEmpty
+                if (hasGenreFilter || isSearchReq), let finalURL = http.url {
                     let finalPath = finalURL.path
-                    if (finalPath.isEmpty || finalPath == "/") && targetURL.path.count > 2 {
+                    let strippedQuery = (targetURL.query != nil && (finalURL.query?.isEmpty ?? true))
+                    if (finalPath.isEmpty || finalPath == "/") && (targetURL.path.count > 2 || strippedQuery) {
                         return .empty
                     }
                 }
                 let effectiveBase = http.url ?? targetURL
                 let parsedDoc = HTMLParser.parse(html, baseURL: effectiveBase)
                 await WPMangaGenreCache.shared.ingestDocument(parsedDoc, pageURL: effectiveBase, rawBase: rawBase)
-                let parsed = parseWPMangaHTML(html, targetURL: effectiveBase, rawBase: rawBase, upstreamID: upstreamID, sourceName: sourceName, isAnime: isAnime, parsedDoc: parsedDoc)
+                let parsed = parseWPMangaHTML(
+                    html,
+                    targetURL: effectiveBase,
+                    rawBase: rawBase,
+                    upstreamID: upstreamID,
+                    sourceName: sourceName,
+                    isAnime: isAnime,
+                    parsedDoc: parsedDoc,
+                    isSearchQuery: isSearchReq
+                )
 
                 // H1.2.4: Custom-domain Blogger / ZeistManga auto-bridge when fingerprinted as `.blogger` and static HTML has `< 6` items
                 if parsed.count < 6 && !isAnime && fingerprintCMS(html: html, url: effectiveBase) == .blogger {
@@ -21719,14 +21895,31 @@ enum LiveMangaSourceEngine {
                         page: safePage,
                         genre: genre
                     ), bloggerFeed.items.count > parsed.count {
+                        if isSearchReq && Self.isLikelyWPHomepageDump(items: bloggerFeed.items, query: trimmedQuery, creatorRole: creatorRole) {
+                            return .empty
+                        }
                         return .items(bloggerFeed.items)
                     }
                 }
 
                 if !parsed.isEmpty {
+                    if isSearchReq && Self.isLikelyWPHomepageDump(items: parsed, query: trimmedQuery, creatorRole: creatorRole) {
+                        return .empty
+                    }
                     return .items(parsed)
                 }
                 let lowerSample = html.prefix(24_000).lowercased()
+                if isSearchReq && (
+                    lowerSample.contains("không tìm thấy")
+                    || lowerSample.contains("khong tim thay")
+                    || lowerSample.contains("không có kết quả")
+                    || lowerSample.contains("no results")
+                    || lowerSample.contains("0 results")
+                    || lowerSample.contains("nothing found")
+                    || lowerSample.contains("no manga found")
+                ) {
+                    return .empty
+                }
                 let looksLikeSPAOrJSGate = lowerSample.contains("id=\"__next\"")
                     || lowerSample.contains("id=\"__nuxt\"")
                     || lowerSample.contains("window.__nuxt")
@@ -21747,12 +21940,28 @@ enum LiveMangaSourceEngine {
         }
 
         func tryHeadlessWebView(for targetURL: URL, rawBase: String) async -> (items: [CatalogItem], needsInteractive: Bool) {
+            if skipWebViewFallback {
+                return ([], false)
+            }
+            let isSearchReq = !trimmedQuery.isEmpty
             let res = await HeadlessWebViewFetcher.shared.fetchRenderedHTML(url: targetURL, referer: "\(rawBase)/", timeout: 9.5)
             switch res {
             case .html(let renderedHTML, let finalURL):
                 let renderedDoc = HTMLParser.parse(renderedHTML, baseURL: finalURL)
                 await WPMangaGenreCache.shared.ingestDocument(renderedDoc, pageURL: finalURL, rawBase: rawBase)
-                let parsed = parseWPMangaHTML(renderedHTML, targetURL: finalURL, rawBase: rawBase, upstreamID: upstreamID, sourceName: sourceName, isAnime: isAnime, parsedDoc: renderedDoc)
+                let parsed = parseWPMangaHTML(
+                    renderedHTML,
+                    targetURL: finalURL,
+                    rawBase: rawBase,
+                    upstreamID: upstreamID,
+                    sourceName: sourceName,
+                    isAnime: isAnime,
+                    parsedDoc: renderedDoc,
+                    isSearchQuery: isSearchReq
+                )
+                if isSearchReq && Self.isLikelyWPHomepageDump(items: parsed, query: trimmedQuery, creatorRole: creatorRole) {
+                    return ([], false)
+                }
                 return (parsed, false)
             case .needsInteractiveChallenge:
                 return ([], true)

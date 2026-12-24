@@ -507,6 +507,7 @@ struct NovelReaderView: View {
                     batchTask = nil
                 }
                 ttsDriver.stop()
+                NovelBackgroundMusicEngine.shared.stopAllForReaderExit()
                 ambientEngine.stop()
                 persist()
             }
@@ -4747,6 +4748,46 @@ enum RemoteNovelTextLoader {
 /// Heterogeneous gapless PCM clause streamer for Local On-Device TTS (`24,000 Hz` VieNeu & `22,050 Hz` TTSVN).
 /// Plays Clause 0 immediately in ~0.5s while Clauses 1..K enqueue behind it, reconnecting `AVAudioPlayerNode` safely
 /// whenever sample rate changes and using `.dataPlayedBack` + `playbackGeneration` so paragraph endings are never clipped.
+/// Streaming per-paragraph prefetch buffer: chunks are persisted immediately as they arrive
+/// (immune to outer lookahead cancellation!) and can be promoted mid-flight so Clause 0 plays
+/// with 0 ms wait instead of blocking until the entire paragraph finishes synthesizing.
+@MainActor
+private final class PrefetchedParagraphStream {
+    let index: Int
+    private(set) var chunks: [LocalTTSPCMClauseChunk] = []
+    private(set) var isFinished = false
+    private(set) var error: Error?
+    var task: Task<Void, Never>?
+    var onChunkArrived: ((LocalTTSPCMClauseChunk) -> Void)?
+    var onFinished: ((Error?) -> Void)?
+
+    init(index: Int) {
+        self.index = index
+    }
+
+    func append(_ chunk: LocalTTSPCMClauseChunk) {
+        chunks.append(chunk)
+        onChunkArrived?(chunk)
+    }
+
+    func finish(error: Error? = nil) {
+        guard !isFinished else { return }
+        isFinished = true
+        self.error = error
+        let cb = onFinished
+        onChunkArrived = nil
+        onFinished = nil
+        cb?(error)
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        onChunkArrived = nil
+        onFinished = nil
+    }
+}
+
 @MainActor
 private final class LocalClauseStreamPlayer {
     private let engine = AVAudioEngine()
@@ -4792,12 +4833,14 @@ private final class LocalClauseStreamPlayer {
         if let obs = interruptionObserver { NotificationCenter.default.removeObserver(obs) }
     }
 
-    func beginUtterance(onFinished: @escaping () -> Void) -> UInt64 {
+    /// Starts a new paragraph utterance. When `gaplessContinuation == true`, keeps `AVAudioPlayerNode`
+    /// warm and running without tearing down hardware buffers (eliminates 40–120 ms stop/play gaps!).
+    func beginUtterance(gaplessContinuation: Bool = false, onFinished: @escaping () -> Void) -> UInt64 {
         playbackGeneration &+= 1
         scheduledBuffersInFlight = 0
         allClausesEnqueued = false
         onFinishedPlayback = onFinished
-        if attached && playerNode.isPlaying {
+        if !gaplessContinuation && attached && playerNode.isPlaying {
             playerNode.stop()
         }
         return playbackGeneration
@@ -4841,6 +4884,7 @@ private final class LocalClauseStreamPlayer {
         }
 
         scheduledBuffersInFlight += 1
+        NovelBackgroundMusicEngine.shared.notifyTTSSpeechActivity(true)
         let capturedGen = generation
         playerNode.scheduleBuffer(pcmBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -4850,6 +4894,8 @@ private final class LocalClauseStreamPlayer {
                     let cb = self.onFinishedPlayback
                     self.onFinishedPlayback = nil
                     cb?()
+                } else if self.scheduledBuffersInFlight == 0 {
+                    NovelBackgroundMusicEngine.shared.notifyTTSSpeechActivity(false)
                 }
             }
         }
@@ -4896,7 +4942,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var lookaheadTasks: [Int: Task<Data, Error>] = [:]
     private var localPCMCache: [Int: [LocalTTSPCMClauseChunk]] = [:]
-    private var localPrefetchTasks: [Int: Task<[LocalTTSPCMClauseChunk], Error>] = [:]
+    private var localPrefetchStreams: [Int: PrefetchedParagraphStream] = [:]
     private var localLookaheadTask: Task<Void, Never>?
     private var holdsLocalRuntimeLease = false
     private var paragraphs: [String] = []
@@ -4940,6 +4986,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     override init() {
         super.init()
         synthesizer.delegate = self
+    }
+
+    private static func isSpeakableParagraph(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("[MEINE_IMG]") else { return false }
+        return VietnameseIPAEngine.hasSpeakableContent(trimmed)
     }
 
     func start(
@@ -4997,7 +5049,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         configureLockScreen(title: title)
         isSpeaking = true
         NovelBackgroundMusicEngine.shared.notifyTTSSessionStarted()
-        speakCurrentParagraph()
+        speakCurrentParagraph(gaplessContinuation: false)
     }
 
     func stop() {
@@ -5005,8 +5057,8 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         gatewayTask = nil
         localLookaheadTask?.cancel()
         localLookaheadTask = nil
-        for (_, t) in localPrefetchTasks { t.cancel() }
-        localPrefetchTasks.removeAll()
+        for (_, stream) in localPrefetchStreams { stream.cancel() }
+        localPrefetchStreams.removeAll()
         localPCMCache.removeAll()
         for (_, t) in lookaheadTasks { t.cancel() }
         lookaheadTasks.removeAll()
@@ -5065,8 +5117,8 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             return existing
         }
         let raw = paragraphs[index]
+        guard Self.isSpeakableParagraph(raw) else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("[MEINE_IMG]") else { return nil }
         let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: phoneticRules)
         let cfg = gatewayConfig
         let spd = speed
@@ -5090,36 +5142,40 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         }
     }
 
-    /// Computes authentic Vietnamese podcast pause at paragraph breaks (0ms on final paragraph).
-    /// Calibrated with trimmed VITS tails so paragraph transitions feel natural (~310ms) with zero dead gaps.
+    /// Computes crisp, natural Vietnamese audiobook pause at paragraph breaks (0ms on final paragraph).
+    /// Calibrated with tight 14ms/20ms RMS edge trimming + gapless AVAudioPlayerNode continuation
+    /// so transitions feel fluid and conversational without sluggish dead air!
     static func paragraphTrailingPauseMs(for index: Int, in paragraphs: [String]) -> Int {
         guard paragraphs.indices.contains(index) else { return 0 }
-        let hasNextSpoken = paragraphs[(index + 1)...].contains { p in
-            let t = p.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !t.isEmpty && !t.hasPrefix("[MEINE_IMG]")
-        }
+        let hasNextSpoken = paragraphs[(index + 1)...].contains { isSpeakableParagraph($0) }
         guard hasNextSpoken else { return 0 }
         let trimmed = paragraphs[index].trimmingCharacters(in: .whitespacesAndNewlines)
         if VietnameseIPAEngine.isChapterOrSectionHeading(trimmed) {
-            return 390
+            return 270
         }
         if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") {
-            return 390
+            return 220
         }
-        return 310
+        let startsDialogue = trimmed.hasPrefix("—") || trimmed.hasPrefix("-") || trimmed.hasPrefix("–") || trimmed.hasPrefix("\"") || trimmed.hasPrefix("“")
+        if startsDialogue && trimmed.count <= 90 {
+            return 145
+        }
+        return 185
     }
 
-    /// Sequential local lookahead that keeps per-paragraph tasks alive across transitions:
-    /// if paragraph `N+1` is already halfway synthesized when `N` finishes, `speakCurrentParagraph()`
-    /// awaits that in-flight task directly instead of canceling and restarting from scratch!
+    /// Resilient streaming local lookahead (up to 6 paragraphs / 1,400 chars ahead):
+    /// Every paragraph stores its arriving clauses independently inside a `PrefetchedParagraphStream`
+    /// so transitioning `N -> N+1` NEVER discards `N+2` and NEVER blocks for an entire paragraph
+    /// when Clause 0 is already ready!
     private func scheduleLocalLookahead(after currentIdx: Int) {
         for k in Array(localPCMCache.keys) where k <= currentIdx {
             localPCMCache.removeValue(forKey: k)
         }
-        for k in Array(localPrefetchTasks.keys) where k <= currentIdx {
-            localPrefetchTasks.removeValue(forKey: k)?.cancel()
+        for k in Array(localPrefetchStreams.keys) where k <= currentIdx {
+            localPrefetchStreams.removeValue(forKey: k)?.cancel()
         }
         localLookaheadTask?.cancel()
+
         let cfg = gatewayConfig
         let lowerModel = cfg.model.lowercased()
         let lowerBase = cfg.baseURL.lowercased()
@@ -5138,11 +5194,10 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         var targetIndices: [Int] = []
         var accumulatedChars = 0
         var probe = currentIdx + 1
-        while probe < allParas.count && targetIndices.count < 4 && accumulatedChars < 320 {
-            let t = allParas[probe].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !t.isEmpty && !t.hasPrefix("[MEINE_IMG]") {
+        while probe < allParas.count && targetIndices.count < 6 && accumulatedChars < 1_400 {
+            if Self.isSpeakableParagraph(allParas[probe]) {
                 targetIndices.append(probe)
-                accumulatedChars += t.count
+                accumulatedChars += allParas[probe].count
             }
             probe += 1
         }
@@ -5152,47 +5207,57 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             for idx in targetIndices {
                 guard !Task.isCancelled, let self, self.isSpeaking else { return }
                 if self.localPCMCache[idx] != nil { continue }
-                if let existingTask = self.localPrefetchTasks[idx] {
-                    _ = try? await existingTask.value
+
+                if let existing = self.localPrefetchStreams[idx] {
+                    if let t = existing.task {
+                        await t.value
+                    }
                     continue
                 }
+
+                guard Self.isSpeakableParagraph(allParas[idx]) else { continue }
                 let trimmed = allParas[idx].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, !trimmed.hasPrefix("[MEINE_IMG]") else { continue }
                 let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: rules)
                 let trailingPause = Self.paragraphTrailingPauseMs(for: idx, in: allParas)
 
-                let perParaTask = Task<[LocalTTSPCMClauseChunk], Error> {
-                    var collected: [LocalTTSPCMClauseChunk] = []
-                    let stream = LocalAIRuntimeEngine.shared.synthesizeTTSClauseStream(
-                        text: spoken,
-                        voiceID: voiceArg,
-                        preferVieNeu: preferVieNeu,
-                        speed: spd,
-                        pitch: ptc,
-                        highPriority: false,
-                        preferKorva: preferKorva,
-                        preferMeineClone: preferMeineClone,
-                        preferStudio: preferStudio,
-                        dialogueModulation: dlgMod,
-                        trailingParagraphPauseMs: trailingPause
-                    )
-                    for try await chunk in stream {
-                        try Task.checkCancellation()
-                        collected.append(chunk)
+                let prefetchStream = PrefetchedParagraphStream(index: idx)
+                self.localPrefetchStreams[idx] = prefetchStream
+
+                let worker = Task { @MainActor [weak self, weak prefetchStream] in
+                    guard let self, let prefetchStream else { return }
+                    do {
+                        let stream = LocalAIRuntimeEngine.shared.synthesizeTTSClauseStream(
+                            text: spoken,
+                            voiceID: voiceArg,
+                            preferVieNeu: preferVieNeu,
+                            speed: spd,
+                            pitch: ptc,
+                            highPriority: false,
+                            preferKorva: preferKorva,
+                            preferMeineClone: preferMeineClone,
+                            preferStudio: preferStudio,
+                            dialogueModulation: dlgMod,
+                            trailingParagraphPauseMs: trailingPause
+                        )
+                        for try await chunk in stream {
+                            try Task.checkCancellation()
+                            prefetchStream.append(chunk)
+                        }
+                        if self.isSpeaking && !prefetchStream.chunks.isEmpty && self.activeParagraph < idx {
+                            self.localPCMCache[idx] = prefetchStream.chunks
+                        }
+                        self.localPrefetchStreams.removeValue(forKey: idx)
+                        prefetchStream.finish(error: nil)
+                    } catch is CancellationError {
+                        self.localPrefetchStreams.removeValue(forKey: idx)
+                        prefetchStream.finish(error: CancellationError())
+                    } catch {
+                        self.localPrefetchStreams.removeValue(forKey: idx)
+                        prefetchStream.finish(error: error)
                     }
-                    return collected
                 }
-                self.localPrefetchTasks[idx] = perParaTask
-                do {
-                    let collected = try await perParaTask.value
-                    self.localPrefetchTasks.removeValue(forKey: idx)
-                    if !Task.isCancelled && self.isSpeaking && !collected.isEmpty && self.activeParagraph < idx {
-                        self.localPCMCache[idx] = collected
-                    }
-                } catch {
-                    self.localPrefetchTasks.removeValue(forKey: idx)
-                    return
-                }
+                prefetchStream.task = worker
+                await worker.value
             }
         }
     }
@@ -5204,12 +5269,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             activeSegmentQueue = SSMLDialogueParser.parse(raw, phoneticRules: phoneticRules)
         } else {
             let rewritten = PhoneticMiddleware.rewrite(raw, customRules: phoneticRules)
-            activeSegmentQueue = [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.25)]
+            activeSegmentQueue = [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.08)]
         }
         speakNextSegment()
     }
 
-    private func speakCurrentParagraph() {
+    private func speakCurrentParagraph(gaplessContinuation: Bool = false) {
         guard isSpeaking, paragraphs.indices.contains(activeParagraph) else {
             stop()
             return
@@ -5223,19 +5288,19 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         onParagraphChanged?(activeParagraph)
         let currentIdx = activeParagraph
         let raw = paragraphs[currentIdx]
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.hasPrefix("[MEINE_IMG]") {
+        guard Self.isSpeakableParagraph(raw) else {
             advanceParagraph()
             return
         }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if useGateway {
             let cfg = gatewayConfig
 
-            // PATH A: Local On-Device Neural TTS (Gapless Prefetch Reuse + Clause-0 Streaming)
+            // PATH A: Local On-Device Neural TTS (Sample-Exact Gapless Pipelining + Zero-Wait Mid-Flight Prefetch Promotion)
             if cfg.provider == .localOnDevice {
                 startKeepAliveAndBackgroundTask(needsSilentWAV: false)
-                let gen = localStreamPlayer.beginUtterance { [weak self] in
+                let gen = localStreamPlayer.beginUtterance(gaplessContinuation: gaplessContinuation) { [weak self] in
                     guard let self, self.isSpeaking, self.activeParagraph == currentIdx else { return }
                     self.advanceParagraph()
                 }
@@ -5255,43 +5320,53 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                     }
                 }
 
-                // 2) Reuse In-Flight Prefetch Task for `currentIdx` instead of cancelling & restarting from 0!
-                if let inFlightTask = localPrefetchTasks.removeValue(forKey: currentIdx) {
-                    localLookaheadTask?.cancel()
-                    localLookaheadTask = nil
-                    gatewayTask = Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        do {
-                            let chunks = try await inFlightTask.value
-                            guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
-                            if chunks.isEmpty {
-                                self.advanceParagraph()
-                                return
-                            }
-                            for chunk in chunks {
-                                try self.localStreamPlayer.enqueue(chunk: chunk, generation: gen)
-                            }
+                // 2) Promote In-Flight Prefetch Stream IMMEDIATELY — enqueue already-synthesized Clause 0..k
+                //    with ZERO wait for the rest of the paragraph, then stream remaining clauses live!
+                if let inFlight = localPrefetchStreams.removeValue(forKey: currentIdx) {
+                    var enqueuedCount = 0
+                    for readyChunk in inFlight.chunks {
+                        if (try? localStreamPlayer.enqueue(chunk: readyChunk, generation: gen)) != nil {
+                            enqueuedCount += 1
+                        }
+                    }
+                    if inFlight.isFinished {
+                        if enqueuedCount == 0 {
+                            advanceParagraph()
+                        } else {
+                            localStreamPlayer.markAllClausesEnqueued(generation: gen)
+                            endBackgroundTaskOnly()
+                            scheduleLocalLookahead(after: currentIdx)
+                        }
+                        return
+                    }
+                    inFlight.onChunkArrived = { [weak self] chunk in
+                        guard let self, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                        if (try? self.localStreamPlayer.enqueue(chunk: chunk, generation: gen)) != nil {
+                            enqueuedCount += 1
+                        }
+                    }
+                    inFlight.onFinished = { [weak self] err in
+                        guard let self, self.isSpeaking, self.activeParagraph == currentIdx else { return }
+                        if let err, !(err is CancellationError) {
+                            self.onError?("AI giọng đọc cục bộ gặp lỗi: \(err.localizedDescription)")
+                            self.stop()
+                            return
+                        }
+                        if enqueuedCount == 0 {
+                            self.advanceParagraph()
+                        } else {
                             self.localStreamPlayer.markAllClausesEnqueued(generation: gen)
                             self.endBackgroundTaskOnly()
                             self.scheduleLocalLookahead(after: currentIdx)
-                        } catch is CancellationError {
-                            return
-                        } catch {
-                            guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
-                            self.onError?("AI giọng đọc cục bộ gặp lỗi: \(error.localizedDescription)")
-                            self.stop()
                         }
                     }
+                    scheduleLocalLookahead(after: currentIdx)
                     return
                 }
 
-                // 3) Live Foreground Clause-0 Streaming: cancel only unrelated future prefetch tasks
+                // 3) Live Foreground Clause-0 Streaming
                 localLookaheadTask?.cancel()
                 localLookaheadTask = nil
-                for (k, t) in localPrefetchTasks where k != currentIdx {
-                    t.cancel()
-                }
-                localPrefetchTasks.removeAll()
 
                 let lowerModel = cfg.model.lowercased()
                 let lowerBase = cfg.baseURL.lowercased()
@@ -5381,6 +5456,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                     self.audioPlayer = player
                     self.keepAlivePlayer?.pause()
                     self.endBackgroundTaskOnly()
+                    NovelBackgroundMusicEngine.shared.notifyTTSSpeechActivity(true)
                     player.play()
                 } catch is CancellationError {
                     return
@@ -5417,6 +5493,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         utterance.rate = min(max(baseRate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
         utterance.pitchMultiplier = min(max(Float(pitch) * seg.pitchMultiplier, 0.5), 2.0)
         utterance.postUtteranceDelay = seg.postDelay
+        NovelBackgroundMusicEngine.shared.notifyTTSSpeechActivity(true)
         synthesizer.speak(utterance)
     }
 
@@ -5424,7 +5501,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         guard isSpeaking else { return }
         if activeParagraph + 1 < paragraphs.count {
             activeParagraph += 1
-            speakCurrentParagraph()
+            speakCurrentParagraph(gaplessContinuation: true)
         } else {
             let finishedCallback = onChapterFinished
             stop()
@@ -5451,7 +5528,8 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             Task { @MainActor in
                 guard let self, !self.isSpeaking else { return }
                 self.isSpeaking = true
-                self.speakCurrentParagraph()
+                NovelBackgroundMusicEngine.shared.notifyTTSSessionStarted()
+                self.speakCurrentParagraph(gaplessContinuation: false)
             }
             return .success
         }

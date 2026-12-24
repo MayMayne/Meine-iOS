@@ -2301,8 +2301,8 @@ enum LyricParser {
     private static let yrcDetectRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[\d+,\d+\]\s*\(\d+,\d+,\d+\)"#, options: [])
     private static let qrcDetectRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[\d+,\d+\][^\(\r\n]+\(\d+,\d+(?:,\d+)?\)"#, options: [])
     private static let lrcOffsetRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"^\[offset\s*:\s*([+-]?\d+)\s*\]$"#, options: [.caseInsensitive])
-    private static let lrcLineRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#, options: [])
-    private static let lrcWordRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>([^<]*)"#, options: [])
+    private static let lrcLineRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,6}))?\]"#, options: [])
+    private static let lrcWordRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(\d{1,3}):(\d{2})(?:[.:](\d{1,6}))?>([^<]*)"#, options: [])
     private static let msLineRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#, options: [])
     private static let yrcWordRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\((\d+),(\d+),\d+\)([^\(\r\n]*)"#, options: [])
     private static let krcWordRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"<(\d+),(\d+),\d+>([^<\r\n]*)"#, options: [])
@@ -2563,11 +2563,11 @@ enum LyricParser {
 
         guard let dur = trackDuration, dur > 25.0 else { return true }
         let maxLineTime = lines.map(\.time).max() ?? 0
-        // Lyrics extending >25s past the end of the track belong to a different song or extended remix
-        if maxLineTime > dur + 25.0 {
+        // Lyrics extending >12s past the end of the track belong to a different version or extended remix
+        if maxLineTime > dur + 12.0 {
             return false
         }
-        // Multi-verse synced lyrics crammed into <20% of the song duration indicate corrupt/preview timing
+        // Multi-verse synced lyrics crammed into <22% of the song duration indicate corrupt/preview timing
         if lines.count >= 10 && maxLineTime < max(15.0, dur * 0.22) {
             return false
         }
@@ -2619,8 +2619,22 @@ enum LyricParser {
         let lineRegex = lrcLineRegex
         let wordRegex = lrcWordRegex
 
-        for rawLine in raw.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline) {
-            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+        let rawRows = raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+
+        // Pre-scan the whole LRC for `[offset:±ms]` so footer offset tags also apply to earlier lines.
+        for line in rawRows {
+            let ns = line as NSString
+            if let om = offsetRegex?.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+               om.numberOfRanges >= 2 {
+                let ms = Double(ns.substring(with: om.range(at: 1))) ?? 0
+                offsetSeconds = ms / 1000.0
+            }
+        }
+
+        for line in rawRows {
             let ns = line as NSString
             let range = NSRange(location: 0, length: ns.length)
 
@@ -5374,6 +5388,7 @@ actor LRCLIBCache {
 
     private var cache: [String: Entry] = [:] // key -> lyrics text (empty string = 404 negative cache)
     private var multiCache: [String: MultiEntry] = [:]
+    private static let positiveTTL: TimeInterval = 21_600
     private static let negativeTTL: TimeInterval = 120
     private static let multiTTL: TimeInterval = 600
 
@@ -5388,8 +5403,8 @@ actor LRCLIBCache {
 
     func set(_ key: String, lyrics: String) {
         pruneIfNeeded()
-        let expires: Date? = lyrics.isEmpty ? Date().addingTimeInterval(Self.negativeTTL) : nil
-        cache[key] = Entry(lyrics: lyrics, expiresAt: expires)
+        let ttl: TimeInterval = lyrics.isEmpty ? Self.negativeTTL : Self.positiveTTL
+        cache[key] = Entry(lyrics: lyrics, expiresAt: Date().addingTimeInterval(ttl))
     }
 
     func setNotFound(_ key: String, ttl: TimeInterval = 120) {
@@ -5578,8 +5593,8 @@ enum LyricsAPIResolver {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return [] }
         let cleanArtist = MeineNativeMusicEngine.cleanArtistForLyrics(artist)
-        let durBucket = duration.map { "\(Int(($0 / 5.0).rounded() * 5))" } ?? ""
-        let cacheKey = "v2:\(cleanTitle.lowercased())|\(cleanArtist.lowercased())|\(durBucket)"
+        let durBucket = duration.map { "\(Int(($0 / 2.0).rounded() * 2))" } ?? ""
+        let cacheKey = "v3:\(cleanTitle.lowercased())|\(cleanArtist.lowercased())|\(durBucket)"
         if !bypassCache, let cached = await LRCLIBCache.shared.getMulti(cacheKey) {
             return cached
         }
@@ -5602,7 +5617,7 @@ enum LyricsAPIResolver {
             comps.queryItems = q
             guard let url = comps.url else { return (nil, false, false) }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 5.5
+            req.timeoutInterval = 7.0
             req.setValue("Meine/6.6.12 (https://github.com/MayMayne/Meine-iOS)", forHTTPHeaderField: "User-Agent")
             MeineFastCDN.applyFastTransport(to: &req)
             do {
@@ -5747,7 +5762,8 @@ enum LyricsAPIResolver {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return nil }
         let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = "v2:\(cleanTitle.lowercased())|\(cleanArtist.lowercased())"
+        let durBucket = duration.map { "\(Int(($0 / 2.0).rounded() * 2))" } ?? ""
+        let key = "v3:\(cleanTitle.lowercased())|\(cleanArtist.lowercased())|\(durBucket)"
         if let cached = await LRCLIBCache.shared.get(key) {
             return cached.isEmpty ? nil : cached
         }

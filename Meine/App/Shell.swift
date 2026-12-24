@@ -634,6 +634,7 @@ private struct TopBannersOverlay: View {
 private struct MeineFloatingTabBar: View {
     @EnvironmentObject private var app: AppModel
     @EnvironmentObject private var tabBarChrome: TabBarChromeState
+    @ObservedObject private var translationHub = TranslationHubManager.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var selection: Int
@@ -660,6 +661,7 @@ private struct MeineFloatingTabBar: View {
             HStack(spacing: isDense ? 2 : 4) {
                 ForEach(visibleItems, id: \.tag) { item in
                     let isSelected = selection == item.tag
+                    let showTranslationBadge = (item.tag == MeineRootTab.tools.legacyTag && translationHub.activeBadgeCount > 0)
                     Button {
                         HapticTap.forTemplate(tpl)
                         withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.pillSpring) {
@@ -679,10 +681,21 @@ private struct MeineFloatingTabBar: View {
                                 default: return accent
                                 }
                             }()
-                            Image(systemName: isSelected ? item.activeSymbol : item.symbol)
-                                .font(.callout.weight(isSelected ? .bold : .medium))
-                                .foregroundStyle(isSelected ? activeInk : inactiveInk)
-                                .frame(width: 24, height: 22)
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: isSelected ? item.activeSymbol : item.symbol)
+                                    .font(.callout.weight(isSelected ? .bold : .medium))
+                                    .foregroundStyle(isSelected ? activeInk : inactiveInk)
+                                    .frame(width: 24, height: 22)
+                                if showTranslationBadge {
+                                    Text("\(min(translationHub.activeBadgeCount, 9))")
+                                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .frame(minWidth: 14, minHeight: 14)
+                                        .background(Color.orange, in: Capsule())
+                                        .offset(x: 7, y: -4)
+                                }
+                            }
                             Text(item.title)
                                 .font(.system(.caption2, design: app.theme.effectiveLabelFontDesign).weight(isSelected ? .bold : .medium))
                                 .foregroundStyle(isSelected ? activeInk : inactiveInk)
@@ -2571,12 +2584,13 @@ private struct HomeRouteDestinationView: View {
                 initialSourceID: sid,
                 initialUpstreamIDs: scopedUps
             )
-        case .creator(let name, let role, let kind, let sourceIDRaw):
+        case .creator(let name, let role, let kind, let sourceIDRaw, let upstreamID):
             CreatorExploreView(
                 creatorName: name,
                 role: role,
                 initialKind: kind,
-                initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
+                initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:)),
+                initialUpstreamID: upstreamID
             )
         }
     }
@@ -5628,7 +5642,7 @@ enum Route: Hashable {
     case work(String, String)
     case collection(String)
     case genre(String, MediaKind?, String?)
-    case creator(String, CreatorRole, MediaKind?, String?)
+    case creator(String, CreatorRole, MediaKind?, String?, String? = nil)
 
     static func entry(for work: CatalogWork) -> Route {
         work.shouldOpenDetailView
@@ -5682,10 +5696,11 @@ struct CreatorExploreView: View {
     let role: CreatorRole
     let initialKind: MediaKind?
     let initialSourceID: SourceID?
+    let initialUpstreamID: String?
 
     @EnvironmentObject private var app: AppModel
     @State private var selectedKind: MediaKind?
-    @State private var scopeSameKindSources = true
+    @State private var scopeSameKindSources: Bool
     @State private var liveResults: [(sourceID: SourceID, work: CatalogWork)] = []
     @State private var loadingLive = false
     @State private var zoomedCover: (title: String, coverURL: String?, symbol: String, subtitle: String)? = nil
@@ -5694,13 +5709,16 @@ struct CreatorExploreView: View {
         creatorName: String,
         role: CreatorRole,
         initialKind: MediaKind?,
-        initialSourceID: SourceID?
+        initialSourceID: SourceID?,
+        initialUpstreamID: String? = nil
     ) {
         self.creatorName = creatorName
         self.role = role
         self.initialKind = initialKind
         self.initialSourceID = initialSourceID
+        self.initialUpstreamID = initialUpstreamID
         self._selectedKind = State(initialValue: initialKind)
+        self._scopeSameKindSources = State(initialValue: initialSourceID == nil)
     }
 
     private let filterKinds: [(title: String, kind: MediaKind?)] = [
@@ -5711,6 +5729,27 @@ struct CreatorExploreView: View {
         ("Nhạc", .music)
     ]
 
+    /// Verifies that a remote work actually belongs to `creatorName`, rejecting unverified bulk scraper dumps
+    /// (e.g. WPCOMICS sites that ignore `?s=` and return 48 unrelated homepage/sidebar comics).
+    static func isVerifiedCreatorWork(_ work: CatalogWork, creatorName: String) -> Bool {
+        let needle = SearchRelevanceScorer.fold(creatorName)
+        guard !needle.isEmpty else { return false }
+        let creators = work.allCreators
+        if !creators.isEmpty {
+            return SearchRelevanceScorer.matchesCreator(queryName: creatorName, creators: creators)
+                || SearchRelevanceScorer.fold(work.subtitle).contains(needle)
+        }
+        // Items from creator-scoped native endpoints (Danbooru/Yande.re/nHentai/E-Hentai/MangaDex/MusicFree artist)
+        // carry the `meine:creator-hit` marker even when the card payload omits a separate author string.
+        if work.tags.contains("meine:creator-hit") || work.primaryItem.tags.contains("meine:creator-hit") {
+            return true
+        }
+        let tokens = needle.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { $0.count >= 2 }
+        let hay = SearchRelevanceScorer.fold("\(work.title) \(work.subtitle) \(work.tags.joined(separator: " "))")
+        if hay.contains(needle) { return true }
+        return tokens.count >= 2 && tokens.allSatisfy { hay.contains($0) }
+    }
+
     private var effectiveScopeSourceIDs: Set<String>? {
         if !scopeSameKindSources, let sid = initialSourceID {
             return [sid.rawValue]
@@ -5718,7 +5757,7 @@ struct CreatorExploreView: View {
         if let sid = initialSourceID, let src = app.source(byID: sid) {
             return app.sameKindSourceIDs(for: src).sourceIDs
         }
-        if let kind = selectedKind ?? initialKind {
+        if let kind = initialKind {
             let matching = app.visibleSources.filter { app.primarySearchKind(for: $0) == kind }
             if !matching.isEmpty { return Set(matching.map(\.id.rawValue)) }
         }
@@ -5848,23 +5887,81 @@ struct CreatorExploreView: View {
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(creatorName)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: "\(creatorName)|\(scopeSameKindSources)|\(selectedKind?.rawValue ?? "all")") {
+        .task(id: "\(creatorName)|\(scopeSameKindSources)") {
+            liveResults = []
             loadingLive = true
             defer { loadingLive = false }
-            let result = await app.liveSearchAPI(creatorName, scopeSourceIDs: effectiveScopeSourceIDs)
-            guard !Task.isCancelled else { return }
-            let built: [(SourceID, CatalogWork)] = result.hits.map { pair in
-                (pair.0, CatalogWorkGrouper.buildWork(from: [pair.1], sourceID: pair.0))
-            }
-            let creatorMatched = built.filter { pair in
-                let creators = pair.1.allCreators
-                if !creators.isEmpty {
-                    return SearchRelevanceScorer.matchesCreator(queryName: creatorName, creators: creators)
-                        || SearchRelevanceScorer.fold(pair.1.subtitle).contains(SearchRelevanceScorer.fold(creatorName))
+
+            var seenKeys = Set<String>()
+            var accumulated: [(sourceID: SourceID, work: CatalogWork)] = []
+
+            @MainActor
+            func ingestBatch(_ batch: [(SourceID, CatalogItem)]) {
+                var addedAny = false
+                for (sid, item) in batch {
+                    let work = CatalogWorkGrouper.buildWork(from: [item], sourceID: sid)
+                    guard Self.isVerifiedCreatorWork(work, creatorName: creatorName) else { continue }
+                    let key = "\(sid.rawValue)::\(work.id)"
+                    if seenKeys.insert(key).inserted {
+                        accumulated.append((sid, work))
+                        addedAny = true
+                    }
                 }
-                return true
+                if addedAny {
+                    liveResults = accumulated
+                }
             }
-            liveResults = creatorMatched.isEmpty ? built : creatorMatched
+
+            let scopeIDs = effectiveScopeSourceIDs
+            // Fast Phase 1: when viewing "Nguồn hiện tại" and origin upstream is known, query it first (~1s!)
+            if !scopeSameKindSources,
+               let sid = initialSourceID,
+               let originUp = initialUpstreamID, !originUp.isEmpty {
+                let firstRes = await app.liveSearchAPI(
+                    creatorName,
+                    scopeSourceIDs: [sid.rawValue],
+                    scopeUpstreamID: originUp,
+                    creatorRole: role,
+                    onPartialBatch: { batch in
+                        ingestBatch(batch)
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                ingestBatch(firstRes.hits)
+
+                // Follow up with remaining upstreams in the same source only if the source has multiple upstreams
+                if let src = app.source(byID: sid) {
+                    let otherUpIDs = Set(
+                        src.activeUpstreams(includeNSFW: app.effectiveShowNSFW(for: sid))
+                            .map(\.id)
+                            .filter { $0 != originUp }
+                    )
+                    if !otherUpIDs.isEmpty {
+                        let restRes = await app.liveSearchAPI(
+                            creatorName,
+                            scopeSourceIDs: [sid.rawValue],
+                            scopeUpstreamIDs: otherUpIDs,
+                            creatorRole: role,
+                            onPartialBatch: { batch in
+                                ingestBatch(batch)
+                            }
+                        )
+                        guard !Task.isCancelled else { return }
+                        ingestBatch(restRes.hits)
+                    }
+                }
+            } else {
+                let result = await app.liveSearchAPI(
+                    creatorName,
+                    scopeSourceIDs: scopeIDs,
+                    creatorRole: role,
+                    onPartialBatch: { batch in
+                        ingestBatch(batch)
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                ingestBatch(result.hits)
+            }
         }
         .overlay {
             if let zoom = zoomedCover {
@@ -6697,10 +6794,35 @@ private struct SourceSearchOverlayView: View {
                 }
             }
 
+            // Guard against broken remote scrapers that ignore `?s=` and dump >=14 unrelated homepage comics:
+            // if a remote source returned >=14 items and ZERO of them match the query in any field, discard that dump!
+            var remoteCountBySource: [SourceID: Int] = [:]
+            var remoteMatchedBySource: [SourceID: Int] = [:]
+            for entry in session.remoteResults {
+                remoteCountBySource[entry.sourceID, default: 0] += 1
+                let epTitles = entry.work.episodes.count > 1 ? Array(entry.work.episodes.prefix(8).map(\.title)) : []
+                if SearchRelevanceScorer.score(
+                    query: trimmed,
+                    title: entry.work.title,
+                    subtitle: entry.work.subtitle,
+                    creators: entry.work.allCreators,
+                    genres: entry.work.genres,
+                    tags: entry.work.tags,
+                    episodeTitles: epTitles
+                ) != nil {
+                    remoteMatchedBySource[entry.sourceID, default: 0] += 1
+                }
+            }
+            let suspectDumpSources: Set<SourceID> = Set(
+                remoteCountBySource.compactMap { (sid, count) in
+                    (count >= 14 && (remoteMatchedBySource[sid] ?? 0) == 0) ? sid : nil
+                }
+            )
+
             for pair in session.localResults {
                 consider(sourceID: pair.0, item: pair.1.primaryItem, work: pair.1, isRemoteOnly: false)
             }
-            for entry in session.remoteResults {
+            for entry in session.remoteResults where !suspectDumpSources.contains(entry.sourceID) {
                 consider(sourceID: entry.sourceID, item: entry.item, work: entry.work, isRemoteOnly: true)
             }
             return byCanonical.values.sorted { lhs, rhs in
@@ -9257,12 +9379,13 @@ struct VaultView: View {
                     initialKind: kind,
                     initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
                 )
-            case .creator(let name, let role, let kind, let sourceIDRaw):
+            case .creator(let name, let role, let kind, let sourceIDRaw, let upstreamID):
                 CreatorExploreView(
                     creatorName: name,
                     role: role,
                     initialKind: kind,
-                    initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
+                    initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:)),
+                    initialUpstreamID: upstreamID
                 )
             }
         }
@@ -10375,12 +10498,13 @@ struct RecentsView: View {
                 initialKind: kind,
                 initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
             )
-        case .creator(let name, let role, let kind, let sourceIDRaw):
+        case .creator(let name, let role, let kind, let sourceIDRaw, let upstreamID):
             CreatorExploreView(
                 creatorName: name,
                 role: role,
                 initialKind: kind,
-                initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
+                initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:)),
+                initialUpstreamID: upstreamID
             )
         }
     }

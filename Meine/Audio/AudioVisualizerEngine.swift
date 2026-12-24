@@ -28,6 +28,7 @@ enum AudioVisualizerPreset: String, CaseIterable, Identifiable, Codable, Sendabl
     case blackHole
     case orbitRings
     case classicVU
+    case paperCut
 
     var id: String { rawValue }
 
@@ -57,6 +58,7 @@ enum AudioVisualizerPreset: String, CaseIterable, Identifiable, Codable, Sendabl
         case .blackHole: return "Hố đen vũ trụ"
         case .orbitRings: return "Quỹ đạo hành tinh"
         case .classicVU: return "Đồng hồ VU cổ điển"
+        case .paperCut: return "Giấy cắt Paper Cut"
         }
     }
 
@@ -86,6 +88,7 @@ enum AudioVisualizerPreset: String, CaseIterable, Identifiable, Codable, Sendabl
         case .blackHole: return "circle.circle.fill"
         case .orbitRings: return "globe.americas.fill"
         case .classicVU: return "gauge.with.needle.fill"
+        case .paperCut: return "square.stack.3d.up.fill"
         }
     }
 
@@ -93,7 +96,7 @@ enum AudioVisualizerPreset: String, CaseIterable, Identifiable, Codable, Sendabl
         switch self {
         case .audioTunnel, .cyberColumns, .sonarRadar, .laserOscilloscope:
             return .neonCyber
-        case .mirrorHorizon, .solarHalo, .duneWaves, .bassFireworks:
+        case .mirrorHorizon, .solarHalo, .duneWaves, .bassFireworks, .paperCut:
             return .warmSunset
         case .auroraRibbon, .liquidEQ, .dnaHelix, .harmonicSilk:
             return .aurora
@@ -115,7 +118,7 @@ enum AudioVisualizerPreset: String, CaseIterable, Identifiable, Codable, Sendabl
             return 0
         case .prismBars, .mirrorHorizon, .cyberColumns:
             return 1
-        case .neonSkyline, .auroraRibbon, .pulseRings, .duneWaves, .bassFireworks:
+        case .neonSkyline, .auroraRibbon, .pulseRings, .duneWaves, .bassFireworks, .paperCut:
             return 2
         case .liquidEQ, .dnaHelix, .harmonicSilk:
             return 3
@@ -135,12 +138,12 @@ enum AudioVisualizerPreset: String, CaseIterable, Identifiable, Codable, Sendabl
             return 0.74
         case .neonSkyline, .laserOscilloscope, .dnaHelix, .pulseRings, .nebulaParticles, .cyberColumns, .orbitRings, .duneWaves, .sonarRadar:
             return 0.62
-        case .matrixLED, .vinylSpectrum, .classicVU:
-            return 0.36
+        case .matrixLED, .vinylSpectrum, .classicVU, .paperCut:
+            return 0.38
         }
     }
 
-    /// Subtle GPU anamorphic micro-prism edge dispersion (0 on hardware dials for crisp typography).
+    /// Subtle GPU anamorphic micro-prism edge dispersion (0 on hardware dials & Paper Cut for razor-crisp edges).
     var gpuChromaSplit: Float {
         switch self {
         case .audioTunnel, .prismBars, .mirrorHorizon, .lissajousCurve, .crystalShards, .cyberColumns, .blackHole:
@@ -149,7 +152,7 @@ enum AudioVisualizerPreset: String, CaseIterable, Identifiable, Codable, Sendabl
             return 0.48
         case .laserOscilloscope, .pulseRings, .duneWaves, .sonarRadar:
             return 0.32
-        case .matrixLED, .vinylSpectrum, .classicVU:
+        case .matrixLED, .vinylSpectrum, .classicVU, .paperCut:
             return 0.0
         }
     }
@@ -332,6 +335,14 @@ enum AudioVisualizerPreset: String, CaseIterable, Identifiable, Codable, Sendabl
                 highlight: "#FFF6DB",
                 bg: ("#0E0B08", "#1B140C", "#090705"),
                 glow: ("#F5C451", "#D97724")
+            )
+        case .paperCut:
+            // Curated tactile 300gsm shadowbox cardstock palette: warm ivory-peach -> coral terracotta -> dusky rose -> sage teal -> midnight indigo
+            base = ResolvedVisualizerColors(
+                stops: ("#FFE7C4", "#F2A07B", "#C86B6B", "#507D82", "#1E2D45"),
+                highlight: "#FFF7E6",
+                bg: ("#17223B", "#2A3656", "#0D1526"),
+                glow: ("#FFD8A8", "#E07A5F")
             )
         }
         return base.harmonized(withArtworkAccent: accentColors.first, amount: 0.11)
@@ -1780,10 +1791,12 @@ private enum AudioVisualizerRenderer {
             drawOrbitRings(context: &context, size: size, state: state, colors: colors, allowGlow: allowGlow)
         case .classicVU:
             drawClassicVU(context: &context, size: size, state: state, colors: colors, allowGlow: allowGlow)
+        case .paperCut:
+            drawPaperCut(context: &context, size: size, state: state, colors: colors, allowGlow: allowGlow)
         }
 
         // Clean, restrained OLED optical framing vignette when rendering standalone without GPU atmosphere vignette
-        if drawBackdropBase && preset != .classicVU && preset != .matrixLED {
+        if drawBackdropBase && preset != .classicVU && preset != .matrixLED && preset != .paperCut {
             drawSpatialCohesionForeground(
                 context: &context,
                 size: size,
@@ -5668,6 +5681,84 @@ private enum AudioVisualizerRenderer {
             strokeNeon(context: &layer, path: needle, color: needleColor, lineWidth: 2.1, allowGlow: allowGlow, whiteCore: 0.92)
         }
     }
+
+    // MARK: 24. Layered 3D Paper Cut Diorama (Canvas Fallback)
+
+    private static func drawPaperCut(
+        context: inout GraphicsContext,
+        size: CGSize,
+        state: AudioVisualizerRuntimeState,
+        colors: ResolvedVisualizerColors,
+        allowGlow: Bool
+    ) {
+        let w = size.width
+        let h = size.height
+        let t = Double(state.phase)
+        let bass = Double(state.bass)
+        let mid = Double(state.mid)
+        let treble = Double(state.treble)
+        let beat = Double(state.beatFlash)
+
+        // 1. Warm backlit sky lightbox gradient
+        let skyRect = CGRect(origin: .zero, size: size)
+        context.fill(
+            Path(skyRect),
+            with: .linearGradient(
+                Gradient(colors: [colors.bgTop, colors.bgMid, colors.stop(0.1)]),
+                startPoint: CGPoint(x: w * 0.5, y: 0),
+                endPoint: CGPoint(x: w * 0.5, y: h * 0.72)
+            )
+        )
+
+        // 2. Backlit Sun / Moon Medallion + 3 concentric cut-paper rings
+        let sunCenter = CGPoint(x: w * 0.5, y: h * 0.28 + CGFloat(bass * 6.0))
+        let baseR = min(w, h) * CGFloat(0.11 + bass * 0.02 + beat * 0.01)
+        for r in stride(from: 3, through: 1, by: -1) {
+            let rr = baseR + CGFloat(r) * min(w, h) * 0.042
+            let ringRect = CGRect(x: sunCenter.x - rr, y: sunCenter.y - rr, width: rr * 2, height: rr * 2)
+            context.fill(Path(ellipseIn: ringRect), with: .color(colors.highlight.opacity(0.08 + Double(3 - r) * 0.04)))
+            context.stroke(Path(ellipseIn: ringRect), with: .color(colors.highlight.opacity(0.24)), lineWidth: 1.2)
+        }
+        let sunRect = CGRect(x: sunCenter.x - baseR, y: sunCenter.y - baseR, width: baseR * 2, height: baseR * 2)
+        context.fill(Path(ellipseIn: sunRect), with: .color(colors.highlight.opacity(0.95)))
+
+        // 3. Six stacked cut-paper ridge layers with cast drop shadows & sunlit bevel edges
+        let layerStops: [Double] = [0.05, 0.25, 0.45, 0.65, 0.84, 1.0]
+        let steps = 42
+        for i in 0..<6 {
+            let fi = Double(i)
+            let baseY = h * CGFloat(0.45 + fi * 0.088)
+            var ridgePath = Path()
+            ridgePath.move(to: CGPoint(x: -4, y: h + 4))
+            var topEdge = Path()
+            for s in 0...steps {
+                let u = Double(s) / Double(steps)
+                let x = CGFloat(u) * w
+                let sym = abs(u - 0.5) * 1.9
+                let bin = min(state.bins.count - 1, max(0, Int((max(0.04, 0.62 - fi * 0.10) + sym * 0.30) * Double(state.bins.count - 1))))
+                let spec = state.bins.isEmpty ? 0.2 : Double(state.bins[bin])
+                let bell = 0.42 + 0.58 * exp(-pow((u - 0.5) * 2.3, 2.0))
+                let drift = t * (0.18 + fi * 0.05) * (i.isMultiple(of: 2) ? 1.0 : -1.0)
+                let hill = sin(u * .pi * (1.7 + fi * 0.35) + fi * 1.7 + drift) * 14.0
+                    + cos(u * .pi * (3.3 + fi * 0.4) - fi * 2.1 + drift * 0.6) * 7.0
+                let lift = (spec * 28.0 + (i < 2 ? treble : (i < 4 ? mid : bass)) * 12.0) * bell
+                let y = baseY - CGFloat(hill + lift)
+                let pt = CGPoint(x: x, y: y)
+                ridgePath.addLine(to: pt)
+                if s == 0 { topEdge.move(to: pt) } else { topEdge.addLine(to: pt) }
+            }
+            ridgePath.addLine(to: CGPoint(x: w + 4, y: h + 4))
+            ridgePath.closeSubpath()
+
+            // Cast shadow onto rear paper layer
+            context.drawLayer { shadowLayer in
+                shadowLayer.addFilter(.shadow(color: .black.opacity(0.42), radius: 10 + CGFloat(i) * 1.5, x: 0, y: -4))
+                shadowLayer.fill(ridgePath, with: .color(colors.stop(layerStops[i]).opacity(0.96 - fi * 0.03)))
+            }
+            // Crisp backlit cardstock cut rim
+            context.stroke(topEdge, with: .color(colors.highlight.opacity(0.32 - fi * 0.035)), lineWidth: 1.4)
+        }
+    }
 }
 
 // MARK: - OLED Full-Screen Audio Visualizer Experience
@@ -5902,7 +5993,7 @@ struct AudioVisualizerFullScreenView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "square.grid.2x2.fill")
                             .font(.system(size: 11, weight: .bold))
-                        Text("24")
+                        Text("\(AudioVisualizerPreset.allCases.count)")
                             .font(.system(size: 13, weight: .bold, design: .rounded))
                             .monospacedDigit()
                     }
@@ -5916,7 +6007,7 @@ struct AudioVisualizerFullScreenView: View {
                     )
                 }
                 .buttonStyle(TactileCardButtonStyle(pressScale: 0.94))
-                .accessibilityLabel("Chọn trong 24 hiệu ứng sóng nhạc")
+                .accessibilityLabel("Chọn trong \(AudioVisualizerPreset.allCases.count) hiệu ứng sóng nhạc")
 
                 // Close Button
                 Button {
@@ -6315,7 +6406,7 @@ struct AudioVisualizerGridPickerSheet: View {
                 .padding(16)
             }
             .background(Color(hex: "#080A10").ignoresSafeArea())
-            .navigationTitle("24 Hiệu ứng sóng nhạc")
+            .navigationTitle("\(AudioVisualizerPreset.allCases.count) Hiệu ứng sóng nhạc")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

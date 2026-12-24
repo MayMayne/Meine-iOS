@@ -118,7 +118,7 @@ enum MangaSourceFontSignature: String, CaseIterable, Identifiable, Codable, Hash
             }
             return .floatingLight
         }
-        if shape == .spiky || role == .shout {
+        if shape == .spiky {
             return .shoutBrush
         }
         if shape == .rectBox || role == .narration {
@@ -130,7 +130,7 @@ enum MangaSourceFontSignature: String, CaseIterable, Identifiable, Codable, Hash
         if profile?.isItalic == true {
             return .dialogueItalic
         }
-        if profile?.weight == .bold || profile?.weight == .heavy {
+        if profile?.weight == .bold || profile?.weight == .heavy || role == .shout {
             return .dialogueBold
         }
         return .dialogueHand
@@ -440,15 +440,16 @@ enum CustomFontManager {
                       let inspected = inspectFontFile(at: url) else {
                     continue
                 }
+                let resolvedPS = spec.postScriptName.isEmpty ? inspected.postScriptName : spec.postScriptName
                 let rec = CustomFontRecord(
                     displayName: spec.displayName,
-                    postScriptName: inspected.postScriptName,
+                    postScriptName: resolvedPS,
                     fileName: spec.fileName,
                     vietnameseCoverage: inspected.vietnameseCoverage,
                     supportsVietnamese: inspected.supportsVietnamese,
                     isBundled: true,
                     suggestedRole: spec.role,
-                    isAllCapsOnly: inspected.isAllCapsOnly,
+                    isAllCapsOnly: spec.visualProfile.isAllCaps,
                     uppercaseCoverage: inspected.uppercaseCoverage,
                     packTag: spec.packTag
                 )

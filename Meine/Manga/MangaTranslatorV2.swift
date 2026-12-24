@@ -2816,7 +2816,7 @@ enum MangaCleanerV2 {
                 var iHead = 0
                 var borderTouch = 0
                 var leaked = false
-                let maxFill = min(totalPx, Int(Double(ocrArea) * 4.4))
+                let maxFill = min(totalPx, Int(Double(ocrArea) * 2.15))
                 while iHead < intQ.count {
                     let cur = intQ[iHead]
                     iHead += 1
@@ -2847,34 +2847,26 @@ enum MangaCleanerV2 {
                     }
                 }
 
-                let useCleanInterior = !leaked && !intQ.isEmpty && (style != .tightTextFit || intQ.count <= Int(Double(ocrArea) * 2.8))
+                let useCleanInterior = !leaked && !intQ.isEmpty && (style != .tightTextFit || intQ.count <= Int(Double(ocrArea) * 2.15))
                 if useCleanInterior {
-                    // Clean the entire strictly enclosed balloon interior (erases 100% of original text + missed short words, 0% border bleed!)
+                    // Clean the strictly enclosed balloon interior without spilling past walls
                     outputMask = interior
-                    // Also erase any faint glyph stroke directly inside coreText that wasn't part of outerWall
-                    for y in 0..<ph {
-                        for x in 0..<pw {
-                            let idx = y * pw + x
-                            if coreText[idx] && !outerWall[idx] && !exterior[idx] {
-                                outputMask[idx] = true
-                            }
-                        }
-                    }
                 } else {
-                    // Open-border / tight-text fallback: paint ONLY wall-guarded per-line boxes + 3px descender stroke continuation
+                    // Minimalist color-matched per-line cover: cover every line rect (+expandPx) cleanly,
+                    // only respecting `wallGuard` STRICTLY OUTSIDE `coreText` so open-edge bubbles never leak original letters!
                     var edgeStrokeQ: [(idx: Int, dist: Int)] = []
                     for lr in activeLines {
                         let lb = localBox(lr, expand: expandPx)
                         let rx = max(1, (lb.x1 - lb.x0) / 8)
                         let ry = max(1, (lb.y1 - lb.y0) / 4)
-                        let cornerR = Double(min(rx, ry, expandPx + 3))
+                        let cornerR = Double(min(rx, ry, expandPx + 2))
                         for y in lb.y0...lb.y1 {
                             for x in lb.x0...lb.x1 {
                                 let idx = y * pw + x
-                                if wallGuard[idx] || exterior[idx] { continue }
+                                if !coreText[idx] && (wallGuard[idx] || exterior[idx]) { continue }
                                 let dx = max(0.0, max(Double(lb.x0) + cornerR - Double(x), Double(x) - (Double(lb.x1) - cornerR)))
                                 let dy = max(0.0, max(Double(lb.y0) + cornerR - Double(y), Double(y) - (Double(lb.y1) - cornerR)))
-                                if cornerR > 1 && (dx * dx + dy * dy) > cornerR * cornerR { continue }
+                                if !coreText[idx] && cornerR > 1 && (dx * dx + dy * dy) > cornerR * cornerR { continue }
                                 outputMask[idx] = true
                                 if (x == lb.x0 || x == lb.x1 || y == lb.y0 || y == lb.y1) && abs(luma[idx] - paperLum) > 0.14 {
                                     edgeStrokeQ.append((idx, 0))
@@ -2882,12 +2874,12 @@ enum MangaCleanerV2 {
                             }
                         }
                     }
-                    // Also erase interior dark glyph components fully enclosed within `ocrBox + 4px` (catches missed words inside open bubbles without crossing walls!)
-                    let innerSearch = localBox(unionNorm, expand: expandPx + 2)
+                    // Also erase interior dark glyph components enclosed within `ocrBox + 2px`
+                    let innerSearch = localBox(unionNorm, expand: max(2, expandPx))
                     for y in innerSearch.y0...innerSearch.y1 {
                         for x in innerSearch.x0...innerSearch.x1 {
                             let idx = y * pw + x
-                            if !outputMask[idx] && !wallGuard[idx] && !exterior[idx] && abs(luma[idx] - paperLum) > 0.18 {
+                            if !outputMask[idx] && (coreText[idx] || (!wallGuard[idx] && !exterior[idx])) && abs(luma[idx] - paperLum) > 0.16 {
                                 outputMask[idx] = true
                                 edgeStrokeQ.append((idx, 0))
                             }
@@ -2906,11 +2898,22 @@ enum MangaCleanerV2 {
                             cy > 0 ? cur - pw : -1,
                             cy + 1 < ph ? cur + pw : -1
                         ]
-                        for n in nbs where n >= 0 && !outputMask[n] && !wallGuard[n] && !exterior[n] {
+                        for n in nbs where n >= 0 && !outputMask[n] && !wallGuard[n] {
                             if abs(luma[n] - paperLum) > 0.13 {
                                 outputMask[n] = true
                                 edgeStrokeQ.append((n, d + 1))
                             }
+                        }
+                    }
+                }
+
+                // Unconditional 100% Core-Text Coverage Guarantee: every detected OCR line (+1px halo)
+                // MUST be painted with the matched bubble background color so original letters NEVER show under Vietnamese!
+                for lr in activeLines {
+                    let guaranteed = localBox(lr, expand: 1)
+                    for y in guaranteed.y0...guaranteed.y1 {
+                        for x in guaranteed.x0...guaranteed.x1 {
+                            outputMask[y * pw + x] = true
                         }
                     }
                 }
@@ -3335,13 +3338,13 @@ enum MangaCoreTextTypesetterV2 {
                 return
             }
             let strokePad: CGFloat = {
-                if outlineStyle == .comicStroke { return 4.0 }
-                return outlineStyle == .none ? 0.0 : 2.0
+                if outlineStyle == .comicStroke { return 3.0 }
+                return outlineStyle == .none ? 0.0 : 1.5
             }()
-            let basePadX: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 8 : 6
-            let basePadY: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 6 : 4
-            let pX = min(basePadX, rawW * 0.14) + strokePad
-            let pY = min(basePadY, rawH * 0.16) + strokePad
+            let basePadX: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 4 : 3
+            let basePadY: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 3 : 2
+            let pX = min(basePadX, rawW * 0.08) + strokePad
+            let pY = min(basePadY, rawH * 0.10) + strokePad
             let iW = max(18, rawW - pX)
             let iH = max(14, rawH - pY)
             self.padX = pX
@@ -3550,7 +3553,7 @@ enum MangaCoreTextTypesetterV2 {
             }
             // Strict cluster-wide uniform lock: every member in the cluster renders at the EXACT same `minFitted`
             // size so smaller boxes never shrink independently while adjacent boxes stay oversized!
-            let locked = max(7.0, minFitted)
+            let locked = max(9.5, minFitted)
             let style = ClusterUniformStyle(
                 lockedFontSize: locked,
                 unifiedPostScriptName: majorityPS,
@@ -3564,56 +3567,31 @@ enum MangaCoreTextTypesetterV2 {
         return out
     }
 
-    /// Computes a consistent target font size closely matching the original manga lettering scale & page baseline
-    /// so short bubbles never jump to giant sizes while adjacent dialogue stays tiny.
+    /// Computes a consistent target font size tightly anchored to the page baseline so adjacent bubbles
+    /// stay visually uniform without giant/tiny size jumps.
     static func desiredFontSize(
         for bubble: TranslatedBubble,
         pageBase: CGFloat
     ) -> CGFloat {
-        let rel = CGFloat(min(1.16, max(0.88, bubble.originalRelativeScale ?? 1.0)))
+        let rel = CGFloat(min(1.10, max(0.90, bubble.originalRelativeScale ?? 1.0)))
         let roleMul: CGFloat = {
             switch bubble.role {
-            case .shout: return 1.14
-            case .horror: return 1.05
-            case .narration: return 0.96
-            case .thought: return 0.95
-            case .cute: return 0.96
-            case .system: return 0.94
-            case .dialogue: return 1.0
-            case .sfx: return 1.08
+            case .shout: return 1.08
+            case .sfx: return 1.06
+            case .horror: return 1.03
+            case .dialogue, .narration, .thought, .cute, .system: return 1.0
             }
         }()
-        return min(20.5, max(9.5, pageBase * rel * roleMul))
+        return min(19.0, max(10.0, pageBase * rel * roleMul))
     }
 
-    /// Builds a CoreText framing CGPath matching the true speech balloon geometry (oval/cloud/spiky taper top & bottom edges!).
+    /// Uses a clean rectangular CoreText frame path matching the exact original text bounding box
+    /// so narrow vertical boxes never suffer octagon taper cramping or sudden font shrinkage.
     static func framePath(
         for rect: CGRect,
         shape: MangaBubbleShape
     ) -> CGPath {
-        switch shape {
-        case .oval, .cloud, .spiky:
-            // Very short single-line boxes should NOT lose top/bottom width to octagon taper!
-            if rect.height <= 30 || rect.height <= rect.width * 0.42 {
-                return CGPath(rect: rect, transform: nil)
-            }
-            let path = CGMutablePath()
-            let insetX = rect.width * (shape == .spiky ? 0.11 : 0.085)
-            let taperY = rect.height * 0.18
-            let minX = rect.minX, maxX = rect.maxX, minY = rect.minY, maxY = rect.maxY
-            path.move(to: CGPoint(x: minX + insetX, y: minY))
-            path.addLine(to: CGPoint(x: maxX - insetX, y: minY))
-            path.addLine(to: CGPoint(x: maxX, y: minY + taperY))
-            path.addLine(to: CGPoint(x: maxX, y: maxY - taperY))
-            path.addLine(to: CGPoint(x: maxX - insetX, y: maxY))
-            path.addLine(to: CGPoint(x: minX + insetX, y: maxY))
-            path.addLine(to: CGPoint(x: minX, y: maxY - taperY))
-            path.addLine(to: CGPoint(x: minX, y: minY + taperY))
-            path.closeSubpath()
-            return path
-        case .roundedRect, .rectBox, .floating:
-            return CGPath(rect: rect, transform: nil)
-        }
+        CGPath(rect: rect, transform: nil)
     }
 
     private static func isNonCJKLetter(_ scalar: UnicodeScalar) -> Bool {

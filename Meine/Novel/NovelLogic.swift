@@ -615,13 +615,16 @@ enum SSMLDialogueParser {
     static func parse(_ paragraph: String, phoneticRules: [PhoneticRule] = []) -> [TTSSegment] {
         let rewritten = PhoneticMiddleware.rewrite(paragraph, customRules: phoneticRules)
         guard let regex = dialogueQuoteRegex else {
-            return [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.25)]
+            return [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.08)]
         }
 
         let ns = rewritten as NSString
-        let matches = regex.matches(in: rewritten, range: NSRange(location: 0, length: ns.length))
+        let allMatches = regex.matches(in: rewritten, range: NSRange(location: 0, length: ns.length))
+        let matches = allMatches.filter { m in
+            ns.substring(with: m.range).trimmingCharacters(in: quoteTrimCharacters).count >= 28
+        }
         guard !matches.isEmpty else {
-            return [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.28)]
+            return [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.09)]
         }
 
         var segments: [TTSSegment] = []
@@ -631,23 +634,23 @@ enum SSMLDialogueParser {
                 let narration = ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !narration.isEmpty {
-                    segments.append(TTSSegment(text: narration, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.22))
+                    segments.append(TTSSegment(text: narration, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.06))
                 }
             }
             let quote = ns.substring(with: match.range)
                 .trimmingCharacters(in: quoteTrimCharacters)
             if !quote.isEmpty {
-                segments.append(TTSSegment(text: quote, isDialogue: true, pitchMultiplier: 1.12, rateMultiplier: 0.90, postDelay: 0.32))
+                segments.append(TTSSegment(text: quote, isDialogue: true, pitchMultiplier: 1.08, rateMultiplier: 0.94, postDelay: 0.11))
             }
             cursor = match.range.location + match.range.length
         }
         if cursor < ns.length {
             let tail = ns.substring(from: cursor).trimmingCharacters(in: .whitespacesAndNewlines)
             if !tail.isEmpty {
-                segments.append(TTSSegment(text: tail, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.28))
+                segments.append(TTSSegment(text: tail, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.09))
             }
         }
-        return segments.isEmpty ? [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.25)] : segments
+        return segments.isEmpty ? [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.08)] : segments
     }
 }
 

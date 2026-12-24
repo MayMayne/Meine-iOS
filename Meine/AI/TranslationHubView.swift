@@ -292,9 +292,12 @@ struct TranslationHubView: View {
                     Text(job.title)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    Text("\(job.kind.displayName) · \(job.completedUnits)/\(job.totalUnits) \(job.kind.unitLabel)")
+                    Text(job.kind == .manga && !job.subtitle.isEmpty
+                         ? "\(job.subtitle) · \(job.completedUnits)/\(job.totalUnits) \(job.effectiveUnitLabel)"
+                         : "\(job.kind.displayName) · \(job.completedUnits)/\(job.totalUnits) \(job.effectiveUnitLabel)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 Spacer()
@@ -389,7 +392,7 @@ struct TranslationHubView: View {
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
-                                    Text("\(job.kind.displayName) · \(job.totalUnits) \(job.kind.unitLabel) · \(job.targetLanguage)")
+                                    Text("\(job.kind.displayName) · \(job.totalUnits) \(job.effectiveUnitLabel) · \(job.targetLanguage)")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -664,6 +667,94 @@ private struct TranslationHubEnqueueSheet: View {
     }
 
     private func enqueueFromVaultRecord(_ record: VaultRecord) {
+        if selectedKind == .manga {
+            let appModel = app
+            let batchLimit = max(1, hub.defaultNovelBatchCount)
+            appModel.showHUD("Đang chuẩn bị chương cho \"\(record.title)\"…")
+            Task { @MainActor in
+                var seedItem = appModel.item(sourceID: record.sourceID, itemID: record.itemID)
+                if var item = seedItem {
+                    if let recURL = record.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !recURL.isEmpty,
+                       (item.workDetailURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                        item.workDetailURL = recURL
+                    }
+                    if let recSID = record.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !recSID.isEmpty,
+                       (item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                        item.seriesID = recSID
+                    }
+                    seedItem = item
+                }
+
+                let seriesID = record.seriesID ?? seedItem?.seriesID ?? record.itemID
+                var chapters = appModel.hydratedEpisodes(forSeriesID: seriesID, sourceID: record.sourceID)
+                if chapters.count <= 1, let seed = seedItem {
+                    let catalog = appModel.source(byID: record.sourceID)?.catalog ?? [seed]
+                    let localResolved = MangaSeriesResolver.resolveChapters(for: seed, in: catalog)
+                    if localResolved.count > chapters.count {
+                        chapters = localResolved
+                    }
+                    if chapters.count <= 1 && seed.localArchivePath == nil {
+                        let fetched = await appModel.ensureSeriesEpisodesHydrated(for: seed, sourceID: record.sourceID)
+                        if !fetched.isEmpty {
+                            chapters = fetched
+                        }
+                    }
+                }
+                if chapters.isEmpty, let seed = seedItem {
+                    chapters = [seed]
+                }
+                guard !chapters.isEmpty else {
+                    appModel.showHUD("Không tìm thấy chương truyện để dịch cho \"\(record.title)\"")
+                    return
+                }
+
+                let startIdx = chapters.firstIndex(where: { $0.id == record.itemID }) ?? 0
+                let selectedSlice = Array(chapters.enumerated().dropFirst(startIdx).prefix(batchLimit))
+                let seriesTitle = seedItem?.seriesTitle ?? record.title
+                let specs = selectedSlice.map { idx, chap in
+                    MangaTranslationChapterSpec(
+                        chapterIndex: idx,
+                        item: chap,
+                        seriesTitle: chap.seriesTitle ?? seriesTitle
+                    )
+                }
+
+                let settings = appModel.mangaTranslationSettings
+                let fontHints = appModel.customFonts
+                    .filter { $0.supportsVietnamese }
+                    .prefix(12)
+                    .map { MangaFontHintDTO(id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
+
+                hub.registerGatewayConfigProvider { [weak appModel] in appModel?.aiConfig ?? .empty }
+                hub.registerAsyncAIConfigProvider { [weak appModel] in await appModel?.ensureFreshActiveAIConfig() ?? .empty }
+                hub.registerSourceProvider { [weak appModel] sid in appModel?.source(byID: sid) }
+
+                _ = hub.enqueueMangaChapters(
+                    sourceID: record.sourceID,
+                    seriesTitle: seriesTitle,
+                    chapters: specs,
+                    initialPageCount: specs.first?.item.pageURLs.count ?? 0,
+                    startPageIndex: 0,
+                    targetLanguage: MangaTargetLanguage.forCode(settings.targetLanguageCode),
+                    backend: MangaTranslateBackend(rawValue: settings.backendRaw) ?? .aiGateway,
+                    ocrSpeed: MangaOCRSpeed(rawValue: settings.ocrSpeedRaw) ?? .accurate,
+                    sourceLanguage: settings.sourceLanguage,
+                    autoCrop: false,
+                    isRTLPage: false,
+                    preferLocalOnDeviceAI: UserDefaults.standard.bool(forKey: "meine.manga.preferLocalOnDeviceAI"),
+                    storyContext: appModel.context(for: "manga|\(seriesTitle.lowercased())"),
+                    customFontHints: fontHints,
+                    colabOCRServerURL: settings.colabOCRServerURL,
+                    maskStyle: settings.maskStyle,
+                    maskBorderPaddingPx: settings.maskBorderPaddingPx
+                )
+                appModel.showHUD("Đang dịch nền \(specs.count) chương \"\(seriesTitle)\"")
+            }
+            return
+        }
+
         _ = hub.enqueueJob(
             kind: selectedKind,
             title: record.title,

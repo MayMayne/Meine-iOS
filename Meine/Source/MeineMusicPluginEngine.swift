@@ -251,6 +251,7 @@ struct MeineResolvedLyricCandidate: Identifiable, Hashable, Sendable {
     var hasTranslation: Bool
     var priority: Int
     var matchScore: Double = 95.0
+    var durationDiff: Double? = nil
 }
 
 // MARK: - Meine Music Repo Parser (Meine Repo, MusicFree plugins.json, NuclearPlayer, Raw .js)
@@ -587,20 +588,16 @@ private final class MusicHTTPResponseBox: @unchecked Sendable {
 }
 
 private enum MusicPluginHTTPBridge {
-    static let defaultSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieStorage = nil
-        cfg.urlCache = nil
-        cfg.httpMaximumConnectionsPerHost = 12
-        cfg.waitsForConnectivity = false
-        cfg.timeoutIntervalForRequest = 12
-        cfg.timeoutIntervalForResource = 16
-        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
-        return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
+    private static let sessionLock = NSLock()
+    private static var _defaultSession: URLSession?
+    private static var _noRedirectSession: URLSession?
+    private static let routingRegistered: Void = {
+        MeineNetworkRoutingManager.shared.registerSessionRebuildHandler {
+            rebuildSessions()
+        }
     }()
 
-    static let noRedirectSession: URLSession = {
+    private static func makeSession(delegate: URLSessionDelegate) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies = false
         cfg.httpCookieStorage = nil
@@ -610,8 +607,40 @@ private enum MusicPluginHTTPBridge {
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 16
         MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
-        return URLSession(configuration: cfg, delegate: MusicNoRedirectDelegate.shared, delegateQueue: nil)
-    }()
+        return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    }
+
+    static func rebuildSessions() {
+        let retired: [URLSession] = sessionLock.withLock {
+            let old = [_defaultSession, _noRedirectSession].compactMap { $0 }
+            _defaultSession = nil
+            _noRedirectSession = nil
+            return old
+        }
+        for s in retired {
+            MeineNetwork.retireSessionGracefully(s)
+        }
+    }
+
+    static var defaultSession: URLSession {
+        _ = routingRegistered
+        return sessionLock.withLock {
+            if let existing = _defaultSession { return existing }
+            let created = makeSession(delegate: SafeRedirectDelegate.shared)
+            _defaultSession = created
+            return created
+        }
+    }
+
+    static var noRedirectSession: URLSession {
+        _ = routingRegistered
+        return sessionLock.withLock {
+            if let existing = _noRedirectSession { return existing }
+            let created = makeSession(delegate: MusicNoRedirectDelegate.shared)
+            _noRedirectSession = created
+            return created
+        }
+    }
 
     /// Synchronous HTTP request executed strictly on background plugin serial queues (NEVER on Swift cooperative pool or MainActor).
     static func performSync(
@@ -3479,7 +3508,7 @@ enum MeineNativeMusicEngine {
         req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         let encoded = formURLEncoded(query)
         req.httpBody = "s=\(encoded)&type=1&offset=\(offset)&limit=\(limit)".data(using: .utf8)
-        guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+        guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
               let songs = JSONValue.decodeFast(from: data)?["result"]?["songs"]?.array else { return [] }
         return songs.compactMap { row -> NetEaseRawSong? in
@@ -3507,7 +3536,7 @@ enum MeineNativeMusicEngine {
             req.timeoutInterval = 10
             req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
             req.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
-            if let (data, _) = try? await MeineNetwork.apiSession.data(for: req),
+            if let (data, _) = try? await MeineNetwork.fetchLyricsData(for: req),
                let tracks = JSONValue.decodeFast(from: data)?["result"]?["tracks"]?.array {
                 let start = max(0, (page - 1) * 25)
                 let slice = tracks.dropFirst(start).prefix(25)
@@ -3567,8 +3596,8 @@ enum MeineNativeMusicEngine {
         private let lock = NSLock()
         private var states: [String: State] = [:]
         private let hardStatusCodes: Set<Int> = [401, 402, 403, 410, 451]
-        private let softCooldownSeconds: TimeInterval = 180
-        private let hardCooldownSeconds: TimeInterval = 1800
+        private let softCooldownSeconds: TimeInterval = 45
+        private let hardCooldownSeconds: TimeInterval = 600
 
         func shouldAllow(_ key: String, now: Date = Date()) -> Bool {
             lock.lock()
@@ -3588,9 +3617,11 @@ enum MeineNativeMusicEngine {
             var st = states[key] ?? State()
             st.consecutiveFailures += 1
             if hardStatusCodes.contains(statusCode) {
-                st.openUntil = now.addingTimeInterval(hardCooldownSeconds)
-            } else if statusCode >= 500 || statusCode == 429 {
                 if st.consecutiveFailures >= 2 {
+                    st.openUntil = now.addingTimeInterval(hardCooldownSeconds)
+                }
+            } else if statusCode >= 500 || statusCode == 429 {
+                if st.consecutiveFailures >= 3 {
                     st.openUntil = now.addingTimeInterval(softCooldownSeconds)
                 }
             }
@@ -3602,7 +3633,7 @@ enum MeineNativeMusicEngine {
             defer { lock.unlock() }
             var st = states[key] ?? State()
             st.consecutiveFailures += 1
-            if st.consecutiveFailures >= 2 {
+            if st.consecutiveFailures >= 3 {
                 st.openUntil = now.addingTimeInterval(softCooldownSeconds)
             }
             states[key] = st
@@ -3691,7 +3722,7 @@ enum MeineNativeMusicEngine {
         comps.queryItems = q
         guard let url = comps.url else { return [] }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 4.5
+        req.timeoutInterval = 6.2
         req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
@@ -3815,7 +3846,7 @@ enum MeineNativeMusicEngine {
         }
         guard let url = comps.url else { return [] }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 4.8
+        req.timeoutInterval = 6.2
         req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
@@ -3883,7 +3914,7 @@ enum MeineNativeMusicEngine {
         let encT = cleanTitle.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanTitle
         guard let url = URL(string: "https://api.lyrics.ovh/v1/\(encA)/\(encT)") else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 4.2
+        req.timeoutInterval = 6.2
         req.setValue("Meine/5.62 (iOS)", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
@@ -3935,7 +3966,7 @@ enum MeineNativeMusicEngine {
             ]
             guard let searchURL = comps.url else { return nil }
             var sReq = URLRequest(url: searchURL)
-            sReq.timeoutInterval = 4.0
+            sReq.timeoutInterval = 6.2
             guard let (sData, sResp) = try? await MeineNetwork.fetchLyricsData(for: sReq),
                   (200..<300).contains((sResp as? HTTPURLResponse)?.statusCode ?? 0),
                   let results = JSONValue.decodeFast(from: sData)?["results"]?.array,
@@ -3972,7 +4003,7 @@ enum MeineNativeMusicEngine {
         var pStatus: Int = 0
         for attempt in 0..<2 {
             var req = URLRequest(url: pURL)
-            req.timeoutInterval = 4.2
+            req.timeoutInterval = 6.2
             req.setValue("MeineiOS/5.56", forHTTPHeaderField: "User-Agent")
             guard let (d, r) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = r as? HTTPURLResponse else {
@@ -4257,7 +4288,7 @@ enum MeineNativeMusicEngine {
             comps.queryItems = q
             guard let url = comps.url else { continue }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 4.0
+            req.timeoutInterval = 6.2
             req.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
             guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = resp as? HTTPURLResponse else {
@@ -4336,7 +4367,7 @@ enum MeineNativeMusicEngine {
             comps.queryItems = q
             guard let url = comps.url else { continue }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 4.0
+            req.timeoutInterval = 6.2
             req.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
             guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
                   let http = resp as? HTTPURLResponse else {
@@ -4400,7 +4431,7 @@ enum MeineNativeMusicEngine {
         comps.queryItems = q
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 3.5
+        req.timeoutInterval = 6.2
         req.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
@@ -4472,7 +4503,7 @@ enum MeineNativeMusicEngine {
             comps.queryItems = q
             guard let url = comps.url else { continue }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 4.8
+            req.timeoutInterval = 6.2
             req.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
@@ -4553,7 +4584,7 @@ enum MeineNativeMusicEngine {
         func throttledGET(_ url: URL) async -> Data? {
             guard await SimpMusicThrottle.shared.acquire() else { return nil }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 4.5
+            req.timeoutInterval = 6.2
             req.setValue("SimpMusicLyrics/1.0", forHTTPHeaderField: "User-Agent")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
@@ -4663,7 +4694,7 @@ enum MeineNativeMusicEngine {
         comps.queryItems = q
         guard let searchURL = comps.url else { return nil }
         var sReq = URLRequest(url: searchURL)
-        sReq.timeoutInterval = 4.5
+        sReq.timeoutInterval = 6.2
         sReq.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
         sReq.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (sData, sResp) = try? await MeineNetwork.fetchLyricsData(for: sReq),
@@ -4703,7 +4734,7 @@ enum MeineNativeMusicEngine {
         ]
         guard let gURL = gComps.url else { return nil }
         var gReq = URLRequest(url: gURL)
-        gReq.timeoutInterval = 4.5
+        gReq.timeoutInterval = 6.2
         gReq.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
         guard let (gData, gResp) = try? await MeineNetwork.fetchLyricsData(for: gReq),
               let gHTTP = gResp as? HTTPURLResponse,
@@ -4754,7 +4785,7 @@ enum MeineNativeMusicEngine {
         comps.queryItems = q
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 4.5
+        req.timeoutInterval = 6.2
         req.setValue("Meine/6.6.12 (iOS)", forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
@@ -5092,7 +5123,7 @@ enum MeineNativeMusicEngine {
                            fileURLStr.hasPrefix("http"),
                            let lURL = URL(string: fileURLStr) {
                             var lReq = URLRequest(url: lURL)
-                            lReq.timeoutInterval = 4.5
+                            lReq.timeoutInterval = 6.2
                             lReq.setValue("https://zingmp3.vn/", forHTTPHeaderField: "Referer")
                             lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
                             if let (lData, lResp) = try? await MeineNetwork.fetchLyricsData(for: lReq),
@@ -5134,7 +5165,7 @@ enum MeineNativeMusicEngine {
         acComps.queryItems = [URLQueryItem(name: "query", value: cleanTitle)]
         guard let acURL = acComps.url else { return [] }
         var acReq = URLRequest(url: acURL)
-        acReq.timeoutInterval = 4.5
+        acReq.timeoutInterval = 6.2
         acReq.setValue("https://zingmp3.vn/", forHTTPHeaderField: "Referer")
         acReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         guard let (acData, acResp) = try? await MeineNetwork.fetchLyricsData(for: acReq),
@@ -5173,7 +5204,7 @@ enum MeineNativeMusicEngine {
         acRanked.sort { $0.score > $1.score }
         guard let bestAC = acRanked.first, let lURL = URL(string: bestAC.lyricLink) else { return [] }
         var lReq = URLRequest(url: lURL)
-        lReq.timeoutInterval = 4.5
+        lReq.timeoutInterval = 6.2
         lReq.setValue("https://zingmp3.vn/", forHTTPHeaderField: "Referer")
         lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         guard let (lData, lResp) = try? await MeineNetwork.fetchLyricsData(for: lReq),
@@ -5353,7 +5384,7 @@ enum MeineNativeMusicEngine {
                     dComps.queryItems = [URLQueryItem(name: "songKey", value: match.key)]
                     guard let dURL = dComps.url else { return nil }
                     var dReq = URLRequest(url: dURL)
-                    dReq.timeoutInterval = 4.8
+                    dReq.timeoutInterval = 6.2
                     dReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
                     dReq.setValue("application/json", forHTTPHeaderField: "Accept")
                     dReq.setValue("https://www.nhaccuatui.com", forHTTPHeaderField: "Origin")
@@ -5373,7 +5404,7 @@ enum MeineNativeMusicEngine {
                     func fetchAndDecrypt(_ urlStr: String) async -> String? {
                         guard let lURL = URL(string: urlStr) else { return nil }
                         var lReq = URLRequest(url: lURL)
-                        lReq.timeoutInterval = 4.5
+                        lReq.timeoutInterval = 6.2
                         lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
                         lReq.setValue("https://www.nhaccuatui.com/", forHTTPHeaderField: "Referer")
                         guard let (lData, lResp) = try? await MeineNetwork.fetchLyricsData(for: lReq),
@@ -5447,7 +5478,7 @@ enum MeineNativeMusicEngine {
         ]
         guard let dzURL = dzComps.url else { return nil }
         var dzReq = URLRequest(url: dzURL)
-        dzReq.timeoutInterval = 4.0
+        dzReq.timeoutInterval = 6.2
         guard let (dzData, dzResp) = try? await MeineNetwork.fetchLyricsData(for: dzReq),
               (200..<300).contains((dzResp as? HTTPURLResponse)?.statusCode ?? 0),
               let rows = JSONValue.decodeFast(from: dzData)?["data"]?.array,
@@ -5474,7 +5505,7 @@ enum MeineNativeMusicEngine {
         guard let best = bestTrack,
               let trackURL = URL(string: "https://api.deezer.com/track/\(best.id)") else { return nil }
         var trReq = URLRequest(url: trackURL)
-        trReq.timeoutInterval = 4.0
+        trReq.timeoutInterval = 6.2
         guard let (trData, trResp) = try? await MeineNetwork.fetchLyricsData(for: trReq),
               (200..<300).contains((trResp as? HTTPURLResponse)?.statusCode ?? 0),
               let isrc = JSONValue.decodeFast(from: trData)?["isrc"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -5489,7 +5520,7 @@ enum MeineNativeMusicEngine {
         ]
         guard let lURL = lComps.url else { return nil }
         var lReq = URLRequest(url: lURL)
-        lReq.timeoutInterval = 4.5
+        lReq.timeoutInterval = 6.2
         lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         lReq.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (lData, lResp) = try? await MeineNetwork.fetchLyricsData(for: lReq),
@@ -5871,7 +5902,7 @@ enum MeineNativeMusicEngine {
         func kugouData(for url: URL) async -> Data? {
             guard !SharedDeadHostCache.shared.isDeadHost(url.host) else { return nil }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 4.5
+            req.timeoutInterval = 6.2
             MeineFastCDN.applyFastTransport(to: &req)
             do {
                 let (data, resp) = try await MeineNetwork.fetchLyricsData(for: req)
@@ -6019,7 +6050,7 @@ enum MeineNativeMusicEngine {
         guard let url = comps.url else { return nil }
 
         var req = URLRequest(url: url)
-        req.timeoutInterval = 3.2
+        req.timeoutInterval = 6.2
         req.setValue("MeineiOS/6.66", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await MeineNetwork.fetchLyricsData(for: req),
               let http = resp as? HTTPURLResponse else {
@@ -6195,7 +6226,7 @@ enum MeineNativeMusicEngine {
     private static func qqData(for request: URLRequest) async -> Data? {
         guard !SharedDeadHostCache.shared.isDeadHost(request.url?.host) else { return nil }
         var req = request
-        req.timeoutInterval = 4.5
+        req.timeoutInterval = 6.2
         MeineFastCDN.applyFastTransport(to: &req)
         do {
             let (data, resp) = try await MeineNetwork.fetchLyricsData(for: req)
@@ -6294,7 +6325,7 @@ enum MeineNativeMusicEngine {
         for bodyObj in attempts {
             var sReq = URLRequest(url: searchURL)
             sReq.httpMethod = "POST"
-            sReq.timeoutInterval = 4.5
+            sReq.timeoutInterval = 6.2
             sReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
             sReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
             sReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
@@ -6331,7 +6362,7 @@ enum MeineNativeMusicEngine {
         ]
         guard let qURL = qrcComps.url else { return nil }
         var qReq = URLRequest(url: qURL)
-        qReq.timeoutInterval = 4.5
+        qReq.timeoutInterval = 6.2
         qReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         qReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         guard let qData = await qqData(for: qReq),
@@ -6398,7 +6429,7 @@ enum MeineNativeMusicEngine {
         ]
         guard let lURL = lrcComps.url else { return nil }
         var lReq = URLRequest(url: lURL)
-        lReq.timeoutInterval = 4.5
+        lReq.timeoutInterval = 6.2
         lReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         lReq.setValue(LiveMangaSourceEngine.browserUA, forHTTPHeaderField: "User-Agent")
         guard let lData = await qqData(for: lReq),
@@ -6851,16 +6882,15 @@ enum MeineNativeMusicEngine {
 
         if let td = targetDuration, let cd = candidateDuration, td > 15, cd > 15 {
             let diff = abs(td - cd)
-            // Confidence-adaptive duration gate:
-            // - Exact title + exact artist (e.g. YouTube MV with 30–45s cinematic intro): allow up to ±45s with graduated penalty.
-            // - Partial/fuzzy matches: enforce strict ±22s gate so wrong songs never collide!
-            let maxAllowedDiff: Double = (tScore >= 0.96 && aScore >= 0.92) ? 45.0 : 22.0
+            // Strict timing-first duration gate:
+            // - Exact title + exact artist: allow up to ±22s (radio edit / brief outro), penalizing >5s heavily.
+            // - Partial/fuzzy matches: enforce strict ±14s gate so drifted cuts or wrong versions never collide!
+            let maxAllowedDiff: Double = (tScore >= 0.96 && aScore >= 0.92) ? 22.0 : 14.0
             guard diff <= maxAllowedDiff else { return nil }
-            if diff <= 3.5 { score += 26.0 - diff * 2.5 }
-            else if diff <= 9.0 { score += 12.0 - (diff - 3.5) * 1.1 }
-            else if diff <= 15.0 { score -= (diff - 9.0) * 1.8 }
-            else if diff <= 22.0 { score -= 11.0 + (diff - 15.0) * 1.6 }
-            else { score -= 22.0 + (diff - 22.0) * 0.45 }
+            if diff <= 2.0 { score += 32.0 - diff * 3.0 }
+            else if diff <= 5.0 { score += 18.0 - (diff - 2.0) * 3.0 }
+            else if diff <= 10.0 { score -= (diff - 5.0) * 3.5 }
+            else { score -= 18.0 + (diff - 10.0) * 3.0 }
         }
 
         for rx in Self.trackNoiseWordRegexes {
@@ -7135,12 +7165,14 @@ enum MeineMusicUpstreamEngine {
         upstreamID: String,
         config: JSONValue,
         query: String,
-        page: Int = 1
+        page: Int = 1,
+        creatorRole: CreatorRole? = nil
     ) async -> (items: [CatalogItem], error: String?) {
         let role = role(for: config)
         guard role.canBrowseOrSearchAudio else { return ([], nil) }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ([], nil) }
+        let isCreatorSearch = (creatorRole != nil)
 
         let engine = engineKind(for: config)
         let key = config["key"]?.string ?? upstreamID
@@ -7160,7 +7192,14 @@ enum MeineMusicUpstreamEngine {
             default:
                 items = []
             }
-            let hydrated = await MeineMusicCoverHydrator.shared.hydrateCovers(for: items)
+            let filtered = isCreatorSearch
+                ? items.filter { item in
+                    let creators = CatalogWorkGrouper.buildWork(from: [item], sourceID: SourceID(rawValue: "tmp")).allCreators
+                    return SearchRelevanceScorer.matchesCreator(queryName: trimmed, creators: creators)
+                        || SearchRelevanceScorer.fold(item.artist ?? "").contains(SearchRelevanceScorer.fold(trimmed))
+                }
+                : items
+            let hydrated = await MeineMusicCoverHydrator.shared.hydrateCovers(for: filtered)
             return (hydrated, nil)
         }
 
@@ -7170,18 +7209,63 @@ enum MeineMusicUpstreamEngine {
             return ([], "Không tải được plugin nhạc \(siteName).")
         }
 
-        guard let res = await MusicFreeJSRuntime.shared.invoke(
-            pluginKey: key,
-            script: loaded.script,
-            scriptHash: loaded.sha256Hash,
-            method: "search",
-            args: [.string(trimmed), .number(Double(page)), .string("music")],
-            budgetSeconds: 9.0
-        ) else {
-            return ([], nil)
+        var mapped: [CatalogItem] = []
+        if isCreatorSearch {
+            // Try artist endpoint first if plugin supports `artist` + `getArtistWorks`, else fall back to `music` filtered by artist!
+            if let artistRes = await MusicFreeJSRuntime.shared.invoke(
+                pluginKey: key,
+                script: loaded.script,
+                scriptHash: loaded.sha256Hash,
+                method: "search",
+                args: [.string(trimmed), .number(1), .string("artist")],
+                budgetSeconds: 5.5
+            ) {
+                let artistRows = artistRes["data"]?.array ?? artistRes.array ?? []
+                let needle = SearchRelevanceScorer.fold(trimmed)
+                let matchedArtist = artistRows.first { row in
+                    let nm = SearchRelevanceScorer.fold(row["name"]?.string ?? row["artist"]?.string ?? row["title"]?.string ?? "")
+                    return !nm.isEmpty && (nm == needle || nm.contains(needle) || needle.contains(nm))
+                } ?? artistRows.first
+                if let matchedArtist,
+                   let worksRes = await MusicFreeJSRuntime.shared.invoke(
+                    pluginKey: key,
+                    script: loaded.script,
+                    scriptHash: loaded.sha256Hash,
+                    method: "getArtistWorks",
+                    args: [matchedArtist, .number(Double(page)), .string("music")],
+                    budgetSeconds: 6.0
+                   ) {
+                    let workRows = worksRes["data"]?.array ?? worksRes.array ?? []
+                    mapped = workRows.compactMap { row -> CatalogItem? in
+                        guard var item = mapMusicFreeTrack(row, pluginKey: key, siteName: siteName, scriptURL: scriptURL) else { return nil }
+                        if !item.tags.contains("meine:creator-hit") { item.tags.append("meine:creator-hit") }
+                        return item
+                    }
+                }
+            }
         }
-        let rows = res["data"]?.array ?? res.array ?? []
-        let mapped = rows.compactMap { mapMusicFreeTrack($0, pluginKey: key, siteName: siteName, scriptURL: scriptURL) }
+
+        if mapped.isEmpty {
+            guard let res = await MusicFreeJSRuntime.shared.invoke(
+                pluginKey: key,
+                script: loaded.script,
+                scriptHash: loaded.sha256Hash,
+                method: "search",
+                args: [.string(trimmed), .number(Double(page)), .string("music")],
+                budgetSeconds: 7.5
+            ) else {
+                return ([], nil)
+            }
+            let rows = res["data"]?.array ?? res.array ?? []
+            mapped = rows.compactMap { mapMusicFreeTrack($0, pluginKey: key, siteName: siteName, scriptURL: scriptURL) }
+            if isCreatorSearch {
+                let needle = SearchRelevanceScorer.fold(trimmed)
+                mapped = mapped.filter { item in
+                    let aFold = SearchRelevanceScorer.fold(item.artist ?? item.subtitle)
+                    return aFold.contains(needle) || needle.contains(aFold) && aFold.count >= 2
+                }
+            }
+        }
         let hydrated = await MeineMusicCoverHydrator.shared.hydrateCovers(for: mapped)
         return (hydrated, nil)
     }
@@ -7478,18 +7562,32 @@ enum MeineMusicUpstreamEngine {
             }
             scored.append(Scored(candidate: cand, trimmed: trimmed, tier: tier))
         }
-        // Sort BEFORE deduplicating so the highest-confidence verified track match is always kept.
-        // High-confidence metadata-verified tracks (matchScore >= 82.0) strictly outrank weaker/unverified hits,
-        // preventing wrong-song word-synced tracks from ever overriding an exact match.
+        // Sort BEFORE deduplicating so the highest-confidence, best-timed track match is always kept.
+        // Timing accuracy takes precedence over word-sync format so a drifted (±6–22s) studio/MV word-sync
+        // NEVER overrides a duration-locked (≤2.5s) line-synced match!
         scored.sort { lhs, rhs in
             let lhsHigh = lhs.candidate.matchScore >= 82.0
             let rhsHigh = rhs.candidate.matchScore >= 82.0
             if lhsHigh != rhsHigh { return lhsHigh }
-            // When both candidates are synced and one has a massive duration/metadata advantage (>= 18 pts,
-            // e.g. exact-duration YouTube/LRCLIB sync vs 15-39s MV-intro-mismatched studio word-sync),
-            // prefer the tightly timed match so lyrics stay locked to the actual audio!
-            if lhs.tier > 0 && rhs.tier > 0 && abs(lhs.candidate.matchScore - rhs.candidate.matchScore) >= 18.0 {
-                return lhs.candidate.matchScore > rhs.candidate.matchScore
+
+            if lhs.tier > 0 && rhs.tier > 0 {
+                let lhsTight = (lhs.candidate.durationDiff ?? .infinity) <= 2.5
+                let rhsTight = (rhs.candidate.durationDiff ?? .infinity) <= 2.5
+                let lhsDrifted = (lhs.candidate.durationDiff ?? 0) > 5.0
+                let rhsDrifted = (rhs.candidate.durationDiff ?? 0) > 5.0
+                if lhsTight && rhsDrifted { return true }
+                if rhsTight && lhsDrifted { return false }
+                // A verified exact-duration match beats an unverified-duration hit with lower matchScore.
+                if lhsTight && rhs.candidate.durationDiff == nil && lhs.candidate.matchScore >= rhs.candidate.matchScore + 10.0 {
+                    return true
+                }
+                if rhsTight && lhs.candidate.durationDiff == nil && rhs.candidate.matchScore >= lhs.candidate.matchScore + 10.0 {
+                    return false
+                }
+                // Significant duration/metadata score advantage (>= 12 pts) beats format tier.
+                if abs(lhs.candidate.matchScore - rhs.candidate.matchScore) >= 12.0 {
+                    return lhs.candidate.matchScore > rhs.candidate.matchScore
+                }
             }
             if lhs.tier != rhs.tier { return lhs.tier > rhs.tier }
             if abs(lhs.candidate.matchScore - rhs.candidate.matchScore) >= 6.0 {
@@ -7511,7 +7609,11 @@ enum MeineMusicUpstreamEngine {
         return out
     }
 
-    private static func mapLRCLIBHitsToCandidates(_ hits: [LRCLIBHit], idPrefix: String) -> [MeineResolvedLyricCandidate] {
+    private static func mapLRCLIBHitsToCandidates(
+        _ hits: [LRCLIBHit],
+        idPrefix: String,
+        targetDuration: Double? = nil
+    ) -> [MeineResolvedLyricCandidate] {
         hits.enumerated().map { idx, hit in
             let parsed = LyricParser.parseWithMode(hit.text)
             let artistTag = hit.artist.isEmpty ? "" : " — \(hit.artist)"
@@ -7522,6 +7624,10 @@ enum MeineMusicUpstreamEngine {
                 return String(format: " (%d:%02d)", m, s)
             }()
             let wordSynced = parsed.syncMode == .wordSynced
+            let durDiff: Double? = {
+                guard let td = targetDuration, let cd = hit.duration, td > 10, cd > 10 else { return nil }
+                return abs(td - cd)
+            }()
             return MeineResolvedLyricCandidate(
                 id: "\(idPrefix):\(StableHash.sha256Hex(of: hit.text).prefix(10))",
                 provider: "LRCLIB",
@@ -7531,7 +7637,8 @@ enum MeineMusicUpstreamEngine {
                 isWordSynced: wordSynced,
                 hasTranslation: false,
                 priority: (wordSynced ? 88 : (parsed.isSynced ? 64 : 18)) - min(idx, 5),
-                matchScore: hit.score
+                matchScore: hit.score,
+                durationDiff: durDiff
             )
         }
     }
@@ -7658,7 +7765,7 @@ enum MeineMusicUpstreamEngine {
                         bypassCache: includeAllStages
                     )
                 }
-                return mapLRCLIBHitsToCandidates(hits, idPrefix: "lrclib")
+                return mapLRCLIBHitsToCandidates(hits, idPrefix: "lrclib", targetDuration: duration)
             }
         }
 

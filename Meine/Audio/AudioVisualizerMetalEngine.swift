@@ -31,7 +31,7 @@ struct VisualizerBloomPassParams {
 // MARK: - Preset Index Mapping & Cross-Architecture IEEE-754 Half-Float Helper
 
 extension AudioVisualizerPreset {
-    /// Deterministic 0...23 shader dispatch index matching `visualizerSceneFragment` in AudioVisualizerShaders.metal.
+    /// Deterministic 0...24 shader dispatch index matching `visualizerSceneFragment` in AudioVisualizerShaders.metal.
     var metalShaderIndex: Int {
         switch self {
         case .audioTunnel: return 0
@@ -58,6 +58,7 @@ extension AudioVisualizerPreset {
         case .blackHole: return 21
         case .orbitRings: return 22
         case .classicVU: return 23
+        case .paperCut: return 24
         }
     }
 }
@@ -248,7 +249,7 @@ final class AudioVisualizerMetalPipelineHub: @unchecked Sendable {
         self.kawaseDownPipeline = downP
         self.kawaseUpPipeline = upP
         self.compositePipeline = compP
-        self.thumbnailCache.countLimit = 48
+        self.thumbnailCache.countLimit = 64
     }
 
     private static func resolveDefaultLibrary(device: MTLDevice) -> MTLLibrary? {

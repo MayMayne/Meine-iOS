@@ -737,10 +737,21 @@ struct WorkDetailView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
+                let originUpstreamID: String? = {
+                    if let tag = work.primaryItem.tags.first(where: { $0.hasPrefix("up:") }) {
+                        let up = String(tag.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !up.isEmpty { return up }
+                    }
+                    if let sep = work.primaryItem.id.range(of: "::") {
+                        let prefix = String(work.primaryItem.id[..<sep.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !prefix.isEmpty { return prefix }
+                    }
+                    return nil
+                }()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
                         ForEach(names, id: \.self) { person in
-                            CompatNavigationLink(value: Route.creator(person, role, work.kind, work.sourceID.rawValue)) {
+                            CompatNavigationLink(value: Route.creator(person, role, work.kind, work.sourceID.rawValue, originUpstreamID)) {
                                 HStack(spacing: 6) {
                                     Circle()
                                         .fill(sourceAccent.opacity(0.18))
@@ -1372,6 +1383,7 @@ struct WorkDetailView: View {
         hydratedWork = enriched
         detailLoadFailed = false
         detailFailedReason = nil
+        app.registerHydratedWork(enriched, sourceID: sourceID, aliasWorkID: workID)
         app.registerHydratedEpisodes(
             enriched.episodes,
             sourceID: sourceID,

@@ -59,10 +59,10 @@ enum MeineDNSProvider: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var defaultBootstrapIPs: [String] {
         switch self {
-        case .cloudflare: return ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]
-        case .google: return ["8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844"]
-        case .adguard: return ["94.140.14.14", "94.140.15.15", "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"]
-        case .quad9: return ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"]
+        case .cloudflare: return ["1.1.1.1", "1.0.0.1"]
+        case .google: return ["8.8.8.8", "8.8.4.4"]
+        case .adguard: return ["94.140.14.14", "94.140.15.15"]
+        case .quad9: return ["9.9.9.9", "149.112.112.112"]
         case .custom: return []
         }
     }
@@ -774,8 +774,10 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
             let addresses = cfg.resolvedBootstrapIPs.map {
                 NWEndpoint.hostPort(host: NWEndpoint.Host($0), port: httpsPort)
             }
+            // Only enforce strict `requireEncryptedNameResolution(true)` when explicit bootstrap IPs exist;
+            // custom DoH URLs without bootstrap IPs need system bootstrap to resolve the DoH host itself.
             NWParameters.PrivacyContext.default.requireEncryptedNameResolution(
-                true,
+                !addresses.isEmpty,
                 fallbackResolver: .https(dohURL, serverAddresses: addresses)
             )
             lock.withLock { _didApplyEncryptedDNS = true }
@@ -1506,28 +1508,78 @@ struct NetworkRoutingSettingsView: View {
     }
 }
 
-// MARK: - Isolated Per-Connection DoH HTTPS Fallback for Lyrics APIs (Active Only When Global DNS is OFF)
+// MARK: - Isolated Multi-Resolver DoH HTTPS Fallback for Lyrics APIs (Works Under Both DNS ON & DNS OFF)
 
 final class MeineLyricsDoHTransport: @unchecked Sendable {
     static let shared = MeineLyricsDoHTransport()
 
+    enum ResolverRoute: String, Sendable {
+        case googleDoH
+        case cloudflareDoH
+        case directSystem
+    }
+
     private let lock = NSLock()
     private var blockedHostExpiry: [String: Date] = [:]
-    private let blockedTTL: TimeInterval = 600
+    private let blockedTTL: TimeInterval = 420
     private let queue = DispatchQueue(label: "app.meine.lyrics.doh", qos: .userInitiated, attributes: .concurrent)
 
-    private let dohPrivacyContext: NWParameters.PrivacyContext
+    private let googleDoHContext: NWParameters.PrivacyContext
+    private let cloudflareDoHContext: NWParameters.PrivacyContext
+    private let directSystemContext: NWParameters.PrivacyContext
 
     private init() {
-        let ctx = NWParameters.PrivacyContext(description: "app.meine.lyrics.doh")
-        if let cfURL = URL(string: "https://cloudflare-dns.com/dns-query"),
-           let httpsPort = NWEndpoint.Port(rawValue: 443) {
-            let addrs = ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"].map {
+        let httpsPort = NWEndpoint.Port(rawValue: 443)!
+
+        let googleCtx = NWParameters.PrivacyContext(description: "app.meine.lyrics.doh.google")
+        if let gURL = URL(string: "https://dns.google/dns-query") {
+            let gAddrs = ["8.8.8.8", "8.8.4.4"].map {
                 NWEndpoint.hostPort(host: NWEndpoint.Host($0), port: httpsPort)
             }
-            ctx.requireEncryptedNameResolution(true, fallbackResolver: .https(cfURL, serverAddresses: addrs))
+            googleCtx.requireEncryptedNameResolution(true, fallbackResolver: .https(gURL, serverAddresses: gAddrs))
         }
-        self.dohPrivacyContext = ctx
+        self.googleDoHContext = googleCtx
+
+        let cfCtx = NWParameters.PrivacyContext(description: "app.meine.lyrics.doh.cloudflare")
+        if let cfURL = URL(string: "https://cloudflare-dns.com/dns-query") {
+            let cfAddrs = ["1.1.1.1", "1.0.0.1"].map {
+                NWEndpoint.hostPort(host: NWEndpoint.Host($0), port: httpsPort)
+            }
+            cfCtx.requireEncryptedNameResolution(true, fallbackResolver: .https(cfURL, serverAddresses: cfAddrs))
+        }
+        self.cloudflareDoHContext = cfCtx
+
+        let directCtx = NWParameters.PrivacyContext(description: "app.meine.lyrics.direct")
+        directCtx.requireEncryptedNameResolution(false, fallbackResolver: nil)
+        self.directSystemContext = directCtx
+    }
+
+    /// Selects fallback resolver order so lyrics always escape both ISP DNS blocks (when global DNS is OFF)
+    /// and filtered/stalled DoH resolvers (e.g. Cloudflare/AdGuard/Quad9/Custom when global DNS is ON).
+    static func preferredFallbackRoutes(
+        globalDNSEnabled: Bool,
+        globalProvider: MeineDNSProvider
+    ) -> [ResolverRoute] {
+        if globalDNSEnabled {
+            switch globalProvider {
+            case .google:
+                return [.cloudflareDoH, .directSystem]
+            case .cloudflare:
+                return [.googleDoH, .directSystem]
+            case .adguard, .quad9, .custom:
+                return [.googleDoH, .cloudflareDoH, .directSystem]
+            }
+        }
+        // Global DNS OFF: try ECS-aware Google DoH first (optimal VN/Asia CDN routing), then Cloudflare DoH.
+        return [.googleDoH, .cloudflareDoH]
+    }
+
+    private func privacyContext(for route: ResolverRoute) -> NWParameters.PrivacyContext {
+        switch route {
+        case .googleDoH: return googleDoHContext
+        case .cloudflareDoH: return cloudflareDoHContext
+        case .directSystem: return directSystemContext
+        }
     }
 
     func isKnownBlockedHost(_ host: String, now: Date = Date()) -> Bool {
@@ -1568,7 +1620,8 @@ final class MeineLyricsDoHTransport: @unchecked Sendable {
                  NSURLErrorNetworkConnectionLost,
                  NSURLErrorSecureConnectionFailed,
                  NSURLErrorServerCertificateUntrusted,
-                 NSURLErrorCannotLoadFromNetwork:
+                 NSURLErrorCannotLoadFromNetwork,
+                 NSURLErrorNotConnectedToInternet:
                 return true
             default:
                 return false
@@ -1578,6 +1631,29 @@ final class MeineLyricsDoHTransport: @unchecked Sendable {
     }
 
     func fetch(request: URLRequest, redirectsRemaining: Int = 2) async throws -> (Data, URLResponse) {
+        let cfg = MeineNetworkRoutingManager.shared.config
+        let routes = Self.preferredFallbackRoutes(
+            globalDNSEnabled: cfg.dnsEnabled,
+            globalProvider: cfg.dnsProvider
+        )
+        var lastError: Error = URLError(.cannotConnectToHost)
+        for route in routes {
+            try Task.checkCancellation()
+            do {
+                return try await fetch(request: request, route: route, redirectsRemaining: redirectsRemaining)
+            } catch {
+                if error is CancellationError { throw error }
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private func fetch(
+        request: URLRequest,
+        route: ResolverRoute,
+        redirectsRemaining: Int
+    ) async throws -> (Data, URLResponse) {
         guard let url = request.url,
               url.scheme?.lowercased() == "https",
               let host = url.host, !host.isEmpty else {
@@ -1589,17 +1665,18 @@ final class MeineLyricsDoHTransport: @unchecked Sendable {
         }
 
         let wireData = Self.serializeHTTP11Request(request, url: url, host: host, port: url.port)
-        let timeoutSec = min(max(request.timeoutInterval, 3.5), 8.0)
+        let timeoutSec = min(max(request.timeoutInterval, 5.0), 10.0)
 
         let rawResponse = try await performSingleHTTPSExchange(
             host: host,
             port: nwPort,
             wireRequest: wireData,
+            privacyContext: privacyContext(for: route),
             timeoutSeconds: timeoutSec
         )
         let (statusCode, headers, body) = try Self.parseHTTP11Response(rawResponse)
 
-        // Follow up to 2 HTTPS redirects cleanly
+        // Follow up to 2 HTTPS redirects cleanly, preserving safe headers on same-domain redirects.
         if redirectsRemaining > 0,
            [301, 302, 303, 307, 308].contains(statusCode),
            let loc = headers.first(where: { $0.key.caseInsensitiveCompare("Location") == .orderedSame })?.value,
@@ -1608,13 +1685,29 @@ final class MeineLyricsDoHTransport: @unchecked Sendable {
             var nextReq = URLRequest(url: nextURL)
             nextReq.httpMethod = (statusCode == 303) ? "GET" : (request.httpMethod ?? "GET")
             nextReq.timeoutInterval = request.timeoutInterval
-            if let ua = request.value(forHTTPHeaderField: "User-Agent") {
-                nextReq.setValue(ua, forHTTPHeaderField: "User-Agent")
+            if nextReq.httpMethod != "GET" && nextReq.httpMethod != "HEAD" {
+                nextReq.httpBody = request.httpBody
             }
-            if let acc = request.value(forHTTPHeaderField: "Accept") {
-                nextReq.setValue(acc, forHTTPHeaderField: "Accept")
+            for h in ["User-Agent", "Accept", "Accept-Language"] {
+                if let val = request.value(forHTTPHeaderField: h) {
+                    nextReq.setValue(val, forHTTPHeaderField: h)
+                }
             }
-            return try await fetch(request: nextReq, redirectsRemaining: redirectsRemaining - 1)
+            let sameDomain: Bool = {
+                guard let nextHost = nextURL.host?.lowercased() else { return false }
+                let origHost = host.lowercased()
+                return nextHost == origHost
+                    || nextHost.hasSuffix("." + origHost)
+                    || origHost.hasSuffix("." + nextHost)
+            }()
+            if sameDomain {
+                for h in ["Referer", "Origin", "Cookie", "Content-Type"] {
+                    if let val = request.value(forHTTPHeaderField: h) {
+                        nextReq.setValue(val, forHTTPHeaderField: h)
+                    }
+                }
+            }
+            return try await fetch(request: nextReq, route: route, redirectsRemaining: redirectsRemaining - 1)
         }
 
         guard let httpResp = HTTPURLResponse(
@@ -1668,15 +1761,83 @@ final class MeineLyricsDoHTransport: @unchecked Sendable {
         }
     }
 
+    /// Detects whether a buffered HTTP/1.1 response has received its full payload (`Content-Length` satisfied,
+    /// chunked stream terminated with `0\r\n...\r\n`, or header-only 204/304 status) without waiting for TCP FIN.
+    static func isHTTP11ResponseComplete(_ raw: Data) -> Bool {
+        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let splitRange = raw.range(of: sep) else { return false }
+        let headerData = raw.subdata(in: raw.startIndex..<splitRange.lowerBound)
+        guard let headerText = String(data: headerData, encoding: .isoLatin1) ?? String(data: headerData, encoding: .utf8) else {
+            return false
+        }
+        let lines = headerText.components(separatedBy: "\r\n")
+        if let statusLine = lines.first {
+            let parts = statusLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+            if parts.count >= 2, let code = Int(parts[1]), code == 204 || code == 304 || (100..<200).contains(code) {
+                return true
+            }
+        }
+        var contentLength: Int?
+        var isChunked = false
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if k == "content-length", let n = Int(v), n >= 0 {
+                contentLength = n
+            } else if k == "transfer-encoding", v.lowercased().contains("chunked") {
+                isChunked = true
+            }
+        }
+        let bodyStart = splitRange.upperBound
+        let bodyBytes = raw.endIndex - bodyStart
+        if let contentLength {
+            return bodyBytes >= contentLength
+        }
+        if isChunked {
+            let crlf = Data([0x0D, 0x0A])
+            var idx = bodyStart
+            while idx < raw.endIndex {
+                guard let lineEnd = raw.range(of: crlf, in: idx..<raw.endIndex) else { return false }
+                let sizeLine = String(data: raw.subdata(in: idx..<lineEnd.lowerBound), encoding: .ascii) ?? ""
+                let hexToken = sizeLine.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+                guard let chunkSize = Int(hexToken, radix: 16) else { return false }
+                idx = lineEnd.upperBound
+                if chunkSize == 0 {
+                    // Terminating CRLF (or optional trailers followed by CRLFCRLF)
+                    if idx + 2 <= raw.endIndex, raw[idx..<(idx + 2)] == crlf {
+                        return true
+                    }
+                    return raw.range(of: sep, in: lineEnd.lowerBound..<raw.endIndex) != nil
+                }
+                guard let afterChunk = raw.index(idx, offsetBy: chunkSize + 2, limitedBy: raw.endIndex) else {
+                    return false
+                }
+                idx = afterChunk
+            }
+        }
+        return false
+    }
+
     private static func receiveNext(connection: NWConnection, state: ExchangeState) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
             if let data, !data.isEmpty {
-                let overflow: Bool = state.lock.withLock {
+                let (overflow, framedComplete, snapshot): (Bool, Bool, Data?) = state.lock.withLock {
                     state.buffer.append(data)
-                    return state.buffer.count > 4 * 1024 * 1024
+                    if state.buffer.count > 4 * 1024 * 1024 {
+                        return (true, false, nil)
+                    }
+                    if Self.isHTTP11ResponseComplete(state.buffer) {
+                        return (false, true, state.buffer)
+                    }
+                    return (false, false, nil)
                 }
                 if overflow {
                     state.finish(with: .failure(URLError(.dataLengthExceedsMaximum)), connection: connection)
+                    return
+                }
+                if framedComplete, let snapshot {
+                    state.finish(with: .success(snapshot), connection: connection)
                     return
                 }
             }
@@ -1702,6 +1863,7 @@ final class MeineLyricsDoHTransport: @unchecked Sendable {
         host: String,
         port: NWEndpoint.Port,
         wireRequest: Data,
+        privacyContext: NWParameters.PrivacyContext,
         timeoutSeconds: TimeInterval
     ) async throws -> Data {
         let tlsOpts = NWProtocolTLS.Options()
@@ -1709,7 +1871,7 @@ final class MeineLyricsDoHTransport: @unchecked Sendable {
         let tcpOpts = NWProtocolTCP.Options()
         tcpOpts.connectionTimeout = max(3, Int(timeoutSeconds.rounded()))
         let params = NWParameters(tls: tlsOpts, tcp: tcpOpts)
-        params.setPrivacyContext(dohPrivacyContext)
+        params.setPrivacyContext(privacyContext)
 
         let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
         let state = ExchangeState()
@@ -1738,7 +1900,7 @@ final class MeineLyricsDoHTransport: @unchecked Sendable {
                         state.finish(with: .failure(err), connection: connection)
                     case .waiting(let err):
                         let desc = err.localizedDescription.lowercased()
-                        if desc.contains("dns") || desc.contains("nodename") {
+                        if desc.contains("dns") || desc.contains("nodename") || desc.contains("unreachable") {
                             state.finish(with: .failure(err), connection: connection)
                         }
                     default:
@@ -1782,7 +1944,7 @@ final class MeineLyricsDoHTransport: @unchecked Sendable {
                 lines.append("\(k): \(safeV)")
             }
         }
-        if !hasUA { lines.append("User-Agent: Meine/6.6.14 (iOS)") }
+        if !hasUA { lines.append("User-Agent: Meine/6.9.0 (iOS)") }
         if !hasAccept { lines.append("Accept: */*") }
         let body = request.httpBody ?? Data()
         if !body.isEmpty {

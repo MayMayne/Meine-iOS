@@ -156,6 +156,9 @@ struct MangaReaderView: View {
     @State private var lookaheadTask: Task<Void, Never>?
     @StateObject private var turboUI = MangaTurboUIState()
     @State private var turboTask: Task<Void, Never>? = nil
+    @ObservedObject private var translationHub = TranslationHubManager.shared
+    @State private var chapterBatchSelectionMode = false
+    @State private var selectedBatchChapterIDs: Set<String> = []
     @State private var inspectedBubble: TranslatedBubble? = nil
 
     private var bubbleTranslateEnabled: Bool {
@@ -429,6 +432,9 @@ struct MangaReaderView: View {
             if enabled, lookaheadTranslate, let chap = activeChapter {
                 triggerLookaheadTranslation(in: chap, nextPageIndex: pageIndex + 1)
             }
+        }
+        .compatOnChange(of: translationHub.mangaCacheRevision) { _, _ in
+            turboUI.revision &+= 1
         }
         .compatOnChange(of: mode) { _, newMode in
             HapticTap.selection()
@@ -1852,88 +1858,178 @@ struct MangaReaderView: View {
         let currentID = activeItem.id
 
         return CompatNavigationStack {
-            ScrollViewReader { proxy in
-                List(displayed, id: \.element.id) { idx, chap in
-                    let isCurrent = idx == activeChapterIndex
-                    let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: chap))
-                    let progressLabel: String? = {
-                        guard let snap else { return nil }
-                        switch snap.payload {
-                        case .mangaPaged(let p, let t):
-                            return p + 1 >= t ? "Đã đọc" : "Trang \(p + 1)/\(t)"
-                        case .mangaWebtoon(let y):
-                            return y > 120 ? "Đang đọc dở" : nil
-                        default:
-                            return nil
-                        }
-                    }()
+            VStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    List(displayed, id: \.element.id) { idx, chap in
+                        let isCurrent = idx == activeChapterIndex
+                        let isSelectedForBatch = selectedBatchChapterIDs.contains(chap.id)
+                        let isTranslated = translationHub.isMangaChapterTranslated(chap.id)
+                        let isTranslating = translationHub.activeMangaJob(forChapterID: chap.id) != nil
+                        let snap = app.progress(for: app.mediaRef(sourceID: sourceID, item: chap))
+                        let progressLabel: String? = {
+                            guard let snap else { return nil }
+                            switch snap.payload {
+                            case .mangaPaged(let p, let t):
+                                return p + 1 >= t ? "Đã đọc" : "Trang \(p + 1)/\(t)"
+                            case .mangaWebtoon(let y):
+                                return y > 120 ? "Đang đọc dở" : nil
+                            default:
+                                return nil
+                            }
+                        }()
 
-                    Button {
-                        HapticTap.selection()
-                        activeModal = nil
-                        Task { await switchToChapter(idx, startAtLastPage: false) }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Text("\(chap.episode ?? (idx + 1))")
-                                .font(.caption.monospacedDigit().weight(.bold))
-                                .foregroundStyle(isCurrent ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
-                                .frame(width: 34, height: 34)
-                                .background(
-                                    isCurrent ? app.theme.filledAccentColor : app.theme.filledAccentColor.opacity(0.16),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
+                        Button {
+                            HapticTap.selection()
+                            if chapterBatchSelectionMode {
+                                if isSelectedForBatch {
+                                    selectedBatchChapterIDs.remove(chap.id)
+                                } else {
+                                    selectedBatchChapterIDs.insert(chap.id)
+                                }
+                            } else {
+                                activeModal = nil
+                                Task { await switchToChapter(idx, startAtLastPage: false) }
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                if chapterBatchSelectionMode {
+                                    Image(systemName: isSelectedForBatch ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(isSelectedForBatch ? app.theme.filledAccentColor : .secondary)
+                                }
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(chap.title)
-                                    .font(.subheadline.weight(isCurrent ? .bold : .medium))
-                                    .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .primary)
-                                    .lineLimit(1)
-                                HStack(spacing: 6) {
-                                    if isCurrent {
-                                        Text("Đang đọc")
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundStyle(app.theme.filledAccentColor)
-                                    } else if let progressLabel {
-                                        Text(progressLabel)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if !chap.pageURLs.isEmpty {
-                                        Text("\(chap.pageURLs.count) trang")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                Text("\(chap.episode ?? (idx + 1))")
+                                    .font(.caption.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(isCurrent ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
+                                    .frame(width: 34, height: 34)
+                                    .background(
+                                        isCurrent ? app.theme.filledAccentColor : app.theme.filledAccentColor.opacity(0.16),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(chap.title)
+                                        .font(.subheadline.weight(isCurrent ? .bold : .medium))
+                                        .foregroundStyle(isCurrent ? app.theme.filledAccentColor : .primary)
+                                        .lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        if isCurrent {
+                                            Text("Đang đọc")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(app.theme.filledAccentColor)
+                                        } else if let progressLabel {
+                                            Text(progressLabel)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if !chap.pageURLs.isEmpty {
+                                            Text("\(chap.pageURLs.count) trang")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if isTranslating {
+                                            Text("Đang dịch…")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.orange)
+                                        } else if isTranslated {
+                                            Text("Đã dịch")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.green)
+                                        }
                                     }
                                 }
+                                Spacer()
+                                if !chapterBatchSelectionMode && isCurrent {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                }
                             }
-                            Spacer()
-                            if isCurrent {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(app.theme.filledAccentColor)
-                            }
+                            .frame(minHeight: 46)
+                            .contentShape(Rectangle())
                         }
-                        .frame(minHeight: 46)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .id(chap.id)
                     }
-                    .buttonStyle(.plain)
-                    .id(chap.id)
+                    .listStyle(.insetGrouped)
+                    .searchable(text: $chapterSearchQuery, prompt: "Tìm chương…")
+                    .meineCenterActiveItem(
+                        proxy: proxy,
+                        id: trimmedQuery.isEmpty ? currentID : nil,
+                        totalCount: displayed.count,
+                        trigger: "\(currentID)-\(chapterListDescending)-\(trimmedQuery.isEmpty)",
+                        reduceMotion: reduceMotion
+                    )
                 }
-                .listStyle(.insetGrouped)
-                .searchable(text: $chapterSearchQuery, prompt: "Tìm chương…")
-                .meineCenterActiveItem(
-                    proxy: proxy,
-                    id: trimmedQuery.isEmpty ? currentID : nil,
-                    totalCount: displayed.count,
-                    trigger: "\(currentID)-\(chapterListDescending)-\(trimmedQuery.isEmpty)",
-                    reduceMotion: reduceMotion
-                )
+
+                if chapterBatchSelectionMode {
+                    VStack(spacing: 8) {
+                        Divider()
+                        HStack(spacing: 10) {
+                            Button(selectedBatchChapterIDs.count == seriesChapters.count ? "Bỏ chọn hết" : "Chọn tất cả") {
+                                HapticTap.selection()
+                                if selectedBatchChapterIDs.count == seriesChapters.count {
+                                    selectedBatchChapterIDs.removeAll()
+                                } else {
+                                    selectedBatchChapterIDs = Set(seriesChapters.map(\.id))
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+
+                            Spacer()
+
+                            Button {
+                                HapticTap.medium()
+                                let chosen = seriesChapters.enumerated().filter { selectedBatchChapterIDs.contains($0.element.id) }
+                                if !chosen.isEmpty {
+                                    enqueueMangaChaptersInHub(
+                                        chapters: chosen.map { ($0.offset, $0.element) },
+                                        sendToBackgroundHUD: true
+                                    )
+                                    chapterBatchSelectionMode = false
+                                    selectedBatchChapterIDs.removeAll()
+                                    activeModal = nil
+                                }
+                            } label: {
+                                Label(
+                                    "Dịch \(selectedBatchChapterIDs.count) chương (Chạy nền)",
+                                    systemImage: "character.bubble.fill"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(MeineButtonStyle(.primary, compact: true))
+                            .disabled(selectedBatchChapterIDs.isEmpty)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                    }
+                    .background(.ultraThinMaterial)
+                }
             }
-            .navigationTitle("Danh sách chương (\(seriesChapters.count))")
+            .navigationTitle(chapterBatchSelectionMode ? "Chọn chương dịch nền" : "Danh sách chương (\(seriesChapters.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { activeModal = nil }
+                    Button(chapterBatchSelectionMode ? "Hủy" : "Đóng") {
+                        if chapterBatchSelectionMode {
+                            chapterBatchSelectionMode = false
+                            selectedBatchChapterIDs.removeAll()
+                        } else {
+                            activeModal = nil
+                        }
+                    }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    if seriesChapters.count > 1 {
+                        Button(chapterBatchSelectionMode ? "Xong" : "Dịch loạt") {
+                            HapticTap.selection()
+                            chapterBatchSelectionMode.toggle()
+                            if !chapterBatchSelectionMode {
+                                selectedBatchChapterIDs.removeAll()
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                    }
                     Button {
                         HapticTap.selection()
                         chapterListDescending.toggle()
@@ -2039,62 +2135,76 @@ struct MangaReaderView: View {
             }
             .buttonStyle(.plain)
 
-            // Turbo Batch Multi-Page Translator Card (Hardware OCR Pool + Phrase Memory + 120-Bubble Waves)
+            // Whole-Chapter & Background Turbo Translator Card (Backed by persistent TranslationHubManager)
+            let activeSeriesTitle = activeItem.seriesTitle ?? activeItem.title
+            let activeHubJob = activeChapter.flatMap { translationHub.activeMangaJob(forChapterID: $0.item.id) }
+                ?? translationHub.activeMangaJob(forSeriesTitle: activeSeriesTitle, sourceID: sourceID)
+            let liveHubProg = activeHubJob.flatMap { translationHub.activeMangaProgressByJobID[$0.id] }
+            let chapterAlreadyDone = translationHub.isMangaChapterTranslated(activeItem.id)
+
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     Image(systemName: "bolt.circle.fill")
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(app.theme.filledAccentColor)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Dịch cả chương (Turbo)")
+                        Text("Dịch cả chương & Chạy nền")
                             .font(.subheadline.weight(.semibold))
+                        if let job = activeHubJob {
+                            Text(job.subtitle)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if chapterAlreadyDone {
+                            Text("Chương này đã dịch sẵn trong bộ nhớ đệm")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        }
                     }
                     Spacer()
                 }
 
-                if let p = turboUI.progress {
-                    ProgressView(value: Double(p.completedPages), total: Double(max(1, p.totalPages)))
+                if let job = activeHubJob {
+                    ProgressView(value: job.progress)
                         .tint(app.theme.filledAccentColor)
-                    HStack {
-                        Text("\(p.completedPages)/\(p.totalPages) trang · \(String(format: "%.2fs", p.elapsedSeconds)) · \(p.cacheHits) cache")
+                    if let p = liveHubProg {
+                        Text("\(p.completedPages)/\(p.totalPages) trang · \(String(format: "%.1fs", p.elapsedSeconds)) · \(p.cacheHits) cache")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
-                        Spacer()
-                        if !p.isDone {
-                            Button("Dừng") {
-                                HapticTap.light()
-                                turboTask?.cancel()
-                                turboTask = nil
-                                turboUI.activeRunID = nil
-                                turboUI.progress = MangaTurboBatchProgress(
-                                    completedPages: p.completedPages,
-                                    totalPages: p.totalPages,
-                                    cacheHits: p.cacheHits,
-                                    elapsedSeconds: p.elapsedSeconds,
-                                    isDone: true,
-                                    lastErrorMessage: p.lastErrorMessage
-                                )
-                            }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.red)
+                        if let err = p.lastErrorMessage, !err.isEmpty {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
                         }
                     }
-                    if let err = p.lastErrorMessage, !err.isEmpty {
-                        Text(err)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                            .lineLimit(2)
-                    }
-                }
+                    HStack(spacing: 8) {
+                        Button {
+                            HapticTap.light()
+                            activeModal = nil
+                            app.showHUD("Đang dịch nền trong Ổ dịch thuật — bạn có thể thoát truyện tự do")
+                        } label: {
+                            Label("Chạy nền", systemImage: "arrow.down.right.circle.fill")
+                        }
+                        .buttonStyle(MeineButtonStyle(.primary, compact: true))
 
-                if turboUI.progress == nil || turboUI.progress?.isDone == true {
+                        Button {
+                            HapticTap.light()
+                            translationHub.cancelJob(id: job.id)
+                        } label: {
+                            Label("Dừng", systemImage: "stop.circle.fill")
+                        }
+                        .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                        .foregroundStyle(.red)
+                    }
+                } else {
                     Button {
                         HapticTap.medium()
                         bubbleTranslateEnabled = true
                         startTurboChapterTranslation()
                     } label: {
                         Label(
-                            turboUI.progress == nil ? "Dịch siêu tốc \(pageCount) trang (Turbo)" : "Dịch lại Turbo (\(pageCount) trang)",
+                            chapterAlreadyDone ? "Dịch lại chương này (\(pageCount) trang)" : "Dịch cả chương (\(pageCount) trang)",
                             systemImage: "bolt.fill"
                         )
                     }
@@ -2103,20 +2213,16 @@ struct MangaReaderView: View {
 
                     Button {
                         HapticTap.medium()
-                        TranslationHubManager.shared.registerGatewayConfigProvider { app.aiConfig }
-                        let chTitle = activeChapter?.item.title ?? "Chương hiện tại"
-                        _ = TranslationHubManager.shared.enqueueJob(
-                            kind: .manga,
-                            title: item.title,
-                            subtitle: "\(chTitle) · \(pageCount) trang",
-                            units: ["\(item.title) — \(chTitle)"],
-                            sourceID: sourceID,
-                            itemID: item.id,
-                            engine: translateBackend == .aiGateway ? .activeAI : .googleTranslate
-                        )
-                        app.showHUD("Đã gửi chương vào Ổ dịch thuật")
+                        bubbleTranslateEnabled = true
+                        if let chap = activeChapter {
+                            enqueueMangaChaptersInHub(
+                                chapters: [(activeChapterIndex, chap.item)],
+                                sendToBackgroundHUD: true
+                            )
+                            activeModal = nil
+                        }
                     } label: {
-                        Label("Gửi sang Ổ dịch thuật chạy nền", systemImage: "character.bubble.fill")
+                        Label("Dịch cả chương chạy nền ngay", systemImage: "character.bubble.fill")
                     }
                     .buttonStyle(MeineButtonStyle(.secondary, compact: true))
                     .disabled(activeChapter == nil)
@@ -2124,6 +2230,77 @@ struct MangaReaderView: View {
             }
             .padding(12)
             .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            // Multi-Chapter Batch Background Translation Card
+            if seriesChapters.count > 1 {
+                let remainingSlices = Array(seriesChapters.enumerated().dropFirst(max(0, activeChapterIndex)))
+                let remainingCount = remainingSlices.count
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "rectangle.stack.fill")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(app.theme.filledAccentColor)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Dịch cả một loạt chương (Chạy nền)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Từ chương hiện tại còn \(remainingCount) chương · Tự lưu vào cache")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+
+                    let quickBatchCounts = [5, 10, 15].filter { $0 < remainingCount }
+                    HStack(spacing: 8) {
+                        ForEach(quickBatchCounts, id: \.self) { take in
+                            Button {
+                                HapticTap.medium()
+                                bubbleTranslateEnabled = true
+                                let chosen = Array(remainingSlices.prefix(take)).map { ($0.offset, $0.element) }
+                                enqueueMangaChaptersInHub(chapters: chosen, sendToBackgroundHUD: true)
+                                activeModal = nil
+                            } label: {
+                                Text("+\(take) ch.")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 34)
+                                    .background(app.theme.filledAccentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .foregroundStyle(app.theme.filledAccentColor)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if remainingCount > 0 {
+                            Button {
+                                HapticTap.medium()
+                                bubbleTranslateEnabled = true
+                                let chosen = remainingSlices.map { ($0.offset, $0.element) }
+                                enqueueMangaChaptersInHub(chapters: chosen, sendToBackgroundHUD: true)
+                                activeModal = nil
+                            } label: {
+                                Text("Tất cả (\(remainingCount))")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 34)
+                                    .background(app.theme.filledAccentColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .foregroundStyle(app.theme.filledAccentInkColor)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Button {
+                        HapticTap.selection()
+                        chapterBatchSelectionMode = true
+                        selectedBatchChapterIDs = Set(remainingSlices.prefix(5).map(\.element.id))
+                        activeModal = .chapters
+                    } label: {
+                        Label("Chọn chương cụ thể để dịch nền…", systemImage: "checklist")
+                    }
+                    .buttonStyle(MeineButtonStyle(.secondary, compact: true))
+                }
+                .padding(12)
+                .background(app.theme.chipUnselectedFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
 
             Divider()
 
@@ -3256,232 +3433,73 @@ struct MangaReaderView: View {
 
     private func startTurboChapterTranslation() {
         guard let chap = activeChapter else { return }
-        turboTask?.cancel()
+        enqueueMangaChaptersInHub(
+            chapters: [(activeChapterIndex, chap.item)],
+            sendToBackgroundHUD: false
+        )
+    }
 
-        let totalCount = chap.pageCount
-        guard totalCount > 0 else { return }
-
-        let cache = chap.cache
-        let title = chap.item.seriesTitle ?? chap.item.title
-        let lang = resolvedTargetLanguage
-        let backend = translateBackend
-        let speed = ocrSpeed
-        let srcLang = app.mangaTranslationSettings.sourceLanguage
-        let isRTL = mode == .singleHorizontalRTL
+    private func enqueueMangaChaptersInHub(
+        chapters: [(index: Int, item: CatalogItem)],
+        sendToBackgroundHUD: Bool
+    ) {
+        guard !chapters.isEmpty else { return }
         let appModel = app
-        let forceLocalAI = preferLocalOnDeviceAI
-        let crop = autoCrop
-        let ctx = activeMangaContext
-        let colabURL = app.mangaTranslationSettings.colabOCRServerURL
-        let maskStyle = app.mangaTranslationSettings.maskStyle
-        let maskPadPx = app.mangaTranslationSettings.maskBorderPaddingPx
-        let startIdx = pageIndex
-        let fontHints: [(id: String, role: String, name: String)] = app.customFonts
+        let seriesTitle = activeItem.seriesTitle ?? activeItem.title
+        let fontHints: [MangaFontHintDTO] = app.customFonts
             .filter { $0.supportsVietnamese }
             .prefix(12)
-            .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
+            .map { MangaFontHintDTO(id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
 
-        let runID = UUID()
-        let uiState = turboUI
-        uiState.activeRunID = runID
-        uiState.progress = MangaTurboBatchProgress(
-            completedPages: 0,
-            totalPages: totalCount,
-            cacheHits: 0,
-            elapsedSeconds: 0,
-            isDone: false
+        let specs = chapters.map { entry in
+            MangaTranslationChapterSpec(
+                chapterIndex: entry.index,
+                item: entry.item,
+                seriesTitle: entry.item.seriesTitle ?? seriesTitle
+            )
+        }
+
+        let firstMatchesActive = activeChapter?.item.id == specs.first?.item.id
+        let liveCache = firstMatchesActive ? activeChapter?.cache : nil
+        let initialPages = firstMatchesActive ? (activeChapter?.pageCount ?? 0) : (specs.first?.item.pageURLs.count ?? 0)
+        let startPage = firstMatchesActive ? pageIndex : 0
+
+        translationHub.registerGatewayConfigProvider { [weak appModel] in
+            appModel?.aiConfig ?? .empty
+        }
+        translationHub.registerAsyncAIConfigProvider { [weak appModel] in
+            await appModel?.ensureFreshActiveAIConfig() ?? .empty
+        }
+        translationHub.registerSourceProvider { [weak appModel] sid in
+            appModel?.source(byID: sid)
+        }
+
+        _ = translationHub.enqueueMangaChapters(
+            sourceID: sourceID,
+            seriesTitle: seriesTitle,
+            chapters: specs,
+            initialPageCount: initialPages,
+            startPageIndex: startPage,
+            targetLanguage: resolvedTargetLanguage,
+            backend: translateBackend,
+            ocrSpeed: ocrSpeed,
+            sourceLanguage: app.mangaTranslationSettings.sourceLanguage,
+            autoCrop: autoCrop,
+            isRTLPage: mode == .singleHorizontalRTL,
+            preferLocalOnDeviceAI: preferLocalOnDeviceAI,
+            storyContext: activeMangaContext,
+            customFontHints: fontHints,
+            colabOCRServerURL: app.mangaTranslationSettings.colabOCRServerURL,
+            maskStyle: app.mangaTranslationSettings.maskStyle,
+            maskBorderPaddingPx: app.mangaTranslationSettings.maskBorderPaddingPx,
+            liveFirstChapterCache: liveCache
         )
 
-        let startedAt = Date()
-        let orderedIndices = Array(0..<totalCount).sorted { abs($0 - startIdx) < abs($1 - startIdx) }
-
-        turboTask = Task {
-            var completedSoFar = 0
-            var cacheHitsSoFar = 0
-            var lastErrorMsg: String? = nil
-            // First mini-wave = 4 pages for instant on-screen results, then 12-page streaming waves!
-            var cursor = 0
-            var isFirstWave = true
-
-            while cursor < orderedIndices.count {
-                if Task.isCancelled { break }
-                let waveSize = isFirstWave ? 4 : 12
-                isFirstWave = false
-                let waveIndices = Array(orderedIndices[cursor..<min(orderedIndices.count, cursor + waveSize)])
-                cursor += waveIndices.count
-
-                // Fetch wave tiled pages concurrently (bounded 4 at a time to stay well within Jetsam limits!)
-                var loadedMap: [Int: (pageKey: String, page: DecodedMangaPage)] = [:]
-                await withTaskGroup(of: (Int, String, DecodedMangaPage)?.self) { group in
-                    var nextPos = 0
-                    let initial = min(4, waveIndices.count)
-                    for _ in 0..<initial {
-                        let idx = waveIndices[nextPos]
-                        nextPos += 1
-                        group.addTask {
-                            guard !Task.isCancelled, let page = await cache.decodedPage(at: idx, autoCrop: crop) else { return nil }
-                            let pKey = await cache.pageCacheKey(at: idx)
-                            return (idx, pKey, page)
-                        }
-                    }
-                    while let item = await group.next() {
-                        if let item { loadedMap[item.0] = (item.1, item.2) }
-                        if nextPos < waveIndices.count && !Task.isCancelled {
-                            let idx = waveIndices[nextPos]
-                            nextPos += 1
-                            group.addTask {
-                                guard !Task.isCancelled, let page = await cache.decodedPage(at: idx, autoCrop: crop) else { return nil }
-                                let pKey = await cache.pageCacheKey(at: idx)
-                                return (idx, pKey, page)
-                            }
-                        }
-                    }
-                }
-                if Task.isCancelled { break }
-
-                var wavePages: [(index: Int, pageKey: String, page: DecodedMangaPage)] = []
-                wavePages.reserveCapacity(waveIndices.count)
-                for idx in waveIndices {
-                    if let hit = loadedMap[idx] {
-                        wavePages.append((index: idx, pageKey: hit.pageKey, page: hit.page))
-                    } else {
-                        completedSoFar += 1
-                    }
-                }
-
-                if !wavePages.isEmpty {
-                    let rawAICfg = await appModel.ensureFreshActiveAIConfig()
-                    let freshAICfg: AIGatewayConfig = forceLocalAI
-                        ? AIGatewayConfig(
-                            provider: .localOnDevice,
-                            baseURL: ProviderKind.localOnDevice.defaultBaseURL,
-                            model: ProviderKind.localOnDevice.defaultModel,
-                            apiKey: "",
-                            deepLApiKey: rawAICfg.deepLApiKey,
-                            ttsVoiceID: rawAICfg.ttsVoiceID,
-                            useBearerAuth: false,
-                            appendV1Suffix: false
-                        )
-                        : rawAICfg
-                    let baseCompleted = completedSoFar
-                    let baseHits = cacheHitsSoFar
-                    let priorError = lastErrorMsg
-                    let waveResult = await MangaBubbleTranslationEngine.shared.translateDecodedPagesTurboBatch(
-                        pages: wavePages,
-                        startIndex: startIdx,
-                        seriesTitle: title,
-                        targetLanguage: lang,
-                        backend: backend,
-                        ocrSpeed: speed,
-                        sourceLanguage: srcLang,
-                        autoCrop: crop,
-                        isRTLPage: isRTL,
-                        storyContext: ctx,
-                        customFontHints: fontHints,
-                        aiConfig: freshAICfg,
-                        colabOCRServerURL: colabURL,
-                        maskStyle: maskStyle,
-                        maskBorderPaddingPx: maskPadPx,
-                        onProgress: { waveProg in
-                            let overallDone = min(totalCount, baseCompleted + waveProg.completedPages)
-                            let overallHits = baseHits + waveProg.cacheHits
-                            let elapsed = Date().timeIntervalSince(startedAt)
-                            let progErr = waveProg.lastErrorMessage ?? priorError
-                            Task { @MainActor in
-                                guard uiState.activeRunID == runID else { return }
-                                uiState.progress = MangaTurboBatchProgress(
-                                    completedPages: overallDone,
-                                    totalPages: totalCount,
-                                    cacheHits: overallHits,
-                                    elapsedSeconds: elapsed,
-                                    isDone: false,
-                                    lastErrorMessage: progErr
-                                )
-                            }
-                        }
-                    )
-                    completedSoFar = min(totalCount, baseCompleted + waveResult.completedPages)
-                    cacheHitsSoFar = baseHits + waveResult.cacheHits
-                    if let err = waveResult.lastErrorMessage, !err.isEmpty {
-                        lastErrorMsg = err
-                    }
-                    let capturedErr = lastErrorMsg
-                    await MainActor.run {
-                        guard uiState.activeRunID == runID else { return }
-                        if let capturedErr {
-                            self.translateErrorBanner = capturedErr
-                            if var cur = uiState.progress {
-                                cur.lastErrorMessage = capturedErr
-                                uiState.progress = cur
-                            }
-                        }
-                        uiState.revision &+= 1
-                    }
-                }
-            }
-
-            guard !Task.isCancelled, uiState.activeRunID == runID else { return }
-            let elapsedTotal = Date().timeIntervalSince(startedAt)
-            uiState.progress = MangaTurboBatchProgress(
-                completedPages: min(totalCount, completedSoFar),
-                totalPages: totalCount,
-                cacheHits: cacheHitsSoFar,
-                elapsedSeconds: elapsedTotal,
-                isDone: true,
-                lastErrorMessage: lastErrorMsg
-            )
-            if let lastErrorMsg, !lastErrorMsg.isEmpty {
-                self.translateErrorBanner = lastErrorMsg
-            }
-            uiState.revision &+= 1
-            self.turboTask = nil
-
-            // Auto Story Context Memory: scan translated chapter dialogue in background and enrich series context for next chapters
-            if backend == .aiGateway && appModel.mangaTranslationSettings.autoStoryContextMemory {
-                let storyKey = ctx.storyID
-                let chapLabel = chap.item.title
-                let scanAICfg = await appModel.ensureFreshActiveAIConfig()
-                let sampleCount = min(totalCount, 12)
-                Task.detached(priority: .utility) {
-                    var origLines: [String] = []
-                    var transLines: [String] = []
-                    let modelID = scanAICfg.model
-                    for pIdx in 0..<sampleCount {
-                        let pKey = await cache.pageCacheKey(at: pIdx)
-                        if let pageBubbles = await MangaBubbleTranslationEngine.shared.cachedBubbles(
-                            pageKey: pKey,
-                            targetLang: lang.code,
-                            backend: backend,
-                            ocrSpeed: speed,
-                            sourceLanguage: srcLang,
-                            autoCrop: crop,
-                            modelID: modelID,
-                            storyContext: ctx
-                        ) {
-                            for b in pageBubbles where b.role != .sfx {
-                                origLines.append(b.originalText)
-                                transLines.append(b.translatedText)
-                            }
-                        }
-                        if transLines.count >= 28 { break }
-                    }
-                    guard !transLines.isEmpty else { return }
-                    let latestCtx = await MainActor.run { appModel.context(for: storyKey) }
-                    if let enriched = await StoryContextMemoryEngine.shared.scanAndUpdate(
-                        storyID: storyKey,
-                        seriesTitle: title,
-                        chapterLabel: chapLabel,
-                        originalExcerpts: origLines,
-                        translatedExcerpts: transLines,
-                        existingContext: latestCtx,
-                        aiConfig: scanAICfg,
-                        isManga: true
-                    ) {
-                        await MainActor.run {
-                            appModel.updateContext(enriched)
-                        }
-                    }
-                }
+        if sendToBackgroundHUD {
+            if specs.count == 1 {
+                app.showHUD("Đang dịch nền cả chương trong Ổ dịch thuật")
+            } else {
+                app.showHUD("Đang dịch nền \(specs.count) chương trong Ổ dịch thuật")
             }
         }
     }
@@ -3997,7 +4015,6 @@ private struct MangaCachedPageView: View {
             ocrEngineModeRaw,
             translationSettings.sourceLanguage.rawValue,
             modelID,
-            contextDigest,
             String(translateRevision),
             String(hasDisplayedPage)
         ]

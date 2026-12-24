@@ -122,6 +122,14 @@ struct TranslationHubJob: Identifiable, Codable, Hashable, Sendable {
     var outputFileName: String?
     var previewSnippet: String?
     var errorMessage: String?
+    var unitLabelOverride: String? = nil
+
+    var effectiveUnitLabel: String {
+        if let override = unitLabelOverride, !override.isEmpty {
+            return override
+        }
+        return kind.unitLabel
+    }
 
     var progress: Double {
         guard totalUnits > 0 else { return status == .completed ? 1.0 : 0.0 }
@@ -133,11 +141,45 @@ struct TranslationHubJob: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+struct MangaFontHintDTO: Codable, Hashable, Sendable {
+    let id: String
+    let role: String
+    let name: String
+}
+
+struct MangaTranslationChapterSpec: Codable, Hashable, Sendable {
+    let chapterIndex: Int
+    let item: CatalogItem
+    let seriesTitle: String
+}
+
+struct MangaTranslationJobPayload: Codable, Sendable {
+    var sourceID: SourceID
+    var seriesTitle: String
+    var chapters: [MangaTranslationChapterSpec]
+    var targetLanguageCode: String
+    var targetLanguageName: String
+    var backendRaw: String
+    var ocrSpeedRaw: String
+    var sourceLanguageRaw: String
+    var autoCrop: Bool
+    var isRTLPage: Bool
+    var preferLocalOnDeviceAI: Bool
+    var storyContext: StoryAIContext?
+    var customFontHints: [MangaFontHintDTO]
+    var colabOCRServerURL: String
+    var maskStyleRaw: String
+    var maskBorderPaddingPx: Double
+    var startPageIndex: Int
+    var completedChapterIDs: [String]
+}
+
 struct TranslationJobPayload: Codable, Sendable {
     var units: [String]
     var timestamps: [String]? // Preserved for .srt / .lrc lines
     var bilingual: Bool
     var engine: TranslationHubEnginePreference
+    var mangaPayload: MangaTranslationJobPayload? = nil
 }
 
 @MainActor
@@ -150,9 +192,16 @@ final class TranslationHubManager: ObservableObject {
         static let bilingualSubtitles = "meine.transhub.bilingualSubtitles"
         static let autoApplyTranslatedSubs = "meine.transhub.autoApplySubs"
         static let novelBatchCount = "meine.transhub.novelBatchCount"
+        static let translatedMangaChapterIDs = "meine.transhub.translatedMangaChapters"
     }
 
     @Published private(set) var jobs: [TranslationHubJob] = []
+    /// Incremented after every translated manga wave so any open `MangaReaderView` redraws overlays live.
+    @Published private(set) var mangaCacheRevision: Int = 0
+    /// Persisted set of manga chapter IDs that completed full background translation.
+    @Published private(set) var translatedMangaChapterIDs: Set<String> = []
+    /// Live per-job page-level telemetry for currently executing manga jobs.
+    @Published private(set) var activeMangaProgressByJobID: [String: MangaTurboBatchProgress] = [:]
 
     @Published var defaultTargetLanguage: String {
         didSet { UserDefaults.standard.set(defaultTargetLanguage, forKey: PrefKeys.targetLang) }
@@ -177,6 +226,10 @@ final class TranslationHubManager: ObservableObject {
     private var workerTask: Task<Void, Never>?
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var activeProviderConfigProvider: (() -> AIGatewayConfig)?
+    private var asyncAIConfigProvider: (() async -> AIGatewayConfig)?
+    private var sourceProvider: ((SourceID) -> SourceManifest?)?
+    private var localArchiveResolver: ((CatalogItem) async -> String?)?
+    private var mangaJobChapterIDs: [String: Set<String>] = [:]
 
     private init() {
         let ud = UserDefaults.standard
@@ -186,11 +239,26 @@ final class TranslationHubManager: ObservableObject {
         self.autoApplyTranslatedSubtitles = ud.object(forKey: PrefKeys.autoApplyTranslatedSubs) as? Bool ?? true
         let batch = ud.integer(forKey: PrefKeys.novelBatchCount)
         self.defaultNovelBatchCount = [5, 10, 15].contains(batch) ? batch : 5
+        if let savedChapterIDs = ud.stringArray(forKey: PrefKeys.translatedMangaChapterIDs) {
+            self.translatedMangaChapterIDs = Set(savedChapterIDs)
+        }
         loadPersistedJobs()
     }
 
     func registerGatewayConfigProvider(_ provider: @escaping () -> AIGatewayConfig) {
         activeProviderConfigProvider = provider
+    }
+
+    func registerAsyncAIConfigProvider(_ provider: @escaping () async -> AIGatewayConfig) {
+        asyncAIConfigProvider = provider
+    }
+
+    func registerSourceProvider(_ provider: @escaping (SourceID) -> SourceManifest?) {
+        sourceProvider = provider
+    }
+
+    func registerLocalArchiveResolver(_ resolver: @escaping (CatalogItem) async -> String?) {
+        localArchiveResolver = resolver
     }
 
     var activeJobs: [TranslationHubJob] {
@@ -330,6 +398,151 @@ final class TranslationHubManager: ObservableObject {
         )
     }
 
+    // MARK: - Manga Background Whole-Chapter & Multi-Chapter Batch Queue
+
+    private var liveChapterCaches: [String: (cache: MangaRingBufferCache, pageCount: Int)] = [:]
+
+    func isMangaChapterTranslated(_ chapterID: String) -> Bool {
+        translatedMangaChapterIDs.contains(chapterID)
+    }
+
+    func activeMangaJob(forChapterID chapterID: String) -> TranslationHubJob? {
+        jobs.first { job in
+            guard job.kind == .manga && job.isActive else { return false }
+            if job.itemID == chapterID { return true }
+            return mangaJobChapterIDs[job.id]?.contains(chapterID) == true
+        }
+    }
+
+    func activeMangaJob(forSeriesTitle seriesTitle: String, sourceID: SourceID) -> TranslationHubJob? {
+        let cleanSeries = seriesTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return jobs.first { job in
+            guard job.kind == .manga && job.isActive else { return false }
+            if job.sourceID == sourceID && !cleanSeries.isEmpty && job.title.localizedCaseInsensitiveContains(cleanSeries) {
+                return true
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    func enqueueMangaChapters(
+        sourceID: SourceID,
+        seriesTitle: String,
+        chapters: [MangaTranslationChapterSpec],
+        initialPageCount: Int = 0,
+        startPageIndex: Int = 0,
+        targetLanguage: MangaTargetLanguage,
+        backend: MangaTranslateBackend,
+        ocrSpeed: MangaOCRSpeed,
+        sourceLanguage: MangaSourceLanguage,
+        autoCrop: Bool,
+        isRTLPage: Bool,
+        preferLocalOnDeviceAI: Bool,
+        storyContext: StoryAIContext?,
+        customFontHints: [MangaFontHintDTO],
+        colabOCRServerURL: String,
+        maskStyle: MangaMaskStyle,
+        maskBorderPaddingPx: Double,
+        liveFirstChapterCache: MangaRingBufferCache? = nil
+    ) -> TranslationHubJob {
+        var seenIDs = Set<String>()
+        let uniqueChapters = chapters.filter { seenIDs.insert($0.item.id).inserted }
+        let cleanSeries = seriesTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSeries = cleanSeries.isEmpty ? (uniqueChapters.first?.item.title ?? "Truyện tranh") : cleanSeries
+        let isSingle = uniqueChapters.count <= 1
+        let singleChapTitle = uniqueChapters.first?.item.title ?? "Chương hiện tại"
+        let displayTitle = isSingle
+            ? (singleChapTitle.localizedCaseInsensitiveContains(effectiveSeries) ? singleChapTitle : "\(effectiveSeries) — \(singleChapTitle)")
+            : "\(effectiveSeries) (\(uniqueChapters.count) chương)"
+        let totalUnits: Int
+        let unitOverride: String
+        let initialSubtitle: String
+        if isSingle {
+            let pages = max(1, initialPageCount > 0 ? initialPageCount : (uniqueChapters.first?.item.pageURLs.count ?? 1))
+            totalUnits = pages
+            unitOverride = "trang"
+            initialSubtitle = "Chuẩn bị dịch \(pages) trang…"
+        } else {
+            totalUnits = uniqueChapters.count
+            unitOverride = "chương"
+            initialSubtitle = "0/\(uniqueChapters.count) chương · Đang chờ dịch nền"
+        }
+
+        let jobID = UUID().uuidString
+        let now = Date()
+        let job = TranslationHubJob(
+            id: jobID,
+            kind: .manga,
+            title: displayTitle,
+            subtitle: initialSubtitle,
+            sourceID: sourceID,
+            itemID: uniqueChapters.first?.item.id,
+            targetLanguage: targetLanguage.label,
+            status: .queued,
+            completedUnits: 0,
+            totalUnits: totalUnits,
+            createdAt: now,
+            updatedAt: now,
+            outputFileName: nil,
+            previewSnippet: nil,
+            errorMessage: nil,
+            unitLabelOverride: unitOverride
+        )
+
+        let mangaPayload = MangaTranslationJobPayload(
+            sourceID: sourceID,
+            seriesTitle: effectiveSeries,
+            chapters: uniqueChapters,
+            targetLanguageCode: targetLanguage.code,
+            targetLanguageName: targetLanguage.label,
+            backendRaw: backend.rawValue,
+            ocrSpeedRaw: ocrSpeed.rawValue,
+            sourceLanguageRaw: sourceLanguage.rawValue,
+            autoCrop: autoCrop,
+            isRTLPage: isRTLPage,
+            preferLocalOnDeviceAI: preferLocalOnDeviceAI,
+            storyContext: storyContext,
+            customFontHints: customFontHints,
+            colabOCRServerURL: colabOCRServerURL,
+            maskStyleRaw: maskStyle.rawValue,
+            maskBorderPaddingPx: maskBorderPaddingPx,
+            startPageIndex: startPageIndex,
+            completedChapterIDs: []
+        )
+        let payload = TranslationJobPayload(
+            units: uniqueChapters.map(\.item.title),
+            timestamps: nil,
+            bilingual: false,
+            engine: backend == .aiGateway ? .activeAI : .googleTranslate,
+            mangaPayload: mangaPayload
+        )
+
+        if let cache = liveFirstChapterCache, initialPageCount > 0, let firstID = uniqueChapters.first?.item.id {
+            liveChapterCaches[firstID] = (cache: cache, pageCount: initialPageCount)
+        }
+        mangaJobChapterIDs[jobID] = Set(uniqueChapters.map(\.item.id))
+        savePayload(payload, for: jobID)
+        jobs.insert(job, at: 0)
+        persistJobs()
+        BackgroundTranslateScheduler.syncPolicy(enabled: true)
+        kickWorkerIfNeeded()
+        return job
+    }
+
+    func resumeQueuedJobsIfNeeded() {
+        var didRequeue = false
+        for idx in jobs.indices where jobs[idx].status == .paused && jobs[idx].kind == .manga {
+            jobs[idx].status = .queued
+            jobs[idx].updatedAt = Date()
+            didRequeue = true
+        }
+        if didRequeue {
+            persistJobs()
+        }
+        kickWorkerIfNeeded()
+    }
+
     // MARK: - Controls (Pause, Resume, Retry, Cancel, Delete)
 
     func pauseJob(id: String) {
@@ -356,12 +569,15 @@ final class TranslationHubManager: ObservableObject {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[idx].status = .cancelled
         jobs[idx].updatedAt = Date()
+        activeMangaProgressByJobID.removeValue(forKey: id)
         persistJobs()
     }
 
     func deleteJob(id: String) {
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
             let job = jobs.remove(at: idx)
+            mangaJobChapterIDs.removeValue(forKey: id)
+            activeMangaProgressByJobID.removeValue(forKey: id)
             try? FileManager.default.removeItem(at: Self.payloadFileURL(for: job.id))
             if let out = job.outputFileName {
                 try? FileManager.default.removeItem(at: Self.outputFileURL(for: out))
@@ -411,6 +627,11 @@ final class TranslationHubManager: ObservableObject {
             jobs[idx].errorMessage = "Không tìm thấy dữ liệu nguồn của tác vụ."
             jobs[idx].updatedAt = Date()
             persistJobs()
+            return
+        }
+
+        if let mangaPayload = payload.mangaPayload {
+            await processMangaJob(id: id, payload: payload, manga: mangaPayload)
             return
         }
 
@@ -504,6 +725,342 @@ final class TranslationHubManager: ObservableObject {
             jobs[doneIdx].updatedAt = Date()
             persistJobs()
         }
+    }
+
+    private func processMangaJob(
+        id: String,
+        payload: TranslationJobPayload,
+        manga: MangaTranslationJobPayload
+    ) async {
+        guard let startIdx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        guard !manga.chapters.isEmpty else {
+            jobs[startIdx].status = .failed
+            jobs[startIdx].errorMessage = "Không có chương nào để dịch."
+            jobs[startIdx].updatedAt = Date()
+            persistJobs()
+            return
+        }
+
+        let isSingleChapter = manga.chapters.count == 1
+        var workingPayload = payload
+        var workingManga = manga
+        let targetLang = MangaTargetLanguage.forCode(manga.targetLanguageCode)
+        let backend = MangaTranslateBackend(rawValue: manga.backendRaw) ?? .aiGateway
+        let ocrSpeed = MangaOCRSpeed(rawValue: manga.ocrSpeedRaw) ?? .accurate
+        let sourceLang = MangaSourceLanguage(rawValue: manga.sourceLanguageRaw) ?? .auto
+        let maskStyle = MangaMaskStyle(rawValue: manga.maskStyleRaw) ?? .tightTextFit
+        let fontHints: [(id: String, role: String, name: String)] = manga.customFontHints.map {
+            (id: $0.id, role: $0.role, name: $0.name)
+        }
+
+        jobs[startIdx].status = .running
+        jobs[startIdx].errorMessage = nil
+        jobs[startIdx].updatedAt = Date()
+        if !isSingleChapter {
+            jobs[startIdx].totalUnits = manga.chapters.count
+            jobs[startIdx].completedUnits = workingManga.completedChapterIDs.count
+            jobs[startIdx].unitLabelOverride = "chương"
+        } else {
+            jobs[startIdx].unitLabelOverride = "trang"
+        }
+        persistJobs()
+
+        let jobStartedAt = Date()
+        var summaryLines: [String] = [
+            "Truyện: \(manga.seriesTitle)",
+            "Ngôn ngữ đích: \(targetLang.label)",
+            "Tổng số chương: \(manga.chapters.count)",
+            ""
+        ]
+        var totalPagesProcessed = 0
+        var totalCacheHits = 0
+        var lastErrorMsg: String? = nil
+
+        for (chapOffset, spec) in manga.chapters.enumerated() {
+            guard let liveIdx = jobs.firstIndex(where: { $0.id == id }),
+                  jobs[liveIdx].status == .running else {
+                activeMangaProgressByJobID.removeValue(forKey: id)
+                return
+            }
+
+            if workingManga.completedChapterIDs.contains(spec.item.id) {
+                summaryLines.append("✓ \(spec.item.title) (đã dịch trước đó)")
+                continue
+            }
+
+            let chapPrefix = isSingleChapter
+                ? spec.item.title
+                : "Chương \(chapOffset + 1)/\(manga.chapters.count)"
+
+            jobs[liveIdx].subtitle = "\(chapPrefix) · Đang tải danh sách trang…"
+            jobs[liveIdx].updatedAt = Date()
+
+            // Reuse live in-memory cache for the active chapter if available, else resolve cleanly in background
+            let chapterCache: MangaRingBufferCache
+            let totalPageCount: Int
+            if let liveEntry = liveChapterCaches.removeValue(forKey: spec.item.id), liveEntry.pageCount > 0 {
+                chapterCache = liveEntry.cache
+                totalPageCount = liveEntry.pageCount
+            } else {
+                var targetItem = spec.item
+                if targetItem.localArchivePath == nil,
+                   LazyZIPArchiveEngine.isLazyZIPURL(targetItem.streamURL),
+                   let rawZip = targetItem.streamURL,
+                   let extracted = try? await LazyZIPArchiveEngine.resolveEntryIfNeeded(urlString: rawZip) {
+                    targetItem.localArchivePath = extracted.path
+                }
+                if targetItem.localArchivePath == nil,
+                   targetItem.pageURLs.isEmpty,
+                   let resolvedArchive = await localArchiveResolver?(targetItem) {
+                    targetItem.localArchivePath = resolvedArchive
+                }
+                if targetItem.pageURLs.isEmpty && targetItem.localArchivePath == nil && targetItem.detailURL != nil {
+                    let srcSnapshot = sourceProvider?(manga.sourceID)
+                    let chapSnapshot = targetItem
+                    let resolvedPages = await UpstreamRunner.withHardTimeout(seconds: 22.0, fallback: []) {
+                        await MangaChapterPageResolver.resolvePages(
+                            for: chapSnapshot,
+                            source: srcSnapshot,
+                            forceRefresh: false
+                        )
+                    }
+                    if !resolvedPages.isEmpty {
+                        targetItem.pageURLs = resolvedPages
+                    }
+                }
+                let freshCache = MangaRingBufferCache()
+                let count = await freshCache.configure(
+                    archivePath: targetItem.localArchivePath,
+                    pageURLs: targetItem.pageURLs,
+                    screenPixelWidth: 1080,
+                    prefetchAhead: 4
+                )
+                chapterCache = freshCache
+                totalPageCount = count
+            }
+
+            guard totalPageCount > 0 else {
+                summaryLines.append("• \(spec.item.title): không tìm thấy trang ảnh")
+                lastErrorMsg = "Không tải được trang cho \(spec.item.title)"
+                continue
+            }
+
+            if isSingleChapter, let liveIdx2 = jobs.firstIndex(where: { $0.id == id }) {
+                jobs[liveIdx2].totalUnits = totalPageCount
+                jobs[liveIdx2].completedUnits = 0
+                jobs[liveIdx2].subtitle = "0/\(totalPageCount) trang"
+            }
+
+            let startPage = (chapOffset == 0) ? min(max(manga.startPageIndex, 0), max(totalPageCount - 1, 0)) : 0
+            let orderedIndices = Array(0..<totalPageCount).sorted { abs($0 - startPage) < abs($1 - startPage) }
+            let chapterStartTime = Date()
+            var completedInChapter = 0
+            var cacheHitsInChapter = 0
+            var cursor = 0
+            var isFirstWave = true
+
+            activeMangaProgressByJobID[id] = MangaTurboBatchProgress(
+                completedPages: 0,
+                totalPages: totalPageCount,
+                cacheHits: 0,
+                elapsedSeconds: 0,
+                isDone: false,
+                lastErrorMessage: lastErrorMsg
+            )
+
+            while cursor < orderedIndices.count {
+                guard let waveCheckIdx = jobs.firstIndex(where: { $0.id == id }),
+                      jobs[waveCheckIdx].status == .running else {
+                    activeMangaProgressByJobID.removeValue(forKey: id)
+                    return
+                }
+
+                let waveSize = isFirstWave ? 4 : 12
+                isFirstWave = false
+                let waveIndices = Array(orderedIndices[cursor..<min(orderedIndices.count, cursor + waveSize)])
+                cursor += waveIndices.count
+
+                // Bounded 4-way concurrent page decode (Jetsam-safe)
+                let crop = manga.autoCrop
+                var loadedMap: [Int: (pageKey: String, page: DecodedMangaPage)] = [:]
+                await withTaskGroup(of: (Int, String, DecodedMangaPage)?.self) { group in
+                    var nextPos = 0
+                    let initial = min(4, waveIndices.count)
+                    for _ in 0..<initial {
+                        let pageIdx = waveIndices[nextPos]
+                        nextPos += 1
+                        group.addTask {
+                            guard !Task.isCancelled, let decoded = await chapterCache.decodedPage(at: pageIdx, autoCrop: crop) else { return nil }
+                            let pKey = await chapterCache.pageCacheKey(at: pageIdx)
+                            return (pageIdx, pKey, decoded)
+                        }
+                    }
+                    while let entry = await group.next() {
+                        if let entry { loadedMap[entry.0] = (entry.1, entry.2) }
+                        if nextPos < waveIndices.count && !Task.isCancelled {
+                            let pageIdx = waveIndices[nextPos]
+                            nextPos += 1
+                            group.addTask {
+                                guard !Task.isCancelled, let decoded = await chapterCache.decodedPage(at: pageIdx, autoCrop: crop) else { return nil }
+                                let pKey = await chapterCache.pageCacheKey(at: pageIdx)
+                                return (pageIdx, pKey, decoded)
+                            }
+                        }
+                    }
+                }
+
+                guard let postDecodeIdx = jobs.firstIndex(where: { $0.id == id }),
+                      jobs[postDecodeIdx].status == .running else {
+                    activeMangaProgressByJobID.removeValue(forKey: id)
+                    return
+                }
+
+                var wavePages: [(index: Int, pageKey: String, page: DecodedMangaPage)] = []
+                wavePages.reserveCapacity(waveIndices.count)
+                for pageIdx in waveIndices {
+                    if let hit = loadedMap[pageIdx] {
+                        wavePages.append((index: pageIdx, pageKey: hit.pageKey, page: hit.page))
+                    } else {
+                        completedInChapter += 1
+                    }
+                }
+
+                if !wavePages.isEmpty {
+                    let rawAICfg: AIGatewayConfig
+                    if let asyncProvider = asyncAIConfigProvider {
+                        rawAICfg = await asyncProvider()
+                    } else {
+                        rawAICfg = activeProviderConfigProvider?() ?? .empty
+                    }
+                    let freshAICfg: AIGatewayConfig = manga.preferLocalOnDeviceAI
+                        ? AIGatewayConfig(
+                            provider: .localOnDevice,
+                            baseURL: ProviderKind.localOnDevice.defaultBaseURL,
+                            model: ProviderKind.localOnDevice.defaultModel,
+                            apiKey: "",
+                            deepLApiKey: rawAICfg.deepLApiKey,
+                            ttsVoiceID: rawAICfg.ttsVoiceID,
+                            useBearerAuth: false,
+                            appendV1Suffix: false
+                        )
+                        : rawAICfg
+
+                    let baseCompleted = completedInChapter
+                    let baseHits = cacheHitsInChapter
+                    let priorErr = lastErrorMsg
+                    let waveResult = await MangaBubbleTranslationEngine.shared.translateDecodedPagesTurboBatch(
+                        pages: wavePages,
+                        startIndex: startPage,
+                        seriesTitle: manga.seriesTitle,
+                        targetLanguage: targetLang,
+                        backend: backend,
+                        ocrSpeed: ocrSpeed,
+                        sourceLanguage: sourceLang,
+                        autoCrop: crop,
+                        isRTLPage: manga.isRTLPage,
+                        storyContext: manga.storyContext,
+                        customFontHints: fontHints,
+                        aiConfig: freshAICfg,
+                        colabOCRServerURL: manga.colabOCRServerURL,
+                        maskStyle: maskStyle,
+                        maskBorderPaddingPx: manga.maskBorderPaddingPx,
+                        onProgress: { [weak self] waveProg in
+                            let overallChapDone = min(totalPageCount, baseCompleted + waveProg.completedPages)
+                            let overallChapHits = baseHits + waveProg.cacheHits
+                            let elapsed = Date().timeIntervalSince(chapterStartTime)
+                            let progErr = waveProg.lastErrorMessage ?? priorErr
+                            Task { @MainActor [weak self] in
+                                guard let self, let jIdx = self.jobs.firstIndex(where: { $0.id == id }),
+                                      self.jobs[jIdx].status == .running else { return }
+                                self.activeMangaProgressByJobID[id] = MangaTurboBatchProgress(
+                                    completedPages: overallChapDone,
+                                    totalPages: totalPageCount,
+                                    cacheHits: overallChapHits,
+                                    elapsedSeconds: elapsed,
+                                    isDone: false,
+                                    lastErrorMessage: progErr
+                                )
+                                if isSingleChapter {
+                                    self.jobs[jIdx].completedUnits = overallChapDone
+                                    self.jobs[jIdx].subtitle = "\(overallChapDone)/\(totalPageCount) trang · \(overallChapHits) cache"
+                                } else {
+                                    self.jobs[jIdx].subtitle = "\(chapPrefix) · \(overallChapDone)/\(totalPageCount) trang"
+                                }
+                                self.jobs[jIdx].updatedAt = Date()
+                            }
+                        }
+                    )
+
+                    completedInChapter = min(totalPageCount, baseCompleted + waveResult.completedPages)
+                    cacheHitsInChapter = baseHits + waveResult.cacheHits
+                    if let err = waveResult.lastErrorMessage, !err.isEmpty {
+                        lastErrorMsg = err
+                    }
+                    // Notify any live MangaReaderView immediately so newly translated overlays appear in real time!
+                    mangaCacheRevision &+= 1
+                }
+                await Task.yield()
+            }
+
+            guard let finishChapIdx = jobs.firstIndex(where: { $0.id == id }),
+                  jobs[finishChapIdx].status == .running else {
+                activeMangaProgressByJobID.removeValue(forKey: id)
+                return
+            }
+
+            totalPagesProcessed += completedInChapter
+            totalCacheHits += cacheHitsInChapter
+            workingManga.completedChapterIDs.append(spec.item.id)
+            workingPayload.mangaPayload = workingManga
+            savePayload(workingPayload, for: id)
+
+            translatedMangaChapterIDs.insert(spec.item.id)
+            persistTranslatedMangaChapterIDs()
+            summaryLines.append("✓ \(spec.item.title) — \(completedInChapter)/\(totalPageCount) trang (\(cacheHitsInChapter) cache)")
+
+            if isSingleChapter {
+                jobs[finishChapIdx].completedUnits = totalPageCount
+                jobs[finishChapIdx].subtitle = "\(completedInChapter)/\(totalPageCount) trang · Hoàn tất"
+            } else {
+                jobs[finishChapIdx].completedUnits = workingManga.completedChapterIDs.count
+                jobs[finishChapIdx].subtitle = "\(workingManga.completedChapterIDs.count)/\(manga.chapters.count) chương · Đã lưu cache"
+            }
+            jobs[finishChapIdx].updatedAt = Date()
+            persistJobs()
+        }
+
+        let elapsedAll = Date().timeIntervalSince(jobStartedAt)
+        summaryLines.append("")
+        summaryLines.append("Tổng trang đã xử lý: \(totalPagesProcessed) (\(totalCacheHits) cache) · \(String(format: "%.1fs", elapsedAll))")
+        if let err = lastErrorMsg, !err.isEmpty {
+            summaryLines.append("Ghi chú: \(err)")
+        }
+
+        let outName = "translated_\(id).txt"
+        let outURL = Self.outputFileURL(for: outName)
+        let summaryText = summaryLines.joined(separator: "\n")
+        try? FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? summaryText.write(to: outURL, atomically: true, encoding: .utf8)
+
+        activeMangaProgressByJobID.removeValue(forKey: id)
+        if let doneIdx = jobs.firstIndex(where: { $0.id == id }) {
+            if workingManga.completedChapterIDs.isEmpty, let err = lastErrorMsg {
+                jobs[doneIdx].status = .failed
+                jobs[doneIdx].errorMessage = err
+            } else {
+                jobs[doneIdx].status = .completed
+                jobs[doneIdx].completedUnits = jobs[doneIdx].totalUnits
+                jobs[doneIdx].outputFileName = outName
+                jobs[doneIdx].subtitle = isSingleChapter
+                    ? "\(totalPagesProcessed) trang đã dịch xong"
+                    : "\(workingManga.completedChapterIDs.count)/\(manga.chapters.count) chương đã dịch xong"
+                jobs[doneIdx].previewSnippet = "\(totalPagesProcessed) trang (\(totalCacheHits) cache) · Mở truyện để đọc ngay bản dịch"
+                jobs[doneIdx].errorMessage = nil
+            }
+            jobs[doneIdx].updatedAt = Date()
+            persistJobs()
+        }
+        mangaCacheRevision &+= 1
     }
 
     private func translateBatch(
@@ -699,6 +1256,16 @@ final class TranslationHubManager: ObservableObject {
             decoded[i].status = .paused
         }
         jobs = decoded
+        for job in decoded where job.kind == .manga && (job.status == .queued || job.status == .paused) {
+            if let manga = loadPayload(for: job.id)?.mangaPayload {
+                mangaJobChapterIDs[job.id] = Set(manga.chapters.map(\.item.id))
+            }
+        }
+    }
+
+    private func persistTranslatedMangaChapterIDs() {
+        let capped = Array(translatedMangaChapterIDs.prefix(1200))
+        UserDefaults.standard.set(capped, forKey: PrefKeys.translatedMangaChapterIDs)
     }
 
     private func persistJobs() {

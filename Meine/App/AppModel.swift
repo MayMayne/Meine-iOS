@@ -1192,6 +1192,7 @@ final class AppModel: ObservableObject {
     @Published var audioEffectPalette: AudioEffectPalette = .albumAuto
     @Published var audioLyricOffset: Double = 0
     @Published var audioLyricDeviceOffsets: [String: Double] = [:]
+    @Published var audioTrackLyricOffsets: [String: Double] = [:]
     @Published var disabledLyricsTrackIDs: Set<String> = []
     @Published var audioLyricChibi: LyricChibiMascot = .none
     @Published var audioCustomChibiID: String? = nil
@@ -1216,6 +1217,24 @@ final class AppModel: ObservableObject {
 
     func deviceLyricOffset(forDeviceKey key: String) -> Double {
         audioLyricDeviceOffsets[key] ?? 0
+    }
+
+    func trackLyricOffset(forTrackKey key: String) -> Double {
+        min(max(audioTrackLyricOffsets[key] ?? 0, -5.0), 5.0)
+    }
+
+    func setTrackLyricOffset(_ value: Double, forTrackKey key: String) {
+        let clamped = (min(max(value, -5.0), 5.0) * 10.0).rounded() / 10.0
+        if abs(clamped) < 0.01 {
+            audioTrackLyricOffsets.removeValue(forKey: key)
+        } else {
+            if audioTrackLyricOffsets.count >= 400, audioTrackLyricOffsets[key] == nil,
+               let firstKey = audioTrackLyricOffsets.keys.first {
+                audioTrackLyricOffsets.removeValue(forKey: firstKey)
+            }
+            audioTrackLyricOffsets[key] = clamped
+        }
+        persistSoon()
     }
 
     func effectiveLyricOffset(forDeviceKey key: String) -> Double {
@@ -1271,6 +1290,7 @@ final class AppModel: ObservableObject {
     private static var cachedOfflineVoicesByPrefix: [String: [AVSpeechSynthesisVoice]] = [:]
     private var isSyncingDocumentsSources = false
     private var hydratedWorkEpisodes: [String: [CatalogItem]] = [:]
+    private var hydratedWorkMetadata: [String: CatalogWork] = [:]
     private var hydratedWorkEpisodeLookup: [String: [String: CatalogItem]] = [:]
     private var hydratedWorkDetailURLs: [String: String] = [:]
     private var hydratedAliasToWorkKey: [String: String] = [:]
@@ -4414,6 +4434,24 @@ final class AppModel: ObservableObject {
         if lower.allSatisfy({ $0.isNumber || $0 == "." || $0 == "-" }) { return true }
         let prefixes = ["tap ", "ep ", "ep.", "episode ", "chuong ", "chap ", "chap.", "chapter ", "phan "]
         return prefixes.contains { lower.hasPrefix($0) }
+    }
+
+    func registerHydratedWork(
+        _ work: CatalogWork,
+        sourceID: SourceID,
+        aliasWorkID: String? = nil
+    ) {
+        let key = "\(sourceID.rawValue)::\(work.id)"
+        hydratedWorkMetadata[key] = work
+        if let aliasWorkID, !aliasWorkID.isEmpty, aliasWorkID != work.id {
+            hydratedWorkMetadata["\(sourceID.rawValue)::\(aliasWorkID)"] = work
+        }
+        if hydratedWorkMetadata.count > 260 {
+            let overflow = hydratedWorkMetadata.count - 200
+            for k in hydratedWorkMetadata.keys.prefix(overflow) {
+                hydratedWorkMetadata.removeValue(forKey: k)
+            }
+        }
     }
 
     func registerHydratedEpisodes(
@@ -9957,6 +9995,14 @@ final class AppModel: ObservableObject {
             hits.append((exactRole ? 2 : 1, sourceID, work))
         }
 
+        for (_, hydrated) in hydratedWorkMetadata {
+            guard poolIDs.contains(hydrated.sourceID.rawValue) else { continue }
+            consider(sourceID: hydrated.sourceID, work: hydrated)
+        }
+        for cachedWork in WorkDetailCache.allSyncCachedWorks() {
+            guard poolIDs.contains(cachedWork.sourceID.rawValue) else { continue }
+            consider(sourceID: cachedWork.sourceID, work: cachedWork)
+        }
         for src in pool {
             for w in groupedWorks(for: src) {
                 consider(sourceID: src.id, work: w)
@@ -10000,6 +10046,7 @@ final class AppModel: ObservableObject {
         scopeUpstreamIDs: Set<String> = [],
         genres: Set<String> = [],
         genreMatchAll: Bool = false,
+        creatorRole: CreatorRole? = nil,
         onPartialBatch: (@MainActor ([(SourceID, CatalogItem)]) -> Void)? = nil
     ) async -> (hits: [(SourceID, CatalogItem)], errors: [String]) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -10023,7 +10070,25 @@ final class AppModel: ObservableObject {
             for source in targets {
                 let incNSFW = nsfwByID[source.id] ?? showNSFWContent
                 let upIDsFilter = resolvedUpstreamIDs
-                group.addTask {
+                let sid = source.id
+                let genresSnap = genres
+                let matchAllSnap = genreMatchAll
+                let partialCB = onPartialBatch
+                group.addTask { [weak self] in
+                    func filterByGenres(_ rawItems: [CatalogItem]) -> [CatalogItem] {
+                        guard !genresSnap.isEmpty else { return rawItems }
+                        let strict = rawItems.filter { item in
+                            SearchRelevanceScorer.matchesGenres(
+                                workGenres: item.genres,
+                                workTags: item.tags,
+                                selectedGenres: genresSnap,
+                                matchAll: matchAllSnap
+                            )
+                        }
+                        let hasAnyGenreMetadata = rawItems.contains { !$0.genres.isEmpty || !$0.tags.isEmpty }
+                        return hasAnyGenreMetadata ? strict : rawItems
+                    }
+
                     let res = await UpstreamRunner.search(
                         source: source,
                         query: trimmed,
@@ -10031,25 +10096,23 @@ final class AppModel: ObservableObject {
                         includeNSFW: incNSFW,
                         upstreamIDs: upIDsFilter,
                         genres: genreObjects,
-                        genreMatchAll: genreMatchAll
-                    )
-                    let filteredItems: [CatalogItem]
-                    if genres.isEmpty {
-                        filteredItems = res.items
-                    } else {
-                        let strict = res.items.filter { item in
-                            SearchRelevanceScorer.matchesGenres(
-                                workGenres: item.genres,
-                                workTags: item.tags,
-                                selectedGenres: genres,
-                                matchAll: genreMatchAll
-                            )
+                        genreMatchAll: matchAllSnap,
+                        creatorRole: creatorRole,
+                        onPartialBatch: partialCB == nil ? nil : { partialItems in
+                            let filtered = filterByGenres(partialItems)
+                            guard !filtered.isEmpty else { return }
+                            await MainActor.run {
+                                var batch: [(SourceID, CatalogItem)] = []
+                                batch.reserveCapacity(filtered.count)
+                                for item in filtered {
+                                    self?.registerTransientSearchItem(sourceID: sid, item: item)
+                                    batch.append((sid, item))
+                                }
+                                partialCB?(batch)
+                            }
                         }
-                        // If API already filtered server-side and omitted genre arrays on returned rows, preserve rows without genres
-                        let hasAnyGenreMetadata = res.items.contains { !$0.genres.isEmpty || !$0.tags.isEmpty }
-                        filteredItems = hasAnyGenreMetadata ? strict : res.items
-                    }
-                    return (source.id, filteredItems, res.error)
+                    )
+                    return (sid, filterByGenres(res.items), res.error)
                 }
             }
             for await (sid, items, err) in group {
@@ -11017,6 +11080,7 @@ final class AppModel: ObservableObject {
             if let ep = blob.audioEffectPalette { audioEffectPalette = ep }
             if let lo = blob.audioLyricOffset { audioLyricOffset = min(max(lo, -5.0), 5.0) }
             if let ldo = blob.audioLyricDeviceOffsets { audioLyricDeviceOffsets = ldo }
+            if let lto = blob.audioTrackLyricOffsets { audioTrackLyricOffsets = lto }
             if let dis = blob.disabledLyricsTrackIDs { disabledLyricsTrackIDs = Set(dis) }
             if let lc = blob.audioLyricChibi { audioLyricChibi = lc }
             audioCustomChibiID = blob.audioCustomChibiID
@@ -11240,6 +11304,16 @@ final class AppModel: ObservableObject {
         let quotaGB = cacheQuotaGB
         Task(priority: .utility) {
             await LRUDiskCache.shared.setQuota(gigabytes: quotaGB, enforceImmediately: false)
+        }
+
+        TranslationHubManager.shared.registerGatewayConfigProvider { [weak self] in
+            self?.aiConfig ?? .empty
+        }
+        TranslationHubManager.shared.registerAsyncAIConfigProvider { [weak self] in
+            await self?.ensureFreshActiveAIConfig() ?? .empty
+        }
+        TranslationHubManager.shared.registerSourceProvider { [weak self] sid in
+            self?.source(byID: sid)
         }
 
         BackgroundTranslateScheduler.resumeHandler = { [weak self] in
@@ -11676,6 +11750,7 @@ final class AppModel: ObservableObject {
             musicWidgets: musicWidgets,
             audioLyricAlignment: audioLyricAlignment,
             audioLyricDeviceOffsets: audioLyricDeviceOffsets.isEmpty ? nil : audioLyricDeviceOffsets,
+            audioTrackLyricOffsets: audioTrackLyricOffsets.isEmpty ? nil : audioTrackLyricOffsets,
             disabledLyricsTrackIDs: disabledLyricsTrackIDs.isEmpty ? nil : Array(disabledLyricsTrackIDs),
             audioLyricAutoMatchFormat: audioLyricAutoMatchFormat,
             audioLyricStyleByFormat: audioLyricStyleByFormat.isEmpty ? nil : audioLyricStyleByFormat,
@@ -12720,6 +12795,7 @@ struct LibraryBlob: Codable, Sendable {
     var musicWidgets: [MusicWidgetConfig]?
     var audioLyricAlignment: LyricTextAlignment?
     var audioLyricDeviceOffsets: [String: Double]?
+    var audioTrackLyricOffsets: [String: Double]?
     var disabledLyricsTrackIDs: [String]?
     var audioLyricAutoMatchFormat: Bool?
     var audioLyricStyleByFormat: [String: LyricDisplayStyle]?
