@@ -5643,12 +5643,12 @@ private enum AudioVisualizerRenderer {
 
         let text = Text(label)
             .font(.system(size: 11, weight: .bold, design: .monospaced))
-            .foregroundStyle(colors.highlight.opacity(0.88))
+            .foregroundColor(colors.highlight.opacity(0.88))
         context.draw(text, at: CGPoint(x: rect.minX + 36, y: rect.minY + 18))
 
         let vuLabel = Text("VU")
             .font(.system(size: 14, weight: .heavy, design: .serif))
-            .foregroundStyle(colors.primary.opacity(0.95))
+            .foregroundColor(colors.primary.opacity(0.95))
         context.draw(vuLabel, at: CGPoint(x: rect.midX, y: rect.midY + rect.height * 0.14))
 
         // Illuminated damped analog needle clipped inside glass bezel

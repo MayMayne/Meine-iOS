@@ -3607,15 +3607,13 @@ private struct OAuthLoginSheet: View {
                     submitManualPaste(session: session)
                 }
 
-                PasteButton(payloadType: String.self) { items in
-                    if let first = items.first?.trimmingCharacters(in: .whitespacesAndNewlines), !first.isEmpty {
+                CompatPasteStringButton(tint: app.theme.filledAccentColor) { raw in
+                    let first = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !first.isEmpty {
                         manualPasteDraft = first
                         submitManualPaste(session: session)
                     }
                 }
-                .labelStyle(.iconOnly)
-                .buttonBorderShape(.capsule)
-                .tint(app.theme.filledAccentColor)
             }
 
             if !manualPasteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -3876,14 +3874,9 @@ struct AIProviderDetailView: View {
                             .textContentType(.oneTimeCode)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        PasteButton(payloadType: String.self) { items in
-                            if let raw = items.first {
-                                applyPastedTokenOrKey(raw)
-                            }
+                        CompatPasteStringButton(tint: app.theme.filledAccentColor) { raw in
+                            applyPastedTokenOrKey(raw)
                         }
-                        .labelStyle(.iconOnly)
-                        .buttonBorderShape(.capsule)
-                        .tint(app.theme.filledAccentColor)
                     }
 
                     if let portalURL = draft.vendor.webLoginPortalURL {
@@ -3918,14 +3911,9 @@ struct AIProviderDetailView: View {
                             .textContentType(.oneTimeCode)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        PasteButton(payloadType: String.self) { items in
-                            if let raw = items.first {
-                                applyPastedTokenOrKey(raw)
-                            }
+                        CompatPasteStringButton(tint: app.theme.filledAccentColor) { raw in
+                            applyPastedTokenOrKey(raw)
                         }
-                        .labelStyle(.iconOnly)
-                        .buttonBorderShape(.capsule)
-                        .tint(app.theme.filledAccentColor)
                     }
 
                 case .keyless:
@@ -4751,6 +4739,39 @@ struct InAppSafariView: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }
 
+// MARK: - iOS 15+ Compatible Paste String Button
+
+private struct CompatPasteStringButton: View {
+    let tint: Color
+    let onPaste: (String) -> Void
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            PasteButton(payloadType: String.self) { items in
+                if let first = items.first {
+                    onPaste(first)
+                }
+            }
+            .labelStyle(.iconOnly)
+            .buttonBorderShape(.capsule)
+            .tint(tint)
+        } else {
+            Button {
+                if let raw = UIPasteboard.general.string {
+                    onPaste(raw)
+                }
+            } label: {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .tint(tint)
+            .accessibilityLabel("Dán")
+        }
+    }
+}
+
 // MARK: - Open Minis-Style Voice Detail Screen (Giọng Meine Studio: Nắng · Mưa · ducisreal)
 
 struct MeineStudioVoicesDetailView: View {
@@ -4767,7 +4788,7 @@ struct MeineStudioVoicesDetailView: View {
                     let isSelected = (manager.selectedCustomVoicePackID == vp.id
                         || manager.preferredLocalTTSVoice.caseInsensitiveCompare(token) == .orderedSame)
                         && isInstalled
-                    let isPreviewing = manager.previewingVoicePackID == vp.id
+                    let isPreviewing = manager.activePreviewVoicePackID == vp.id
 
                     HStack(spacing: 12) {
                         ZStack {
@@ -4816,7 +4837,11 @@ struct MeineStudioVoicesDetailView: View {
                             HStack(spacing: 8) {
                                 Button {
                                     HapticTap.light()
-                                    manager.playVoicePackPreview(id: vp.id)
+                                    if isPreviewing {
+                                        manager.stopVoicePackPreview()
+                                    } else {
+                                        manager.playVoicePackPreview(id: vp.id)
+                                    }
                                 } label: {
                                     Image(systemName: isPreviewing ? "stop.circle.fill" : "play.circle.fill")
                                         .font(.title2)
@@ -4857,7 +4882,7 @@ struct MeineStudioVoicesDetailView: View {
                     .swipeActions(edge: .trailing) {
                         if isInstalled {
                             Button(role: .destructive) {
-                                manager.deleteVoicePack(id: vp.id)
+                                manager.removeVoicePack(id: vp.id)
                             } label: {
                                 Label("Xóa", systemImage: "trash")
                             }
@@ -4879,5 +4904,6 @@ struct MeineStudioVoicesDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 }
+
 
 
