@@ -10039,6 +10039,24 @@ final class AppModel: ObservableObject {
         return pool.filter { $0.hasLiveAPISearch(includeNSFW: effectiveShowNSFW(for: $0.id)) }
     }
 
+    nonisolated private static func filterLiveSearchItems(
+        _ rawItems: [CatalogItem],
+        genres: Set<String>,
+        matchAll: Bool
+    ) -> [CatalogItem] {
+        guard !genres.isEmpty else { return rawItems }
+        let strict = rawItems.filter { item in
+            SearchRelevanceScorer.matchesGenres(
+                workGenres: item.genres,
+                workTags: item.tags,
+                selectedGenres: genres,
+                matchAll: matchAll
+            )
+        }
+        let hasAnyGenreMetadata = rawItems.contains { !$0.genres.isEmpty || !$0.tags.isEmpty }
+        return hasAnyGenreMetadata ? strict : rawItems
+    }
+
     func liveSearchAPI(
         _ query: String,
         scopeSourceIDs: Set<String>? = nil,
@@ -10066,6 +10084,13 @@ final class AppModel: ObservableObject {
         }
         var allHits: [(SourceID, CatalogItem)] = []
         var errors: [String] = []
+        final class MainActorBatchRelay: @unchecked Sendable {
+            let handler: @MainActor ([(SourceID, CatalogItem)]) -> Void
+            init(_ handler: @escaping @MainActor ([(SourceID, CatalogItem)]) -> Void) {
+                self.handler = handler
+            }
+        }
+        let batchRelay: MainActorBatchRelay? = onPartialBatch.map { MainActorBatchRelay($0) }
         await withTaskGroup(of: (SourceID, [CatalogItem], String?).self) { group in
             for source in targets {
                 let incNSFW = nsfwByID[source.id] ?? showNSFWContent
@@ -10073,20 +10098,28 @@ final class AppModel: ObservableObject {
                 let sid = source.id
                 let genresSnap = genres
                 let matchAllSnap = genreMatchAll
-                let partialCB = onPartialBatch
                 group.addTask { [weak self] in
-                    func filterByGenres(_ rawItems: [CatalogItem]) -> [CatalogItem] {
-                        guard !genresSnap.isEmpty else { return rawItems }
-                        let strict = rawItems.filter { item in
-                            SearchRelevanceScorer.matchesGenres(
-                                workGenres: item.genres,
-                                workTags: item.tags,
-                                selectedGenres: genresSnap,
+                    let upstreamPartial: (@Sendable ([CatalogItem]) async -> Void)?
+                    if let batchRelay {
+                        upstreamPartial = { partialItems in
+                            let filtered = AppModel.filterLiveSearchItems(
+                                partialItems,
+                                genres: genresSnap,
                                 matchAll: matchAllSnap
                             )
+                            guard !filtered.isEmpty else { return }
+                            await MainActor.run {
+                                var batch: [(SourceID, CatalogItem)] = []
+                                batch.reserveCapacity(filtered.count)
+                                for item in filtered {
+                                    self?.registerTransientSearchItem(sourceID: sid, item: item)
+                                    batch.append((sid, item))
+                                }
+                                batchRelay.handler(batch)
+                            }
                         }
-                        let hasAnyGenreMetadata = rawItems.contains { !$0.genres.isEmpty || !$0.tags.isEmpty }
-                        return hasAnyGenreMetadata ? strict : rawItems
+                    } else {
+                        upstreamPartial = nil
                     }
 
                     let res = await UpstreamRunner.search(
@@ -10098,21 +10131,14 @@ final class AppModel: ObservableObject {
                         genres: genreObjects,
                         genreMatchAll: matchAllSnap,
                         creatorRole: creatorRole,
-                        onPartialBatch: partialCB == nil ? nil : { partialItems in
-                            let filtered = filterByGenres(partialItems)
-                            guard !filtered.isEmpty else { return }
-                            await MainActor.run {
-                                var batch: [(SourceID, CatalogItem)] = []
-                                batch.reserveCapacity(filtered.count)
-                                for item in filtered {
-                                    self?.registerTransientSearchItem(sourceID: sid, item: item)
-                                    batch.append((sid, item))
-                                }
-                                partialCB?(batch)
-                            }
-                        }
+                        onPartialBatch: upstreamPartial
                     )
-                    return (sid, filterByGenres(res.items), res.error)
+                    let finalFiltered = AppModel.filterLiveSearchItems(
+                        res.items,
+                        genres: genresSnap,
+                        matchAll: matchAllSnap
+                    )
+                    return (sid, finalFiltered, res.error)
                 }
             }
             for await (sid, items, err) in group {

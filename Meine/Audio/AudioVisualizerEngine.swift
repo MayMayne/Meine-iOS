@@ -5694,9 +5694,9 @@ private enum AudioVisualizerRenderer {
         let w = size.width
         let h = size.height
         let t = Double(state.phase)
-        let bass = Double(state.bass)
-        let mid = Double(state.mid)
-        let treble = Double(state.treble)
+        let bass = Double(state.bassEnergy)
+        let mid = Double(state.midEnergy)
+        let treble = Double(state.trebleEnergy)
         let beat = Double(state.beatFlash)
 
         // 1. Warm backlit sky lightbox gradient
@@ -5704,7 +5704,7 @@ private enum AudioVisualizerRenderer {
         context.fill(
             Path(skyRect),
             with: .linearGradient(
-                Gradient(colors: [colors.bgTop, colors.bgMid, colors.stop(0.1)]),
+                Gradient(colors: [colors.bgTop, colors.bgMid, colors.interpolatedColor(at: 0.1)]),
                 startPoint: CGPoint(x: w * 0.5, y: 0),
                 endPoint: CGPoint(x: w * 0.5, y: h * 0.72)
             )
@@ -5753,7 +5753,7 @@ private enum AudioVisualizerRenderer {
             // Cast shadow onto rear paper layer
             context.drawLayer { shadowLayer in
                 shadowLayer.addFilter(.shadow(color: .black.opacity(0.42), radius: 10 + CGFloat(i) * 1.5, x: 0, y: -4))
-                shadowLayer.fill(ridgePath, with: .color(colors.stop(layerStops[i]).opacity(0.96 - fi * 0.03)))
+                shadowLayer.fill(ridgePath, with: .color(colors.interpolatedColor(at: layerStops[i]).opacity(0.96 - fi * 0.03)))
             }
             // Crisp backlit cardstock cut rim
             context.stroke(topEdge, with: .color(colors.highlight.opacity(0.32 - fi * 0.035)), lineWidth: 1.4)
