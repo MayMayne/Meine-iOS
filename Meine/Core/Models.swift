@@ -2520,6 +2520,7 @@ enum SearchRelevanceScorer {
     static func fold(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
+            .replacingOccurrences(of: "đ", with: "d")
     }
 
     static func splitCreatorNames(_ raw: String?) -> [String] {

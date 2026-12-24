@@ -1142,7 +1142,7 @@ final class AppModel: ObservableObject {
                 shuffle: activeAudioShuffle,
                 duration: dur
             )
-        ))
+        ), isBackgroundAutoSave: true)
     }
 
     var isSourceImportSheetPresented = false
@@ -3522,15 +3522,18 @@ final class AppModel: ObservableObject {
         return false
     }
 
-    func saveProgress(_ snapshot: ProgressSnapshot) {
+    func saveProgress(_ snapshot: ProgressSnapshot, isBackgroundAutoSave: Bool = false) {
         let resolvedItem = item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID.rawValue)
         let upID = snapshot.upstreamID ?? resolvedUpstreamID(for: snapshot.ref.sourceID, itemID: snapshot.ref.itemID, item: resolvedItem)
         if isHistoryExcluded(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID, item: resolvedItem, upstreamID: upID) {
             return
         }
         let key = progressKey(snapshot.ref)
-        if isProgressKeyRecentlyDeleted(key) {
+        if isBackgroundAutoSave && isProgressKeyRecentlyDeleted(key) {
             return
+        }
+        if !isBackgroundAutoSave {
+            recentlyDeletedProgressKeys.removeValue(forKey: key)
         }
         let existing = progressByKey[key]
         if case let .cinema(pos, dur, completed) = snapshot.payload, !completed {
