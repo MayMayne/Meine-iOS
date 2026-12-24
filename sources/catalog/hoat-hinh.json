@@ -795,6 +795,28 @@
         "homepage": "https://hentaihaven.xxx",
         "locale": "vi"
       }
+    },
+    {
+      "id": "vbook-hentaiz-taxi",
+      "kind": "vbookJS",
+      "name": "HentaiZ",
+      "category": "Hoạt hình",
+      "isNSFW": true,
+      "enabled": true,
+      "config": {
+        "pluginZipURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/vbook/hentaiz_taxi.zip",
+        "sourceURL": "https://hentaiz.taxi",
+        "baseURL": "https://hentaiz.taxi",
+        "pluginType": "video",
+        "pluginName": "HentaiZ",
+        "locale": "vi",
+        "defaultKind": "cinema",
+        "nsfw": true,
+        "category": "anime",
+        "isAnime": true,
+        "version": 9,
+        "description": "Xem Hentai Vietsub tại hentaiz.taxi — hỗ trợ tự động đổi tên miền khi cần, đa server CDN & HLS."
+      }
     }
   ],
   "mirrors": [
