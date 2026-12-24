@@ -2048,7 +2048,7 @@ struct NovelReaderView: View {
                 HapticTap.medium()
                 TranslationHubManager.shared.registerGatewayConfigProvider { app.aiConfig }
                 let units = paragraphs.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                let enginePref: TranslationHubEnginePreference = (translateMode == .quickTrans) ? .quickTrans : .activeAI
+                let enginePref: TranslationHubEnginePreference = (translateMode == .quickTrans) ? .quickTransPure : .activeAI
                 TranslationHubManager.shared.enqueueJob(
                     kind: .novel,
                     title: item.title,

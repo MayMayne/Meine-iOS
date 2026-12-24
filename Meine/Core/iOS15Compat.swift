@@ -1446,6 +1446,24 @@ extension View {
                 .onPreferenceChange(CompatViewportWidthKey.self, perform: action)
         }
     }
+
+    @ViewBuilder
+    func compatOnNamedTapGesture(coordinateSpaceName: String, perform action: @escaping (CGPoint) -> Void) -> some View {
+        if #available(iOS 16.0, *) {
+            self.onTapGesture(coordinateSpace: .named(coordinateSpaceName), perform: action)
+        } else {
+            self.simultaneousGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .named(coordinateSpaceName))
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if (dx * dx + dy * dy) <= 144 {
+                            action(value.location)
+                        }
+                    }
+            )
+        }
+    }
 }
 
 // MARK: - iOS 15+ Synchronization Replacements (CompatAtomic & CompatLockedState)

@@ -5535,7 +5535,7 @@ struct MangaBubbleOverlayView: View {
             profile: bubble.originalFontProfile,
             shape: isCleanLightSurface && bubble.shape == .floating ? .oval : bubble.shape,
             role: bubble.role,
-            isEnclosedBalloon: bubble.isEnclosedBalloon || isCleanLightSurface
+            isEnclosedBalloon: (bubble.isEnclosedBalloon ?? false) || isCleanLightSurface
         )
         let isFloatingDisplay = isFloating && (clusterStyle?.unifiedFloatingAllCaps ?? (sig == .floatingDisplay))
         let isAllCaps = (resolvedFont?.isAllCapsOnly ?? false) || isFloatingDisplay
@@ -5679,7 +5679,7 @@ struct MangaBubbleOverlayView: View {
             return CustomFontManager.defaultBundledComicFont(for: .dialogue)
         }
         let bgLum = RelativeLuminance.value(r: bubble.bgR, g: bubble.bgG, b: bubble.bgB)
-        let treatAsEnclosed = bubble.isEnclosedBalloon || (bgLum >= 0.72 && bubble.bgConfidence >= 0.55)
+        let treatAsEnclosed = (bubble.isEnclosedBalloon ?? false) || (bgLum >= 0.72 && bubble.bgConfidence >= 0.55)
         let sig = MangaSourceFontSignature.classify(
             profile: bubble.originalFontProfile,
             shape: (treatAsEnclosed && bubble.shape == .floating) ? .oval : bubble.shape,

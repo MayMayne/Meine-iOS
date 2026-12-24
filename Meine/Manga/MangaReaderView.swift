@@ -1290,7 +1290,7 @@ struct MangaReaderView: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture(coordinateSpace: .named("mangaStage")) { location in
+        .compatOnNamedTapGesture(coordinateSpaceName: "mangaStage") { location in
             handleStageTap(at: location, in: stageSize)
         }
         .simultaneousGesture(
@@ -2104,15 +2104,15 @@ struct MangaReaderView: View {
                     Button {
                         HapticTap.medium()
                         TranslationHubManager.shared.registerGatewayConfigProvider { app.aiConfig }
-                        let chTitle = activeChapter?.title ?? "Chương hiện tại"
-                        TranslationHubManager.shared.enqueueJob(
+                        let chTitle = activeChapter?.item.title ?? "Chương hiện tại"
+                        _ = TranslationHubManager.shared.enqueueJob(
                             kind: .manga,
                             title: item.title,
                             subtitle: "\(chTitle) · \(pageCount) trang",
                             units: ["\(item.title) — \(chTitle)"],
                             sourceID: sourceID,
                             itemID: item.id,
-                            engine: translateBackend == .aiGateway ? .activeAI : .googleFallback
+                            engine: translateBackend == .aiGateway ? .activeAI : .googleTranslate
                         )
                         app.showHUD("Đã gửi chương vào Ổ dịch thuật")
                     } label: {
@@ -4713,7 +4713,11 @@ private final class MangaOrientationController: UIViewController {
     }
 
     func applyLock() {
-        setNeedsUpdateOfSupportedInterfaceOrientations()
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+        } else {
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
         guard let scene = view.window?.windowScene else { return }
         let mask: UIInterfaceOrientationMask
         switch lock {

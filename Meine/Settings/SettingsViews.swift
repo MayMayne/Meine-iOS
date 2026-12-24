@@ -3789,7 +3789,7 @@ struct BackupRestoreView: View {
         Form {
             Section {
                 SecureField("Mã PIN bảo vệ (tối thiểu 6 ký tự khi xuất)", text: $pin)
-                Toggle("Kèm khóa API & thông tin đăng nhập kho", isOn: Bindable(app).includeSecretsInBackup)
+                Toggle("Kèm khóa API & thông tin đăng nhập kho", isOn: CompatBindable(app).includeSecretsInBackup)
                     .tint(app.theme.filledAccentColor)
             } header: {
                 Text("Bảo vệ bản sao lưu (AES-256-GCM · 600k vòng)")
