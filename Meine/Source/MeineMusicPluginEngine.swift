@@ -3595,7 +3595,8 @@ enum MeineNativeMusicEngine {
         }
         private let lock = NSLock()
         private var states: [String: State] = [:]
-        private let hardStatusCodes: Set<Int> = [401, 402, 403, 410, 451]
+        private let immediateHardStatusCodes: Set<Int> = [401, 402, 410]
+        private let wafStatusCodes: Set<Int> = [403, 451]
         private let softCooldownSeconds: TimeInterval = 45
         private let hardCooldownSeconds: TimeInterval = 600
 
@@ -3616,7 +3617,9 @@ enum MeineNativeMusicEngine {
             }
             var st = states[key] ?? State()
             st.consecutiveFailures += 1
-            if hardStatusCodes.contains(statusCode) {
+            if immediateHardStatusCodes.contains(statusCode) {
+                st.openUntil = now.addingTimeInterval(hardCooldownSeconds)
+            } else if wafStatusCodes.contains(statusCode) {
                 if st.consecutiveFailures >= 2 {
                     st.openUntil = now.addingTimeInterval(hardCooldownSeconds)
                 }
@@ -6889,8 +6892,8 @@ enum MeineNativeMusicEngine {
             guard diff <= maxAllowedDiff else { return nil }
             if diff <= 2.0 { score += 32.0 - diff * 3.0 }
             else if diff <= 5.0 { score += 18.0 - (diff - 2.0) * 3.0 }
-            else if diff <= 10.0 { score -= (diff - 5.0) * 3.5 }
-            else { score -= 18.0 + (diff - 10.0) * 3.0 }
+            else if diff <= 10.0 { score -= (diff - 5.0) * 3.0 }
+            else { score -= 15.0 + (diff - 10.0) * 1.8 }
         }
 
         for rx in Self.trackNoiseWordRegexes {

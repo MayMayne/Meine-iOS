@@ -571,7 +571,8 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                 buffer = ""
                 guard !t.isEmpty, Self.hasSpeakableContent(t) else { return }
                 let activeLimit = results.isEmpty ? safeFirstMax : safeMax
-                if t.count <= activeLimit {
+                let needsTerminalPunct = t.last.map { !".,!?".contains($0) } ?? false
+                if t.count + (needsTerminalPunct ? 1 : 0) <= activeLimit {
                     results.append(SynthesisClauseItem(
                         clause: Self.ensureClauseTerminalPunctuation(t, fallback: terminalFallback),
                         pauseMs: pauseMs,
@@ -585,7 +586,8 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                 var sub = ""
                 for w in words {
                     let currentLimit = results.isEmpty ? safeFirstMax : safeMax
-                    if !sub.isEmpty && sub.count + 1 + w.count > currentLimit {
+                    let wNeedsPunct = w.last.map { !".,!?".contains($0) } ?? false
+                    if !sub.isEmpty && sub.count + 1 + w.count + (wNeedsPunct ? 1 : 0) > currentLimit {
                         let subPause = (sub.hasSuffix(",") || sub.hasSuffix(";") || sub.hasSuffix(":")) ? 55 : 25
                         results.append(SynthesisClauseItem(
                             clause: Self.ensureClauseTerminalPunctuation(sub, fallback: ","),

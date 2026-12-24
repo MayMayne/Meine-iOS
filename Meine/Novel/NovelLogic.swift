@@ -621,7 +621,8 @@ enum SSMLDialogueParser {
         let ns = rewritten as NSString
         let allMatches = regex.matches(in: rewritten, range: NSRange(location: 0, length: ns.length))
         let matches = allMatches.filter { m in
-            ns.substring(with: m.range).trimmingCharacters(in: quoteTrimCharacters).count >= 28
+            let inner = ns.substring(with: m.range).trimmingCharacters(in: quoteTrimCharacters)
+            return inner.count >= 28 || (inner.count >= 10 && inner.contains(where: { ".!?…".contains($0) }))
         }
         guard !matches.isEmpty else {
             return [TTSSegment(text: rewritten, isDialogue: false, pitchMultiplier: 1.0, rateMultiplier: 1.0, postDelay: 0.09)]
