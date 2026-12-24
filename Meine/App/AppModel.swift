@@ -870,15 +870,6 @@ final class AppModel: ObservableObject {
     /// searches ALL sources of the active source's kind rather than pulling unrelated categories.
     func primarySearchKind(for source: SourceManifest?) -> MediaKind? {
         guard let source else { return nil }
-        if let profile = source.design?.domainProfile {
-            switch profile {
-            case .manga: return .manga
-            case .novel: return .novel
-            case .music, .spokenAudio: return .music
-            case .shorts: return .shorts
-            case .cinema, .anime, .videoClips, .liveTV: return .cinema
-            }
-        }
         var votes: [MediaKind: Int] = [:]
         for up in source.browsableUpstreams(includeNSFW: effectiveShowNSFW(for: source.id)) {
             if let k = Self.inferredMediaKind(for: up) {
@@ -7951,9 +7942,9 @@ final class AppModel: ObservableObject {
         let desc = UpstreamDescriptor(
             id: upID,
             kind: inferredKind,
-            title: label,
-            enabled: true,
-            config: cfg
+            config: cfg,
+            name: label,
+            enabled: true
         )
         var ups = sources[idx].upstreams ?? []
         ups.removeAll { $0.id == upID }
@@ -10020,7 +10011,8 @@ final class AppModel: ObservableObject {
             resolvedUpstreamIDs.insert(scopeUpstreamID)
         }
         let genreObjects: [SourceGenre] = genres.sorted().map { name in
-            SourceGenre(id: GenreSlugHelper.slug(name), name: name, slug: GenreSlugHelper.slug(name))
+            let slug = GenreSlugHelper.slugify(name)
+            return SourceGenre(id: slug, name: name, slug: slug)
         }
         var allHits: [(SourceID, CatalogItem)] = []
         var errors: [String] = []

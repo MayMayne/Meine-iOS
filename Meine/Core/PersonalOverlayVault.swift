@@ -499,8 +499,6 @@ actor PersonalOverlayVault {
                 let res = try importPackData(remoteData, asPersonal: true)
                 downloadedCount = res.importedCount
             }
-        } else {
-            try? await CloudStorageRouter.shared.createFolder(name: folderPath, inPath: "", profile: profile, secret: secret)
         }
 
         // 2. Upload merged local personal vault back to Cloud / Google Drive / iCloud Drive

@@ -5845,7 +5845,7 @@ struct CreatorExploreView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .background(app.theme.canvasColor.ignoresSafeArea())
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(creatorName)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: "\(creatorName)|\(scopeSameKindSources)|\(selectedKind?.rawValue ?? "all")") {
@@ -6638,6 +6638,8 @@ private struct SourceSearchOverlayView: View {
         }()
 
         // Merge local + remote into ONE relevance-ranked list sorted strictly by keyword accuracy (NOT grouped by source!)
+        let activeGenresSnapshot = session.activeGenres
+        let genreMatchAllSnapshot = session.genreMatchAll
         let unifiedRows: [UnifiedSearchRow] = {
             guard !trimmed.isEmpty else { return [] }
             var byCanonical: [String: UnifiedSearchRow] = [:]
@@ -6648,13 +6650,13 @@ private struct SourceSearchOverlayView: View {
                         || (kf == .cinema && work.kind == .shortFilm)
                     if !kindMatches { return }
                 }
-                if !session.activeGenres.isEmpty {
+                if !activeGenresSnapshot.isEmpty {
                     let hasGenres = !work.genres.isEmpty || !work.tags.isEmpty
                     if hasGenres && !SearchRelevanceScorer.matchesGenres(
                         workGenres: work.genres,
                         workTags: work.tags,
-                        selectedGenres: session.activeGenres,
-                        matchAll: session.genreMatchAll
+                        selectedGenres: activeGenresSnapshot,
+                        matchAll: genreMatchAllSnapshot
                     ) {
                         return
                     }
