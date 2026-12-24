@@ -578,13 +578,13 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             var i = 0
             while i < chars.count {
                 let ch = chars[i]
-                // Preserve multi-dot ellipsis "..." as a smooth reflective pause (340ms)
+                // Preserve multi-dot ellipsis "..." as a smooth reflective pause (200ms)
                 if ch == "." && i + 2 < chars.count && chars[i + 1] == "." && chars[i + 2] == "." {
                     buffer.append("...")
                     i += 3
                     while i < chars.count && chars[i] == "." { i += 1 }
                     let isTail = i >= chars.count
-                    flushBuffer(pauseMs: isTail ? max(340, endPauseMs) : 340)
+                    flushBuffer(pauseMs: isTail ? max(200, endPauseMs) : 200)
                     continue
                 }
                 buffer.append(ch)
@@ -593,14 +593,14 @@ final class VietnameseIPAEngine: @unchecked Sendable {
 
                 if ch == "!" || ch == "?" {
                     let isTail = (i + 1 >= chars.count)
-                    flushBuffer(pauseMs: isTail ? (endPauseMs > 0 ? endPauseMs : 235) : 235)
+                    flushBuffer(pauseMs: isTail ? (endPauseMs > 0 ? endPauseMs : 130) : 130)
                 } else if ch == "." {
                     let isTail = (i + 1 >= chars.count)
-                    flushBuffer(pauseMs: isTail ? (endPauseMs > 0 ? endPauseMs : 245) : 245)
+                    flushBuffer(pauseMs: isTail ? (endPauseMs > 0 ? endPauseMs : 140) : 140)
                 } else if ch == ";" || ch == ":" {
                     let remaining = chars.count - (i + 1)
                     if !isHeading && remaining >= 12 && (!isFirstClause || buffer.count >= 24) {
-                        flushBuffer(pauseMs: 185, terminalFallback: ",")
+                        flushBuffer(pauseMs: 110, terminalFallback: ",")
                     }
                 } else if ch == "," {
                     // Podcast comma continuity: keep commas INSIDE one fluid melodic arc whenever possible!
@@ -615,7 +615,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     let minCommaSplit = isFirstClause ? 56 : 82
                     let wholeSentenceTooLong = (buffer.count + distToStrongStop) > activeLimit
                     if buffer.count >= minCommaSplit && distToStrongStop >= 20 && wholeSentenceTooLong {
-                        flushBuffer(pauseMs: 130, terminalFallback: ",")
+                        flushBuffer(pauseMs: 75, terminalFallback: ",")
                     }
                 }
                 i += 1
@@ -623,7 +623,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             flushBuffer(pauseMs: endPauseMs, terminalFallback: ".")
         }
 
-        // Split input into logical lines while tracking natural Vietnamese podcast breaks (`\n` -> 275ms, heading -> 380ms, `\n\n` -> 320ms)
+        // Split input into logical lines while tracking natural Vietnamese podcast breaks (`\n` -> 165ms, heading -> 240ms, `\n\n` -> 195ms)
         let nsCleaned = cleaned as NSString
         var lineSegments: [(text: String, breakAfterMs: Int)] = []
         var lineStart = 0
@@ -639,7 +639,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                 }
                 if !lineText.isEmpty {
                     let isHeading = Self.isChapterOrSectionHeading(lineText)
-                    let breakMs = isHeading ? 380 : (nlCount >= 2 ? 320 : 275)
+                    let breakMs = isHeading ? 240 : (nlCount >= 2 ? 195 : 165)
                     lineSegments.append((lineText, breakMs))
                 }
                 lineStart = scanIdx
@@ -2845,8 +2845,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         "voice": voiceName,
                         "ids": ids,
                         "speed": clauseSpeed,
-                        "steps": 12,
-                        "cfg": 3.0,
+                        "steps": idx == 0 ? 8 : 10,
+                        "cfg": 2.2,
                         "sway": 0.0,
                         "seedOffset": idx * 97
                     ],
@@ -3049,8 +3049,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "voice": pack.displayName,
                             "ids": ids,
                             "speed": clauseSpeed,
-                            "steps": 14,
-                            "cfg": 3.0,
+                            "steps": idx == 0 ? 8 : 10,
+                            "cfg": pack.id == "voice-nomadland-vi" ? 2.5 : 2.2,
                             "sway": 0.0,
                             "seedOffset": idx * 97
                         ],
@@ -3280,8 +3280,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     "voice": voiceName,
                                     "ids": entry.ids,
                                     "speed": clauseSpeed,
-                                    "steps": 12,
-                                    "cfg": 3.0,
+                                    "steps": idx == 0 ? 8 : 10,
+                                    "cfg": 2.2,
                                     "sway": 0.0,
                                     "seedOffset": idx * 97
                                 ],
@@ -3521,8 +3521,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                             "voice": pack.displayName,
                                             "ids": entry.ids,
                                             "speed": clauseSpeed,
-                                            "steps": 14,
-                                            "cfg": 3.0,
+                                            "steps": idx == 0 ? 8 : 10,
+                                            "cfg": pack.id == "voice-nomadland-vi" ? 2.5 : 2.2,
                                             "sway": 0.0,
                                             "seedOffset": idx * 97
                                         ],
@@ -4027,8 +4027,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "voice": voiceName,
                             "ids": ids,
                             "speed": speed,
-                            "steps": 12,
-                            "cfg": 3.0,
+                            "steps": 8,
+                            "cfg": 2.2,
                             "sway": 0.0
                         ],
                         priority: priority
@@ -4635,11 +4635,32 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         return trimmed
     }
 
-    /// Transparent Zero-Rè Broadcast Mastering Filter: removes subsonic DC rumble (< 60 Hz)
-    /// and guards against 22 kHz vocoder Nyquist aliasing (> 9.2 kHz), with ZERO treble peaking or shelf overdrive!
+    /// Transparent Linear Studio Podcast Mastering Filter (0% THD):
+    /// For 24 kHz+ neural TTS: HPF 82 Hz → cut mud (-2.2 dB @ 300 Hz, Q=1.2)
+    /// → vocal presence (+2.2 dB @ 3200 Hz, Q=1.0) → gentle air (+1.6 dB @ 7500 Hz).
+    /// For lower sample rates: subsonic HPF 60 Hz + anti-alias guard above 9.2 kHz.
     nonisolated static func applyStudioVocalClarityDSP(_ samples: [Float], sampleRate: Int) -> [Float] {
         guard samples.count >= 64, sampleRate >= 8_000 else { return samples }
         let fs = Double(sampleRate)
+        if fs >= 23_500.0 {
+            var hp82 = StudioBiquadFilter.highPass(fs: fs, fc: 82.0, q: 0.70710678)
+            var deMud = StudioBiquadFilter.peaking(fs: fs, fc: 300.0, gainDB: -2.2, q: 1.2)
+            var presence = StudioBiquadFilter.peaking(fs: fs, fc: 3_200.0, gainDB: 2.2, q: 1.0)
+            var air = StudioBiquadFilter.highShelf(fs: fs, fc: 7_500.0, gainDB: 1.6, slope: 1.0)
+
+            var out = [Float](repeating: 0, count: samples.count)
+            for i in 0..<samples.count {
+                let raw = samples[i]
+                var y = raw.isFinite ? Double(raw) : 0.0
+                y = hp82.process(y)
+                y = deMud.process(y)
+                y = presence.process(y)
+                y = air.process(y)
+                out[i] = y.isFinite ? Float(y) : 0.0
+            }
+            return out
+        }
+
         var hp60 = StudioBiquadFilter.highPass(fs: fs, fc: 60.0, q: 0.70710678)
         var antiAliasLP = (fs >= 20_000.0 && fs <= 22_500.0)
             ? StudioBiquadFilter.lowPass(fs: fs, fc: 9_200.0, q: 0.70710678)

@@ -3,19 +3,21 @@
   "displayName": "Cầu Vồng",
   "language": "vi",
   "gender": "male",
-  "version": "v8-studio-24k",
+  "version": "v8-studio-24k-omni",
   "sampleRate": 24000,
   "refText": "Cậu lái chiếc xe hơi quen thuộc đến trường, trong sự háo hức, pha lẫn chút hồi hộp. Cậu không quen biết ai ở đây cả.",
   "refAudioFile": "ref.wav",
   "previewAudioFile": "preview.wav",
   "vieneuVoiceFile": "vieneu_voice.json",
   "standaloneModel": false,
-  "architecture": "vieneu-tts-v3-nano-studio-v8-24k",
-  "xvectorSimilarity": 0.848,
-  "evalF0Hz": 110.1,
+  "architecture": "vieneu-tts-v3-nano-studio-v8-1-omni-24k",
+  "xvectorSimilarity": 0.8253,
+  "evalF0Hz": 109.9,
   "recommendedEngines": [
     "vieneu-tts-v3-nano",
     "meine-clone-tts"
   ],
-  "notes": "Studio v8 24kHz Flow-Matching (VieNeu-TTS v3 Nano) cho giọng Cầu Vồng (Nam trầm ấm) — chắc giọng, trong trẻo, tròn vành rõ chữ, giàu cảm xúc podcast (Kaldi 0.848, F0 110.1 Hz)."
+  "notes": "Studio Podcast v8.1 (24 kHz, Studio Master) cho giọng Cầu Vồng (Nam trầm) — sáng rõ, ấm chắc, tròn vành rõ chữ (Kaldi 0.825, F0 109.9 Hz).",
+  "sourceMaster": "omnivoice-studio-podcast-24k",
+  "recommendedCfg": 2.2
 }

@@ -3,19 +3,21 @@
   "displayName": "Mưa",
   "language": "vi",
   "gender": "female",
-  "version": "v8-studio-24k",
+  "version": "v8-studio-24k-omni",
   "sampleRate": 24000,
   "refText": "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình. Có những người sẽ muốn đi đến những nơi thật xa để tìm kiếm và khám phá những vùng đất mới.",
   "refAudioFile": "ref.wav",
   "previewAudioFile": "preview.wav",
   "vieneuVoiceFile": "vieneu_voice.json",
   "standaloneModel": false,
-  "architecture": "vieneu-tts-v3-nano-studio-v8-24k",
-  "xvectorSimilarity": 0.7887,
-  "evalF0Hz": 239.6,
+  "architecture": "vieneu-tts-v3-nano-studio-v8-1-omni-24k",
+  "xvectorSimilarity": 0.8198,
+  "evalF0Hz": 214.6,
   "recommendedEngines": [
     "vieneu-tts-v3-nano",
     "meine-clone-tts"
   ],
-  "notes": "Studio v8 24kHz Flow-Matching (VieNeu-TTS v3 Nano) cho giọng Mưa — trầm ấm, mượt mà, tròn vành rõ chữ, sạch nền tuyệt đối không rè/đục (Kaldi 0.789, F0 239.6 Hz)."
+  "notes": "Studio Podcast v8.1 (24 kHz, OmniVoice Master) cho giọng Mưa — trong trẻo, êm, giảm rung rõ rệt, không rè/đục (Kaldi 0.820, F0 214.6 Hz).",
+  "sourceMaster": "omnivoice-studio-podcast-24k",
+  "recommendedCfg": 2.5
 }

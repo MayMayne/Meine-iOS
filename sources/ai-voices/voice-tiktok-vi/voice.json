@@ -3,19 +3,21 @@
   "displayName": "Nắng",
   "language": "vi",
   "gender": "female",
-  "version": "v8-studio-24k",
+  "version": "v8-studio-24k-omni",
   "sampleRate": 24000,
   "refText": "Mỗi ngày một vấn đề nghị luận. Hôm nay nói về nỗ lực. Người ta vẫn nói, loại hối tiếc lớn nhất không phải là việc đó.",
   "refAudioFile": "ref.wav",
   "previewAudioFile": "preview.wav",
   "vieneuVoiceFile": "vieneu_voice.json",
   "standaloneModel": false,
-  "architecture": "vieneu-tts-v3-nano-studio-v8-24k",
-  "xvectorSimilarity": 0.8208,
-  "evalF0Hz": 220.7,
+  "architecture": "vieneu-tts-v3-nano-studio-v8-1-omni-24k",
+  "xvectorSimilarity": 0.8267,
+  "evalF0Hz": 195.1,
   "recommendedEngines": [
     "vieneu-tts-v3-nano",
     "meine-clone-tts"
   ],
-  "notes": "Studio v8 24kHz Flow-Matching (VieNeu-TTS v3 Nano) cho giọng Nắng — trong vắt, tròn vành rõ chữ, diễn cảm tự nhiên, không rè/đục/nhiễu (Kaldi 0.821, F0 220.7 Hz)."
+  "notes": "Studio Podcast v8.1 (24 kHz, OmniVoice Master) cho giọng Nắng — sáng trong, mượt, không rè/khè cổ, bắt tiếng nhanh (Kaldi 0.827, F0 195.1 Hz).",
+  "sourceMaster": "omnivoice-studio-podcast-24k",
+  "recommendedCfg": 2.2
 }
