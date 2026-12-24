@@ -2850,7 +2850,7 @@ enum HentaiParkUpstreamEngine {
 
         func registerCandidateHeaders(primaryURL: String, primaryHeaders: [String: String], otherCandidates: [VideoCandidate]) {
             let primaryHost = URL(string: primaryURL)?.host?.lowercased()
-            let sourceHost = URL(string: knownHomepage(for: key) ?? "")?.host?.lowercased()
+            let sourceHost = URL(string: knownHomepage(for: parsed.sourceKey) ?? "")?.host?.lowercased()
             let parentBlocked = sourceHost.map { MeineNetworkRoutingManager.shared.shouldRouteHostThroughProxy($0) } ?? false
             if parentBlocked, let primaryHost {
                 MeineNetworkRoutingManager.shared.registerRuntimeBlockedHost(primaryHost)

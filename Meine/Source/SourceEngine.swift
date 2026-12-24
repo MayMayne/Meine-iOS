@@ -17972,7 +17972,7 @@ enum LiveMangaSourceEngine {
         guard let authorURL = authorComp.url else { return [] }
         var aReq = URLRequest(url: authorURL, timeoutInterval: 8)
         aReq.setValue("Meine/6.8", forHTTPHeaderField: "User-Agent")
-        guard let (aData, aResp) = try? await UpstreamRunner.ephemeralSession.data(for: aReq),
+        guard let (aData, aResp) = try? await MeineNetwork.ephemeralSession.data(for: aReq),
               let aHttp = aResp as? HTTPURLResponse, (200...299).contains(aHttp.statusCode),
               let aRoot = try? JSONSerialization.jsonObject(with: aData) as? [String: Any],
               let aRows = aRoot["data"] as? [[String: Any]] else {
@@ -18001,7 +18001,7 @@ enum LiveMangaSourceEngine {
         guard let mURL = mComp.url else { return [] }
         var mReq = URLRequest(url: mURL, timeoutInterval: 10)
         mReq.setValue("Meine/6.8", forHTTPHeaderField: "User-Agent")
-        guard let (mData, mResp) = try? await UpstreamRunner.ephemeralSession.data(for: mReq),
+        guard let (mData, mResp) = try? await MeineNetwork.ephemeralSession.data(for: mReq),
               let mHttp = mResp as? HTTPURLResponse, (200...299).contains(mHttp.statusCode),
               let mRoot = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
               let rows = mRoot["data"] as? [[String: Any]] else {
