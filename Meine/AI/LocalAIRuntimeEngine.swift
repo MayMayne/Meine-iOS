@@ -2845,8 +2845,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         "voice": voiceName,
                         "ids": ids,
                         "speed": clauseSpeed,
-                        "steps": idx == 0 ? 8 : 10,
-                        "cfg": 2.2,
+                        "steps": 16,
+                        "cfg": 2.5,
                         "sway": 0.0,
                         "seedOffset": idx * 97
                     ],
@@ -3049,8 +3049,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "voice": pack.displayName,
                             "ids": ids,
                             "speed": clauseSpeed,
-                            "steps": idx == 0 ? 8 : 10,
-                            "cfg": pack.id == "voice-nomadland-vi" ? 2.5 : 2.2,
+                            "steps": 16,
+                            "cfg": 2.5,
                             "sway": 0.0,
                             "seedOffset": idx * 97
                         ],
@@ -3280,8 +3280,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     "voice": voiceName,
                                     "ids": entry.ids,
                                     "speed": clauseSpeed,
-                                    "steps": idx == 0 ? 8 : 10,
-                                    "cfg": 2.2,
+                                    "steps": 16,
+                                    "cfg": 2.5,
                                     "sway": 0.0,
                                     "seedOffset": idx * 97
                                 ],
@@ -3521,8 +3521,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                             "voice": pack.displayName,
                                             "ids": entry.ids,
                                             "speed": clauseSpeed,
-                                            "steps": idx == 0 ? 8 : 10,
-                                            "cfg": pack.id == "voice-nomadland-vi" ? 2.5 : 2.2,
+                                            "steps": 16,
+                                            "cfg": 2.5,
                                             "sway": 0.0,
                                             "seedOffset": idx * 97
                                         ],
@@ -4027,8 +4027,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "voice": voiceName,
                             "ids": ids,
                             "speed": speed,
-                            "steps": 8,
-                            "cfg": 2.2,
+                            "steps": 16,
+                            "cfg": 2.5,
                             "sway": 0.0
                         ],
                         priority: priority
@@ -4635,30 +4635,15 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         return trimmed
     }
 
-    /// Transparent Linear Studio Podcast Mastering Filter (0% THD):
-    /// For 24 kHz+ neural TTS: HPF 82 Hz → cut mud (-2.2 dB @ 300 Hz, Q=1.2)
-    /// → vocal presence (+2.2 dB @ 3200 Hz, Q=1.0) → gentle air (+1.6 dB @ 7500 Hz).
-    /// For lower sample rates: subsonic HPF 60 Hz + anti-alias guard above 9.2 kHz.
+    /// Transparent ZERO-DSP passthrough for 24 kHz+ neural TTS (VieNeu-TTS v3 Nano):
+    /// Preserves 100% natural vocal clarity, smoothness, and air with ZERO EQ boost,
+    /// shelf overdrive, spectral gating, or low-pass dulling.
+    /// Lower sample rates still receive subsonic HPF 60 Hz + anti-alias guard above 9.2 kHz.
     nonisolated static func applyStudioVocalClarityDSP(_ samples: [Float], sampleRate: Int) -> [Float] {
         guard samples.count >= 64, sampleRate >= 8_000 else { return samples }
         let fs = Double(sampleRate)
         if fs >= 23_500.0 {
-            var hp82 = StudioBiquadFilter.highPass(fs: fs, fc: 82.0, q: 0.70710678)
-            var deMud = StudioBiquadFilter.peaking(fs: fs, fc: 300.0, gainDB: -2.2, q: 1.2)
-            var presence = StudioBiquadFilter.peaking(fs: fs, fc: 3_200.0, gainDB: 2.2, q: 1.0)
-            var air = StudioBiquadFilter.highShelf(fs: fs, fc: 7_500.0, gainDB: 1.6, slope: 1.0)
-
-            var out = [Float](repeating: 0, count: samples.count)
-            for i in 0..<samples.count {
-                let raw = samples[i]
-                var y = raw.isFinite ? Double(raw) : 0.0
-                y = hp82.process(y)
-                y = deMud.process(y)
-                y = presence.process(y)
-                y = air.process(y)
-                out[i] = y.isFinite ? Float(y) : 0.0
-            }
-            return out
+            return samples
         }
 
         var hp60 = StudioBiquadFilter.highPass(fs: fs, fc: 60.0, q: 0.70710678)

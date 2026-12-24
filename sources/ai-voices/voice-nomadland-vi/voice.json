@@ -3,21 +3,22 @@
   "displayName": "Mưa",
   "language": "vi",
   "gender": "female",
-  "version": "v8-studio-24k-omni",
+  "version": "v8-studio-24k-1pass",
   "sampleRate": 24000,
-  "refText": "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình. Có những người sẽ muốn đi đến những nơi thật xa để tìm kiếm và khám phá những vùng đất mới.",
+  "refText": "Sức mạnh thực sự của một con người không thể hiện khi thuận lợi, mà ở cách họ đứng dậy sau vấp ngã.",
   "refAudioFile": "ref.wav",
   "previewAudioFile": "preview.wav",
   "vieneuVoiceFile": "vieneu_voice.json",
   "standaloneModel": false,
-  "architecture": "vieneu-tts-v3-nano-studio-v8-1-omni-24k",
-  "xvectorSimilarity": 0.8198,
-  "evalF0Hz": 214.6,
+  "architecture": "vieneu-tts-v3-nano-1pass-zerodsp-24k",
+  "xvectorSimilarity": 0.839,
+  "evalF0Hz": 223.7,
   "recommendedEngines": [
     "vieneu-tts-v3-nano",
     "meine-clone-tts"
   ],
-  "notes": "Studio Podcast v8.1 (24 kHz, OmniVoice Master) cho giọng Mưa — trong trẻo, êm, giảm rung rõ rệt, không rè/đục (Kaldi 0.820, F0 214.6 Hz).",
-  "sourceMaster": "omnivoice-studio-podcast-24k",
-  "recommendedCfg": 2.5
+  "notes": "v8.6 1-pass ZERO-DSP (24 kHz, VieNeu-TTS v3 Nano, 16 steps, cfg 2.5) cho giọng Mưa — trong trẻo, êm mượt, không nhiễu/rè (Kaldi 0.839, flat 0.00037).",
+  "sourceMaster": "1pass-zerodsp:mua_v7_079",
+  "recommendedCfg": 2.5,
+  "recommendedSteps": 16
 }
