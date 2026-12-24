@@ -15000,11 +15000,12 @@ final class MeineLogicTests: XCTestCase {
 
     @MainActor
     func testV671GiongMeineNangMuaTTSProvidersPlayerTokensAndVisualizer() {
-        // 1) Verify cloned voice packs are cleanly named Nắng (female) and Mưa (male)
+        // 1) Verify cloned voice packs are cleanly named Nắng, Mưa, and ducisreal
         let packs = LocalAIModelCatalog.downloadableVoicePacks
-        XCTAssertEqual(packs.count, 2)
+        XCTAssertEqual(packs.count, 3)
         XCTAssertEqual(packs.first(where: { $0.id == "voice-tiktok-vi" })?.displayName, "Nắng")
         XCTAssertEqual(packs.first(where: { $0.id == "voice-nomadland-vi" })?.displayName, "Mưa")
+        XCTAssertEqual(packs.first(where: { $0.id == "voice-ducisreal-vi" })?.displayName, "ducisreal")
 
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Nắng"), "voice-tiktok-vi")
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "nang"), "voice-tiktok-vi")
@@ -15012,6 +15013,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Mưa"), "voice-nomadland-vi")
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "mua"), "voice-nomadland-vi")
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "meine:voice-nomadland-vi"), "voice-nomadland-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "ducisreal"), "voice-ducisreal-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "meine:voice-ducisreal-vi"), "voice-ducisreal-vi")
 
         // 2) Verify Giọng Meine is exposed as its own dedicated TTS provider separate from TTSVN
         let app = AppModel()
@@ -15977,9 +15980,9 @@ final class MeineLogicTests: XCTestCase {
             firstClauseMaxChars: 55
         )
         XCTAssertGreaterThanOrEqual(clauses.count, 4)
-        XCTAssertEqual(clauses[0].pauseMs, 380, "Exclamation clause should pause 380ms")
-        XCTAssertEqual(clauses[1].pauseMs, 380, "Question clause should pause 380ms")
-        XCTAssertEqual(clauses[2].pauseMs, 520, "Ellipsis clause should pause 520ms")
+        XCTAssertEqual(clauses[0].pauseMs, 235, "Exclamation clause should pause 235ms (v7 broadcaster cadence)")
+        XCTAssertEqual(clauses[1].pauseMs, 235, "Question clause should pause 235ms (v7 broadcaster cadence)")
+        XCTAssertEqual(clauses[2].pauseMs, 340, "Ellipsis clause should pause 340ms (v7 broadcaster cadence)")
         for item in clauses {
             guard let last = item.clause.trimmingCharacters(in: .whitespacesAndNewlines).last else {
                 XCTFail("Empty clause emitted")
