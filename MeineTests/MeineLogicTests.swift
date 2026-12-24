@@ -16723,42 +16723,62 @@ final class MeineLogicTests: XCTestCase {
                 title: "Truyện Ngẫu Nhiên Số \(i)",
                 subtitle: "Chương 1",
                 kind: .manga,
-                symbol: "book.closed",
-                accentHex: "#445566"
+                symbol: "book.closed"
             )
         }
         XCTAssertTrue(
             LiveMangaSourceEngine.isLikelyWPHomepageDump(items: junkItems, query: "Nagita Tooko", creatorRole: .author),
             "12 unrelated WP homepage cards with 0% overlap must be flagged as a homepage dump"
         )
+        let testSourceID = SourceID(rawValue: "src.test")
         let realCreatorWork = CatalogWork(
             id: "work-real",
+            sourceID: testSourceID,
             title: "Tác phẩm bí ẩn",
             subtitle: "Manga",
             kind: .manga,
-            symbol: "book.closed",
-            accentHex: "#445566",
+            coverURL: nil,
+            backdropURL: nil,
+            synopsis: nil,
+            year: nil,
+            status: nil,
+            rating: nil,
+            director: nil,
             author: "Nagita Tooko",
-            episodes: [junkItems[0]]
+            cast: [],
+            genres: [],
+            tags: [],
+            episodes: [junkItems[0]],
+            detailURL: nil
         )
         let unrelatedWork = CatalogWork(
             id: "work-other",
+            sourceID: testSourceID,
             title: "Truyện Không Liên Quan",
             subtitle: "Manga",
             kind: .manga,
-            symbol: "book.closed",
-            accentHex: "#445566",
+            coverURL: nil,
+            backdropURL: nil,
+            synopsis: nil,
+            year: nil,
+            status: nil,
+            rating: nil,
+            director: nil,
             author: "Ai Đó Khác",
-            episodes: [junkItems[1]]
+            cast: [],
+            genres: [],
+            tags: [],
+            episodes: [junkItems[1]],
+            detailURL: nil
         )
         XCTAssertTrue(CreatorExploreView.isVerifiedCreatorWork(realCreatorWork, creatorName: "Nagita Tooko"))
         XCTAssertFalse(CreatorExploreView.isVerifiedCreatorWork(unrelatedWork, creatorName: "Nagita Tooko"))
 
         // 3. Pillar 3: Persistent Background Whole-Chapter & Multi-Chapter Manga Translation Payload
-        let ch1 = CatalogItem(id: "bg-ch-1-\(UUID().uuidString)", title: "Chương 1", subtitle: "", kind: .manga, symbol: "book", accentHex: "#112233")
-        let ch2 = CatalogItem(id: "bg-ch-2-\(UUID().uuidString)", title: "Chương 2", subtitle: "", kind: .manga, symbol: "book", accentHex: "#112233")
+        let ch1 = CatalogItem(id: "bg-ch-1-\(UUID().uuidString)", title: "Chương 1", subtitle: "", kind: .manga, symbol: "book")
+        let ch2 = CatalogItem(id: "bg-ch-2-\(UUID().uuidString)", title: "Chương 2", subtitle: "", kind: .manga, symbol: "book")
         let mangaPayload = MangaTranslationJobPayload(
-            sourceID: "src.test",
+            sourceID: testSourceID,
             seriesTitle: "Thử Nghiệm Batch",
             chapters: [
                 MangaTranslationChapterSpec(chapterIndex: 0, item: ch1, seriesTitle: "Thử Nghiệm Batch"),
@@ -16766,7 +16786,7 @@ final class MeineLogicTests: XCTestCase {
             ],
             targetLanguageCode: "vi",
             targetLanguageName: "Tiếng Việt",
-            backendRaw: MangaTranslateBackend.googleWeb.rawValue,
+            backendRaw: MangaTranslateBackend.googleFree.rawValue,
             ocrSpeedRaw: MangaOCRSpeed.fast.rawValue,
             sourceLanguageRaw: MangaSourceLanguage.auto.rawValue,
             autoCrop: false,
@@ -16787,11 +16807,11 @@ final class MeineLogicTests: XCTestCase {
 
         let hub = TranslationHubManager.shared
         let batchJob = hub.enqueueMangaChapters(
-            sourceID: "src.test",
+            sourceID: testSourceID,
             seriesTitle: "Thử Nghiệm Batch",
             chapters: mangaPayload.chapters,
             targetLanguage: .forCode("vi"),
-            backend: .googleWeb,
+            backend: .googleFree,
             ocrSpeed: .fast,
             sourceLanguage: .auto,
             autoCrop: false,
@@ -16836,18 +16856,18 @@ final class MeineLogicTests: XCTestCase {
         // 5. Pillar 5: Paper Cut Music Visualizer (Preset #24 + Lyrics Video Studio)
         XCTAssertEqual(AudioVisualizerPreset.paperCut.metalShaderIndex, 24)
         XCTAssertEqual(AudioVisualizerPreset.paperCut.title, "Giấy cắt Paper Cut")
-        XCTAssertEqual(LyricsVideoVisualizerStyle.paperCut.label, "Giấy cắt")
+        XCTAssertEqual(LyricsVideoVisualizerStyle.paperCut.title, "Giấy cắt")
 
         // 6. Pillar 6: Minimalist, Consistent Manga Translation (Strict Spiky Shout, Rectangular FramePath, Uniform Scale)
         let ovalHeavySig = MangaSourceFontSignature.classify(
-            profile: FontVisualProfile(strokeStyle: .comicHand, weight: .heavy, isAllCaps: true, hasOutline: false),
+            profile: FontVisualProfile(strokeStyle: .handwritten, weight: .heavy, isAllCaps: true, hasOutline: false),
             shape: .oval,
             role: .shout,
             isEnclosedBalloon: true
         )
         XCTAssertNotEqual(ovalHeavySig, .shoutBrush, "Ordinary oval balloon must never flip to jarring shoutBrush font")
         let spikyShoutSig = MangaSourceFontSignature.classify(
-            profile: FontVisualProfile(strokeStyle: .comicHand, weight: .heavy, isAllCaps: true, hasOutline: false),
+            profile: FontVisualProfile(strokeStyle: .handwritten, weight: .heavy, isAllCaps: true, hasOutline: false),
             shape: .spiky,
             role: .shout,
             isEnclosedBalloon: true

@@ -21631,7 +21631,7 @@ enum LiveMangaSourceEngine {
         var anyOverlap = false
         for item in items {
             let haystack = SearchRelevanceScorer.fold(
-                [item.title, item.author ?? "", item.artist ?? "", item.director ?? "", item.cast ?? "", item.subtitle]
+                [item.title, item.author ?? "", item.artist ?? "", item.director ?? "", item.cast.joined(separator: " "), item.subtitle]
                     .joined(separator: " ")
             )
             if haystack.contains(foldedQuery) || tokens.allSatisfy({ haystack.contains($0) }) {
