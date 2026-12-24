@@ -99,7 +99,7 @@ function manifest() {
     return {
         id: "chophim",
         name: "Chợ Phim",
-        version: "2.0.0",
+        version: "2.0.1",
         author: "Meine",
         description: "Kho phim bộ, phim lẻ, chiếu rạp & song ngữ HD/4K từ Chợ Phim (chophim.skin).",
         baseUrl: BASEURL,
@@ -360,10 +360,13 @@ function parseMovieDetail(html, apiUrl, datasend) {
                 for (var j = 0; j < sd.length; j++) {
                     var e = sd[j];
                     if (!e) continue;
-                    var link = e.link_m3u8 || e.link || e.url || e.link_embed || e.embed || "";
+                    var rawLink = e.link_m3u8 || e.link || e.url || e.link_embed || e.embed || "";
+                    var link = rawLink ? absUrl(rawLink) : "";
                     if (!link || String(link).indexOf("http") !== 0) continue;
+                    var jname = String(e.name || e.title || ("Tập " + (j + 1))).trim();
+                    if (/^\d+$/.test(jname)) jname = "Tập " + jname;
                     eps.push({
-                        name: e.name || e.title || ("Tập " + (j + 1)),
+                        name: jname,
                         slug: e.slug || ("tap-" + (j + 1)),
                         thumb: absUrl(e.thumb || mv.thumb_url || mv.poster_url || ""),
                         id: String(link)
@@ -414,12 +417,14 @@ function parseMovieDetail(html, apiUrl, datasend) {
             for (var k = 0; k < arr.length; k++) {
                 var ep = arr[k];
                 if (!ep) continue;
-                var m3u8 = ep.link_m3u8 || "";
-                var emb = ep.link_embed || "";
+                var m3u8 = ep.link_m3u8 ? absUrl(ep.link_m3u8) : "";
+                var emb = ep.link_embed ? absUrl(ep.link_embed) : "";
                 var chosen = (m3u8 && String(m3u8).indexOf("http") === 0) ? m3u8 : emb;
                 if (!chosen || String(chosen).indexOf("http") !== 0) continue;
+                var kname = String(ep.name || ("Tập " + (k + 1))).trim();
+                if (/^\d+$/.test(kname)) kname = "Tập " + kname;
                 eps2.push({
-                    name: String(ep.name || ("Tập " + (k + 1))),
+                    name: kname,
                     slug: String(ep.slug || ("tap-" + (k + 1))),
                     thumb: "",
                     id: String(chosen)

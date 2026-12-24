@@ -4,7 +4,7 @@
   "name": "Meine Phim (Tổng Hợp HD/4K)",
   "description": "Kho nguồn phim lẻ & phim bộ định dạng ngang chuẩn (42 nguồn).",
   "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie",
-  "verifiedAt": "2026-12-24T13:26:00Z",
+  "verifiedAt": "2026-12-24T16:17:00Z",
   "plugins": [
     {
       "key": "kkphim",
@@ -543,7 +543,7 @@
       "key": "chophim",
       "id": "chophim",
       "name": "Chợ Phim",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "type": "MOVIE",
       "file": "chophim_plugin.js",
       "baseUrl": "https://www.chophim.skin",
