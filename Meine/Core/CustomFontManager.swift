@@ -112,8 +112,8 @@ enum MangaSourceFontSignature: String, CaseIterable, Identifiable, Codable, Hash
             return .horrorRough
         }
         if isFloating {
-            // Only true floating shouts use display emphasis; floating narration/dialogue keeps unified comic lettering
-            if role == .shout {
+            // Only true floating shouts or heavy outlined all-caps titles use display signature (both default to unified comic face)
+            if role == .shout || (profile?.weight == .heavy && profile?.isAllCaps == true && profile?.hasOutline == true) {
                 return .floatingDisplay
             }
             return .floatingLight

@@ -2884,7 +2884,6 @@ enum MangaBubbleStyleClassifier {
         }
 
         // Horror / Dark sinister bubble (require menacing/eerie cues or dramatic scale; do not force every dark flashback to horror)
-        let lowerTrans = trans.lowercased()
         let horrorTokens = [
             "chết", "giết", "máu", "nguyền", "ác quỷ", "ma quái", "kinh hoàng", "hủy diệt", "địa ngục",
             "die", "kill", "blood", "curse", "demon", "hell", "死", "殺", "血", "呪", "죽", "피"

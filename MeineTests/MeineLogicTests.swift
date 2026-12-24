@@ -15000,12 +15000,12 @@ final class MeineLogicTests: XCTestCase {
 
     @MainActor
     func testV671GiongMeineNangMuaTTSProvidersPlayerTokensAndVisualizer() {
-        // 1) Verify cloned voice packs are cleanly named Nắng, Mưa, and ducisreal
+        // 1) Verify cloned voice packs are cleanly named Nắng, Mưa, and Cầu Vồng
         let packs = LocalAIModelCatalog.downloadableVoicePacks
         XCTAssertEqual(packs.count, 3)
         XCTAssertEqual(packs.first(where: { $0.id == "voice-tiktok-vi" })?.displayName, "Nắng")
         XCTAssertEqual(packs.first(where: { $0.id == "voice-nomadland-vi" })?.displayName, "Mưa")
-        XCTAssertEqual(packs.first(where: { $0.id == "voice-ducisreal-vi" })?.displayName, "ducisreal")
+        XCTAssertEqual(packs.first(where: { $0.id == "voice-ducisreal-vi" })?.displayName, "Cầu Vồng")
 
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Nắng"), "voice-tiktok-vi")
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "nang"), "voice-tiktok-vi")
@@ -15686,17 +15686,15 @@ final class MeineLogicTests: XCTestCase {
 
     @MainActor
     func testV669Build666StandaloneMeineTTSAndCompactVisualizerBounds() {
-        // 1. Both Nắng & Mưa are configured as complete standalone Piper VITS ONNX models (no external VieNeu pack required)
+        // 1. Both Nắng & Mưa are configured as Studio v8 24kHz VieNeu-TTS v3 Nano voices (no muddy 22kHz Piper ONNX)
         let nang = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-tiktok-vi" })
         let mua = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-nomadland-vi" })
         XCTAssertNotNil(nang)
         XCTAssertNotNil(mua)
-        XCTAssertTrue(nang?.isStandaloneNeuralModel == true)
-        XCTAssertTrue(mua?.isStandaloneNeuralModel == true)
-        XCTAssertTrue(nang?.onnxModelURL?.hasSuffix("/meine_nang.onnx") == true)
-        XCTAssertTrue(nang?.onnxConfigURL?.hasSuffix("/meine_nang.onnx.json") == true)
-        XCTAssertTrue(mua?.onnxModelURL?.hasSuffix("/meine_mua.onnx") == true)
-        XCTAssertTrue(mua?.onnxConfigURL?.hasSuffix("/meine_mua.onnx.json") == true)
+        XCTAssertFalse(nang?.isStandaloneNeuralModel == true)
+        XCTAssertFalse(mua?.isStandaloneNeuralModel == true)
+        XCTAssertTrue(nang?.vieneuVoiceURL?.hasSuffix("/voice-tiktok-vi/vieneu_voice.json") == true)
+        XCTAssertTrue(mua?.vieneuVoiceURL?.hasSuffix("/voice-nomadland-vi/vieneu_voice.json") == true)
 
         let nangPaths = LocalAIModelManager.voicePackStandaloneONNXPaths(for: "voice-tiktok-vi")
         XCTAssertEqual(nangPaths.onnx.lastPathComponent, "model.onnx")
@@ -15845,16 +15843,14 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertFalse(ipaClause.contains("14:30"), "Clock times must expand to spoken Vietnamese")
         XCTAssertFalse(ipaClause.contains("°C"), "Temperature symbols must expand to độ C")
 
-        // 6. Giọng Meine v7 Podcast Studio release URLs (Nắng, Mưa, ducisreal) & Studio 5 catalog routing
+        // 6. Giọng Meine Studio v8 24kHz Voice DNA URLs (Nắng, Mưa, Cầu Vồng) & Studio 5 catalog routing
         let nang = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-tiktok-vi" })
         let mua = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-nomadland-vi" })
         let duc = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-ducisreal-vi" })
-        XCTAssertTrue(nang?.onnxModelURL?.contains("meine-tts-voices-v7") == true)
-        XCTAssertTrue(mua?.onnxModelURL?.contains("meine-tts-voices-v7") == true)
-        XCTAssertTrue(duc?.onnxModelURL?.contains("meine-tts-voices-v7") == true)
-        XCTAssertTrue(nang?.onnxModelURL?.hasSuffix("/meine_nang.onnx") == true)
-        XCTAssertTrue(mua?.onnxModelURL?.hasSuffix("/meine_mua.onnx") == true)
-        XCTAssertTrue(duc?.onnxModelURL?.hasSuffix("/meine_ducisreal.onnx") == true)
+        XCTAssertTrue(nang?.vieneuVoiceURL?.hasSuffix("/voice-tiktok-vi/vieneu_voice.json") == true)
+        XCTAssertTrue(mua?.vieneuVoiceURL?.hasSuffix("/voice-nomadland-vi/vieneu_voice.json") == true)
+        XCTAssertTrue(duc?.vieneuVoiceURL?.hasSuffix("/voice-ducisreal-vi/vieneu_voice.json") == true)
+        XCTAssertEqual(duc?.displayName, "Cầu Vồng")
 
         let studioPack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "piper-vi-studio-5" })
         XCTAssertNotNil(studioPack)
@@ -16000,8 +15996,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertLessThan(ellipsisProsody.speedMultiplier, 1.0)
 
         XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v7"))
-        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v7-podcast")
-        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v3-kaldi")
+        XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v8-studio-24k")
+        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k")
 
         // 3. Compact, Crisp, Restrained-Bloom Metal GPU Visualizers (24 Presets, 8 Palettes)
         XCTAssertEqual(AudioVisualizerPreset.allCases.count, 24)
@@ -16563,7 +16559,8 @@ final class MeineLogicTests: XCTestCase {
         // 4. Manga 99%-fidelity typography & strict word-boundary RPG classifier
         XCTAssertEqual(CustomFontManager.defaultFont(forSourceSignature: .dialogueHand)?.postScriptName, "UEE-CCPulpFictionMedium")
         XCTAssertEqual(CustomFontManager.defaultFont(forSourceSignature: .narrationSerif)?.postScriptName, "UEE-CCPulpFictionMedium")
-        XCTAssertEqual(CustomFontManager.defaultFont(forSourceSignature: .floating)?.postScriptName, "UEE-CCPulpFictionMedium")
+        XCTAssertEqual(CustomFontManager.defaultFont(forSourceSignature: .floatingLight)?.postScriptName, "UEE-CCPulpFictionMedium")
+        XCTAssertEqual(CustomFontManager.defaultFont(forSourceSignature: .floatingDisplay)?.postScriptName, "UEE-CCPulpFictionMedium")
 
         let casualExpected = MangaBubbleStyleClassifier.classify(
             originalText: "I expected you to arrive earlier.",
@@ -16573,17 +16570,17 @@ final class MeineLogicTests: XCTestCase {
             bgConfidence: 0.9,
             relativeScale: 1.0
         )
-        XCTAssertNotEqual(casualExpected.role, .systemBox, "Ordinary words like 'expected' or 'thông báo' must NEVER trigger RPG systemBox font")
+        XCTAssertNotEqual(casualExpected.role, .system, "Ordinary words like 'expected' or 'thông báo' must NEVER trigger RPG system font")
 
         let realRPG = MangaBubbleStyleClassifier.classify(
             originalText: "[System] Lv.12 HP: 120/120 EXP: +450",
             translatedText: "[Hệ thống] Cấp 12 HP: 120/120",
-            shape: .rectangle,
+            shape: .rectBox,
             bgLuminance: 0.15,
             bgConfidence: 0.9,
             relativeScale: 1.0
         )
-        XCTAssertEqual(realRPG.role, .systemBox)
+        XCTAssertEqual(realRPG.role, .system)
 
         // 5. ISP runtime block escalation tracking
         let routing = MeineNetworkRoutingManager.shared
