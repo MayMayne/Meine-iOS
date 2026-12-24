@@ -329,8 +329,8 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
         "123av.com", "123av.me", "sadie-shop.site",
         "supjav.com", "missav.ai", "missav.com", "missav.ws", "missav.live",
         "jable.tv", "javdb.com", "javbus.com", "javmenu.com",
-        "hanime1.me", "hanime.tv", "hentaihaven.xxx",
-        "nhentai.net", "e-hentai.org", "exhentai.org",
+        "hanime1.me", "hanime.tv", "hentaihaven.xxx", "octopusmanifest.org", "anpustream.com", "coverlanyvd.org",
+        "nhentai.net", "e-hentai.org", "exhentai.org", "ehgt.org", "hath.network",
         "18comic.vip", "manhuabika.com", "wnacg.com",
         "xvideos.com", "xnxx.com", "xhamster.com", "pornhub.com",
         "spankbang.com", "eporner.com", "redgifs.com",
@@ -342,8 +342,8 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
         "literotica.com", "lushstories.com", "storiesonline.net",
         "cosplaytele.com", "nudecosplay.biz", "xiuren.biz",
         "danbooru.donmai.us", "gelbooru.com", "yande.re",
-        "mangadex.org", "cuutruyen.net",
-        "t.me", "x.com", "reddit.com", "pixiv.net", "fanbox.cc"
+        "mangadex.org", "mangadex.network", "cuutruyen.net",
+        "t.me", "x.com", "reddit.com", "pixiv.net", "pximg.net", "fanbox.cc"
     ]
 
     private static let builtInDoHHosts: Set<String> = [
@@ -575,29 +575,142 @@ final class MeineNetworkRoutingManager: @unchecked Sendable {
         return [proxy]
     }
 
+    func shouldRouteHostThroughProxy(_ rawHost: String?) -> Bool {
+        shouldRouteThroughProxy(host: rawHost, config: nil)
+    }
+
+    /// Dynamically marks a host (such as a media/HLS CDN discovered from a blocked site or a host hitting TCP RST / SNI drop)
+    /// so subsequent requests in `.blockedOnly` scope automatically route through the active ISP bypass (Proxy / Worker Relay).
+    func registerRuntimeBlockedHost(_ rawHost: String) {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty, !Self.isLoopbackOrPrivateHost(host), !Self.builtInDoHHosts.contains(host) else {
+            return
+        }
+        let inserted: Bool = lock.withLock {
+            if _dynamicBlockedDomains.contains(host) { return false }
+            if _dynamicBlockedDomains.count > 256 {
+                _dynamicBlockedDomains.removeFirst()
+            }
+            _dynamicBlockedDomains.insert(host)
+            return true
+        }
+        if inserted {
+            let handlers = lock.withLock { _rebuildHandlers }
+            for h in handlers { h() }
+        }
+    }
+
+    /// Detects characteristic ISP IP-block / TLS SNI-drop / TCP RST errors and auto-registers the host for proxy/relay escalation.
+    /// Returns `true` if a bypass (Proxy or Worker Relay) is configured and a retry is worthwhile.
+    @discardableResult
+    func recordSuspectedISPBlockError(_ error: Error, for url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased(), !host.isEmpty, !Self.isLoopbackOrPrivateHost(host) else {
+            return false
+        }
+        let nsErr = error as NSError
+        let ispBlockCodes: Set<Int> = [
+            NSURLErrorTimedOut,                  // -1001 (IP blackhole / silent drop)
+            NSURLErrorCannotFindHost,            // -1003 (DNS sinkhole)
+            NSURLErrorCannotConnectToHost,       // -1004 (IP refused)
+            NSURLErrorNetworkConnectionLost,     // -1005 (TCP RST on SNI)
+            NSURLErrorSecureConnectionFailed,    // -1200 (TLS handshake reset / SNI block)
+            NSURLErrorServerCertificateUntrusted,// -1202 (ISP captive/block-page cert)
+            NSURLErrorCannotLoadFromNetwork      // -2000
+        ]
+        guard nsErr.domain == NSURLErrorDomain, ispBlockCodes.contains(nsErr.code) else {
+            return false
+        }
+        registerRuntimeBlockedHost(host)
+        let cfg = config
+        return cfg.proxyEnabled && cfg.isProxyConfigurationValid
+    }
+
+    /// Returns `true` when `AVURLAsset` / `VLCMediaPlayer` MUST route through an in-process loopback proxy
+    /// (`LocalHLSProxyServer` / `LocalMediaHeaderProxy`) because out-of-process `mediaserverd` and `libvlc`
+    /// bypass in-app DoH, SOCKS5/HTTP(S) proxy configurations, and Cloudflare Worker Relay.
+    func requiresInProcessMediaProxy(for url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty, !Self.isLoopbackOrPrivateHost(host) else {
+            return false
+        }
+        let cfg = config
+        if cfg.proxyEnabled && cfg.isProxyConfigurationValid && shouldRouteThroughProxy(host: host, config: cfg) {
+            return true
+        }
+        if cfg.dnsEnabled && isKnownBlockedHost(host) {
+            return true
+        }
+        return false
+    }
+
+    /// Builds `VLCMedia` proxy options when an HTTP/HTTPS proxy is enabled so VLCKit playback also routes through ISP bypass.
+    func vlcProxyOptions(for url: URL?) -> [String] {
+        let (cfg, pw) = lock.withLock { (_config, _proxyPassword) }
+        guard cfg.proxyEnabled, cfg.isProxyConfigurationValid else { return [] }
+        if let host = url?.host, !shouldRouteThroughProxy(host: host, config: cfg) {
+            return []
+        }
+        let host = cfg.cleanedProxyHost
+        let port = cfg.proxyPort
+        let user = cfg.proxyUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch cfg.proxyProtocol {
+        case .http, .https:
+            let scheme = cfg.proxyProtocol == .https ? "https" : "http"
+            let auth: String
+            if !user.isEmpty {
+                let uEnc = user.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? user
+                let pEnc = pw.addingPercentEncoding(withAllowedCharacters: .urlPasswordAllowed) ?? pw
+                auth = "\(uEnc):\(pEnc)@"
+            } else {
+                auth = ""
+            }
+            return [":http-proxy=\(scheme)://\(auth)\(host):\(port)"]
+        case .socks5:
+            var opts = [":socks=\(host):\(port)"]
+            if !user.isEmpty {
+                opts.append(":socks-user=\(user)")
+                opts.append(":socks-pwd=\(pw)")
+            }
+            return opts
+        case .workerRelay:
+            return []
+        }
+    }
+
     private func legacyConnectionProxyDictionary(for overrideCfg: MeineNetworkRoutingConfig? = nil) -> [AnyHashable: Any]? {
-        let cfg = lock.withLock { overrideCfg ?? _config }
+        let (cfg, pw) = lock.withLock { (overrideCfg ?? _config, _proxyPassword) }
         guard cfg.proxyEnabled, cfg.proxyProtocol != .workerRelay, cfg.isProxyConfigurationValid else {
             return nil
         }
         let host = cfg.cleanedProxyHost
         let port = cfg.proxyPort
+        let user = cfg.proxyUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        var dict: [AnyHashable: Any] = [
+            "ExceptionsList": excludedDomains(for: cfg)
+        ]
         switch cfg.proxyProtocol {
         case .socks5:
-            return [
-                "SOCKSEnable": 1,
-                "SOCKSProxy": host,
-                "SOCKSPort": port
-            ]
+            dict["SOCKSEnable"] = 1
+            dict["SOCKSProxy"] = host
+            dict["SOCKSPort"] = port
+            if !user.isEmpty {
+                dict["SOCKSUser"] = user
+                dict["SOCKSPassword"] = pw
+            }
+            return dict
         case .http, .https:
-            return [
-                "HTTPEnable": 1,
-                "HTTPProxy": host,
-                "HTTPPort": port,
-                "HTTPSEnable": 1,
-                "HTTPSProxy": host,
-                "HTTPSPort": port
-            ]
+            dict["HTTPEnable"] = 1
+            dict["HTTPProxy"] = host
+            dict["HTTPPort"] = port
+            dict["HTTPSEnable"] = 1
+            dict["HTTPSProxy"] = host
+            dict["HTTPSPort"] = port
+            if !user.isEmpty {
+                dict["HTTPUser"] = user
+                dict["HTTPPassword"] = pw
+                dict["HTTPSUser"] = user
+                dict["HTTPSPassword"] = pw
+            }
+            return dict
         case .workerRelay:
             return nil
         }

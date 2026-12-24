@@ -666,84 +666,85 @@ struct WorkDetailView: View {
         }
     }
 
-    private func sanitizedCredits(for work: CatalogWork) -> (director: String?, author: String?, cast: [String]) {
-        let dirNames = EditorialMetadataSanitizer.cleanPersonList([work.director].compactMap { $0 })
-        let cleanDirector: String? = dirNames.isEmpty ? nil : dirNames.joined(separator: ", ")
+    private struct SanitizedCredits {
+        var directors: [String]
+        var authors: [String]
+        var singers: [String]
+        var studios: [String]
+        var cast: [String]
 
-        let authNames = EditorialMetadataSanitizer.cleanPersonList([work.author].compactMap { $0 })
-        let rawAuthor: String? = authNames.isEmpty ? nil : authNames.joined(separator: ", ")
-        let cleanAuthor: String? = {
-            guard let rawAuthor else { return nil }
-            if let cleanDirector, rawAuthor.caseInsensitiveCompare(cleanDirector) == .orderedSame {
-                return nil
-            }
-            return rawAuthor
-        }()
+        var isEmpty: Bool {
+            directors.isEmpty && authors.isEmpty && singers.isEmpty && studios.isEmpty && cast.isEmpty
+        }
+    }
+
+    private func sanitizedCredits(for work: CatalogWork) -> SanitizedCredits {
+        let directors = EditorialMetadataSanitizer.cleanPersonList([work.director].compactMap { $0 })
+        let dirSet = Set(directors.map { $0.lowercased() })
+
+        let rawAuthors = EditorialMetadataSanitizer.cleanPersonList([work.author].compactMap { $0 })
+        let authors = rawAuthors.filter { !dirSet.contains($0.lowercased()) }
+        let authSet = Set(authors.map { $0.lowercased() })
+
+        let rawArtist = EditorialMetadataSanitizer.cleanPersonList([work.artist ?? work.primaryItem.artist].compactMap { $0 })
+        let singers: [String] = work.kind == .music
+            ? rawArtist.filter { !authSet.contains($0.lowercased()) && !dirSet.contains($0.lowercased()) }
+            : []
+        let extraAuthors: [String] = (work.kind == .manga || work.kind == .novel)
+            ? rawArtist.filter { !authSet.contains($0.lowercased()) && !dirSet.contains($0.lowercased()) }
+            : []
+        let allAuthors = authors + extraAuthors
+
+        let studios = EditorialMetadataSanitizer.cleanPersonList([work.studio].compactMap { $0 })
 
         var castNames = EditorialMetadataSanitizer.cleanPersonList(work.cast)
-        if cleanDirector != nil {
-            let dirSet = Set(dirNames.map { $0.lowercased() })
+        if !dirSet.isEmpty {
             let filtered = castNames.filter { !dirSet.contains($0.lowercased()) }
             if !filtered.isEmpty {
                 castNames = filtered
             }
         }
-        return (cleanDirector, cleanAuthor, castNames)
+        let uniqueCast = Array(NSOrderedSet(array: castNames).compactMap { $0 as? String })
+        return SanitizedCredits(
+            directors: Array(NSOrderedSet(array: directors).compactMap { $0 as? String }),
+            authors: Array(NSOrderedSet(array: allAuthors).compactMap { $0 as? String }),
+            singers: Array(NSOrderedSet(array: singers).compactMap { $0 as? String }),
+            studios: Array(NSOrderedSet(array: studios).compactMap { $0 as? String }),
+            cast: uniqueCast
+        )
     }
 
     private func hasDisplayableCredits(_ work: CatalogWork) -> Bool {
-        let credits = sanitizedCredits(for: work)
-        return credits.director != nil || credits.author != nil || !credits.cast.isEmpty
+        !sanitizedCredits(for: work).isEmpty
     }
 
-    private func creditsBlock(_ work: CatalogWork) -> some View {
+    @ViewBuilder
+    private func creatorTagRow(
+        title: String,
+        symbol: String,
+        names: [String],
+        role: CreatorRole,
+        work: CatalogWork
+    ) -> some View {
         let pillShape = app.theme.pillShape()
-        let credits = sanitizedCredits(for: work)
-        return VStack(alignment: .leading, spacing: 10) {
-            if credits.director != nil || credits.author != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let director = credits.director {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Image(systemName: "megaphone.fill")
-                                .font(.caption2)
-                                .foregroundStyle(sourceAccent)
-                            Text("Đạo diễn")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Text(director)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                        }
-                    }
-                    if let author = credits.author {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Image(systemName: work.kind == .manga || work.kind == .novel ? "pencil.line" : "person.text.rectangle")
-                                .font(.caption2)
-                                .foregroundStyle(sourceAccent)
-                            Text("Tác giả")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Text(author)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                        }
-                    }
+        if !names.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: symbol)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(sourceAccent)
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
-            }
-            if !credits.cast.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(work.kind == .manga || work.kind == .novel ? "Nhân vật" : "Diễn viên")
-                        .font(.subheadline.weight(.semibold))
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            let uniqueCast = Array(NSOrderedSet(array: credits.cast).compactMap { $0 as? String })
-                            ForEach(uniqueCast, id: \.self) { person in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(names, id: \.self) { person in
+                            CompatNavigationLink(value: Route.creator(person, role, work.kind, work.sourceID.rawValue)) {
                                 HStack(spacing: 6) {
                                     Circle()
                                         .fill(sourceAccent.opacity(0.18))
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 22, height: 22)
                                         .overlay(
                                             Text(String(person.prefix(1)).uppercased())
                                                 .font(.caption2.weight(.bold))
@@ -751,18 +752,65 @@ struct WorkDetailView: View {
                                         )
                                     Text(person)
                                         .font(.caption.weight(.medium))
+                                        .foregroundStyle(.primary)
                                         .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.tertiary)
                                 }
-                                .padding(.leading, 6)
-                                .padding(.trailing, 12)
-                                .padding(.vertical, 6)
+                                .padding(.leading, 5)
+                                .padding(.trailing, 10)
+                                .padding(.vertical, 5)
                                 .background(.primary.opacity(0.08), in: pillShape)
                                 .overlay(pillShape.strokeBorder(.primary.opacity(0.12), lineWidth: 0.6))
                             }
+                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.96))
+                            .accessibilityLabel("\(title) \(person)")
                         }
                     }
                 }
             }
+        }
+    }
+
+    private func creditsBlock(_ work: CatalogWork) -> some View {
+        let credits = sanitizedCredits(for: work)
+        return VStack(alignment: .leading, spacing: 10) {
+            creatorTagRow(
+                title: "Đạo diễn",
+                symbol: "megaphone.fill",
+                names: credits.directors,
+                role: .director,
+                work: work
+            )
+            creatorTagRow(
+                title: "Tác giả",
+                symbol: work.kind == .manga || work.kind == .novel ? "pencil.line" : "person.text.rectangle",
+                names: credits.authors,
+                role: .author,
+                work: work
+            )
+            creatorTagRow(
+                title: "Ca sĩ",
+                symbol: "music.mic",
+                names: credits.singers,
+                role: .singer,
+                work: work
+            )
+            creatorTagRow(
+                title: "Studio",
+                symbol: "building.2.fill",
+                names: credits.studios,
+                role: .studio,
+                work: work
+            )
+            creatorTagRow(
+                title: work.kind == .manga || work.kind == .novel ? "Nhân vật" : "Diễn viên",
+                symbol: "person.2.fill",
+                names: credits.cast,
+                role: .cast,
+                work: work
+            )
         }
     }
 

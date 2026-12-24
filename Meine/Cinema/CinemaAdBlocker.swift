@@ -97,6 +97,80 @@ enum HLSAdCleaner {
         raw.contains("#EXT-X-STREAM-INF")
     }
 
+    /// Detects raw WebVTT files mistakenly referenced directly from `#EXT-X-MEDIA:TYPE=SUBTITLES,URI="...vtt"`
+    /// (e.g. HentaiHaven / octopusmanifest.org), which Apple AVPlayer rejects unless wrapped in an `#EXTM3U` media playlist.
+    static func isRawWebVTT(_ raw: String, url: URL? = nil) -> Bool {
+        if raw.contains("#EXTM3U") { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+        if trimmed.hasPrefix("WEBVTT") { return true }
+        if let ext = url?.pathExtension.lowercased(), (ext == "vtt" || ext == "webvtt"), trimmed.contains("-->") {
+            return true
+        }
+        return false
+    }
+
+    /// Wraps a raw `.vtt` subtitle URL into a valid single-segment VOD HLS WebVTT playlist accepted by Apple AVPlayer.
+    static func wrapRawWebVTTAsPlaylist(sourceURL: URL) -> String {
+        """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:14400
+        #EXT-X-MEDIA-SEQUENCE:0
+        #EXT-X-PLAYLIST-TYPE:VOD
+        #EXTINF:14400.000,
+        \(sourceURL.absoluteString)
+        #EXT-X-ENDLIST
+        """
+    }
+
+    /// Enforces RFC 8216 §4.3.3.1: `#EXT-X-TARGETDURATION` MUST be >= ceil(max `#EXTINF`),
+    /// fixing non-compliant playlists (e.g. `#EXT-X-TARGETDURATION:2` with `#EXTINF:3.2`) rejected by iOS AVPlayer.
+    static func sanitizeTargetDuration(_ raw: String) -> String {
+        guard !isMasterPlaylist(raw), raw.contains("#EXTINF:") else { return raw }
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        var maxDuration: Double = 0
+        var existingTarget: Int? = nil
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let upper = trimmed.uppercased()
+            if upper.hasPrefix("#EXTINF:") {
+                let after = trimmed.dropFirst("#EXTINF:".count)
+                let numStr = after.split(separator: ",", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+                if let dur = Double(numStr), dur.isFinite, dur > maxDuration {
+                    maxDuration = dur
+                }
+            } else if upper.hasPrefix("#EXT-X-TARGETDURATION:") {
+                let val = trimmed.dropFirst("#EXT-X-TARGETDURATION:".count).trimmingCharacters(in: .whitespaces)
+                existingTarget = Int(val)
+            }
+        }
+        let requiredTarget = max(1, Int(ceil(maxDuration)))
+        if let existingTarget, existingTarget >= requiredTarget {
+            return raw
+        }
+        var replaced = false
+        var out: [String] = []
+        out.reserveCapacity(lines.count + 1)
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.uppercased().hasPrefix("#EXT-X-TARGETDURATION:") {
+                out.append("#EXT-X-TARGETDURATION:\(requiredTarget)")
+                replaced = true
+            } else {
+                out.append(line)
+            }
+        }
+        if !replaced, let firstIdx = out.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).uppercased().hasPrefix("#EXTM3U") }) {
+            out.insert("#EXT-X-TARGETDURATION:\(requiredTarget)", at: firstIdx + 1)
+        }
+        return out.joined(separator: "\n")
+    }
+
     /// Detects WebVTT subtitle media playlists so heuristic segment-duration/pattern ad pruning never drops variable-duration subtitle cues.
     static func isSubtitleMediaPlaylist(_ raw: String, playlistURL: URL? = nil) -> Bool {
         if isMasterPlaylist(raw) { return false }
@@ -2570,14 +2644,37 @@ final class MeineHLSResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @un
                 if req.value(forHTTPHeaderField: "User-Agent") == nil {
                     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
                 }
-                guard let (data, resp) = try? await MeineNetwork.apiSession.data(for: req),
+                let relayed = MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &req)
+                var fetchedPair: (Data, URLResponse)? = nil
+                do {
+                    fetchedPair = try await MeineNetwork.apiSession.data(for: req)
+                } catch {
+                    if !relayed, MeineNetworkRoutingManager.shared.recordSuspectedISPBlockError(error, for: url) {
+                        var retryReq = URLRequest(url: url)
+                        retryReq.cachePolicy = .reloadIgnoringLocalCacheData
+                        retryReq.timeoutInterval = timeout
+                        CloudHTTPAuthRegistry.shared.apply(to: &retryReq)
+                        MeineFastCDN.applyFastTransport(to: &retryReq)
+                        if MeineNetworkRoutingManager.shared.applyWorkerRelayIfNeeded(to: &retryReq) {
+                            fetchedPair = try? await MeineNetwork.apiSession.data(for: retryReq)
+                        }
+                    }
+                }
+                guard let (data, resp) = fetchedPair,
                       let http = resp as? HTTPURLResponse,
                       (200..<300).contains(http.statusCode),
-                      let decoded = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
-                      decoded.contains("#EXTM3U") else {
+                      let decodedRaw = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
                     return nil
                 }
-                let effectiveBase = resp.url ?? url
+                let effectiveBase = relayed ? url : (resp.url ?? url)
+                let decoded: String
+                if decodedRaw.contains("#EXTM3U") {
+                    decoded = decodedRaw
+                } else if HLSAdCleaner.isRawWebVTT(decodedRaw, url: effectiveBase) {
+                    decoded = HLSAdCleaner.wrapRawWebVTTAsPlaylist(sourceURL: effectiveBase)
+                } else {
+                    return nil
+                }
                 self?.storeManifestInCachesIfReusable(url: url, rawText: decoded, effectiveBase: effectiveBase)
                 return (decoded, effectiveBase)
             }
@@ -3769,14 +3866,15 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// Strips fake-PNG byte-range sentinels (`#EXT-X-BYTERANGE:20000000@<offset>` where `len >= 10_000_000` and
     /// `0 < offset <= 4096` with NO `#EXT-X-MAP`) and unwraps non-IP-signed `workers.dev/proxy` URIs.
     static func sanitizeDisguisedMediaPlaylist(_ raw: String) -> (playlist: String, strippedFakeByteRange: Bool, unwrappedWorkerProxy: Bool) {
-        let hasByterange = raw.contains("#EXT-X-BYTERANGE:")
-        let hasWorkerProxy = raw.lowercased().contains(".workers.dev/proxy")
+        let normalizedTarget = HLSAdCleaner.sanitizeTargetDuration(raw)
+        let hasByterange = normalizedTarget.contains("#EXT-X-BYTERANGE:")
+        let hasWorkerProxy = normalizedTarget.lowercased().contains(".workers.dev/proxy")
         guard hasByterange || hasWorkerProxy else {
-            return (raw, false, false)
+            return (normalizedTarget, false, false)
         }
-        let isMaster = HLSAdCleaner.isMasterPlaylist(raw)
-        let hasInitMap = raw.contains("#EXT-X-MAP")
-        let lines = raw.components(separatedBy: .newlines)
+        let isMaster = HLSAdCleaner.isMasterPlaylist(normalizedTarget)
+        let hasInitMap = normalizedTarget.contains("#EXT-X-MAP")
+        let lines = normalizedTarget.components(separatedBy: .newlines)
         var out: [String] = []
         out.reserveCapacity(lines.count)
         var strippedByteRange = false
@@ -6206,7 +6304,11 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         cacheSegmentsToDisk: Bool = false
     ) -> String {
         guard port > 0 else { return raw }
-        let isSubtitlePlaylist = HLSAdCleaner.isSubtitleMediaPlaylist(raw, playlistURL: baseURL)
+        let preparedRaw: String = HLSAdCleaner.isRawWebVTT(raw, url: baseURL)
+            ? HLSAdCleaner.wrapRawWebVTTAsPlaylist(sourceURL: baseURL)
+            : HLSAdCleaner.sanitizeTargetDuration(raw)
+        let parentBlocked = MeineNetworkRoutingManager.shared.shouldRouteHostThroughProxy(baseURL.host)
+        let isSubtitlePlaylist = HLSAdCleaner.isSubtitleMediaPlaylist(preparedRaw, playlistURL: baseURL)
         func proxyFor(
             _ target: URL,
             forcedExt: String? = nil,
@@ -6217,6 +6319,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
             let scheme = target.scheme?.lowercased() ?? ""
             guard scheme == "http" || scheme == "https" else { return target }
             if target.host == "127.0.0.1" || target.host == "localhost" { return target }
+            if parentBlocked, let targetHost = target.host?.lowercased(), targetHost != baseURL.host?.lowercased() {
+                MeineNetworkRoutingManager.shared.registerRuntimeBlockedHost(targetHost)
+            }
             if !registerHeaders.isEmpty,
                let targetHost = target.host?.lowercased(),
                targetHost != baseURL.host?.lowercased() {
@@ -6254,7 +6359,7 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
         }
 
         let uriRegex = Self.uriAttrRegex
-        let lines = raw
+        let lines = preparedRaw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false)
@@ -6399,6 +6504,9 @@ final class LocalMediaHeaderProxy: @unchecked Sendable {
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return false }
         if url.host == "127.0.0.1" || url.host == "localhost" { return false }
+        if MeineNetworkRoutingManager.shared.requiresInProcessMediaProxy(for: url) {
+            return true
+        }
         if CloudMediaTypeSniffer.isDriveTranscodedVideoPlaybackURL(url) && headers.isEmpty {
             return false
         }

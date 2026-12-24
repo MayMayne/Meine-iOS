@@ -920,6 +920,8 @@ struct MergedHubConfigSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var draftSelectedIDs: Set<String> = []
+    @State private var draftUpstreamIDsBySource: [String: Set<String>] = [:]
+    @State private var expandedSourceIDs: Set<String> = []
     @State private var newGroupName: String = ""
     @State private var didInit = false
 
@@ -929,6 +931,14 @@ struct MergedHubConfigSheet: View {
 
     private var trimmedGroupName: String {
         newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var normalizedUpstreamMap: [String: [String]] {
+        var out: [String: [String]] = [:]
+        for (sid, ups) in draftUpstreamIDsBySource where draftSelectedIDs.contains(sid) && !ups.isEmpty {
+            out[sid] = Array(ups).sorted()
+        }
+        return out
     }
 
     var body: some View {
@@ -980,6 +990,7 @@ struct MergedHubConfigSheet: View {
                                     app.activateMergeGroup(group)
                                     app.isMergedHome = true
                                     draftSelectedIDs = Set(group.sourceIDs).intersection(allVisibleIDs)
+                                    draftUpstreamIDsBySource = (group.upstreamIDsBySource ?? [:]).mapValues { Set($0) }
                                     app.showHUD("Đã bật nhóm \"\(group.name)\"")
                                     dismiss()
                                 } label: {
@@ -990,7 +1001,7 @@ struct MergedHubConfigSheet: View {
                                             Text(group.name)
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundStyle(.primary)
-                                            Text("\(group.sourceIDs.count) nguồn")
+                                            Text(group.summaryLabel)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
@@ -1021,6 +1032,7 @@ struct MergedHubConfigSheet: View {
                         Button {
                             HapticTap.selection()
                             draftSelectedIDs = allVisibleIDs
+                            draftUpstreamIDsBySource.removeAll()
                             app.selectAllMergedSources()
                         } label: {
                             Label("Chọn tất cả", systemImage: "checkmark.circle.badge.plus")
@@ -1033,6 +1045,7 @@ struct MergedHubConfigSheet: View {
                         Button {
                             HapticTap.light()
                             draftSelectedIDs.removeAll()
+                            draftUpstreamIDsBySource.removeAll()
                         } label: {
                             Label("Bỏ chọn", systemImage: "xmark.circle")
                                 .font(.caption.weight(.semibold))
@@ -1044,37 +1057,113 @@ struct MergedHubConfigSheet: View {
                     .padding(.vertical, 2)
 
                     ForEach(app.visibleSources, id: \.id) { src in
-                        let included = draftSelectedIDs.contains(src.id.rawValue)
+                        let sid = src.id.rawValue
+                        let included = draftSelectedIDs.contains(sid)
                         let sym = src.design?.iconSymbol ?? (src.catalog.first?.symbol ?? "antenna.radiowaves.left.and.right")
-                        Button {
-                            HapticTap.selection()
-                            toggleSourceInMerge(src.id.rawValue)
-                        } label: {
+                        let ups = src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id))
+                        let pickedUps = draftUpstreamIDsBySource[sid] ?? []
+                        let isExpanded = expandedSourceIDs.contains(sid)
+
+                        VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 10) {
-                                Image(systemName: included ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(included ? app.theme.filledAccentColor : .secondary)
-                                Image(systemName: sym)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(app.theme.filledAccentColor)
-                                    .frame(width: 24)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(src.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    Text("\(src.catalog.count) mục")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                Button {
+                                    HapticTap.selection()
+                                    toggleSourceInMerge(sid)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: included ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(included ? app.theme.filledAccentColor : .secondary)
+                                        Image(systemName: sym)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(app.theme.filledAccentColor)
+                                            .frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(src.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                            if ups.count > 1 && !pickedUps.isEmpty {
+                                                Text("\(pickedUps.count)/\(ups.count) trang/API · \(src.catalog.count) mục")
+                                                    .font(.caption)
+                                                    .foregroundStyle(app.theme.filledAccentColor)
+                                            } else if ups.count > 1 {
+                                                Text("\(ups.count) trang/API · \(src.catalog.count) mục")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            } else {
+                                                Text("\(src.catalog.count) mục")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
                                 }
-                                Spacer()
+                                .buttonStyle(.plain)
+
+                                if ups.count > 1 {
+                                    Button {
+                                        HapticTap.light()
+                                        if isExpanded {
+                                            expandedSourceIDs.remove(sid)
+                                        } else {
+                                            expandedSourceIDs.insert(sid)
+                                        }
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Text("Trang")
+                                                .font(.caption2.weight(.semibold))
+                                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                                .font(.caption2.weight(.bold))
+                                        }
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(app.theme.filledAccentColor.opacity(0.12), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
-                            .contentShape(Rectangle())
+
+                            if isExpanded && ups.count > 1 {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(ups, id: \.id) { up in
+                                        let upSelected = included && (pickedUps.isEmpty || pickedUps.contains(up.id))
+                                        Button {
+                                            HapticTap.selection()
+                                            toggleUpstreamInMerge(sourceID: sid, upstreamID: up.id, allUpstreams: ups)
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: upSelected ? "checkmark.square.fill" : "square")
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(upSelected ? app.theme.filledAccentColor : .secondary)
+                                                Text(up.displayTitle)
+                                                    .font(.caption.weight(upSelected ? .semibold : .regular))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                Text(up.kind.displayName)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .padding(.leading, 32)
+                                            .padding(.vertical, 3)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.top, 2)
+                            }
                         }
                     }
                 } header: {
-                    Text("Nguồn tham gia (\(draftSelectedIDs.count)/\(app.visibleSources.count))")
+                    Text("Nguồn & Trang/API tham gia (\(draftSelectedIDs.count)/\(app.visibleSources.count))")
                 } footer: {
                     if draftSelectedIDs.isEmpty {
-                        Text("Chọn ít nhất 1 nguồn.")
+                        Text("Chọn ít nhất 1 nguồn hoặc trang/API con.")
+                    } else {
+                        Text("Nhấn \"Trang\" ở bất kỳ nguồn nào để chọn gộp riêng từng trang web / API bên trong nguồn đó.")
                     }
                 }
 
@@ -1087,7 +1176,11 @@ struct MergedHubConfigSheet: View {
                         HapticTap.success()
                         let name = trimmedGroupName
                         guard !name.isEmpty, !draftSelectedIDs.isEmpty else { return }
-                        app.saveCustomMergeGroup(name: name, sourceIDs: draftSelectedIDs)
+                        app.saveCustomMergeGroup(
+                            name: name,
+                            sourceIDs: draftSelectedIDs,
+                            upstreamIDsBySource: normalizedUpstreamMap.isEmpty ? nil : normalizedUpstreamMap
+                        )
                         app.isMergedHome = true
                         app.persistSoon()
                         newGroupName = ""
@@ -1101,7 +1194,7 @@ struct MergedHubConfigSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Gộp nguồn")
+            .navigationTitle("Gộp nguồn & Trang")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
                 guard !didInit else { return }
@@ -1109,10 +1202,13 @@ struct MergedHubConfigSheet: View {
                 if let gid = app.activeMergeGroupID,
                    let grp = app.customMergeGroups.first(where: { $0.id == gid }) {
                     draftSelectedIDs = Set(grp.sourceIDs).intersection(allVisibleIDs)
+                    draftUpstreamIDsBySource = (grp.upstreamIDsBySource ?? [:]).mapValues { Set($0) }
                 } else if !app.mergedSourceIDs.isEmpty {
                     draftSelectedIDs = app.mergedSourceIDs.intersection(allVisibleIDs)
+                    draftUpstreamIDsBySource = app.mergedUpstreamIDsBySource.mapValues { Set($0) }
                 } else {
                     draftSelectedIDs = allVisibleIDs
+                    draftUpstreamIDsBySource = app.mergedUpstreamIDsBySource.mapValues { Set($0) }
                 }
             }
             .toolbar {
@@ -1130,8 +1226,35 @@ struct MergedHubConfigSheet: View {
     private func toggleSourceInMerge(_ rawID: String) {
         if draftSelectedIDs.contains(rawID) {
             draftSelectedIDs.remove(rawID)
+            draftUpstreamIDsBySource.removeValue(forKey: rawID)
         } else {
             draftSelectedIDs.insert(rawID)
+        }
+        syncDraftToAppIfValid()
+    }
+
+    private func toggleUpstreamInMerge(sourceID: String, upstreamID: String, allUpstreams: [UpstreamDescriptor]) {
+        let allIDs = Set(allUpstreams.map(\.id))
+        var current: Set<String>
+        if !draftSelectedIDs.contains(sourceID) {
+            draftSelectedIDs.insert(sourceID)
+            current = [upstreamID]
+        } else {
+            current = draftUpstreamIDsBySource[sourceID] ?? allIDs
+            if current.isEmpty { current = allIDs }
+            if current.contains(upstreamID) {
+                current.remove(upstreamID)
+            } else {
+                current.insert(upstreamID)
+            }
+        }
+        if current.isEmpty {
+            draftSelectedIDs.remove(sourceID)
+            draftUpstreamIDsBySource.removeValue(forKey: sourceID)
+        } else if current == allIDs {
+            draftUpstreamIDsBySource.removeValue(forKey: sourceID)
+        } else {
+            draftUpstreamIDsBySource[sourceID] = current
         }
         syncDraftToAppIfValid()
     }
@@ -1140,12 +1263,14 @@ struct MergedHubConfigSheet: View {
         guard !draftSelectedIDs.isEmpty else { return }
         app.activeMergeGroupID = nil
         app.mergedSourceIDs = draftSelectedIDs
+        app.mergedUpstreamIDsBySource = normalizedUpstreamMap
         app.persistSoon()
     }
 
     private func applyDraftAndDismiss() {
         if !draftSelectedIDs.isEmpty {
             app.mergedSourceIDs = draftSelectedIDs
+            app.mergedUpstreamIDsBySource = normalizedUpstreamMap
             app.isMergedHome = true
             app.persistSoon()
         }

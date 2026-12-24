@@ -3125,6 +3125,7 @@ private final class ShortsResourceLoaderSession: NSObject, URLSessionDataDelegat
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 120
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
         self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }
 

@@ -596,6 +596,7 @@ private enum MusicPluginHTTPBridge {
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 16
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
 
@@ -608,6 +609,7 @@ private enum MusicPluginHTTPBridge {
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 16
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
         return URLSession(configuration: cfg, delegate: MusicNoRedirectDelegate.shared, delegateQueue: nil)
     }()
 

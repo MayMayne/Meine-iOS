@@ -236,6 +236,8 @@ final class AppModel: ObservableObject {
     }
     @Published var customMergeGroups: [CustomSourceMergeGroup] = []
     @Published var activeMergeGroupID: String? = nil
+    @Published var mergedUpstreamIDsBySource: [String: [String]] = [:]
+    @Published var customSubPageMergePresets: [SourceSubPageMergePreset] = []
     @Published var torrServerConfig = TorrServerConfig() {
         didSet {
             guard !isRestoringPersistence, oldValue != torrServerConfig else { return }
@@ -843,6 +845,81 @@ final class AppModel: ObservableObject {
         return picked.isEmpty ? vis : picked
     }
 
+    var activeCustomMergeGroup: CustomSourceMergeGroup? {
+        guard let gid = activeMergeGroupID else { return nil }
+        return customMergeGroups.first(where: { $0.id == gid })
+    }
+
+    /// Returns the sub-sites / upstreams selected for `source` in Merged Hub mode (honoring per-source sub-page selection in active merge groups!).
+    func effectiveMergedUpstreams(for source: SourceManifest) -> Set<String> {
+        let validIDs = Set(source.browsableUpstreams(includeNSFW: effectiveShowNSFW(for: source.id)).map(\.id))
+        guard !validIDs.isEmpty else { return [] }
+        if let grp = activeCustomMergeGroup,
+           let picked = grp.upstreamIDsBySource?[source.id.rawValue], !picked.isEmpty {
+            let scoped = Set(picked).intersection(validIDs)
+            if !scoped.isEmpty { return scoped }
+        }
+        if let picked = mergedUpstreamIDsBySource[source.id.rawValue], !picked.isEmpty {
+            let scoped = Set(picked).intersection(validIDs)
+            if !scoped.isEmpty { return scoped }
+        }
+        return effectiveUpstreamIDs(for: source)
+    }
+
+    /// Infers the dominant `MediaKind` for a source (Manga, Cinema, Novel, Music, Shorts) so "Tìm toàn nguồn"
+    /// searches ALL sources of the active source's kind rather than pulling unrelated categories.
+    func primarySearchKind(for source: SourceManifest?) -> MediaKind? {
+        guard let source else { return nil }
+        if let profile = source.design?.domainProfile {
+            switch profile {
+            case .manga: return .manga
+            case .novel: return .novel
+            case .music, .spokenAudio: return .music
+            case .shorts: return .shorts
+            case .cinema, .anime, .videoClips, .liveTV: return .cinema
+            }
+        }
+        var votes: [MediaKind: Int] = [:]
+        for up in source.browsableUpstreams(includeNSFW: effectiveShowNSFW(for: source.id)) {
+            if let k = Self.inferredMediaKind(for: up) {
+                votes[k, default: 0] += 3
+            }
+        }
+        for item in source.catalog.prefix(40) {
+            let normalized: MediaKind = (item.kind == .shortFilm) ? .cinema : item.kind
+            votes[normalized, default: 0] += 1
+        }
+        if let best = votes.max(by: { $0.value < $1.value })?.key {
+            return best
+        }
+        let loweredName = source.name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
+        if loweredName.contains("truyen tranh") || loweredName.contains("manga") || loweredName.contains("comic") || loweredName.contains("hentai") { return .manga }
+        if loweredName.contains("truyen chu") || loweredName.contains("novel") || loweredName.contains("sach") { return .novel }
+        if loweredName.contains("nhac") || loweredName.contains("music") || loweredName.contains("audio") || loweredName.contains("spotify") { return .music }
+        if loweredName.contains("phim ngan") || loweredName.contains("short") { return .shorts }
+        if loweredName.contains("phim") || loweredName.contains("film") || loweredName.contains("anime") || loweredName.contains("tv") { return .cinema }
+        return nil
+    }
+
+    /// Returns all visible source IDs sharing the same media domain as `activeSource` (for domain-scoped "Toàn nguồn" search).
+    func sameKindSourceIDs(for activeSource: SourceManifest?) -> (kind: MediaKind?, sourceIDs: Set<String>) {
+        guard let activeSource else {
+            return (nil, Set(visibleSources.map(\.id.rawValue)))
+        }
+        guard let kind = primarySearchKind(for: activeSource) else {
+            return (nil, Set(visibleSources.map(\.id.rawValue)))
+        }
+        let matched = visibleSources.filter { src in
+            if src.id == activeSource.id { return true }
+            if let k = primarySearchKind(for: src) {
+                return k == kind || (kind == .cinema && k == .shortFilm) || (kind == .shortFilm && k == .cinema)
+            }
+            return src.catalog.contains(where: { $0.kind == kind })
+        }
+        let ids = Set(matched.map(\.id.rawValue))
+        return (kind, ids.isEmpty ? [activeSource.id.rawValue] : ids)
+    }
+
     // Shared background audio playback engine (survives navigating away from AudioPlayerView so Novel TTS ducking works)
     let audioEngine = AudioPlaybackEngine()
     let activeLyrics = ActiveLyricsSession()
@@ -1213,6 +1290,8 @@ final class AppModel: ObservableObject {
     struct SourceSearchEntry: Sendable {
         let sourceID: SourceID
         let work: CatalogWork
+        let creators: [(role: CreatorRole, name: String)]
+        let episodeTitles: [String]
         let foldedHaystack: String
     }
 
@@ -3427,6 +3506,31 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Short-lived tombstone map preventing in-flight background audio/cinema teardown callbacks from resurrecting just-deleted history entries.
+    private var recentlyDeletedProgressKeys: [String: Date] = [:]
+
+    func markProgressKeysDeleted(_ keys: Set<String>, allDeleted: Bool = false) {
+        let now = Date()
+        recentlyDeletedProgressKeys = recentlyDeletedProgressKeys.filter { now.timeIntervalSince($0.value) < 8.0 }
+        if allDeleted {
+            recentlyDeletedProgressKeys["*"] = now
+        }
+        for k in keys {
+            recentlyDeletedProgressKeys[k] = now
+        }
+    }
+
+    private func isProgressKeyRecentlyDeleted(_ key: String) -> Bool {
+        let now = Date()
+        if let allAt = recentlyDeletedProgressKeys["*"], now.timeIntervalSince(allAt) < 4.0 {
+            return true
+        }
+        if let deletedAt = recentlyDeletedProgressKeys[key], now.timeIntervalSince(deletedAt) < 8.0 {
+            return true
+        }
+        return false
+    }
+
     func saveProgress(_ snapshot: ProgressSnapshot) {
         let resolvedItem = item(sourceID: snapshot.ref.sourceID, itemID: snapshot.ref.itemID.rawValue)
         let upID = snapshot.upstreamID ?? resolvedUpstreamID(for: snapshot.ref.sourceID, itemID: snapshot.ref.itemID, item: resolvedItem)
@@ -3434,6 +3538,9 @@ final class AppModel: ObservableObject {
             return
         }
         let key = progressKey(snapshot.ref)
+        if isProgressKeyRecentlyDeleted(key) {
+            return
+        }
         let existing = progressByKey[key]
         if case let .cinema(pos, dur, completed) = snapshot.payload, !completed {
             if dur.components.seconds < 1 {
@@ -3612,15 +3719,7 @@ final class AppModel: ObservableObject {
                 return trimmed.isEmpty ? nil : "\(audioSID.rawValue)::\(trimmed)"
             }
             if removedKeys.contains(audioKey) || (audioSeriesKey.map { removedKeys.contains($0) } ?? false) {
-                clearWidgetSnapshot()
-                lastBackgroundAudioProgressSaveAt = .distantPast
-                if !audioEngine.playing {
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-                    activeLyrics.reset()
-                    activeAudioItem = nil
-                    activeAudioArtwork = nil
-                    presentMiniPlayer = false
-                }
+                stopAndClearActiveAudioForDeletedHistory()
             }
         }
 
@@ -3630,12 +3729,26 @@ final class AppModel: ObservableObject {
                 let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 return trimmed.isEmpty ? nil : "\(cinemaSID.rawValue)::\(trimmed)"
             }
-            if (removedKeys.contains(cinemaKey) || (cinemaSeriesKey.map { removedKeys.contains($0) } ?? false))
-                && !cinemaSession.host.isPlaying {
-                cinemaSession.pendingSeekTarget = nil
-                cinemaSession.pendingSeekDeadline = nil
+            if removedKeys.contains(cinemaKey) || (cinemaSeriesKey.map { removedKeys.contains($0) } ?? false) {
+                cinemaSession.dismissCompletely()
             }
         }
+    }
+
+    private func stopAndClearActiveAudioForDeletedHistory() {
+        audioEngine.stop()
+        clearWidgetSnapshot()
+        // Advance save timestamp to NOW (never .distantPast!) so background ticker cannot resurrect the deleted track.
+        lastBackgroundAudioProgressSaveAt = Date()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        activeLyrics.reset()
+        activeAudioItem = nil
+        activeAudioSourceID = nil
+        activeAudioArtwork = nil
+        activeAudioQueue = []
+        activeAudioQueueEntries = []
+        activeAudioQueueIndex = 0
+        presentMiniPlayer = false
     }
 
     func removeProgress(for ref: MediaRef) {
@@ -3654,11 +3767,14 @@ final class AppModel: ObservableObject {
             let collected = collectProgressKeysToRemove(for: ref, includeSiblingEpisodes: includeSiblingEpisodes)
             keysToRemove.formUnion(collected.progressKeys)
             seriesKeys.formUnion(collected.seriesKeys)
+            keysToRemove.insert(progressKey(ref))
         }
+        markProgressKeysDeleted(keysToRemove)
+        var nextProgress = progressByKey
         var removedRefs: [MediaRef] = []
         removedRefs.reserveCapacity(keysToRemove.count)
         for k in keysToRemove {
-            if let snap = progressByKey.removeValue(forKey: k) {
+            if let snap = nextProgress.removeValue(forKey: k) {
                 removedRefs.append(snap.ref)
             }
         }
@@ -3666,30 +3782,34 @@ final class AppModel: ObservableObject {
             removedRefs = refs
         }
         recentSnapshotsCache = nil
+        progressByKey = nextProgress
         purgeArtifactsForRemovedRefs(removedRefs, precomputedSeriesKeys: seriesKeys)
-        persistSoon(immediate: true)
+        persistImmediatelySynchronously()
     }
 
     func clearProgressCompletely(forSource sourceID: SourceID, upstreamID: String? = nil) {
         let sidRaw = sourceID.rawValue
-        var keysToRemove: [String] = []
+        var keysToRemove = Set<String>()
         var removedRefs: [MediaRef] = []
         var seriesKeys = Set<String>()
         for (k, snap) in progressByKey where snap.ref.sourceID == sourceID {
             if let upstreamID, !snapshotMatchesUpstream(snap, upstreamID: upstreamID) {
                 continue
             }
-            keysToRemove.append(k)
+            keysToRemove.insert(k)
             removedRefs.append(snap.ref)
             if let series = item(sourceID: sourceID, itemID: snap.ref.itemID.rawValue)?.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines),
                !series.isEmpty {
                 seriesKeys.insert("\(sidRaw)::\(series)")
             }
         }
+        markProgressKeysDeleted(keysToRemove)
+        var nextProgress = progressByKey
         for k in keysToRemove {
-            progressByKey.removeValue(forKey: k)
+            nextProgress.removeValue(forKey: k)
         }
         recentSnapshotsCache = nil
+        progressByKey = nextProgress
         purgeArtifactsForRemovedRefs(removedRefs, precomputedSeriesKeys: seriesKeys)
 
         let prefix = "\(sidRaw)::"
@@ -3730,24 +3850,18 @@ final class AppModel: ObservableObject {
         if let audioSID = activeAudioSourceID, audioSID == sourceID, let audioItem = activeAudioItem {
             let matchesAudio = upstreamID.map { Self.itemMatchesUpstream(audioItem, upstreamID: $0) } ?? true
             if matchesAudio {
-                clearWidgetSnapshot()
-                lastBackgroundAudioProgressSaveAt = .distantPast
-                if !audioEngine.playing {
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-                    activeLyrics.reset()
-                    activeAudioItem = nil
-                    activeAudioArtwork = nil
-                    presentMiniPlayer = false
-                }
+                stopAndClearActiveAudioForDeletedHistory()
             }
         }
 
-        persistSoon(immediate: true)
+        persistImmediatelySynchronously()
     }
 
     func clearAllProgressCompletely() {
-        progressByKey.removeAll()
+        let allKeys = Set(progressByKey.keys)
+        markProgressKeysDeleted(allKeys, allDeleted: true)
         recentSnapshotsCache = nil
+        progressByKey = [:]
 
         let protected = protectedPinnedItemKeys()
         let beforePinned = pinnedItemSnapshots.count
@@ -3765,20 +3879,11 @@ final class AppModel: ObservableObject {
             defaults.removeObject(forKey: key)
         }
 
-        clearWidgetSnapshot()
-        lastBackgroundAudioProgressSaveAt = .distantPast
-        if !audioEngine.playing {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            activeLyrics.reset()
-            activeAudioItem = nil
-            activeAudioArtwork = nil
-            presentMiniPlayer = false
-        }
-        if !cinemaSession.host.isPlaying {
-            cinemaSession.pendingSeekTarget = nil
-            cinemaSession.pendingSeekDeadline = nil
-        }
-        persistSoon(immediate: true)
+        stopAndClearActiveAudioForDeletedHistory()
+        cinemaSession.dismissCompletely()
+        ShortsPlayerPool.shared.stopPiPIfActive()
+        ShortsPlayerPool.shared.pause()
+        persistImmediatelySynchronously()
     }
 
     func showHUD(_ message: String, duration: TimeInterval = 2.5) {
@@ -3869,6 +3974,17 @@ final class AppModel: ObservableObject {
         translatedChapters[cacheKey] = text
         translatedChapterIDs.insert(chapterID)
         translatedChaptersDirty = true
+        let cidCopy = chapterID
+        let textCopy = text
+        Task.detached(priority: .utility) {
+            _ = try? await PersonalOverlayVault.shared.savePersonalEdit(
+                kind: .novelChapter,
+                sourceID: "novel",
+                itemID: cidCopy,
+                displayTitle: cidCopy,
+                textPayload: textCopy
+            )
+        }
     }
 
     func enqueueBackgroundTranslations(_ jobs: [PendingTranslationJob]) {
@@ -6644,6 +6760,25 @@ final class AppModel: ObservableObject {
                     drainShareExtensionInbox()
                     return
                 }
+                if host == "overlay-repo",
+                   let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                   let rawRepoURL = comps.queryItems?.first(where: { $0.name == "url" })?.value,
+                   !rawRepoURL.isEmpty {
+                    let repoName = comps.queryItems?.first(where: { $0.name == "name" })?.value
+                    Task {
+                        do {
+                            let sub = try await PersonalOverlayVault.shared.subscribeRepo(name: repoName, indexURL: rawRepoURL)
+                            await MainActor.run {
+                                self.showHUD("Đã thêm kho chia sẻ \"\(sub.name)\" (\(sub.entryCount) mục)")
+                            }
+                        } catch {
+                            await MainActor.run {
+                                self.showHUD("Lỗi kho chia sẻ: \(error.localizedDescription)")
+                            }
+                        }
+                    }
+                    return
+                }
                 let handled = AIProviderOAuthSession.shared.handleDeepLinkCallback(url)
                 if handled {
                     showHUD("Đã nhận phản hồi đăng nhập OAuth")
@@ -6659,6 +6794,27 @@ final class AppModel: ObservableObject {
                 }
             }
             return
+        }
+
+        // Handle `.meineoverlay.json` shared personal/community overlay packs directly
+        if url.lastPathComponent.lowercased().hasSuffix(".meineoverlay.json") {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            if let data = try? Data(contentsOf: url) {
+                Task {
+                    do {
+                        let res = try await PersonalOverlayVault.shared.importPackData(data, asPersonal: true)
+                        await MainActor.run {
+                            self.showHUD("Đã nhập \(res.importedCount) bản chỉnh sửa từ \"\(res.packName)\"")
+                        }
+                    } catch {
+                        await MainActor.run {
+                            self.showHUD("Không đọc được gói chỉnh sửa: \(error.localizedDescription)")
+                        }
+                    }
+                }
+                return
+            }
         }
 
         // Handle `.torrent` files directly by converting info-dict to canonical magnet URI and routing to PikPak Cloud Vault!
@@ -7673,30 +7829,54 @@ final class AppModel: ObservableObject {
         genresCache.removeAll(keepingCapacity: true)
     }
 
-    // Selective Merge & Custom Merge Groups
+    // Selective Merge & Multi-Level Custom Merge Groups (Sources + Sub-Pages + APIs)
     func activateMergeGroup(_ group: CustomSourceMergeGroup) {
         activeMergeGroupID = group.id
         mergedSourceIDs = Set(group.sourceIDs)
+        mergedUpstreamIDsBySource = group.upstreamIDsBySource ?? [:]
         isMergedHome = true
         persistSoon()
         showHUD("Đã bật nhóm gộp \(group.name)")
     }
 
-    func saveCustomMergeGroup(name: String, sourceIDs: Set<String>, editingID: String? = nil) {
+    func saveCustomMergeGroup(
+        name: String,
+        sourceIDs: Set<String>,
+        upstreamIDsBySource: [String: [String]]? = nil,
+        subPageTargets: [SourceSubPageTarget]? = nil,
+        editingID: String? = nil
+    ) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !sourceIDs.isEmpty else { return }
         let orderedIDs = visibleSources.map(\.id.rawValue).filter { sourceIDs.contains($0) }
         let finalIDs = orderedIDs.isEmpty ? Array(sourceIDs) : orderedIDs
+        let cleanedUpMap: [String: [String]]? = {
+            guard let raw = upstreamIDsBySource else { return nil }
+            let filtered = raw.filter { sourceIDs.contains($0.key) && !$0.value.isEmpty }
+            return filtered.isEmpty ? nil : filtered
+        }()
+        let cleanedTargets: [SourceSubPageTarget]? = {
+            guard let raw = subPageTargets, !raw.isEmpty else { return nil }
+            return raw
+        }()
         if let editingID, let idx = customMergeGroups.firstIndex(where: { $0.id == editingID }) {
             customMergeGroups[idx].name = clean
             customMergeGroups[idx].sourceIDs = finalIDs
+            customMergeGroups[idx].upstreamIDsBySource = cleanedUpMap
+            customMergeGroups[idx].subPageTargets = cleanedTargets
             activeMergeGroupID = editingID
         } else {
-            let group = CustomSourceMergeGroup(name: clean, sourceIDs: finalIDs)
+            let group = CustomSourceMergeGroup(
+                name: clean,
+                sourceIDs: finalIDs,
+                upstreamIDsBySource: cleanedUpMap,
+                subPageTargets: cleanedTargets
+            )
             customMergeGroups.append(group)
             activeMergeGroupID = group.id
         }
         mergedSourceIDs = Set(finalIDs)
+        mergedUpstreamIDsBySource = cleanedUpMap ?? [:]
         isMergedHome = true
         persistSoon()
         showHUD("Đã lưu nhóm gộp \"\(clean)\"")
@@ -7710,15 +7890,93 @@ final class AppModel: ObservableObject {
         persistSoon()
     }
 
+    func subPageMergePresets(for sourceID: SourceID) -> [SourceSubPageMergePreset] {
+        customSubPageMergePresets.filter { $0.sourceID == sourceID.rawValue }
+    }
+
+    func saveSubPageMergePreset(
+        sourceID: SourceID,
+        name: String,
+        upstreamIDs: Set<String>,
+        customEndpointURLs: [String] = []
+    ) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !upstreamIDs.isEmpty else { return }
+        let preset = SourceSubPageMergePreset(
+            sourceID: sourceID.rawValue,
+            name: clean,
+            upstreamIDs: Array(upstreamIDs).sorted(),
+            customEndpointURLs: customEndpointURLs.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        )
+        customSubPageMergePresets.removeAll {
+            $0.sourceID == sourceID.rawValue && $0.name.caseInsensitiveCompare(clean) == .orderedSame
+        }
+        customSubPageMergePresets.append(preset)
+        persistSoon()
+        showHUD("Đã lưu nhóm trang \"\(clean)\"")
+    }
+
+    func deleteSubPageMergePreset(id: String) {
+        customSubPageMergePresets.removeAll { $0.id == id }
+        persistSoon()
+    }
+
+    /// Appends a user-entered custom web page / REST API / RSS endpoint directly inside an existing source so it can be merged with existing sites!
+    @discardableResult
+    func appendCustomSubPageUpstream(to sourceID: SourceID, title: String, rawURL: String) -> String? {
+        let cleanURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanURL.isEmpty, let parsed = URL(string: cleanURL), let host = parsed.host, !host.isEmpty else {
+            showHUD("URL không hợp lệ")
+            return nil
+        }
+        guard let idx = sources.firstIndex(where: { $0.id == sourceID }) else { return nil }
+        let label = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host : title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let upID = "sub-\(StableHash.sha256Hex(of: cleanURL.lowercased()).prefix(10))"
+        let lowerURL = cleanURL.lowercased()
+        let inferredKind: UpstreamKind = {
+            if lowerURL.contains("mangadex.org") { return .mangadex }
+            if lowerURL.contains("otruyen") { return .otruyen }
+            if lowerURL.contains("cuutruyen") { return .cuutruyen }
+            if lowerURL.hasSuffix(".m3u") || lowerURL.hasSuffix(".m3u8") { return .iptvM3U }
+            if lowerURL.contains("opds") || lowerURL.hasSuffix(".atom") { return .opds }
+            if lowerURL.contains("/api/") || lowerURL.hasSuffix(".json") { return .rest }
+            let srcKind = primarySearchKind(for: sources[idx])
+            return (srcKind == .manga) ? .wpManga : .rest
+        }()
+        let cfg: JSONValue = .object([
+            "baseURL": .string(cleanURL),
+            "url": .string(cleanURL),
+            "name": .string(label)
+        ])
+        let desc = UpstreamDescriptor(
+            id: upID,
+            kind: inferredKind,
+            title: label,
+            enabled: true,
+            config: cfg
+        )
+        var ups = sources[idx].upstreams ?? []
+        ups.removeAll { $0.id == upID }
+        ups.append(desc)
+        sources[idx].upstreams = ups
+        clearBrowseStates(for: sourceID)
+        invalidateSourceCaches(for: sourceID)
+        persistSoon()
+        showHUD("Đã thêm trang/API \"\(label)\"")
+        return upID
+    }
+
     func selectAllMergedSources() {
         activeMergeGroupID = nil
         mergedSourceIDs = Set(visibleSources.map { $0.id.rawValue })
+        mergedUpstreamIDsBySource = [:]
         persistSoon()
     }
 
     func clearMergedSources() {
         activeMergeGroupID = nil
         mergedSourceIDs = []
+        mergedUpstreamIDsBySource = [:]
         persistSoon()
     }
 
@@ -8625,17 +8883,23 @@ final class AppModel: ObservableObject {
         entries.reserveCapacity(works.count)
         for work in works {
             let item = work.primaryItem
+            let creators = work.allCreators
+            let epTitles = work.episodes.count > 1 ? Array(work.episodes.prefix(24).map(\.title)) : []
             let genresText = work.genres.joined(separator: " ")
-            let castText = work.cast.prefix(12).joined(separator: " ")
-            var parts = "\(work.title) \(work.subtitle) \(item.artist ?? "") \(item.album ?? "") \(item.badge ?? "") \(item.tags.joined(separator: " ")) \(genresText) \(work.author ?? "") \(work.director ?? "") \(castText) \(foldedSource)"
-            if work.episodes.count > 1 {
-                for ep in work.episodes.prefix(24) {
-                    parts.append(" ")
-                    parts.append(ep.title)
-                }
+            let creatorsText = creators.map(\.name).joined(separator: " ")
+            var parts = "\(work.title) \(work.subtitle) \(creatorsText) \(item.album ?? "") \(item.badge ?? "") \(work.tags.joined(separator: " ")) \(genresText) \(foldedSource)"
+            if !epTitles.isEmpty {
+                parts.append(" ")
+                parts.append(epTitles.joined(separator: " "))
             }
             let folded = parts.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: locale)
-            entries.append(SourceSearchEntry(sourceID: sourceID, work: work, foldedHaystack: folded))
+            entries.append(SourceSearchEntry(
+                sourceID: sourceID,
+                work: work,
+                creators: creators,
+                episodeTitles: epTitles,
+                foldedHaystack: folded
+            ))
         }
         return entries
     }
@@ -9521,13 +9785,17 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// High-speed off-MainActor work search backed by per-source pre-folded search indexes (supports per-site `scopeUpstreamID` / `scopeUpstreamIDs` or global multi-source search).
+    /// High-speed off-MainActor work search ranked strictly by keyword accuracy (NOT grouped by source),
+    /// indexing static catalogs + live-browsed works + cached search items, with optional in-genre and media-kind filtering.
     func fastSearchWorks(
         query: String,
         scopeSourceIDs: Set<String>? = nil,
         scopeUpstreamID: String? = nil,
         scopeUpstreamIDs: Set<String> = [],
-        limit: Int = 80
+        genres: Set<String> = [],
+        genreMatchAll: Bool = false,
+        kindFilter: MediaKind? = nil,
+        limit: Int = 120
     ) async -> [(SourceID, CatalogWork)] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -9541,6 +9809,8 @@ final class AppModel: ObservableObject {
 
         var readyEntries: [SourceSearchEntry] = []
         var missingSpecs: [(key: String, stamp: CatalogVersionStamp, sourceID: SourceID, sourceName: String, cachedWorks: [CatalogWork]?, rawItems: [CatalogItem])] = []
+        let poolIDs = Set(pool.map(\.id.rawValue))
+        let sourceNameMap = Dictionary(uniqueKeysWithValues: pool.map { ($0.id.rawValue, $0.name) })
 
         for source in pool {
             let key = source.id.rawValue
@@ -9553,13 +9823,43 @@ final class AppModel: ObservableObject {
             }
         }
 
+        // Also include live-browsed works and previously fetched transient items in scoped sources
+        var dynamicWorksBySource: [(SourceID, String, [CatalogWork])] = []
+        var seenDynKeys = Set<String>()
+        for (bKey, bState) in browseStates where !bState.works.isEmpty {
+            let sidRaw = String(bKey.split(separator: "|", maxSplits: 1).first ?? "")
+            guard poolIDs.contains(sidRaw), let sName = sourceNameMap[sidRaw] else { continue }
+            let fresh = bState.works.filter { seenDynKeys.insert("\(sidRaw)::\($0.id)").inserted }
+            if !fresh.isEmpty {
+                dynamicWorksBySource.append((SourceID(rawValue: sidRaw), sName, fresh))
+            }
+        }
+        var transientGrouped: [String: [CatalogItem]] = [:]
+        for (tKey, tItem) in transientSearchItems {
+            let parts = tKey.components(separatedBy: "::")
+            guard parts.count >= 2, poolIDs.contains(parts[0]) else { continue }
+            transientGrouped[parts[0], default: []].append(tItem)
+        }
+        for (sidRaw, items) in transientGrouped {
+            guard let sName = sourceNameMap[sidRaw] else { continue }
+            let sid = SourceID(rawValue: sidRaw)
+            let works = CatalogWorkGrouper.group(items: items, sourceID: sid).filter {
+                seenDynKeys.insert("\(sidRaw)::\($0.id)").inserted
+            }
+            if !works.isEmpty {
+                dynamicWorksBySource.append((sid, sName, works))
+            }
+        }
+
         let readySnapshot = readyEntries
         let missingSnapshot = missingSpecs
+        let dynSnapshot = dynamicWorksBySource
         var mergedUpstreamFilter: Set<String> = (scopeSourceIDs?.count == 1) ? scopeUpstreamIDs : []
         if (scopeSourceIDs?.count == 1), let upID = scopeUpstreamID, !upID.isEmpty {
             mergedUpstreamFilter.insert(upID)
         }
         let upstreamFilter = mergedUpstreamFilter
+        let genresFilter = genres
         let builtAndFiltered: (built: [(key: String, stamp: CatalogVersionStamp, entries: [SourceSearchEntry])], hits: [(SourceID, CatalogWork)]) = await Task.detached(priority: .userInitiated) {
             var built: [(key: String, stamp: CatalogVersionStamp, entries: [SourceSearchEntry])] = []
             var allEntries = readySnapshot
@@ -9569,12 +9869,21 @@ final class AppModel: ObservableObject {
                 built.append((spec.key, spec.stamp, entries))
                 allEntries.append(contentsOf: entries)
             }
-            let needle = trimmed.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
+            for (sid, sName, dynWorks) in dynSnapshot {
+                let dynEntries = AppModel.buildSearchEntries(sourceID: sid, sourceName: sName, works: dynWorks)
+                allEntries.append(contentsOf: dynEntries)
+            }
+            let needle = SearchRelevanceScorer.fold(trimmed)
             guard !needle.isEmpty else { return (built, []) }
             let tokens = needle.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            var matched: [(SourceID, CatalogWork)] = []
-            matched.reserveCapacity(min(limit, 32))
+            var scored: [(score: Int, titleLen: Int, sourceID: SourceID, work: CatalogWork)] = []
+            var seenWorkKeys = Set<String>()
             for entry in allEntries {
+                let dedupeKey = "\(entry.sourceID.rawValue)::\(entry.work.id)"
+                guard seenWorkKeys.insert(dedupeKey).inserted else { continue }
+                if let kindFilter, entry.work.kind != kindFilter {
+                    continue
+                }
                 if !upstreamFilter.isEmpty {
                     let matchesSite = upstreamFilter.contains { upID in
                         AppModel.itemMatchesUpstream(entry.work.primaryItem, upstreamID: upID)
@@ -9582,25 +9891,102 @@ final class AppModel: ObservableObject {
                     }
                     if !matchesSite { continue }
                 }
-                var ok = true
-                for token in tokens {
-                    if !entry.foldedHaystack.contains(token) {
-                        ok = false
-                        break
-                    }
+                if !genresFilter.isEmpty {
+                    let okGenre = SearchRelevanceScorer.matchesGenres(
+                        workGenres: entry.work.genres,
+                        workTags: entry.work.tags,
+                        selectedGenres: genresFilter,
+                        matchAll: genreMatchAll
+                    )
+                    if !okGenre { continue }
                 }
-                if ok {
-                    matched.append((entry.sourceID, entry.work))
-                    if matched.count >= limit { break }
+                // Fast pre-check before structured field-weighted scoring
+                var anyTokenHit = false
+                for token in tokens where entry.foldedHaystack.contains(token) {
+                    anyTokenHit = true
+                    break
+                }
+                guard anyTokenHit else { continue }
+                if let ann = SearchRelevanceScorer.score(
+                    query: trimmed,
+                    title: entry.work.title,
+                    subtitle: entry.work.subtitle,
+                    creators: entry.creators,
+                    genres: entry.work.genres,
+                    tags: entry.work.tags,
+                    episodeTitles: entry.episodeTitles
+                ) {
+                    scored.append((ann.score, entry.work.title.count, entry.sourceID, entry.work))
                 }
             }
-            return (built, matched)
+            scored.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                if lhs.titleLen != rhs.titleLen { return lhs.titleLen < rhs.titleLen }
+                return lhs.work.title.localizedStandardCompare(rhs.work.title) == .orderedAscending
+            }
+            let top = scored.prefix(limit).map { ($0.sourceID, $0.work) }
+            return (built, Array(top))
         }.value
 
         for item in builtAndFiltered.built {
             searchIndexCache[item.key] = (item.stamp, item.entries)
         }
         return builtAndFiltered.hits
+    }
+
+    /// Finds all local works (catalog + live-browsed + transient) attributed to a creator name (`author`, `director`, `cast`, `singer`, `studio`).
+    func localWorksForCreator(
+        name: String,
+        role: CreatorRole?,
+        kind: MediaKind? = nil,
+        scopeSourceIDs: Set<String>? = nil
+    ) -> [(SourceID, CatalogWork)] {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let pool: [SourceManifest]
+        if let scope = scopeSourceIDs, !scope.isEmpty {
+            pool = visibleSources.filter { scope.contains($0.id.rawValue) }
+        } else {
+            pool = visibleSources
+        }
+        let poolIDs = Set(pool.map(\.id.rawValue))
+        var seen = Set<String>()
+        var hits: [(score: Int, sourceID: SourceID, work: CatalogWork)] = []
+
+        func consider(sourceID: SourceID, work: CatalogWork) {
+            if let kind, work.kind != kind { return }
+            let key = "\(sourceID.rawValue)::\(work.id)"
+            guard seen.insert(key).inserted else { return }
+            let creators = work.allCreators
+            guard SearchRelevanceScorer.matchesCreator(queryName: trimmed, creators: creators) else { return }
+            let exactRole = role.map { r in creators.contains(where: { $0.role == r && SearchRelevanceScorer.fold($0.name).contains(SearchRelevanceScorer.fold(trimmed)) }) } ?? false
+            hits.append((exactRole ? 2 : 1, sourceID, work))
+        }
+
+        for src in pool {
+            for w in groupedWorks(for: src) {
+                consider(sourceID: src.id, work: w)
+            }
+        }
+        for (bKey, bState) in browseStates where !bState.works.isEmpty {
+            let sidRaw = String(bKey.split(separator: "|", maxSplits: 1).first ?? "")
+            guard poolIDs.contains(sidRaw) else { continue }
+            let sid = SourceID(rawValue: sidRaw)
+            for w in bState.works {
+                consider(sourceID: sid, work: w)
+            }
+        }
+        for (tKey, tItem) in transientSearchItems {
+            let parts = tKey.components(separatedBy: "::")
+            guard parts.count >= 2, poolIDs.contains(parts[0]) else { continue }
+            let sid = SourceID(rawValue: parts[0])
+            consider(sourceID: sid, work: CatalogWorkGrouper.buildWork(from: [tItem], sourceID: sid))
+        }
+        hits.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.work.title.localizedStandardCompare(rhs.work.title) == .orderedAscending
+        }
+        return hits.map { ($0.sourceID, $0.work) }
     }
 
     func liveSearchableSources(scopeSourceIDs: Set<String>? = nil) -> [SourceManifest] {
@@ -9618,6 +10004,8 @@ final class AppModel: ObservableObject {
         scopeSourceIDs: Set<String>? = nil,
         scopeUpstreamID: String? = nil,
         scopeUpstreamIDs: Set<String> = [],
+        genres: Set<String> = [],
+        genreMatchAll: Bool = false,
         onPartialBatch: (@MainActor ([(SourceID, CatalogItem)]) -> Void)? = nil
     ) async -> (hits: [(SourceID, CatalogItem)], errors: [String]) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -9631,6 +10019,9 @@ final class AppModel: ObservableObject {
         if scopedSingleSource, let scopeUpstreamID, !scopeUpstreamID.isEmpty {
             resolvedUpstreamIDs.insert(scopeUpstreamID)
         }
+        let genreObjects: [SourceGenre] = genres.sorted().map { name in
+            SourceGenre(id: GenreSlugHelper.slug(name), name: name, slug: GenreSlugHelper.slug(name))
+        }
         var allHits: [(SourceID, CatalogItem)] = []
         var errors: [String] = []
         await withTaskGroup(of: (SourceID, [CatalogItem], String?).self) { group in
@@ -9638,8 +10029,32 @@ final class AppModel: ObservableObject {
                 let incNSFW = nsfwByID[source.id] ?? showNSFWContent
                 let upIDsFilter = resolvedUpstreamIDs
                 group.addTask {
-                    let res = await UpstreamRunner.search(source: source, query: trimmed, page: 1, includeNSFW: incNSFW, upstreamIDs: upIDsFilter)
-                    return (source.id, res.items, res.error)
+                    let res = await UpstreamRunner.search(
+                        source: source,
+                        query: trimmed,
+                        page: 1,
+                        includeNSFW: incNSFW,
+                        upstreamIDs: upIDsFilter,
+                        genres: genreObjects,
+                        genreMatchAll: genreMatchAll
+                    )
+                    let filteredItems: [CatalogItem]
+                    if genres.isEmpty {
+                        filteredItems = res.items
+                    } else {
+                        let strict = res.items.filter { item in
+                            SearchRelevanceScorer.matchesGenres(
+                                workGenres: item.genres,
+                                workTags: item.tags,
+                                selectedGenres: genres,
+                                matchAll: genreMatchAll
+                            )
+                        }
+                        // If API already filtered server-side and omitted genre arrays on returned rows, preserve rows without genres
+                        let hasAnyGenreMetadata = res.items.contains { !$0.genres.isEmpty || !$0.tags.isEmpty }
+                        filteredItems = hasAnyGenreMetadata ? strict : res.items
+                    }
+                    return (source.id, filteredItems, res.error)
                 }
             }
             for await (sid, items, err) in group {
@@ -10516,11 +10931,13 @@ final class AppModel: ObservableObject {
                 sources = migratedSources
                 rebuildSourceIndex()
             }
-            progressByKey = Dictionary(uniqueKeysWithValues: blob.progress.map { (progressKey($0.ref), $0) })
+            progressByKey = Dictionary(blob.progress.map { (progressKey($0.ref), $0) }, uniquingKeysWith: { lhs, rhs in
+                lhs.updatedAt >= rhs.updatedAt ? lhs : rhs
+            })
             recentSnapshotsCache = nil
             vault = blob.vault
             publicCollections = blob.publicCollections ?? []
-            contexts = Dictionary(uniqueKeysWithValues: blob.contexts.map { ($0.storyID, $0) })
+            contexts = Dictionary(blob.contexts.map { ($0.storyID, $0) }, uniquingKeysWith: { _, latest in latest })
             // Lazy-load translated_chapters.json only when novel reading/translation accesses it.
             if let inlineTranslated = blob.translatedChapters, !inlineTranslated.isEmpty {
                 translatedChapters = inlineTranslated
@@ -10628,6 +11045,8 @@ final class AppModel: ObservableObject {
             if let nsfw = blob.showNSFWContent { showNSFWContent = nsfw }
             if let groups = blob.customMergeGroups { customMergeGroups = groups }
             activeMergeGroupID = blob.activeMergeGroupID
+            if let upMerge = blob.mergedUpstreamIDsBySource { mergedUpstreamIDsBySource = upMerge }
+            if let subPresets = blob.customSubPageMergePresets { customSubPageMergePresets = subPresets }
             if let ts = blob.torrServerConfig { torrServerConfig = ts }
             if let favs = blob.favoriteLiveChannelIDs { favoriteLiveChannelIDs = Set(favs) }
             if let voice = blob.offlineTTSVoiceID { offlineTTSVoiceID = voice }
@@ -11251,6 +11670,8 @@ final class AppModel: ObservableObject {
             showNSFWContent: showNSFWContent,
             customMergeGroups: customMergeGroups,
             activeMergeGroupID: activeMergeGroupID,
+            mergedUpstreamIDsBySource: mergedUpstreamIDsBySource.isEmpty ? nil : mergedUpstreamIDsBySource,
+            customSubPageMergePresets: customSubPageMergePresets.isEmpty ? nil : customSubPageMergePresets,
             torrServerConfig: torrServerConfig,
             favoriteLiveChannelIDs: Array(favoriteLiveChannelIDs),
             offlineTTSVoiceID: offlineTTSVoiceID,
@@ -11302,11 +11723,18 @@ final class AppModel: ObservableObject {
         )
     }
 
+    func persistImmediatelySynchronously() {
+        persistDebounceTask?.cancel()
+        persistDebounceTask = nil
+        let payload = makePersistenceSnapshotAndClearDirtyFlags()
+        PersistenceActor.writeSync(payload)
+    }
+
     func persistSoon(immediate: Bool = false, debounceMs: UInt64 = 300) {
         persistDebounceTask?.cancel()
         if immediate {
             let payload = makePersistenceSnapshotAndClearDirtyFlags()
-            persistDebounceTask = Task.detached(priority: .utility) {
+            persistDebounceTask = Task.detached(priority: .userInitiated) {
                 await PersistenceActor.shared.write(payload)
             }
         } else {
@@ -11442,9 +11870,11 @@ final class AppModel: ObservableObject {
                 CloudHTTPAuthRegistry.shared.registerFromManifest(src)
                 dirtySourceIDs.insert(src.id.rawValue)
             }
-            progressByKey = Dictionary(uniqueKeysWithValues: payload.progress.map { (progressKey($0.ref), $0) })
+            progressByKey = Dictionary(payload.progress.map { (progressKey($0.ref), $0) }, uniquingKeysWith: { lhs, rhs in
+                lhs.updatedAt >= rhs.updatedAt ? lhs : rhs
+            })
             recentSnapshotsCache = nil
-            contexts = Dictionary(uniqueKeysWithValues: payload.contexts.map { ($0.storyID, $0) })
+            contexts = Dictionary(payload.contexts.map { ($0.storyID, $0) }, uniquingKeysWith: { _, latest in latest })
             vault = payload.vault ?? []
             publicCollections = (payload.collections ?? []).filter { !$0.isPrivate }
             let restoredPrivate = (payload.collections ?? []).filter { $0.isPrivate }
@@ -12142,7 +12572,7 @@ private struct PersistenceSnapshot: Sendable {
 private actor PersistenceActor {
     static let shared = PersistenceActor()
 
-    func write(_ snap: PersistenceSnapshot) {
+    nonisolated static func writeSync(_ snap: PersistenceSnapshot) {
         let encoder = JSONEncoder()
         let sourcesDir = snap.dir.appendingPathComponent("sources", isDirectory: true)
         let standardProtection: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
@@ -12188,6 +12618,10 @@ private actor PersistenceActor {
         if let pinned = snap.pinnedItemSnapshots, let data = try? encoder.encode(pinned) {
             try? data.write(to: snap.dir.appendingPathComponent("pinned_item_snapshots.json"), options: standardProtection)
         }
+    }
+
+    func write(_ snap: PersistenceSnapshot) {
+        Self.writeSync(snap)
     }
 }
 
@@ -12280,6 +12714,8 @@ struct LibraryBlob: Codable, Sendable {
     var showNSFWContent: Bool?
     var customMergeGroups: [CustomSourceMergeGroup]?
     var activeMergeGroupID: String?
+    var mergedUpstreamIDsBySource: [String: [String]]?
+    var customSubPageMergePresets: [SourceSubPageMergePreset]?
     var torrServerConfig: TorrServerConfig?
     var favoriteLiveChannelIDs: [String]?
     var offlineTTSVoiceID: String?

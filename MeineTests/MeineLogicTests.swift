@@ -16473,7 +16473,184 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(parsedSRT.lines, ["Hello world!", "Second subtitle line."])
         XCTAssertEqual(parsedSRT.timestamps?.count, 2)
     }
+
+    @MainActor
+    func testV680SearchRelevanceMultiLevelMergeStudioV8TTSAndMangaFidelity() throws {
+        // 1. SearchRelevanceScorer: exact title > prefix > creator > subtitle, Vietnamese folding, genre & creator match
+        let exactTitle = try XCTUnwrap(SearchRelevanceScorer.score(
+            query: "one piece",
+            title: "One Piece",
+            subtitle: "Manga",
+            creators: [(.author, "Eiichiro Oda")],
+            genres: ["Action", "Adventure"],
+            tags: [],
+            episodeTitles: []
+        ))
+        let partialTitle = try XCTUnwrap(SearchRelevanceScorer.score(
+            query: "one piece",
+            title: "One Piece Film Red",
+            subtitle: "Movie",
+            creators: [(.director, "Goro Taniguchi")],
+            genres: ["Action"],
+            tags: [],
+            episodeTitles: []
+        ))
+        let creatorHit = try XCTUnwrap(SearchRelevanceScorer.score(
+            query: "eiichiro oda",
+            title: "Monsters",
+            subtitle: "One-shot",
+            creators: [(.author, "Eiichiro Oda")],
+            genres: ["Action"],
+            tags: [],
+            episodeTitles: []
+        ))
+        XCTAssertGreaterThan(exactTitle.score, partialTitle.score)
+        XCTAssertGreaterThan(partialTitle.score, creatorHit.score)
+        XCTAssertEqual(creatorHit.matchedCreatorRole, .author)
+        XCTAssertEqual(creatorHit.matchedCreatorName, "Eiichiro Oda")
+
+        XCTAssertTrue(SearchRelevanceScorer.matchesGenres(
+            workGenres: ["Hành động", "Phiêu lưu"],
+            workTags: ["Shounen"],
+            selectedGenres: ["Hanh dong", "Phieu luu"],
+            matchAll: true
+        ))
+        XCTAssertFalse(SearchRelevanceScorer.matchesGenres(
+            workGenres: ["Hành động"],
+            workTags: [],
+            selectedGenres: ["Hành động", "Kinh dị"],
+            matchAll: true
+        ))
+        XCTAssertTrue(SearchRelevanceScorer.matchesCreator(
+            queryName: "Sơn Tùng",
+            creators: [(.singer, "Sơn Tùng M-TP")]
+        ))
+
+        // 2. Multi-level source merge group + sub-page/API preset Codable round-trip
+        let mergeGroup = CustomSourceMergeGroup(
+            name: "Manga Pro Hub",
+            sourceIDs: ["src.a", "src.b"],
+            upstreamIDsBySource: ["src.a": ["up.1", "up.2"], "src.b": ["up.9"]]
+        )
+        let encodedGroup = try JSONEncoder().encode(mergeGroup)
+        let decodedGroup = try JSONDecoder().decode(CustomSourceMergeGroup.self, from: encodedGroup)
+        XCTAssertEqual(decodedGroup.upstreamIDsBySource?["src.a"], ["up.1", "up.2"])
+        XCTAssertEqual(decodedGroup.upstreamIDsBySource?["src.b"], ["up.9"])
+
+        let preset = SourceSubPageMergePreset(
+            sourceID: "src.a",
+            name: "Hot + Mới",
+            upstreamIDs: ["up.1", "up.2"]
+        )
+        let decodedPreset = try JSONDecoder().decode(SourceSubPageMergePreset.self, from: try JSONEncoder().encode(preset))
+        XCTAssertEqual(decodedPreset.upstreamIDs, ["up.1", "up.2"])
+
+        // 3. Studio v8 24kHz TTS: Cầu Vồng rename, sea-g2p phonemizeForVieNeu, and shared core architecture
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Cầu Vồng"), "voice-ducisreal-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "cau vong"), "voice-ducisreal-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "ducisreal"), "voice-ducisreal-vi")
+        let cauVongPack = try XCTUnwrap(LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-ducisreal-vi" }))
+        XCTAssertEqual(cauVongPack.displayName, "Cầu Vồng")
+        XCTAssertFalse(cauVongPack.isStandaloneNeuralModel, "Studio v8 24kHz voices must route via shared VieNeu-TTS v3 Nano core, not muddy 22kHz Piper")
+        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k")
+
+        let vieNeuIPA = VietnameseIPAEngine.shared.phonemizeForVieNeu("Trời mưa rả rích đêm khuya")
+        XCTAssertTrue(vieNeuIPA.contains("ɹ"), "sea-g2p VieNeu IPA must use ɹ for initial r")
+        XCTAssertFalse(vieNeuIPA.contains("1"), "sea-g2p VieNeu IPA must omit ngang tone digit 1")
+        XCTAssertFalse(vieNeuIPA.contains("7"), "sea-g2p VieNeu IPA must omit ngang tone digit 7")
+        XCTAssertTrue(vieNeuIPA.hasSuffix("."), "sea-g2p VieNeu IPA must terminate unpunctuated phrases cleanly")
+
+        // 4. Manga 99%-fidelity typography & strict word-boundary RPG classifier
+        XCTAssertEqual(CustomFontManager.defaultFont(forSourceSignature: .dialogueHand)?.postScriptName, "UEE-CCPulpFictionMedium")
+        XCTAssertEqual(CustomFontManager.defaultFont(forSourceSignature: .narrationSerif)?.postScriptName, "UEE-CCPulpFictionMedium")
+        XCTAssertEqual(CustomFontManager.defaultFont(forSourceSignature: .floating)?.postScriptName, "UEE-CCPulpFictionMedium")
+
+        let casualExpected = MangaBubbleStyleClassifier.classify(
+            originalText: "I expected you to arrive earlier.",
+            translatedText: "Tôi tưởng cậu sẽ đến sớm hơn, có thông báo gì không?",
+            shape: .oval,
+            bgLuminance: 0.95,
+            bgConfidence: 0.9,
+            relativeScale: 1.0
+        )
+        XCTAssertNotEqual(casualExpected.role, .systemBox, "Ordinary words like 'expected' or 'thông báo' must NEVER trigger RPG systemBox font")
+
+        let realRPG = MangaBubbleStyleClassifier.classify(
+            originalText: "[System] Lv.12 HP: 120/120 EXP: +450",
+            translatedText: "[Hệ thống] Cấp 12 HP: 120/120",
+            shape: .rectangle,
+            bgLuminance: 0.15,
+            bgConfidence: 0.9,
+            relativeScale: 1.0
+        )
+        XCTAssertEqual(realRPG.role, .systemBox)
+
+        // 5. ISP runtime block escalation tracking
+        let routing = MeineNetworkRoutingManager.shared
+        routing.registerRuntimeBlockedHost("blocked-test.example.vn")
+        XCTAssertTrue(routing.isKnownBlockedHost("blocked-test.example.vn"))
+        XCTAssertTrue(routing.isKnownBlockedHost("cdn.blocked-test.example.vn"))
+    }
+
+    func testV680PersonalOverlayVaultDualKeyAndExportRoundTrip() async throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("meine-overlay-test-\(UUID().uuidString)", isDirectory: true)
+        let tmpDir2 = fm.temporaryDirectory.appendingPathComponent("meine-overlay-import-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: tmpDir)
+            try? fm.removeItem(at: tmpDir2)
+        }
+
+        let vault = PersonalOverlayVault(customRootURL: tmpDir)
+        let customLRC = "[00:05.00]Mưa rơi nhẹ bên hiên nhà\n[00:10.50]Cầu vồng hiện sau cơn mưa"
+        let saved = try await vault.savePersonalEdit(
+            kind: .lyrics,
+            sourceID: "music.zing",
+            itemID: "track-001",
+            displayTitle: "Sau Cơn Mưa",
+            creatorName: "Sơn Tùng",
+            textPayload: customLRC
+        )
+        XCTAssertEqual(saved.kind, .lyrics)
+
+        // Exact key lookup
+        let exactHit = await vault.loadOverlayText(
+            kind: .lyrics,
+            sourceID: "music.zing",
+            itemID: "track-001",
+            title: "Sau Cơn Mưa",
+            creator: "Sơn Tùng"
+        )
+        XCTAssertEqual(exactHit?.text, customLRC)
+
+        // Portable fingerprint lookup across a DIFFERENT live sourceID/itemID!
+        let portableHit = await vault.loadOverlayText(
+            kind: .lyrics,
+            sourceID: "music.spotify",
+            itemID: "sp-99999",
+            title: "sau con mua",
+            creator: "son tung"
+        )
+        XCTAssertEqual(portableHit?.text, customLRC, "Portable contentFingerprint must match the same song across different live sources")
+
+        // Shareable .meineoverlay.json pack export & import into a fresh device vault
+        let packData = try await vault.exportPackData(packName: "Bộ Lyrics Cá Nhân", authorHandle: "@tester")
+        let importedVault = PersonalOverlayVault(customRootURL: tmpDir2)
+        let summary = try await importedVault.importPackData(packData, asPersonal: true)
+        XCTAssertEqual(summary.packName, "Bộ Lyrics Cá Nhân")
+        XCTAssertEqual(summary.importedCount, 1)
+
+        let restored = await importedVault.loadOverlayText(
+            kind: .lyrics,
+            sourceID: "music.nct",
+            itemID: "nct-555",
+            title: "Sau Cơn Mưa",
+            creator: "Sơn Tùng"
+        )
+        XCTAssertEqual(restored?.text, customLRC)
+    }
 }
+
 
 
 

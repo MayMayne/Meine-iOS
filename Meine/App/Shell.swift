@@ -1743,68 +1743,81 @@ private struct HomeScrollContentView: View {
     @Binding var activeSheet: HomeSheet?
     let actions: HomeSourceActions
 
+    @StateObject private var searchSession = HomeSearchSessionState()
+
     var body: some View {
         let hPad: CGFloat = viewportWidth >= 700 ? 24 : 18
-        ScrollView {
-            // Single-level vertical virtualization: keep outer container non-lazy so inner LazyVGrid/LazyVStack containers never lose _ScrollLayoutVisibleRect!
-            VStack(alignment: .leading, spacing: 0) {
-                if app.visibleSources.count > 1 || app.isMergedHome || !app.allLiveTVChannels.isEmpty {
-                    HomeSourceSwitcherStripView(
-                        selectedCategory: $selectedCategory,
-                        selectedUpstreamIDs: $selectedUpstreamIDs,
-                        activeFilterTags: $activeFilterTags,
-                        genreMatchAll: $genreMatchAll,
-                        visibleSiteLimit: $visibleSiteLimit,
-                        activeSheet: $activeSheet
-                    )
-                    .padding(.bottom, 18)
-                }
-
-                if searchExpanded {
-                    SourceSearchOverlayView(
-                        scopeMode: $searchScopeMode,
-                        currentSourceID: activeSource?.id,
-                        currentSourceName: activeSource?.name,
-                        mergedSourceIDs: app.isMergedHome ? Set(app.effectiveMergedSources.map(\.id.rawValue)) : nil,
-                        currentUpstreamIDs: app.isMergedHome ? [] : effectiveHomeUpstreamIDs,
-                        currentUpstreamName: activeSiteName,
-                        isMergedHome: app.isMergedHome,
-                        onOpenReverseImageSearch: {
-                            activeSheet = .reverseImageSearch
-                        },
-                        onClose: {
-                            withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
-                                searchExpanded = false
-                            }
-                        }
-                    )
-                    .padding(.bottom, 18)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
-                } else if app.isMergedHome {
-                    HomeMergedHubView(
-                        viewportWidth: viewportWidth,
-                        mergedKindFilter: $mergedKindFilter,
-                        activeSheet: $activeSheet
-                    )
-                } else if let activeSource {
-                    HomeIsolatedSourceView(
-                        source: activeSource,
-                        viewportWidth: viewportWidth,
-                        selectedUpstreamIDs: $selectedUpstreamIDs,
-                        selectedCategory: $selectedCategory,
-                        activeFilterTags: $activeFilterTags,
-                        genreMatchAll: genreMatchAll,
-                        visibleSiteLimit: $visibleSiteLimit,
-                        actions: actions
-                    )
-                } else {
-                    HomeEmptyStateView(activeSheet: $activeSheet)
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                // Single-level vertical virtualization: keep outer container non-lazy so inner LazyVGrid/LazyVStack containers never lose _ScrollLayoutVisibleRect!
+                VStack(alignment: .leading, spacing: 0) {
+                    if app.visibleSources.count > 1 || app.isMergedHome || !app.allLiveTVChannels.isEmpty {
+                        HomeSourceSwitcherStripView(
+                            selectedCategory: $selectedCategory,
+                            selectedUpstreamIDs: $selectedUpstreamIDs,
+                            activeFilterTags: $activeFilterTags,
+                            genreMatchAll: $genreMatchAll,
+                            visibleSiteLimit: $visibleSiteLimit,
+                            activeSheet: $activeSheet
+                        )
                         .padding(.bottom, 18)
+                    }
+
+                    if searchExpanded {
+                        SourceSearchOverlayView(
+                            session: searchSession,
+                            scopeMode: $searchScopeMode,
+                            activeSource: activeSource,
+                            currentSourceID: activeSource?.id,
+                            currentSourceName: activeSource?.name,
+                            mergedSourceIDs: app.isMergedHome ? Set(app.effectiveMergedSources.map(\.id.rawValue)) : nil,
+                            currentUpstreamIDs: app.isMergedHome ? [] : effectiveHomeUpstreamIDs,
+                            currentUpstreamName: activeSiteName,
+                            initialActiveGenres: activeFilterTags,
+                            initialGenreMatchAll: genreMatchAll,
+                            isMergedHome: app.isMergedHome,
+                            onRestoreScroll: { targetID in
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                                    scrollProxy.scrollTo(targetID, anchor: .center)
+                                }
+                            },
+                            onOpenReverseImageSearch: {
+                                activeSheet = .reverseImageSearch
+                            },
+                            onClose: {
+                                withAnimation(reduceMotion ? MeineMotion.reducedFade : MeineMotion.drawerSpring) {
+                                    searchExpanded = false
+                                }
+                            }
+                        )
+                        .padding(.bottom, 18)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                    } else if app.isMergedHome {
+                        HomeMergedHubView(
+                            viewportWidth: viewportWidth,
+                            mergedKindFilter: $mergedKindFilter,
+                            activeSheet: $activeSheet
+                        )
+                    } else if let activeSource {
+                        HomeIsolatedSourceView(
+                            source: activeSource,
+                            viewportWidth: viewportWidth,
+                            selectedUpstreamIDs: $selectedUpstreamIDs,
+                            selectedCategory: $selectedCategory,
+                            activeFilterTags: $activeFilterTags,
+                            genreMatchAll: genreMatchAll,
+                            visibleSiteLimit: $visibleSiteLimit,
+                            actions: actions
+                        )
+                    } else {
+                        HomeEmptyStateView(activeSheet: $activeSheet)
+                            .padding(.bottom, 18)
+                    }
                 }
+                .padding(.horizontal, hPad)
+                .padding(.top, 6)
+                .padding(.bottom, 24)
             }
-            .padding(.horizontal, hPad)
-            .padding(.top, 6)
-            .padding(.bottom, 24)
         }
         .compatOnWidthChange { newWidth in
             if newWidth > 0 && abs(newWidth - viewportWidth) > 1 {
@@ -2557,6 +2570,13 @@ private struct HomeRouteDestinationView: View {
                 initialKind: kind,
                 initialSourceID: sid,
                 initialUpstreamIDs: scopedUps
+            )
+        case .creator(let name, let role, let kind, let sourceIDRaw):
+            CreatorExploreView(
+                creatorName: name,
+                role: role,
+                initialKind: kind,
+                initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
             )
         }
     }
@@ -5197,8 +5217,23 @@ private struct HomeMergedHubView: View {
     var body: some View {
         let sources = app.effectiveMergedSources
         let perSourceWorks: [(SourceManifest, [CatalogWork])] = sources.map { src in
-            let catalogWorks = app.groupedWorks(for: src)
-            let effUps = app.effectiveUpstreamIDs(for: src)
+            let effUps = app.effectiveMergedUpstreams(for: src)
+            let validUps = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id)).map(\.id))
+            let isSubPageFiltered = !effUps.isEmpty && effUps.count < validUps.count
+            let catalogWorks: [CatalogWork] = {
+                if isSubPageFiltered {
+                    let byUp = app.worksByUpstream(for: src).byUpstream
+                    var picked: [CatalogWork] = []
+                    var seenIDs = Set<String>()
+                    for uid in effUps.sorted() {
+                        for w in (byUp[uid] ?? []) where seenIDs.insert(w.id).inserted {
+                            picked.append(w)
+                        }
+                    }
+                    return picked.isEmpty ? app.groupedWorks(for: src) : picked
+                }
+                return app.groupedWorks(for: src)
+            }()
             let browseWorks = app.browseState(for: src.id, upstreamIDs: effUps).works
             var combined = catalogWorks
             if !browseWorks.isEmpty {
@@ -5210,9 +5245,22 @@ private struct HomeMergedHubView: View {
             let works = combined.filter { mergedKindFilter == nil || $0.kind == mergedKindFilter }
             return (src, works)
         }
-        let mergedWorks: [(SourceManifest, CatalogWork)] = perSourceWorks.flatMap { src, works in
-            works.map { (src, $0) }
-        }
+        // Round-robin interleave across merged sources/sub-pages with canonical title+kind deduplication
+        let mergedWorks: [(SourceManifest, CatalogWork)] = {
+            var out: [(SourceManifest, CatalogWork)] = []
+            var seenCanonical = Set<String>()
+            let maxCount = perSourceWorks.map { $0.1.count }.max() ?? 0
+            for idx in 0..<maxCount {
+                for (src, works) in perSourceWorks where idx < works.count {
+                    let w = works[idx]
+                    let canon = "\(w.kind.rawValue)::\(SearchRelevanceScorer.fold(w.title))"
+                    if seenCanonical.insert(canon).inserted {
+                        out.append((src, w))
+                    }
+                }
+            }
+            return out
+        }()
         let mergedEntries: [HomeMergedEntry] = mergedWorks.enumerated().map { idx, pair in
             HomeMergedEntry(key: "\(pair.0.id.rawValue)::\(pair.1.id)", idx: idx, source: pair.0, work: pair.1)
         }
@@ -5580,6 +5628,7 @@ enum Route: Hashable {
     case work(String, String)
     case collection(String)
     case genre(String, MediaKind?, String?)
+    case creator(String, CreatorRole, MediaKind?, String?)
 
     static func entry(for work: CatalogWork) -> Route {
         work.shouldOpenDetailView
@@ -5623,6 +5672,212 @@ enum Route: Hashable {
         }
         let cleanSeriesID = item.seriesID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return .work(source.id.rawValue, cleanSeriesID.isEmpty ? item.id : cleanSeriesID)
+    }
+}
+
+// MARK: - 1-Tap Creator / Person Discovery View (Author · Director · Cast · Singer · Studio)
+
+struct CreatorExploreView: View {
+    let creatorName: String
+    let role: CreatorRole
+    let initialKind: MediaKind?
+    let initialSourceID: SourceID?
+
+    @EnvironmentObject private var app: AppModel
+    @State private var selectedKind: MediaKind?
+    @State private var scopeSameKindSources = true
+    @State private var liveResults: [(sourceID: SourceID, work: CatalogWork)] = []
+    @State private var loadingLive = false
+    @State private var zoomedCover: (title: String, coverURL: String?, symbol: String, subtitle: String)? = nil
+
+    init(
+        creatorName: String,
+        role: CreatorRole,
+        initialKind: MediaKind?,
+        initialSourceID: SourceID?
+    ) {
+        self.creatorName = creatorName
+        self.role = role
+        self.initialKind = initialKind
+        self.initialSourceID = initialSourceID
+        self._selectedKind = State(initialValue: initialKind)
+    }
+
+    private let filterKinds: [(title: String, kind: MediaKind?)] = [
+        ("Tất cả", nil),
+        ("Phim", .cinema),
+        ("Truyện tranh", .manga),
+        ("Truyện chữ", .novel),
+        ("Nhạc", .music)
+    ]
+
+    private var effectiveScopeSourceIDs: Set<String>? {
+        if !scopeSameKindSources, let sid = initialSourceID {
+            return [sid.rawValue]
+        }
+        if let sid = initialSourceID, let src = app.source(byID: sid) {
+            return app.sameKindSourceIDs(for: src).sourceIDs
+        }
+        if let kind = selectedKind ?? initialKind {
+            let matching = app.visibleSources.filter { app.primarySearchKind(for: $0) == kind }
+            if !matching.isEmpty { return Set(matching.map(\.id.rawValue)) }
+        }
+        return nil
+    }
+
+    private var combinedWorks: [(id: String, sourceID: SourceID, work: CatalogWork)] {
+        let local = app.localWorksForCreator(
+            name: creatorName,
+            role: role,
+            kind: selectedKind,
+            scopeSourceIDs: effectiveScopeSourceIDs
+        )
+        var seen = Set<String>()
+        var out: [(id: String, sourceID: SourceID, work: CatalogWork)] = []
+        for (sid, w) in local {
+            let key = "\(sid.rawValue)::\(w.id)"
+            if seen.insert(key).inserted {
+                out.append((key, sid, w))
+            }
+        }
+        for (sid, w) in liveResults {
+            if let selectedKind, w.kind != selectedKind { continue }
+            let key = "\(sid.rawValue)::\(w.id)"
+            if seen.insert(key).inserted {
+                out.append((key, sid, w))
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        let accent = app.theme.filledAccentColor
+        let sourceNameByID = Dictionary(app.sources.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let works = combinedWorks
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    Circle()
+                        .fill(accent.opacity(0.18))
+                        .frame(width: 52, height: 52)
+                        .overlay(
+                            Image(systemName: role.symbol)
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(accent)
+                        )
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(creatorName)
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(app.theme.inkColor)
+                        HStack(spacing: 6) {
+                            Text(role.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(accent.opacity(0.14), in: Capsule())
+                            Text("\(works.count) tác phẩm")
+                                .font(.caption)
+                                .foregroundStyle(app.theme.secondaryInkColor)
+                            if loadingLive {
+                                ProgressView().controlSize(.mini)
+                            }
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(14)
+                .background(app.theme.surfaceCardFill, in: app.theme.cardShape())
+                .overlay(app.theme.cardShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: app.theme.uiTemplate.borderWidth))
+
+                if initialSourceID != nil {
+                    HStack(spacing: 8) {
+                        MeineChoiceChip(title: "Nguồn hiện tại", isSelected: !scopeSameKindSources) {
+                            scopeSameKindSources = false
+                        }
+                        MeineChoiceChip(title: "Các nguồn cùng loại", isSelected: scopeSameKindSources) {
+                            scopeSameKindSources = true
+                        }
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(filterKinds, id: \.title) { entry in
+                            MeineChoiceChip(title: entry.title, isSelected: selectedKind == entry.kind) {
+                                selectedKind = entry.kind
+                            }
+                        }
+                    }
+                }
+
+                if works.isEmpty && !loadingLive {
+                    VStack(spacing: 10) {
+                        Image(systemName: role.symbol)
+                            .font(.system(size: 32, weight: .ultraLight))
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                        Text("Chưa tìm thấy tác phẩm khác của \(creatorName)")
+                            .font(.subheadline)
+                            .foregroundStyle(app.theme.secondaryInkColor)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(works, id: \.id) { entry in
+                            CompatNavigationLink(value: Route.entry(for: entry.work)) {
+                                SearchResultRowView(
+                                    sourceID: entry.sourceID,
+                                    item: entry.work.primaryItem,
+                                    work: entry.work,
+                                    sourceNameBadge: sourceNameByID[entry.sourceID],
+                                    onZoomCover: { title, coverURL, sym, sub in
+                                        zoomedCover = (title, coverURL, sym, sub)
+                                    }
+                                )
+                            }
+                            .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .background(app.theme.canvasColor.ignoresSafeArea())
+        .navigationTitle(creatorName)
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: "\(creatorName)|\(scopeSameKindSources)|\(selectedKind?.rawValue ?? "all")") {
+            loadingLive = true
+            defer { loadingLive = false }
+            let result = await app.liveSearchAPI(creatorName, scopeSourceIDs: effectiveScopeSourceIDs)
+            guard !Task.isCancelled else { return }
+            let built: [(SourceID, CatalogWork)] = result.hits.map { pair in
+                (pair.0, CatalogWorkGrouper.buildWork(from: [pair.1], sourceID: pair.0))
+            }
+            let creatorMatched = built.filter { pair in
+                let creators = pair.1.allCreators
+                if !creators.isEmpty {
+                    return SearchRelevanceScorer.matchesCreator(queryName: creatorName, creators: creators)
+                        || SearchRelevanceScorer.fold(pair.1.subtitle).contains(SearchRelevanceScorer.fold(creatorName))
+                }
+                return true
+            }
+            liveResults = creatorMatched.isEmpty ? built : creatorMatched
+        }
+        .overlay {
+            if let zoom = zoomedCover {
+                CoverZoomOverlayModal(
+                    title: zoom.title,
+                    subtitle: zoom.subtitle,
+                    coverURL: zoom.coverURL,
+                    fallbackSymbol: zoom.symbol
+                ) {
+                    zoomedCover = nil
+                }
+            }
+        }
     }
 }
 
@@ -6169,31 +6424,130 @@ private struct CardTopRightBadge: View {
     }
 }
 
-// MARK: - Isolated Zero-Lag Search Overlay (Debounced Off-MainActor Indexed Search + LazyVStack)
+// MARK: - Persistent Search Session & Cover Zoom Modal
+
+@MainActor
+private final class HomeSearchSessionState: ObservableObject {
+    @Published var query: String = ""
+    @Published var selectedKind: MediaKind? = nil
+    @Published var activeGenres: Set<String> = []
+    @Published var genreMatchAll: Bool = false
+    @Published var localResults: [(SourceID, CatalogWork)] = []
+    @Published var remoteResults: [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] = []
+    @Published var localSearching = false
+    @Published var apiSearching = false
+    @Published var apiErrors: [String] = []
+    @Published var lastTappedResultID: String? = nil
+    @Published var didSeedInitialGenres = false
+    var searchGen: Int = 0
+    var localTask: Task<Void, Never>?
+    var apiTask: Task<Void, Never>?
+
+    func cancelAndReset() {
+        localTask?.cancel()
+        apiTask?.cancel()
+        searchGen &+= 1
+        localResults = []
+        remoteResults = []
+        apiErrors = []
+        localSearching = false
+        apiSearching = false
+        lastTappedResultID = nil
+    }
+}
+
+private struct CoverZoomOverlayModal: View {
+    let title: String
+    let subtitle: String
+    let coverURL: String?
+    let fallbackSymbol: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.76)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    HapticTap.light()
+                    onDismiss()
+                }
+            VStack(spacing: 14) {
+                Group {
+                    if let coverURL, !coverURL.isEmpty {
+                        CachedCoverImage(urlString: coverURL, fallbackSymbol: fallbackSymbol, maxPixelSize: 1200)
+                            .aspectRatio(contentMode: .fit)
+                    } else {
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .fill(Color.white.opacity(0.12))
+                            .frame(width: 240, height: 320)
+                            .overlay(
+                                Image(systemName: fallbackSymbol)
+                                    .font(.system(size: 54, weight: .light))
+                                    .foregroundStyle(.white.opacity(0.8))
+                            )
+                    }
+                }
+                .frame(maxWidth: 320, maxHeight: 460)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
+
+                VStack(spacing: 4) {
+                    Text(title)
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.78))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding(.horizontal, 24)
+
+                Button {
+                    HapticTap.light()
+                    onDismiss()
+                } label: {
+                    Label("Đóng", systemImage: "xmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(20)
+        }
+        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+        .zIndex(900)
+    }
+}
+
+// MARK: - Isolated Zero-Lag Search Overlay (Relevance-Ranked · In-Genre · Same-Kind Scope · Scroll Preserving)
 
 private struct SourceSearchOverlayView: View {
     @EnvironmentObject private var app: AppModel
+    @ObservedObject var session: HomeSearchSessionState
     @Binding var scopeMode: HomeSearchScopeMode
+    let activeSource: SourceManifest?
     let currentSourceID: SourceID?
     let currentSourceName: String?
     let mergedSourceIDs: Set<String>?
     let currentUpstreamIDs: Set<String>
     let currentUpstreamName: String?
+    let initialActiveGenres: Set<String>
+    let initialGenreMatchAll: Bool
     let isMergedHome: Bool
+    var onRestoreScroll: (String) -> Void
     var onOpenReverseImageSearch: () -> Void
     var onClose: () -> Void
 
     @FocusState private var fieldFocused: Bool
-    @State private var query = ""
-    @State private var selectedKind: MediaKind? = nil
-    @State private var localResults: [(SourceID, CatalogWork)] = []
-    @State private var remoteResults: [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] = []
-    @State private var localSearching = false
-    @State private var apiSearching = false
-    @State private var apiErrors: [String] = []
-    @State private var localTask: Task<Void, Never>?
-    @State private var apiTask: Task<Void, Never>?
-    @State private var searchGen = 0
+    @State private var zoomedCover: (title: String, coverURL: String?, symbol: String, subtitle: String)? = nil
 
     private let searchKinds: [(title: String, kind: MediaKind?)] = [
         ("Tất cả", nil),
@@ -6203,10 +6557,25 @@ private struct SourceSearchOverlayView: View {
         ("Nhạc", .music)
     ]
 
+    private var sameKindInfo: (kind: MediaKind?, sourceIDs: Set<String>) {
+        if isMergedHome {
+            return (nil, Set(app.visibleSources.map(\.id.rawValue)))
+        }
+        return app.sameKindSourceIDs(for: activeSource)
+    }
+
+    /// "Toàn nguồn" scopes strictly to ALL sources of the active source's kind (e.g. Manga -> all Manga sources only!),
+    /// unless the user explicitly taps a different MediaKind chip.
     private var effectiveScopeSourceIDs: Set<String>? {
         switch scopeMode {
         case .allSources:
-            return nil
+            if let explicitKind = session.selectedKind {
+                let matching = app.visibleSources.filter { app.primarySearchKind(for: $0) == explicitKind }
+                if !matching.isEmpty { return Set(matching.map(\.id.rawValue)) }
+                return nil
+            }
+            let same = sameKindInfo.sourceIDs
+            return same.isEmpty ? nil : same
         case .currentSite:
             if isMergedHome {
                 return mergedSourceIDs
@@ -6237,27 +6606,118 @@ private struct SourceSearchOverlayView: View {
         return "Trang này"
     }
 
-    var body: some View {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sourceNameByID = Dictionary(app.sources.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        let filteredLocal = selectedKind == nil ? localResults : localResults.filter { $0.1.kind == selectedKind }
-        let localWorkKeys = Set(filteredLocal.flatMap { pair in
-            pair.1.episodes.map { "\(pair.0.rawValue)::\($0.id)" } + ["\(pair.0.rawValue)::\(pair.1.primaryItem.id)"]
-        })
-        let remoteOnlyHits = remoteResults.filter { entry in
-            !localWorkKeys.contains("\(entry.sourceID.rawValue)::\(entry.item.id)")
-                && (selectedKind == nil || entry.item.kind == selectedKind)
+    private var allScopeTitle: String {
+        let info = sameKindInfo
+        if let explicitKind = session.selectedKind {
+            let count = app.visibleSources.filter { app.primarySearchKind(for: $0) == explicitKind }.count
+            return "Toàn nguồn \(explicitKind.vietnameseShortTitle) (\(max(count, 1)))"
         }
+        if let k = info.kind, !isMergedHome {
+            return "Toàn nguồn \(k.vietnameseShortTitle) (\(info.sourceIDs.count))"
+        }
+        return "Toàn nguồn (\(app.visibleSources.count))"
+    }
+
+    private struct UnifiedSearchRow: Identifiable {
+        let id: String
+        let sourceID: SourceID
+        let item: CatalogItem
+        let work: CatalogWork
+        let score: Int
+        let creatorBadge: String?
+        let isRemoteOnly: Bool
+    }
+
+    var body: some View {
+        let trimmed = session.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceNameByID = Dictionary(app.sources.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let activeKindFilter: MediaKind? = {
+            if let explicit = session.selectedKind { return explicit }
+            if scopeMode == .allSources && !isMergedHome, let k = sameKindInfo.kind { return k }
+            return nil
+        }()
+
+        // Merge local + remote into ONE relevance-ranked list sorted strictly by keyword accuracy (NOT grouped by source!)
+        let unifiedRows: [UnifiedSearchRow] = {
+            guard !trimmed.isEmpty else { return [] }
+            var byCanonical: [String: UnifiedSearchRow] = [:]
+
+            func consider(sourceID: SourceID, item: CatalogItem, work: CatalogWork, isRemoteOnly: Bool) {
+                if let kf = activeKindFilter {
+                    let kindMatches = (work.kind == kf)
+                        || (kf == .cinema && work.kind == .shortFilm)
+                    if !kindMatches { return }
+                }
+                if !session.activeGenres.isEmpty {
+                    let hasGenres = !work.genres.isEmpty || !work.tags.isEmpty
+                    if hasGenres && !SearchRelevanceScorer.matchesGenres(
+                        workGenres: work.genres,
+                        workTags: work.tags,
+                        selectedGenres: session.activeGenres,
+                        matchAll: session.genreMatchAll
+                    ) {
+                        return
+                    }
+                }
+                let epTitles = work.episodes.count > 1 ? Array(work.episodes.prefix(16).map(\.title)) : []
+                let ann = SearchRelevanceScorer.score(
+                    query: trimmed,
+                    title: work.title,
+                    subtitle: work.subtitle,
+                    creators: work.allCreators,
+                    genres: work.genres,
+                    tags: work.tags,
+                    episodeTitles: epTitles
+                )
+                // Remote API results that didn't include matched text in local fields still stay valid (ranked below direct matches)
+                let score = ann?.score ?? (isRemoteOnly ? 110 : 0)
+                guard score > 0 else { return }
+                let badge: String? = {
+                    guard let r = ann?.matchedCreatorRole, let n = ann?.matchedCreatorName else { return nil }
+                    return "\(r.title): \(n)"
+                }()
+                let rowID = "\(sourceID.rawValue)::\(work.id)"
+                let row = UnifiedSearchRow(
+                    id: rowID,
+                    sourceID: sourceID,
+                    item: item,
+                    work: work,
+                    score: score,
+                    creatorBadge: badge,
+                    isRemoteOnly: isRemoteOnly
+                )
+                if let existing = byCanonical[rowID] {
+                    if row.score > existing.score || (existing.isRemoteOnly && !row.isRemoteOnly) {
+                        byCanonical[rowID] = row
+                    }
+                } else {
+                    byCanonical[rowID] = row
+                }
+            }
+
+            for pair in session.localResults {
+                consider(sourceID: pair.0, item: pair.1.primaryItem, work: pair.1, isRemoteOnly: false)
+            }
+            for entry in session.remoteResults {
+                consider(sourceID: entry.sourceID, item: entry.item, work: entry.work, isRemoteOnly: true)
+            }
+            return byCanonical.values.sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                if lhs.work.title.count != rhs.work.title.count { return lhs.work.title.count < rhs.work.title.count }
+                return lhs.work.title.localizedStandardCompare(rhs.work.title) == .orderedAscending
+            }
+        }()
+
         let scopedSourceID: SourceID? = (scopeMode == .currentSite && !isMergedHome)
             ? currentSourceID
             : nil
-        let quickGenres = trimmed.isEmpty
-            ? Array(app.availableGenres(for: selectedKind, sourceID: scopedSourceID, upstreamIDs: effectiveScopeUpstreamIDs).prefix(18))
-            : []
+        let quickGenres = Array(
+            app.availableGenres(for: activeKindFilter, sourceID: scopedSourceID, upstreamIDs: effectiveScopeUpstreamIDs).prefix(18)
+        )
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                if apiSearching || localSearching {
+                if session.apiSearching || session.localSearching {
                     ProgressView()
                         .controlSize(.small)
                         .tint(app.theme.filledAccentColor)
@@ -6265,7 +6725,12 @@ private struct SourceSearchOverlayView: View {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(app.theme.secondaryInkColor)
                 }
-                TextField(scopeMode == .allSources ? "Tìm trên tất cả nguồn…" : "Tìm trong \(currentUpstreamName ?? currentSourceName ?? "trang này")…", text: $query)
+                TextField(
+                    session.activeGenres.isEmpty
+                        ? "Tìm tên, tác giả, đạo diễn, diễn viên, ca sĩ…"
+                        : "Tìm trong thể loại đang chọn…",
+                    text: $session.query
+                )
                     .focused($fieldFocused)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -6274,13 +6739,13 @@ private struct SourceSearchOverlayView: View {
                     .onSubmit {
                         triggerSearch(immediate: true)
                     }
-                    .compatOnChange(of: query) { _, _ in
+                    .compatOnChange(of: session.query) { _, _ in
                         triggerSearch(immediate: false)
                     }
-                if !query.isEmpty {
+                if !session.query.isEmpty {
                     Button {
-                        query = ""
-                        cancelAndResetResults()
+                        session.query = ""
+                        session.cancelAndReset()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(app.theme.secondaryInkColor)
@@ -6310,7 +6775,7 @@ private struct SourceSearchOverlayView: View {
             .padding(.vertical, 4)
             .meineSurface(.floatingChrome, cornerRadius: 24, border: app.theme.hairlineBorderColor)
 
-            // 2-Button Search Scope Toggle: Tìm trang này vs Tìm toàn nguồn
+            // 2-Button Search Scope Toggle: Trang/Nguồn này vs Toàn nguồn CÙNG LOẠI
             HStack(spacing: 8) {
                 Button {
                     HapticTap.selection()
@@ -6331,7 +6796,7 @@ private struct SourceSearchOverlayView: View {
                     HapticTap.selection()
                     scopeMode = .allSources
                 } label: {
-                    Label("Toàn nguồn (\(app.visibleSources.count))", systemImage: "rectangle.stack.badge.magnifyingglass")
+                    Label(allScopeTitle, systemImage: "rectangle.stack.badge.magnifyingglass")
                         .font(.caption.weight(.bold))
                         .lineLimit(1)
                         .foregroundStyle(scopeMode == .allSources ? app.theme.filledAccentInkColor : app.theme.inkColor)
@@ -6345,28 +6810,82 @@ private struct SourceSearchOverlayView: View {
                 Spacer(minLength: 0)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    ForEach(searchKinds, id: \.title) { entry in
-                        MeineChoiceChip(title: entry.title, isSelected: selectedKind == entry.kind) {
-                            selectedKind = entry.kind
+            // Active In-Genre Search Filter Chips (tap x to clear, or tap genres below to scope search strictly within a genre!)
+            if !session.activeGenres.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                                .font(.caption2)
+                            Text("Trong thể loại:")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(app.theme.filledAccentColor)
+
+                        ForEach(session.activeGenres.sorted(), id: \.self) { g in
+                            Button {
+                                HapticTap.light()
+                                session.activeGenres.remove(g)
+                                if !trimmed.isEmpty { triggerSearch(immediate: true) }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(g)
+                                        .font(.caption2.weight(.semibold))
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
+                                .foregroundStyle(app.theme.filledAccentInkColor)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(app.theme.filledAccentColor, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if session.activeGenres.count > 1 {
+                            Button {
+                                HapticTap.selection()
+                                session.genreMatchAll.toggle()
+                                if !trimmed.isEmpty { triggerSearch(immediate: true) }
+                            } label: {
+                                Text(session.genreMatchAll ? "Khớp tất cả" : "Khớp bất kỳ")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(app.theme.inkColor)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(app.theme.chipUnselectedFill, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
             }
 
-            if hasLiveAPISearchInScope && !apiErrors.isEmpty {
+            if isMergedHome || sameKindInfo.kind == nil {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(searchKinds, id: \.title) { entry in
+                            MeineChoiceChip(title: entry.title, isSelected: session.selectedKind == entry.kind) {
+                                session.selectedKind = entry.kind
+                                if !trimmed.isEmpty { triggerSearch(immediate: true) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if hasLiveAPISearchInScope && !session.apiErrors.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(app.theme.warningColor)
-                    Text(apiErrors.joined(separator: " · "))
+                    Text(session.apiErrors.joined(separator: " · "))
                         .font(.caption2)
                         .foregroundStyle(app.theme.warningColor)
                         .lineLimit(2)
                     Spacer(minLength: 4)
                     Button {
-                        apiErrors = []
+                        session.apiErrors = []
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.subheadline)
@@ -6387,32 +6906,50 @@ private struct SourceSearchOverlayView: View {
             if trimmed.isEmpty {
                 if !quickGenres.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Thể loại")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(app.theme.secondaryInkColor)
-                            .padding(.horizontal, 4)
+                        HStack {
+                            Text("Lọc & tìm trong thể loại")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(app.theme.secondaryInkColor)
+                            Spacer()
+                            if let firstPicked = session.activeGenres.first {
+                                CompatNavigationLink(value: Route.genre(firstPicked, activeKindFilter, scopedSourceID?.rawValue)) {
+                                    Text("Xem toàn bộ \"\(firstPicked)\"")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(app.theme.filledAccentColor)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 4)
 
                         let pillShape = app.theme.pillShape()
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(quickGenres, id: \.name) { entry in
-                                    CompatNavigationLink(value: Route.genre(entry.name, selectedKind, scopedSourceID?.rawValue)
-                                    ) {
+                                    let picked = session.activeGenres.contains(entry.name)
+                                    Button {
+                                        HapticTap.selection()
+                                        if picked {
+                                            session.activeGenres.remove(entry.name)
+                                        } else {
+                                            session.activeGenres.insert(entry.name)
+                                        }
+                                    } label: {
                                         HStack(spacing: 5) {
-                                            Image(systemName: "tag.fill")
+                                            Image(systemName: picked ? "checkmark.circle.fill" : "tag.fill")
                                                 .font(.caption2)
-                                                .foregroundStyle(app.theme.filledAccentColor)
+                                                .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.filledAccentColor)
                                             Text(entry.name)
                                                 .font(.caption.weight(.semibold))
-                                                .foregroundStyle(app.theme.inkColor)
+                                                .foregroundStyle(picked ? app.theme.filledAccentInkColor : app.theme.inkColor)
                                             Text("\(entry.count)")
                                                 .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(app.theme.secondaryInkColor)
+                                                .foregroundStyle(picked ? app.theme.filledAccentInkColor.opacity(0.85) : app.theme.secondaryInkColor)
                                         }
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 8)
-                                        .background(app.theme.chipUnselectedFill, in: pillShape)
-                                        .overlay(pillShape.strokeBorder(app.theme.chipBorderColor, lineWidth: 0.7))
+                                        .background(picked ? app.theme.filledAccentColor : app.theme.chipUnselectedFill, in: pillShape)
+                                        .overlay(pillShape.strokeBorder(picked ? Color.clear : app.theme.chipBorderColor, lineWidth: 0.7))
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -6420,232 +6957,263 @@ private struct SourceSearchOverlayView: View {
                         }
                     }
                 } else {
-                    Text("Nhập từ khoá cần tìm…")
+                    Text("Nhập tên tác phẩm, tác giả, đạo diễn, diễn viên hoặc ca sĩ…")
                         .font(.caption)
                         .foregroundStyle(app.theme.secondaryInkColor)
                         .padding(.horizontal, 4)
                 }
-            } else if filteredLocal.isEmpty && remoteOnlyHits.isEmpty && !localSearching && !apiSearching {
+            } else if unifiedRows.isEmpty && !session.localSearching && !session.apiSearching {
                 VStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 34, weight: .ultraLight))
                         .foregroundStyle(app.theme.secondaryInkColor)
-                    Text("Không thấy kết quả")
+                    Text(session.activeGenres.isEmpty ? "Không thấy kết quả" : "Không thấy kết quả trong thể loại đã chọn")
                         .font(.subheadline)
                         .foregroundStyle(app.theme.secondaryInkColor)
-                    CompatNavigationLink(value: Route.genre(trimmed, selectedKind, scopedSourceID?.rawValue)) {
-                        Label("Tìm theo thể loại \"\(trimmed)\"", systemImage: "tag.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(app.theme.filledAccentColor)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(app.theme.filledAccentColor.opacity(0.14), in: app.theme.pillShape())
+                    if !session.activeGenres.isEmpty {
+                        Button {
+                            HapticTap.light()
+                            session.activeGenres.removeAll()
+                            triggerSearch(immediate: true)
+                        } label: {
+                            Label("Bỏ lọc thể loại và tìm lại", systemImage: "line.3.horizontal.decrease.circle")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(app.theme.filledAccentColor.opacity(0.14), in: app.theme.pillShape())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        CompatNavigationLink(value: Route.genre(trimmed, activeKindFilter, scopedSourceID?.rawValue)) {
+                            Label("Tìm theo thể loại \"\(trimmed)\"", systemImage: "tag.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(app.theme.filledAccentColor)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(app.theme.filledAccentColor.opacity(0.14), in: app.theme.pillShape())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 32)
             } else {
-                let stableLocal: [(id: String, sourceID: SourceID, work: CatalogWork)] = {
-                    var seen = Set<String>()
-                    return filteredLocal.compactMap { pair in
-                        let key = "\(pair.0.rawValue)::\(pair.1.id)"
-                        guard seen.insert(key).inserted else { return nil }
-                        return (key, pair.0, pair.1)
+                HStack(spacing: 6) {
+                    Text("\(unifiedRows.count) kết quả · Xếp theo độ khớp từ khoá")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(app.theme.secondaryInkColor)
+                    if session.apiSearching {
+                        ProgressView().controlSize(.mini)
                     }
-                }()
-                let stableRemote = remoteOnlyHits
+                    Spacer()
+                }
+                .padding(.horizontal, 4)
+
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(stableLocal, id: \.id) { entry in
+                    ForEach(unifiedRows) { entry in
+                        let cover = app.downloads.localCoverURL(sourceID: entry.sourceID, itemID: entry.item.id)?.absoluteString ?? entry.work.coverURL ?? entry.item.coverURL
                         CompatNavigationLink(value: Route.entry(for: entry.work)) {
-                                    SearchResultRowView(
-                                        sourceID: entry.sourceID,
-                                        item: entry.work.primaryItem,
-                                        work: entry.work,
-                                        sourceNameBadge: (isMergedHome || scopeMode == .allSources) ? sourceNameByID[entry.sourceID] : nil
-                                    )
+                            SearchResultRowView(
+                                sourceID: entry.sourceID,
+                                item: entry.item,
+                                work: entry.work,
+                                sourceNameBadge: (isMergedHome || scopeMode == .allSources) ? sourceNameByID[entry.sourceID] : nil,
+                                creatorMatchBadge: entry.creatorBadge,
+                                onZoomCover: { title, cURL, sym, sub in
+                                    zoomedCover = (title, cURL, sym, sub)
                                 }
-                                .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                                .contextMenu {
-                                    SourceDownloadContextMenuItems(sourceID: entry.sourceID, work: entry.work)
-                                    Button {
-                                        app.toggleVault(sourceID: entry.sourceID, item: entry.work.primaryItem)
-                                    } label: {
-                                        Label(
-                                            app.inVault(sourceID: entry.sourceID, item: entry.work.primaryItem) ? "Bỏ lưu" : "Lưu vào Thư viện",
-                                            systemImage: app.inVault(sourceID: entry.sourceID, item: entry.work.primaryItem) ? "bookmark.slash" : "bookmark"
-                                        )
-                                    }
+                            )
+                        }
+                        .id(entry.id)
+                        .simultaneousGesture(TapGesture().onEnded {
+                            session.lastTappedResultID = entry.id
+                            fieldFocused = false
+                        })
+                        .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
+                        .contextMenu {
+                            if cover != nil {
+                                Button {
+                                    HapticTap.light()
+                                    zoomedCover = (entry.work.title, cover, entry.item.symbol, entry.work.subtitle)
+                                } label: {
+                                    Label("Phóng to ảnh bìa", systemImage: "arrow.up.left.and.arrow.down.right")
                                 }
                             }
-
-                            if !stableRemote.isEmpty {
-                                Text("Kết quả trực tuyến")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(app.theme.secondaryInkColor)
-                                    .padding(.top, stableLocal.isEmpty ? 0 : 8)
-                                    .padding(.horizontal, 4)
-
-                                ForEach(stableRemote, id: \.id) { entry in
-                                    CompatNavigationLink(value: Route.entry(for: entry.work)) {
-                                        SearchResultRowView(
-                                            sourceID: entry.sourceID,
-                                            item: entry.item,
-                                            work: entry.work,
-                                            sourceNameBadge: sourceNameByID[entry.sourceID]
-                                        )
-                                    }
-                                    .buttonStyle(TactileCardButtonStyle(pressScale: 0.985))
-                                    .contextMenu {
-                                        SourceDownloadContextMenuItems(sourceID: entry.sourceID, work: entry.work)
-                                        Button {
-                                            app.toggleVault(sourceID: entry.sourceID, item: entry.item)
-                                        } label: {
-                                            Label(
-                                                app.inVault(sourceID: entry.sourceID, item: entry.item) ? "Bỏ lưu" : "Lưu vào Thư viện",
-                                                systemImage: app.inVault(sourceID: entry.sourceID, item: entry.item) ? "bookmark.slash" : "bookmark"
-                                            )
-                                        }
-                                    }
-                                }
+                            SourceDownloadContextMenuItems(sourceID: entry.sourceID, work: entry.work)
+                            Button {
+                                app.toggleVault(sourceID: entry.sourceID, item: entry.item)
+                            } label: {
+                                Label(
+                                    app.inVault(sourceID: entry.sourceID, item: entry.item) ? "Bỏ lưu" : "Lưu vào Thư viện",
+                                    systemImage: app.inVault(sourceID: entry.sourceID, item: entry.item) ? "bookmark.slash" : "bookmark"
+                                )
                             }
                         }
                     }
-                }
-                .onAppear {
-                    app.isSearchingSource = true
-                    if let pending = app.pendingCrossSourceSearch?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
-                        app.pendingCrossSourceSearch = nil
-                        scopeMode = .allSources
-                        query = pending
-                        triggerSearch(immediate: true)
-                    } else {
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 80_000_000)
-                            fieldFocused = true
-                        }
-                    }
-                }
-                .compatOnChange(of: app.pendingCrossSourceSearch) { _, pending in
-                    guard let pending = pending?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty else { return }
-                    app.pendingCrossSourceSearch = nil
-                    scopeMode = .allSources
-                    query = pending
-                    triggerSearch(immediate: true)
-                }
-                .onDisappear {
-                    app.isSearchingSource = false
-                    localTask?.cancel()
-                    apiTask?.cancel()
-                }
-                .compatOnChange(of: scopeMode) { _, _ in
-                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        triggerSearch(immediate: true)
-                    }
-                }
-                .compatOnChange(of: currentSourceID) { _, _ in
-                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        triggerSearch(immediate: true)
-                    }
-                }
-                .compatOnChange(of: currentUpstreamIDs) { _, _ in
-                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        triggerSearch(immediate: true)
-                    }
-                }
-                .task(id: apiErrors) {
-                    guard !apiErrors.isEmpty else { return }
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    guard !Task.isCancelled else { return }
-                    apiErrors = []
-                }
-            }
-
-            private func cancelAndResetResults() {
-                localTask?.cancel()
-                apiTask?.cancel()
-                searchGen &+= 1
-                localResults = []
-                remoteResults = []
-                apiErrors = []
-                localSearching = false
-                apiSearching = false
-            }
-
-            private nonisolated static func buildRemoteEntries(
-                _ rawHits: [(SourceID, CatalogItem)]
-            ) -> [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] {
-                var seen = Set<String>()
-                var out: [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] = []
-                out.reserveCapacity(rawHits.count)
-                for pair in rawHits {
-                    let key = "r::\(pair.0.rawValue)::\(pair.1.id)"
-                    guard seen.insert(key).inserted else { continue }
-                    let work = CatalogWorkGrouper.buildWork(from: [pair.1], sourceID: pair.0)
-                    out.append((key, pair.0, pair.1, work))
-                }
-                return out
-            }
-
-            private func triggerSearch(immediate: Bool) {
-                localTask?.cancel()
-                apiTask?.cancel()
-                searchGen &+= 1
-                let gen = searchGen
-                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else {
-                    cancelAndResetResults()
-                    return
-                }
-                let scope = effectiveScopeSourceIDs
-                let upScope = effectiveScopeUpstreamIDs
-
-                localTask = Task {
-                    if !immediate {
-                        try? await Task.sleep(nanoseconds: 20_000_000)
-                    }
-                    guard !Task.isCancelled, gen == searchGen else { return }
-                    localSearching = true
-                    let hits = await app.fastSearchWorks(query: trimmed, scopeSourceIDs: scope, scopeUpstreamIDs: upScope, limit: 80)
-                    guard !Task.isCancelled, gen == searchGen else { return }
-                    localResults = hits
-                    localSearching = false
-                }
-
-                guard hasLiveAPISearchInScope else {
-                    remoteResults = []
-                    apiErrors = []
-                    apiSearching = false
-                    return
-                }
-
-                apiTask = Task {
-                    if !immediate {
-                        try? await Task.sleep(nanoseconds: 240_000_000)
-                    }
-                    guard !Task.isCancelled, gen == searchGen else { return }
-                    apiSearching = true
-                    apiErrors = []
-                    remoteResults = []
-                    let result = await app.liveSearchAPI(trimmed, scopeSourceIDs: scope, scopeUpstreamIDs: upScope) { batch in
-                        guard gen == searchGen else { return }
-                        let builtBatch = Self.buildRemoteEntries(batch)
-                        var seen = Set(remoteResults.map(\.id))
-                        for entry in builtBatch where seen.insert(entry.id).inserted {
-                            remoteResults.append(entry)
-                        }
-                    }
-                    guard !Task.isCancelled, gen == searchGen else { return }
-                    let builtFinal = await Task.detached(priority: .userInitiated) {
-                        Self.buildRemoteEntries(result.hits)
-                    }.value
-                    guard !Task.isCancelled, gen == searchGen else { return }
-                    remoteResults = builtFinal
-                    apiErrors = result.errors
-                    apiSearching = false
                 }
             }
         }
+        .overlay {
+            if let zoom = zoomedCover {
+                CoverZoomOverlayModal(
+                    title: zoom.title,
+                    subtitle: zoom.subtitle,
+                    coverURL: zoom.coverURL,
+                    fallbackSymbol: zoom.symbol
+                ) {
+                    zoomedCover = nil
+                }
+            }
+        }
+        .onAppear {
+            app.isSearchingSource = true
+            if !session.didSeedInitialGenres && !initialActiveGenres.isEmpty {
+                session.activeGenres = initialActiveGenres
+                session.genreMatchAll = initialGenreMatchAll
+                session.didSeedInitialGenres = true
+            }
+            if let pending = app.pendingCrossSourceSearch?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+                app.pendingCrossSourceSearch = nil
+                scopeMode = .allSources
+                session.query = pending
+                triggerSearch(immediate: true)
+            } else if let anchorID = session.lastTappedResultID, !session.query.isEmpty {
+                // Returning from a tapped search result: preserve exact scroll position and DO NOT pop keyboard!
+                onRestoreScroll(anchorID)
+            } else if session.query.isEmpty {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    fieldFocused = true
+                }
+            }
+        }
+        .compatOnChange(of: app.pendingCrossSourceSearch) { _, pending in
+            guard let pending = pending?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty else { return }
+            app.pendingCrossSourceSearch = nil
+            scopeMode = .allSources
+            session.query = pending
+            triggerSearch(immediate: true)
+        }
+        .onDisappear {
+            app.isSearchingSource = false
+            // Keep finished results & scroll anchor intact when pushing WorkDetailView!
+        }
+        .compatOnChange(of: scopeMode) { _, _ in
+            if !session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                triggerSearch(immediate: true)
+            }
+        }
+        .compatOnChange(of: currentSourceID) { _, _ in
+            session.didSeedInitialGenres = false
+            if !session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                triggerSearch(immediate: true)
+            }
+        }
+        .compatOnChange(of: currentUpstreamIDs) { _, _ in
+            if !session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                triggerSearch(immediate: true)
+            }
+        }
+        .task(id: session.apiErrors) {
+            guard !session.apiErrors.isEmpty else { return }
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            session.apiErrors = []
+        }
+    }
+
+    private nonisolated static func buildRemoteEntries(
+        _ rawHits: [(SourceID, CatalogItem)]
+    ) -> [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] {
+        var seen = Set<String>()
+        var out: [(id: String, sourceID: SourceID, item: CatalogItem, work: CatalogWork)] = []
+        out.reserveCapacity(rawHits.count)
+        for pair in rawHits {
+            let key = "r::\(pair.0.rawValue)::\(pair.1.id)"
+            guard seen.insert(key).inserted else { continue }
+            let work = CatalogWorkGrouper.buildWork(from: [pair.1], sourceID: pair.0)
+            out.append((key, pair.0, pair.1, work))
+        }
+        return out
+    }
+
+    private func triggerSearch(immediate: Bool) {
+        session.localTask?.cancel()
+        session.apiTask?.cancel()
+        session.searchGen &+= 1
+        let gen = session.searchGen
+        let trimmed = session.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            session.cancelAndReset()
+            return
+        }
+        let scope = effectiveScopeSourceIDs
+        let upScope = effectiveScopeUpstreamIDs
+        let activeGenres = session.activeGenres
+        let matchAll = session.genreMatchAll
+        let kindFilter: MediaKind? = session.selectedKind ?? ((scopeMode == .allSources && !isMergedHome) ? sameKindInfo.kind : nil)
+
+        session.localTask = Task {
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            guard !Task.isCancelled, gen == session.searchGen else { return }
+            session.localSearching = true
+            let hits = await app.fastSearchWorks(
+                query: trimmed,
+                scopeSourceIDs: scope,
+                scopeUpstreamIDs: upScope,
+                genres: activeGenres,
+                genreMatchAll: matchAll,
+                kindFilter: kindFilter,
+                limit: 120
+            )
+            guard !Task.isCancelled, gen == session.searchGen else { return }
+            session.localResults = hits
+            session.localSearching = false
+        }
+
+        guard hasLiveAPISearchInScope else {
+            session.remoteResults = []
+            session.apiErrors = []
+            session.apiSearching = false
+            return
+        }
+
+        session.apiTask = Task {
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 240_000_000)
+            }
+            guard !Task.isCancelled, gen == session.searchGen else { return }
+            session.apiSearching = true
+            session.apiErrors = []
+            session.remoteResults = []
+            let result = await app.liveSearchAPI(
+                trimmed,
+                scopeSourceIDs: scope,
+                scopeUpstreamIDs: upScope,
+                genres: activeGenres,
+                genreMatchAll: matchAll
+            ) { batch in
+                guard gen == session.searchGen else { return }
+                let builtBatch = Self.buildRemoteEntries(batch)
+                var seen = Set(session.remoteResults.map(\.id))
+                for entry in builtBatch where seen.insert(entry.id).inserted {
+                    session.remoteResults.append(entry)
+                }
+            }
+            guard !Task.isCancelled, gen == session.searchGen else { return }
+            let builtFinal = await Task.detached(priority: .userInitiated) {
+                Self.buildRemoteEntries(result.hits)
+            }.value
+            guard !Task.isCancelled, gen == session.searchGen else { return }
+            session.remoteResults = builtFinal
+            session.apiErrors = result.errors
+            session.apiSearching = false
+        }
+    }
+}
 
 private struct SearchResultRowView: View {
     @EnvironmentObject private var app: AppModel
@@ -6653,6 +7221,8 @@ private struct SearchResultRowView: View {
     let item: CatalogItem
     let work: CatalogWork
     let sourceNameBadge: String?
+    var creatorMatchBadge: String? = nil
+    var onZoomCover: ((_ title: String, _ coverURL: String?, _ symbol: String, _ subtitle: String) -> Void)? = nil
 
     var body: some View {
         let cover = app.downloads.localCoverURL(sourceID: sourceID, itemID: item.id)?.absoluteString ?? work.coverURL ?? item.coverURL
@@ -6664,8 +7234,8 @@ private struct SearchResultRowView: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(accent.opacity(0.16))
                 if cover != nil {
-                    CachedCoverImage(urlString: cover, fallbackSymbol: item.symbol, maxPixelSize: 144)
-                        .frame(width: 44, height: 44)
+                    CachedCoverImage(urlString: cover, fallbackSymbol: item.symbol, maxPixelSize: 160)
+                        .frame(width: 46, height: 60)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 } else {
                     Image(systemName: item.symbol)
@@ -6673,13 +7243,25 @@ private struct SearchResultRowView: View {
                         .foregroundStyle(accent)
                 }
             }
-            .frame(width: 44, height: 44)
+            .frame(width: 46, height: 60)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .onLongPressGesture(minimumDuration: 0.35) {
+                guard let onZoomCover else { return }
+                HapticTap.medium()
+                onZoomCover(work.title, cover, item.symbol, work.subtitle)
+            }
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(work.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(app.theme.inkColor)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                if let creatorMatchBadge, !creatorMatchBadge.isEmpty {
+                    Text(creatorMatchBadge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .lineLimit(1)
+                }
                 HStack(spacing: 6) {
                     if let sourceNameBadge, !sourceNameBadge.isEmpty {
                         Text(sourceNameBadge)
@@ -6708,6 +7290,18 @@ private struct SearchResultRowView: View {
         .background(app.theme.surfaceCardFill, in: app.theme.cardShape())
         .overlay(app.theme.cardShape().strokeBorder(app.theme.hairlineBorderColor, lineWidth: app.theme.uiTemplate.borderWidth))
         .accessibilityElement(children: .combine)
+    }
+}
+
+private extension MediaKind {
+    var vietnameseShortTitle: String {
+        switch self {
+        case .cinema, .shortFilm: return "Phim"
+        case .manga: return "Truyện tranh"
+        case .novel: return "Truyện chữ"
+        case .music: return "Nhạc"
+        case .shorts: return "Phim ngắn"
+        }
     }
 }
 
@@ -8661,6 +9255,13 @@ struct VaultView: View {
                     initialKind: kind,
                     initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
                 )
+            case .creator(let name, let role, let kind, let sourceIDRaw):
+                CreatorExploreView(
+                    creatorName: name,
+                    role: role,
+                    initialKind: kind,
+                    initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
+                )
             }
         }
         .compatToolbarHidden(true, forNavigationBar: false, forTabBar: true)
@@ -9511,16 +10112,19 @@ struct RecentsView: View {
         let recentList = resolvedRecent
         let hasAnyHistory = !recentList.isEmpty || !app.progressByKey.isEmpty
         CompatNavigationPathStack(path: $recentsPath) {
-            List {
-                ForEach(recentList) { entry in
-                    recentRow(entry)
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(recentList) { entry in
+                        recentRow(entry)
+                    }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, app.activeAudioItem != nil ? 156 : 96)
             }
-            .listStyle(.plain)
             .compatScrollContentBackground(.hidden)
             .background(Color.clear)
             .meineTransparentNavigation()
-            .compatContentMargins(.bottom, app.activeAudioItem != nil ? 156 : 96)
             .trackTabBarScroll()
             .compatTrackScrollMotionGate()
             .onDisappear {
@@ -9536,10 +10140,12 @@ struct RecentsView: View {
                 titleVisibility: .visible
             ) {
                 Button("Xoá tất cả", role: .destructive) {
-                    app.clearAllProgressCompletely()
                     selectedKeys.removeAll()
                     isSelecting = false
-                    app.showHUD("Đã xoá sạch lịch sử")
+                    app.clearAllProgressCompletely()
+                    DispatchQueue.main.async {
+                        app.showHUD("Đã xoá sạch lịch sử")
+                    }
                 }
                 Button("Huỷ", role: .cancel) {}
             }
@@ -9564,56 +10170,68 @@ struct RecentsView: View {
     @ViewBuilder
     private func recentRow(_ entry: ResolvedRecentEntry) -> some View {
         let isSelected = selectedKeys.contains(entry.key)
-        Group {
-            if isSelecting {
-                Button {
+        HStack(spacing: 4) {
+            Button {
+                if isSelecting {
                     HapticTap.selection()
                     toggleSelection(entry.key)
+                } else {
+                    HapticTap.light()
+                    recentsPath.append(Route.item(entry.snapshot.ref.sourceID.rawValue, entry.item.id))
+                }
+            } label: {
+                recentRowCardContent(entry, isSelected: isSelected)
+            }
+            .buttonStyle(.plain)
+
+            if !isSelecting {
+                Button {
+                    HapticTap.light()
+                    selectedKeys.remove(entry.key)
+                    app.removeProgressCompletely(for: entry.snapshot.ref, includeSiblingEpisodes: false)
                 } label: {
-                    recentRowCard(entry, isSelected: isSelected)
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 32, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-            } else {
-                ZStack {
-                    CompatNavigationLink(value: Route.item(entry.snapshot.ref.sourceID.rawValue, entry.item.id)) {
-                        EmptyView()
-                    }
-                    .opacity(0)
-                    recentRowCard(entry, isSelected: false)
-                }
+                .accessibilityLabel("Xoá khỏi lịch sử")
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.trailing, 4)
             }
         }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .meineSurface(
+            .scrollCard,
+            cornerRadius: app.theme.cardCornerRadius,
+            border: isSelected ? app.theme.filledAccentColor.opacity(0.65) : app.theme.hairlineBorderColor
+        )
         .contextMenu {
             SourceDownloadContextMenuItems(sourceID: entry.snapshot.ref.sourceID, item: entry.item)
             Button(role: .destructive) {
                 HapticTap.light()
-                app.removeProgressCompletely(for: entry.snapshot.ref, includeSiblingEpisodes: false)
                 selectedKeys.remove(entry.key)
+                app.removeProgressCompletely(for: entry.snapshot.ref, includeSiblingEpisodes: false)
             } label: {
                 Label("Xoá khỏi lịch sử", systemImage: "trash")
             }
             Button(role: .destructive) {
                 HapticTap.light()
-                app.removeProgressCompletely(for: entry.snapshot.ref, includeSiblingEpisodes: true)
                 selectedKeys.remove(entry.key)
+                app.removeProgressCompletely(for: entry.snapshot.ref, includeSiblingEpisodes: true)
             } label: {
                 Label("Xoá cả bộ truyện/phim", systemImage: "trash.fill")
             }
         }
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
-        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-        .swipeActions(edge: .trailing) {
-            if !isSelecting {
-                Button("Xoá", role: .destructive) {
-                    HapticTap.light()
-                    app.removeProgressCompletely(for: entry.snapshot.ref, includeSiblingEpisodes: false)
-                }
-            }
-        }
     }
 
-    private func recentRowCard(_ entry: ResolvedRecentEntry, isSelected: Bool) -> some View {
+    private func recentRowCardContent(_ entry: ResolvedRecentEntry, isSelected: Bool) -> some View {
         let cover = app.downloads.localCoverURL(sourceID: entry.snapshot.ref.sourceID, itemID: entry.item.id)?.absoluteString ?? entry.item.coverURL
         let shape = app.theme.controlShape()
         return HStack(spacing: 12) {
@@ -9651,19 +10269,8 @@ struct RecentsView: View {
                 }
             }
             Spacer(minLength: 4)
-            if !isSelecting {
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 12)
-        .meineSurface(
-            .scrollCard,
-            cornerRadius: app.theme.cardCornerRadius,
-            border: isSelected ? app.theme.filledAccentColor.opacity(0.65) : app.theme.hairlineBorderColor
-        )
+        .contentShape(Rectangle())
     }
 
     private var recentsEmptyOverlay: some View {
@@ -9766,6 +10373,13 @@ struct RecentsView: View {
                 initialKind: kind,
                 initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
             )
+        case .creator(let name, let role, let kind, let sourceIDRaw):
+            CreatorExploreView(
+                creatorName: name,
+                role: role,
+                initialKind: kind,
+                initialSourceID: sourceIDRaw.map(SourceID.init(rawValue:))
+            )
         }
     }
 
@@ -9781,10 +10395,13 @@ struct RecentsView: View {
         let refs = recentList.filter { selectedKeys.contains($0.key) }.map(\.snapshot.ref)
         guard !refs.isEmpty else { return }
         HapticTap.light()
-        app.removeProgressBatch(refs: refs, includeSiblingEpisodes: false)
+        let count = refs.count
         selectedKeys.removeAll()
         isSelecting = false
-        app.showHUD("Đã xoá \(refs.count) mục khỏi lịch sử")
+        app.removeProgressBatch(refs: refs, includeSiblingEpisodes: false)
+        DispatchQueue.main.async {
+            app.showHUD("Đã xoá \(count) mục khỏi lịch sử")
+        }
     }
 
     private func progressSummary(_ snap: ProgressSnapshot) -> String {
@@ -9834,6 +10451,11 @@ private struct SourceSitePickerSheet: View {
     @State private var swapUpstream: UpstreamDescriptor?
     @State private var swapURLDraft = ""
     @State private var showLinkSwapAlert = false
+    @State private var newPresetName = ""
+    @State private var showSavePresetAlert = false
+    @State private var customSubPageTitle = ""
+    @State private var customSubPageURL = ""
+    @State private var showAddSubPageAlert = false
 
     init(
         sourceID: SourceID,
@@ -10109,6 +10731,74 @@ private struct SourceSitePickerSheet: View {
                         } header: {
                             Text("Trang web & API (\(filteredUpstreams.count))")
                         }
+
+                        Section {
+                            let savedPresets = app.subPageMergePresets(for: source.id)
+                            ForEach(savedPresets) { preset in
+                                HStack(spacing: 10) {
+                                    Button {
+                                        HapticTap.selection()
+                                        let validPicked = Set(preset.upstreamIDs).intersection(validIDs)
+                                        if !validPicked.isEmpty {
+                                            draftUpstreamIDs = validPicked
+                                            app.showHUD("Đã chọn nhóm \"\(preset.name)\"")
+                                        }
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "square.stack.3d.up.fill")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(accent)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(preset.name)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                                Text("\(preset.upstreamIDs.count) trang/API")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button(role: .destructive) {
+                                        HapticTap.light()
+                                        app.deleteSubPageMergePreset(id: preset.id)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                            .foregroundStyle(.red)
+                                            .frame(width: 32, height: 32)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            Button {
+                                HapticTap.light()
+                                newPresetName = ""
+                                showSavePresetAlert = true
+                            } label: {
+                                Label("Lưu \(effectiveDraft.count) trang/API đang chọn thành nhóm gộp", systemImage: "folder.badge.plus")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(accent)
+                            }
+                            .disabled(effectiveDraft.isEmpty)
+
+                            Button {
+                                HapticTap.light()
+                                customSubPageTitle = ""
+                                customSubPageURL = ""
+                                showAddSubPageAlert = true
+                            } label: {
+                                Label("Thêm trang web / API tuỳ chỉnh để gộp", systemImage: "plus.circle")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                            }
+                        } header: {
+                            Text("Gộp trang & API trong nguồn")
+                        }
                     }
                     .listStyle(.insetGrouped)
                     .compatScrollContentBackground(.hidden)
@@ -10168,6 +10858,35 @@ private struct SourceSitePickerSheet: View {
                 Button("Huỷ", role: .cancel) {}
             } message: {
                 Text("Nhập tên miền hoặc URL mới cho \(swapUpstream?.displayTitle ?? "trang này").")
+            }
+            .alert("Lưu nhóm gộp trang/API", isPresented: $showSavePresetAlert) {
+                TextField("Tên nhóm (vd: Manga Việt nhanh)", text: $newPresetName)
+                Button("Lưu") {
+                    if let src = source {
+                        let validIDs = Set(src.browsableUpstreams(includeNSFW: app.effectiveShowNSFW(for: src.id)).map(\.id))
+                        let picked = draftUpstreamIDs.intersection(validIDs)
+                        if !picked.isEmpty {
+                            app.saveSubPageMergePreset(sourceID: src.id, name: newPresetName, upstreamIDs: picked)
+                        }
+                    }
+                }
+                Button("Huỷ", role: .cancel) {}
+            } message: {
+                Text("Tạo nhóm gộp các trang/API đã chọn để bật nhanh trong nguồn này.")
+            }
+            .alert("Thêm trang web / API vào nguồn", isPresented: $showAddSubPageAlert) {
+                TextField("Tên hiển thị (tuỳ chọn)", text: $customSubPageTitle)
+                TextField("https://example.com hoặc API JSON", text: $customSubPageURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Thêm & Chọn gộp") {
+                    if let newID = app.appendCustomSubPageUpstream(to: sourceID, title: customSubPageTitle, rawURL: customSubPageURL) {
+                        draftUpstreamIDs.insert(newID)
+                    }
+                }
+                Button("Huỷ", role: .cancel) {}
+            } message: {
+                Text("Nhập URL trang web hoặc API REST/OPDS/M3U để gộp trực tiếp vào nguồn này.")
             }
             .navigationTitle("Chọn trang & API")
             .navigationBarTitleDisplayMode(.inline)

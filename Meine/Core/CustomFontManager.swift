@@ -108,24 +108,23 @@ enum MangaSourceFontSignature: String, CaseIterable, Identifiable, Codable, Hash
         if role == .system || profile?.strokeStyle == .pixel {
             return .systemPixel
         }
+        if role == .horror || profile?.strokeStyle == .horror {
+            return .horrorRough
+        }
         if isFloating {
-            if role == .shout || role == .narration
-                || profile?.weight == .heavy || profile?.weight == .bold
-                || profile?.isAllCaps == true {
+            // Only true floating shouts use display emphasis; floating narration/dialogue keeps unified comic lettering
+            if role == .shout {
                 return .floatingDisplay
             }
             return .floatingLight
         }
-        if role == .horror || profile?.strokeStyle == .horror {
-            return .horrorRough
-        }
-        if shape == .spiky || role == .shout || profile?.strokeStyle == .brush {
+        if shape == .spiky || role == .shout {
             return .shoutBrush
         }
-        if shape == .rectBox || role == .narration || profile?.strokeStyle == .serif {
+        if shape == .rectBox || role == .narration {
             return .narrationSerif
         }
-        if shape == .cloud || role == .thought || profile?.weight == .light {
+        if shape == .cloud || role == .thought {
             return .thoughtLight
         }
         if profile?.isItalic == true {
@@ -830,16 +829,16 @@ enum CustomFontManager {
     }
 
     static func defaultFont(forSourceSignature sig: MangaSourceFontSignature) -> CustomFontRecord? {
+        // Keep dialogue, narration, thought, and floating lines on ONE unified Vietnamese comic face by default
+        // (while still allowing users to override any specific signature in Settings and reserving expressive faces
+        // strictly for unmistakable shout/horror/RPG-system bubbles).
         let preferredPS: String? = {
             switch sig {
-            case .dialogueHand, .dialogueBold, .dialogueItalic:
+            case .dialogueHand, .dialogueBold, .dialogueItalic, .narrationSerif, .thoughtLight, .floatingLight, .floatingDisplay:
                 return "UEE-CCPulpFictionMedium"
-            case .narrationSerif: return "UEE-FlecheW00-Medium"
-            case .thoughtLight: return "SJ-CasinoHand"
-            case .shoutBrush, .floatingDisplay: return "UEE-BDCartoonShout"
+            case .shoutBrush: return "UEE-BDCartoonShout"
             case .horrorRough: return "UEE-CCEvilDoings-Italic"
             case .systemPixel: return "UEE-DisposableDroidBB"
-            case .floatingLight: return "SJ-CasinoHand"
             }
         }()
         if let preferredPS, let hit = bundledRecord(postScriptName: preferredPS) {
@@ -1351,7 +1350,11 @@ enum CustomFontManager {
                 return custom
             }
         }
-        // Register display specs on demand if comic specs were absent in a test harness bundle
+        // Register bundled comic & display specs on demand before ever touching system fonts (ZERO SF Pro leakage!)
+        _ = registerBundledComicFonts()
+        if let comicFallback = resolveCustomUIFont(postScriptName: "UEE-CCPulpFictionMedium", size: clamped) {
+            return comicFallback
+        }
         _ = registerBundledMangaDisplayFonts()
         if let fallbackDisplay = resolveCustomUIFont(postScriptName: "PatrickHand-Regular", size: clamped)
             ?? resolveCustomUIFont(postScriptName: "BeVietnamPro-Bold", size: clamped) {

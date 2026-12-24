@@ -670,6 +670,7 @@ enum MeineNetwork {
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 120
         cfg.waitsForConnectivity = false
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
         return URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
 }
@@ -722,6 +723,7 @@ final class GoogleDriveAuthSession: @unchecked Sendable {
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 600
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
         self.dataSession = URLSession(configuration: cfg, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
         hydrateFromKeychain()
     }
@@ -2816,6 +2818,34 @@ struct CatalogWork: Codable, Identifiable, Hashable, Sendable {
     var tags: [String]
     var episodes: [CatalogItem]
     var detailURL: String?
+    var artist: String? = nil
+    var studio: String? = nil
+
+    var allCreators: [(role: CreatorRole, name: String)] {
+        var out: [(role: CreatorRole, name: String)] = []
+        var seen = Set<String>()
+        func add(_ role: CreatorRole, _ raw: String?) {
+            for person in SearchRelevanceScorer.splitCreatorNames(raw) {
+                let key = "\(role.rawValue)::\(person.lowercased())"
+                if seen.insert(key).inserted {
+                    out.append((role, person))
+                }
+            }
+        }
+        add(.author, author)
+        add(.director, director)
+        let primaryArtist = artist ?? primaryItem.artist
+        if kind == .music {
+            add(.singer, primaryArtist)
+        } else {
+            add(.artist, primaryArtist)
+        }
+        add(.studio, studio)
+        for person in cast {
+            add(.cast, person)
+        }
+        return out
+    }
 
     var primaryItem: CatalogItem { episodes[0] }
     var isEpisodicSeries: Bool { episodes.count > 1 }
@@ -3003,6 +3033,16 @@ enum CatalogWorkGrouper {
         let status = sorted.compactMap(\.status).first(where: { !$0.isEmpty })
         let director = sorted.compactMap(\.director).first(where: { !$0.isEmpty })
         let author = sorted.compactMap(\.author).first(where: { !$0.isEmpty })
+        let artist = sorted.compactMap(\.artist).first(where: { !$0.isEmpty })
+        let studio: String? = sorted.lazy.flatMap(\.tags).first(where: { tag in
+            let lower = tag.lowercased()
+            return lower.hasPrefix("studio:") || lower.hasPrefix("hãng:")
+        }).map { tag in
+            if let idx = tag.firstIndex(of: ":") {
+                return String(tag[tag.index(after: idx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return tag
+        }
         let detailURL = sorted.compactMap(\.workDetailURL).first(where: { !$0.isEmpty })
             ?? sorted.compactMap(\.detailURL).first(where: { !$0.isEmpty })
 
@@ -3060,7 +3100,9 @@ enum CatalogWorkGrouper {
             genres: genres,
             tags: tags,
             episodes: sorted,
-            detailURL: detailURL
+            detailURL: detailURL,
+            artist: artist,
+            studio: studio
         )
     }
 }
@@ -11745,7 +11787,9 @@ enum UpstreamRunner {
         page: Int = 1,
         includeNSFW: Bool = false,
         upstreamID: String? = nil,
-        upstreamIDs: Set<String> = []
+        upstreamIDs: Set<String> = [],
+        genres: [SourceGenre] = [],
+        genreMatchAll: Bool = false
     ) async -> (items: [CatalogItem], error: String?) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ([], nil) }
@@ -11780,7 +11824,15 @@ enum UpstreamRunner {
         func runSearchUpstream(idx: Int, upstream: UpstreamDescriptor) async -> SearchBatch {
             switch upstream.kind {
             case .mangadex, .otruyen, .cuutruyen, .wpManga:
-                let res = await LiveMangaSourceEngine.search(kind: upstream.kind, upstreamID: upstream.id, config: upstream.config, query: trimmed, includeNSFW: includeNSFW)
+                let res = await LiveMangaSourceEngine.search(
+                    kind: upstream.kind,
+                    upstreamID: upstream.id,
+                    config: upstream.config,
+                    query: trimmed,
+                    includeNSFW: includeNSFW,
+                    genres: genres,
+                    genreMatchAll: genreMatchAll
+                )
                 return SearchBatch(index: idx, items: res.items, error: res.error)
 
             case .vbookJS:
@@ -17781,26 +17833,54 @@ enum LiveMangaSourceEngine {
         }
     }
 
-    static func search(kind: UpstreamKind, upstreamID: String, config: JSONValue, query: String, includeNSFW: Bool = false) async -> (items: [CatalogItem], error: String?) {
+    static func search(
+        kind: UpstreamKind,
+        upstreamID: String,
+        config: JSONValue,
+        query: String,
+        includeNSFW: Bool = false,
+        genres: [SourceGenre] = [],
+        genreMatchAll: Bool = false
+    ) async -> (items: [CatalogItem], error: String?) {
         let allowNSFW = includeNSFW || (config["includeNSFW"]?.bool == true)
         switch kind {
         case .mangadex:
-            let res = await fetchMangaDexList(
+            let base = config["baseURL"]?.string
+            let lang = config["lang"]?.string ?? "vi"
+            async let titleTask = fetchMangaDexList(
                 upstreamID: upstreamID,
-                baseURL: config["baseURL"]?.string,
-                lang: config["lang"]?.string ?? "vi",
+                baseURL: base,
+                lang: lang,
                 query: query,
                 sort: .popular,
                 page: 1,
-                genres: [],
+                genres: genres,
+                matchAll: genreMatchAll,
                 includeNSFW: allowNSFW
             )
-            return (res.items, res.error)
+            async let authorTask = searchMangaDexByAuthor(
+                upstreamID: upstreamID,
+                baseURL: base,
+                lang: lang,
+                authorQuery: query,
+                includeNSFW: allowNSFW
+            )
+            let titleRes = await titleTask
+            let authorItems = await authorTask
+            if authorItems.isEmpty {
+                return (titleRes.items, titleRes.error)
+            }
+            var combined = titleRes.items
+            var seen = Set(combined.map(\.id))
+            for item in authorItems where seen.insert(item.id).inserted {
+                combined.append(item)
+            }
+            return (combined, titleRes.items.isEmpty && authorItems.isEmpty ? titleRes.error : nil)
         case .otruyen:
-            let res = await fetchOTruyenList(upstreamID: upstreamID, baseURL: config["baseURL"]?.string, query: query, sort: .latest, page: 1, genreSlug: nil)
+            let res = await fetchOTruyenList(upstreamID: upstreamID, baseURL: config["baseURL"]?.string, query: query, sort: .latest, page: 1, genreSlug: genres.first?.slug)
             return (res.items, res.error)
         case .cuutruyen:
-            let res = await fetchCuuTruyenList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: nil)
+            let res = await fetchCuuTruyenList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: genres.first)
             return (res.items, res.error)
         case .wpManga:
             let bases = rewrittenBases(from: config)
@@ -17814,28 +17894,44 @@ enum LiveMangaSourceEngine {
                 )
             }
             if bases.contains(where: { isCoTruyenDayHost($0) }) {
-                let res = await fetchCoTruyenDayList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: nil)
+                let res = await fetchCoTruyenDayList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: genres.first)
                 return (res.items, res.error)
             }
             if bases.contains(where: { isCuuTruyenHost($0) }) {
-                let res = await fetchCuuTruyenList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: nil)
+                let res = await fetchCuuTruyenList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: genres.first)
                 return (res.items, res.error)
             }
             if bases.contains(where: { isMangaDexHost($0) }) {
-                let res = await fetchMangaDexList(
+                let lang = config["lang"]?.string ?? "vi"
+                async let titleTask = fetchMangaDexList(
                     upstreamID: upstreamID,
                     baseURL: "https://api.mangadex.org",
-                    lang: config["lang"]?.string ?? "vi",
+                    lang: lang,
                     query: query,
                     sort: .popular,
                     page: 1,
-                    genres: [],
+                    genres: genres,
+                    matchAll: genreMatchAll,
                     includeNSFW: allowNSFW
                 )
-                return (res.items, res.error)
+                async let authorTask = searchMangaDexByAuthor(
+                    upstreamID: upstreamID,
+                    baseURL: "https://api.mangadex.org",
+                    lang: lang,
+                    authorQuery: query,
+                    includeNSFW: allowNSFW
+                )
+                let titleRes = await titleTask
+                let authorItems = await authorTask
+                var combined = titleRes.items
+                var seen = Set(combined.map(\.id))
+                for item in authorItems where seen.insert(item.id).inserted {
+                    combined.append(item)
+                }
+                return (combined, titleRes.items.isEmpty && authorItems.isEmpty ? titleRes.error : nil)
             }
             if bases.contains(where: { isComickHost($0) }) {
-                let res = await fetchComickList(upstreamID: upstreamID, config: config, query: query, sort: .popular, page: 1, genres: [])
+                let res = await fetchComickList(upstreamID: upstreamID, config: config, query: query, sort: .popular, page: 1, genres: genres)
                 return (res.items, res.error)
             }
             if bases.contains(where: { isBloggerHost($0) }) {
@@ -17845,15 +17941,128 @@ enum LiveMangaSourceEngine {
                     config: config,
                     query: query,
                     page: 1,
-                    genre: nil
+                    genre: genres.first
                 ), !bloggerHit.items.isEmpty {
                     return (bloggerHit.items, bloggerHit.error)
                 }
             }
-            let res = await fetchWPMangaList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: nil)
+            let res = await fetchWPMangaList(upstreamID: upstreamID, config: config, query: query, sort: .latest, page: 1, genre: genres.first)
             return (res.items, res.error)
         default:
             return ([], nil)
+        }
+    }
+
+    /// Resolves matching author/artist UUIDs via MangaDex `/author?name=` and fetches their manga works.
+    private static func searchMangaDexByAuthor(
+        upstreamID: String,
+        baseURL: String?,
+        lang: String,
+        authorQuery: String,
+        includeNSFW: Bool
+    ) async -> [CatalogItem] {
+        let trimmed = authorQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return [] }
+        let apiBase = normalizedMangaDexAPIBase(baseURL)
+        guard var authorComp = URLComponents(string: "\(apiBase)/author") else { return [] }
+        authorComp.queryItems = [
+            URLQueryItem(name: "name", value: trimmed),
+            URLQueryItem(name: "limit", value: "3")
+        ]
+        guard let authorURL = authorComp.url else { return [] }
+        var aReq = URLRequest(url: authorURL, timeoutInterval: 8)
+        aReq.setValue("Meine/6.8", forHTTPHeaderField: "User-Agent")
+        guard let (aData, aResp) = try? await UpstreamRunner.ephemeralSession.data(for: aReq),
+              let aHttp = aResp as? HTTPURLResponse, (200...299).contains(aHttp.statusCode),
+              let aRoot = try? JSONSerialization.jsonObject(with: aData) as? [String: Any],
+              let aRows = aRoot["data"] as? [[String: Any]] else {
+            return []
+        }
+        let authorIDs = aRows.compactMap { $0["id"] as? String }.prefix(3)
+        guard !authorIDs.isEmpty else { return [] }
+
+        guard var mComp = URLComponents(string: "\(apiBase)/manga") else { return [] }
+        var qItems: [URLQueryItem] = [
+            URLQueryItem(name: "limit", value: "20"),
+            URLQueryItem(name: "includes[]", value: "cover_art"),
+            URLQueryItem(name: "includes[]", value: "author"),
+            URLQueryItem(name: "includes[]", value: "artist"),
+            URLQueryItem(name: "contentRating[]", value: "safe"),
+            URLQueryItem(name: "contentRating[]", value: "suggestive")
+        ]
+        if includeNSFW {
+            qItems.append(URLQueryItem(name: "contentRating[]", value: "erotica"))
+            qItems.append(URLQueryItem(name: "contentRating[]", value: "pornographic"))
+        }
+        for aid in authorIDs {
+            qItems.append(URLQueryItem(name: "authors[]", value: aid))
+        }
+        mComp.queryItems = qItems
+        guard let mURL = mComp.url else { return [] }
+        var mReq = URLRequest(url: mURL, timeoutInterval: 10)
+        mReq.setValue("Meine/6.8", forHTTPHeaderField: "User-Agent")
+        guard let (mData, mResp) = try? await UpstreamRunner.ephemeralSession.data(for: mReq),
+              let mHttp = mResp as? HTTPURLResponse, (200...299).contains(mHttp.statusCode),
+              let mRoot = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
+              let rows = mRoot["data"] as? [[String: Any]] else {
+            return []
+        }
+        let normLang = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let upTag = "up:\(upstreamID)"
+        return rows.compactMap { row -> CatalogItem? in
+            guard let mid = row["id"] as? String,
+                  let attrs = row["attributes"] as? [String: Any] else { return nil }
+            let titles = attrs["title"] as? [String: String] ?? [:]
+            let title = titles[normLang] ?? titles["vi"] ?? titles["en"] ?? titles.values.first ?? ""
+            guard !title.isEmpty else { return nil }
+            let descs = attrs["description"] as? [String: String] ?? [:]
+            let synopsis = descs[normLang] ?? descs["vi"] ?? descs["en"] ?? descs.values.first
+            let rels = row["relationships"] as? [[String: Any]] ?? []
+            var coverFile: String?
+            var authorNames: [String] = []
+            var artistNames: [String] = []
+            for rel in rels {
+                let rType = rel["type"] as? String ?? ""
+                let rAttrs = rel["attributes"] as? [String: Any]
+                if rType == "cover_art", let fn = rAttrs?["fileName"] as? String {
+                    coverFile = fn
+                } else if rType == "author", let name = rAttrs?["name"] as? String, !name.isEmpty {
+                    authorNames.append(name)
+                } else if rType == "artist", let name = rAttrs?["name"] as? String, !name.isEmpty {
+                    artistNames.append(name)
+                }
+            }
+            let coverURL = coverFile.map { "https://uploads.mangadex.org/covers/\(mid)/\($0).512.jpg" }
+            let rawTags = attrs["tags"] as? [[String: Any]] ?? []
+            let genres = rawTags.compactMap { t -> String? in
+                let ta = t["attributes"] as? [String: Any]
+                let names = ta?["name"] as? [String: String] ?? [:]
+                return names[normLang] ?? names["en"] ?? names.values.first
+            }
+            let authorStr = authorNames.isEmpty ? nil : authorNames.joined(separator: ", ")
+            let artistStr = artistNames.isEmpty ? nil : artistNames.joined(separator: ", ")
+            let detailURL = "mangadex://manga/\(mid)?lang=\(normLang)&base=\(apiBase.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiBase)"
+            return CatalogItem(
+                id: "mdex-\(mid)",
+                title: title,
+                subtitle: authorStr ?? genres.prefix(2).joined(separator: " · "),
+                kind: .manga,
+                symbol: "book.pages.fill",
+                coverURL: coverURL,
+                streamURL: nil,
+                badge: "MangaDex",
+                tags: [upTag] + genres,
+                artist: artistStr,
+                seriesID: "mdex-\(mid)",
+                seriesTitle: title,
+                synopsis: synopsis,
+                year: (attrs["year"] as? Int).map(String.init),
+                status: attrs["status"] as? String,
+                author: authorStr,
+                genres: genres,
+                detailURL: detailURL,
+                workDetailURL: detailURL
+            )
         }
     }
 

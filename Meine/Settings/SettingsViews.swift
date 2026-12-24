@@ -25,6 +25,7 @@ enum SettingsRoute: Hashable {
     case toolsHub
     case backup
     case linkedStorage
+    case overlayVault
 }
 
 struct SettingsRootView: View {
@@ -157,6 +158,14 @@ struct SettingsRootView: View {
                         title: "Sao lưu",
                         detail: "Xuất & Khôi phục"
                     )
+
+                    settingsRow(
+                        route: .overlayVault,
+                        symbol: "square.and.pencil.circle.fill",
+                        title: "Kho chỉnh sửa & Chia sẻ",
+                        detail: "Máy · Cloud · Drive",
+                        subtitle: "Lưu & chia sẻ lời dịch, phụ đề, chỉnh sửa trực tiếp trên các nguồn"
+                    )
                 }
                 .meineGlassListRow()
 
@@ -261,6 +270,9 @@ struct SettingsRootView: View {
                 BackupRestoreView()
             case .linkedStorage:
                 LinkedStorageSettingsView()
+            case .overlayVault:
+                OverlayVaultView()
+                    .hidesMeineTabBar()
             }
         }
     }
@@ -5061,11 +5073,28 @@ struct AlternateAppIconsSettingsView: View {
             defer { isApplying = false }
             do {
                 try await UIApplication.shared.setAlternateIconName(icon.alternateIconName)
-                activeIconName = UIApplication.shared.alternateIconName
-                statusMessage = "Đã đổi biểu tượng thành \"\(icon.displayName)\"."
-                HapticTap.success()
-                app.showHUD("Đã đổi biểu tượng: \(icon.displayName)")
+                // Give SpringBoard / IconServices a brief settle window to reflect the active icon name
+                var settled = UIApplication.shared.alternateIconName
+                if settled != icon.alternateIconName {
+                    for _ in 0..<5 {
+                        try? await Task.sleep(nanoseconds: 90_000_000)
+                        settled = UIApplication.shared.alternateIconName
+                        if settled == icon.alternateIconName { break }
+                    }
+                }
+                activeIconName = settled
+                if settled == icon.alternateIconName {
+                    statusMessage = "Đã đổi biểu tượng thành \"\(icon.displayName)\"."
+                    errorMessage = nil
+                    HapticTap.success()
+                    app.showHUD("Đã đổi biểu tượng: \(icon.displayName)")
+                } else {
+                    statusMessage = nil
+                    errorMessage = "iOS chưa áp dụng biểu tượng \"\(icon.displayName)\". Nếu bạn cài qua công cụ ký lại (ESign/AltStore/LiveContainer), hãy thử cài lại bản mới hoặc khởi động lại màn hình chính."
+                    HapticTap.warning()
+                }
             } catch {
+                activeIconName = UIApplication.shared.alternateIconName
                 statusMessage = nil
                 errorMessage = "Không thể đổi biểu tượng: \(error.localizedDescription)"
                 HapticTap.warning()

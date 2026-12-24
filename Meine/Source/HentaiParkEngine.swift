@@ -2334,7 +2334,20 @@ enum HentaiParkUpstreamEngine {
             for (idx, ch) in rawChapters.enumerated() {
                 let chID = stringVal(ch["id"]) ?? "\(idx + 1)"
                 let chTitle = (ch["title"] as? String) ?? (ch["name"] as? String) ?? "Phần \(idx + 1)"
-                let directMedia = (ch["url"] as? String) ?? (ch["mediaUrl"] as? String) ?? (ch["streamUrl"] as? String)
+                let rawChapterURL = (ch["url"] as? String) ?? (ch["mediaUrl"] as? String) ?? (ch["streamUrl"] as? String)
+                let directMedia: String? = {
+                    guard let candidate = rawChapterURL?.trimmingCharacters(in: .whitespacesAndNewlines), !candidate.isEmpty else {
+                        return nil
+                    }
+                    let lower = candidate.lowercased()
+                    let path = URL(string: candidate)?.path.lowercased() ?? lower
+                    let isDirectMediaFile = path.hasSuffix(".m3u8") || path.hasSuffix(".mp4") || path.hasSuffix(".mkv")
+                        || path.hasSuffix(".webm") || path.hasSuffix(".ts") || path.hasSuffix(".mp3")
+                        || path.hasSuffix(".m4a") || path.hasSuffix(".flac") || path.hasSuffix(".aac")
+                        || path.hasSuffix(".ogg") || path.hasSuffix(".wav") || lower.contains("mime=video")
+                        || lower.contains("mime=audio")
+                    return isDirectMediaFile ? candidate : nil
+                }()
                 let schemeDetail: String
                 switch kind {
                 case .manga:
@@ -2830,14 +2843,23 @@ enum HentaiParkUpstreamEngine {
             guard let u = (entry["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty else {
                 return nil
             }
-            let t = ((entry["type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let rawType = (entry["type"] as? String) ?? (entry["format"] as? String) ?? ""
+            let t = rawType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return (u, t, mergeEntryHeaders(entry))
         }
 
         func registerCandidateHeaders(primaryURL: String, primaryHeaders: [String: String], otherCandidates: [VideoCandidate]) {
             let primaryHost = URL(string: primaryURL)?.host?.lowercased()
+            let sourceHost = URL(string: knownHomepage(for: key) ?? "")?.host?.lowercased()
+            let parentBlocked = sourceHost.map { MeineNetworkRoutingManager.shared.shouldRouteHostThroughProxy($0) } ?? false
+            if parentBlocked, let primaryHost {
+                MeineNetworkRoutingManager.shared.registerRuntimeBlockedHost(primaryHost)
+            }
             for other in otherCandidates {
                 let otherHost = URL(string: other.url)?.host?.lowercased()
+                if parentBlocked, let otherHost {
+                    MeineNetworkRoutingManager.shared.registerRuntimeBlockedHost(otherHost)
+                }
                 if let primaryHost, let otherHost, otherHost == primaryHost {
                     continue
                 }
@@ -2856,6 +2878,7 @@ enum HentaiParkUpstreamEngine {
                     candPath.contains(".m3u8")
                     || candPath.contains(".mp4")
                     || cand.type == "hls"
+                    || cand.type == "m3u8"
                     || cand.type == "mp4"
                     || cand.url.lowercased().contains("mime=video")
                 )

@@ -7413,7 +7413,9 @@ struct CinemaPlayerView: View {
                 playable = extractedURL
                 cachedResolvedPlayURLItemID = targetID
                 cachedResolvedPlayURL = extractedURL
-            } else if let raw = target.streamURL, !raw.isEmpty, let preferred = MediaLocator.url(for: raw) {
+            } else if let raw = target.streamURL, !raw.isEmpty,
+                      !(target.detailURL?.hasPrefix("hentaipark://video|") == true && !raw.lowercased().contains(".m3u8") && !raw.lowercased().contains(".mp4") && !raw.lowercased().contains(".mkv") && !raw.lowercased().hasPrefix("file://")),
+                      let preferred = MediaLocator.url(for: raw) {
                 let mirrors = target.mirrors.compactMap(MediaLocator.url)
                 if targetIsLive || CloudDriveResolver.isDeferredCloudURL(preferred) || DrivePublicResolver.isGoogleDriveDownloadURL(preferred) {
                     playable = preferred
@@ -8232,7 +8234,7 @@ struct CinemaPlayerView: View {
                     return
                 }
                 effectiveURL = vlcPrep.url
-            } else if targetIsLive
+            } else if (targetIsLive || (!isHLS && MeineNetworkRoutingManager.shared.requiresInProcessMediaProxy(for: playable)))
                 && !isAbyssStream
                 && !usingDriveFastStream
                 && !MeineHLSResourceLoader.isCustomHLSScheme(playable)
@@ -13284,6 +13286,11 @@ final class CinemaPlaybackHost: ObservableObject {
             let targetVLCURL = (!isCustomLoaderScheme && headerLookupURL != url) ? url : vlcResolved.url
             let media = VLCMedia(url: targetVLCURL)
             for opt in vlcResolved.options { media?.addOption(opt) }
+            if targetVLCURL.host != "127.0.0.1" {
+                for opt in MeineNetworkRoutingManager.shared.vlcProxyOptions(for: targetVLCURL) {
+                    media?.addOption(opt)
+                }
+            }
             if isLive {
                 // Escalate live jitter buffer only on reconnects (800ms -> 1800ms -> 2500ms) for snappy first zapping!
                 let liveCacheMs = liveReconnectAttempt == 0 ? 800 : (liveReconnectAttempt == 1 ? 1800 : 2500)

@@ -736,10 +736,12 @@ enum MangaBalloonSegmenter {
             let bboxToOcr = Double(bboxArea) / Double(ocrArea)
             let scaleFactor = max(0.75, min(1.5, Double(bw) / 768.0))
             let domLum = 0.299 * dom.r + 0.587 * dom.g + 0.114 * dom.b
-            let isCleanLightBalloonInterior = (domLum >= 0.78 && filledSolidity >= 0.52 && fillToOcr >= 1.18)
+            // Only exempt genuinely roomy white speech balloons (wide margin & generous area ratio),
+            // NEVER thin white halos hugging floating text over dark/busy artwork!
+            let isCleanLightBalloonInterior = (domLum >= 0.80 && filledSolidity >= 0.62 && fillToOcr >= 1.55 && avgMargin > 8.0 * scaleFactor)
             let hugsOCR = !isCleanLightBalloonInterior
-                && ((avgMargin <= 5.5 * scaleFactor)
-                    || (fillToOcr < 1.25 && avgMargin <= 7.5 * scaleFactor))
+                && ((avgMargin <= 6.5 * scaleFactor)
+                    || (fillToOcr < 1.38 && avgMargin <= 8.5 * scaleFactor))
             if hugsOCR {
                 let innerRing = max(5, Int((6.0 * scaleFactor).rounded()))
                 let outerRing = max(innerRing + 4, Int((12.0 * scaleFactor).rounded()))
@@ -986,9 +988,19 @@ enum MangaBubbleClusterer {
                 let bSeg = (j < segLabels.count) ? segLabels[j] : nil
                 let bComp = bSeg?.componentID
 
-                // Exact Balloon Component Match: blocks sharing one enclosed speech balloon merge automatically!
+                // Exact Balloon Component Match: blocks sharing one enclosed speech balloon merge automatically,
+                // EXCEPT when a dark ink border separates two touching double-bubbles across a non-trivial gap!
                 if let cA = aComp, let cB = bComp {
                     if cA == cB {
+                        let compHGap = max(0, max(a.minX - b.maxX, b.minX - a.maxX))
+                        let compVGap = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
+                        let compDist = hypot(compHGap, compVGap)
+                        let refLinePx = max(min(a.height, b.height), imgW * 0.015)
+                        if compDist > refLinePx * 0.70,
+                           let buf = buffer,
+                           buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize) {
+                            continue
+                        }
                         let merged = clusterBounds[find(i)].union(clusterBounds[find(j)])
                         if merged.width <= imgW * 0.78 && merged.height <= imgW * 1.15 {
                             union(i, j)
@@ -1027,7 +1039,7 @@ enum MangaBubbleClusterer {
                         let looksLikeTinyHalo = enclosedBounds.map { eb in
                             let ebArea = max(1e-7, eb.width * eb.height)
                             let sArea = max(1e-7, segNorm.width * segNorm.height)
-                            return (ebArea / sArea) < 1.65
+                            return (ebArea / sArea) < 2.25
                         } ?? false
                         let vGapPre = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
                         let xOvPre = max(0, min(a.maxX, b.maxX) - max(a.minX, b.minX))
@@ -1035,7 +1047,7 @@ enum MangaBubbleClusterer {
                         let hrPre = max(a.height, 1.0) / max(b.height, 1.0)
                         if looksLikeTinyHalo
                             && (!aVert && !bVert)
-                            && vGapPre <= refHPre * 1.15
+                            && vGapPre <= refHPre * 1.35
                             && xOvPre > 0
                             && hrPre >= 0.58 && hrPre <= 1.72 {
                             allowHaloFloatBridge = true
@@ -1101,11 +1113,11 @@ enum MangaBubbleClusterer {
                     && yOverlap >= min(a.height, b.height) * 0.40
 
                 if stackMatch || sameLineMatch || verticalColumnMatch || verticalContinuationMatch || orphanBridgeMatch || furiganaLink {
-                    // Never skip dark-barrier check when bridging a wide horizontal gap (prevents merging left & right bubbles across a character's face!)
+                    // Only bypass dark-barrier check on tightly stacked adjacent lines of the same floating paragraph
                     let skipBarrierForTightFloating = floatingStackMatch
-                        && hGap <= refLineH * 0.35
-                        && vGap <= refLineH * 1.25
-                        && (xOverlap >= min(a.width, b.width) * 0.25 || vGap <= refLineH * 0.75)
+                        && hGap == 0
+                        && vGap <= refLineH * 0.48
+                        && xOverlap >= min(a.width, b.width) * 0.45
                     if !furiganaLink && !skipBarrierForTightFloating,
                        let buf = buffer,
                        buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize) {
@@ -2526,8 +2538,6 @@ enum MangaBubbleColorSampler {
             shape = .roundedRect
         } else if cluster.relativeScale >= 1.40 && leakedRatio < 0.25 && fillRatio < 0.66 {
             shape = .spiky
-        } else if fillRatio >= 0.54 && fillRatio < 0.70 && leakedRatio < 0.16 {
-            shape = .cloud
         } else {
             shape = .oval
         }
@@ -2810,20 +2820,28 @@ enum MangaBubbleStyleClassifier {
         let trans = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowerOrig = orig.lowercased()
 
-        // Skip scanlation watermarks / URLs / isolated noise / meaningless interjections (mm, uog, hmm, aaaa, agh, ahh, hh...) / AI SKIP
+        // Skip scanlation watermarks / URLs / isolated noise / meaningless floating interjections (mm, uog, hmm, aaaa, agh, ahh...) / AI SKIP
+        let skipInterjection = (shape == .floating || orig.count <= 4)
+            && MangaDialogueDetectorV2.isMeaninglessVocalizationOrInterjection(orig)
         if lowerOrig.contains("http://") || lowerOrig.contains("https://") || lowerOrig.contains(".com")
             || lowerOrig.contains(".net") || lowerOrig.contains("discord.gg") || lowerOrig.contains("truyenvn")
             || trans.uppercased() == "SKIP" || trans == "[SKIP]" || trans.isEmpty
-            || MangaDialogueDetectorV2.isMeaninglessVocalizationOrInterjection(orig) {
+            || skipInterjection {
             return ClassifiedStyle(role: .sfx, emphasis: .normal, alignment: .center, outline: .none, skipOverlay: true)
         }
 
-        // System / RPG / Game status box
+        // System / RPG / Game status box (strict word-boundary tokens ONLY — never substring-match "exp" inside "expected" or casual "thông báo"!)
         let isBracketed = (orig.hasPrefix("[") && orig.hasSuffix("]"))
             || (orig.hasPrefix("【") && orig.hasSuffix("】"))
             || (orig.hasPrefix("<") && orig.hasSuffix(">"))
-        let systemTokens = ["lv.", "lvl", "hp:", "mp:", "exp", "atk", "skill", "status", "hệ thống", "thông báo", "nhiệm vụ", "cấp độ", "kỹ năng"]
-        if isBracketed || systemTokens.contains(where: { lowerOrig.contains($0) || trans.lowercased().contains($0) }) {
+        let isRPGStatPattern = lowerOrig.range(
+            of: #"(?:^|[\s\[\(【<])(?:lv\.?\s*\d|lvl\.?\s*\d|hp\s*[:/]|mp\s*[:/]|exp\s*[:/+]|atk\s*[:/+]|def\s*[:/+]|str\s*[:/+]|agi\s*[:/+]|int\s*[:/+]|skill\s*:|status\s*:|quest\s*:)"#,
+            options: .regularExpression
+        ) != nil
+        let lowerTrans = trans.lowercased()
+        let isVNSystemHeader = lowerTrans.hasPrefix("[hệ thống") || lowerTrans.hasPrefix("[thông báo") || lowerTrans.hasPrefix("[nhiệm vụ")
+            || lowerTrans.range(of: #"(?:^|[\s\[\(])(?:hp\s*[:/]|mp\s*[:/]|exp\s*[:/+]|cấp\s*độ\s*[:\d]|lực\s*chiến\s*:)"#, options: .regularExpression) != nil
+        if isBracketed || isRPGStatPattern || isVNSystemHeader {
             return ClassifiedStyle(
                 role: .system,
                 emphasis: .bold,
@@ -4064,7 +4082,25 @@ actor MangaBubbleTranslationEngine {
                             relativeScale: item.cluster.relativeScale
                         )
                     if styled.skipOverlay || aiRoleByOrigIdx[idx] == .sfx || fixedTrans.uppercased() == "SKIP" { continue }
-                    let finalRole: MangaFontRole = aiRoleByOrigIdx[idx] ?? styled.role
+                    let reconciled: MangaBubbleStyleClassifier.ClassifiedStyle = {
+                        if let aiRole = aiRoleByOrigIdx[idx] {
+                            return MangaBubbleStyleClassifier.reconcileAIRole(
+                                aiRole: aiRole,
+                                aiEmphasis: aiRole == .dialogue ? .normal : styled.emphasis,
+                                aiOutline: (aiRole == .dialogue && item.appearance.shape != .floating) ? .none : styled.outline,
+                                aiAlignment: styled.alignment,
+                                originalText: item.cluster.text,
+                                translatedText: fixedTrans,
+                                shape: item.appearance.shape,
+                                bgLuminance: bgLum,
+                                bgConfidence: item.appearance.confidence,
+                                relativeScale: item.cluster.relativeScale
+                            )
+                        }
+                        return styled
+                    }()
+                    if reconciled.skipOverlay || reconciled.role == .sfx { continue }
+                    let finalRole: MangaFontRole = reconciled.role
                     let resolvedFontID: String? = {
                         if let fid = aiFontByOrigIdx[idx], validCustomFontIDs.contains(fid) {
                             return fid
@@ -4072,13 +4108,10 @@ actor MangaBubbleTranslationEngine {
                         return nil
                     }()
                     let finalEmphasis: MangaTextEmphasis = {
-                        if finalRole == .shout && styled.emphasis == .normal { return .bold }
-                        if aiRoleByOrigIdx[idx] == .dialogue { return .normal }
-                        return styled.emphasis
+                        if finalRole == .shout && reconciled.emphasis == .normal { return .bold }
+                        return reconciled.emphasis
                     }()
-                    let finalOutline: MangaOutlineStyle = (aiRoleByOrigIdx[idx] == .dialogue && item.appearance.shape != .floating)
-                        ? .none
-                        : styled.outline
+                    let finalOutline: MangaOutlineStyle = reconciled.outline
                     // Never save Google-fallback translations under backend = aiGateway!
                     if cachedStrings[idx] == nil
                         && !googleFallbackIndices.contains(idx)
@@ -4092,7 +4125,7 @@ actor MangaBubbleTranslationEngine {
                                 translated: fixedTrans,
                                 role: finalRole,
                                 emphasis: finalEmphasis,
-                                alignment: styled.alignment,
+                                alignment: reconciled.alignment,
                                 outline: finalOutline
                             )
                         ))
@@ -4104,7 +4137,7 @@ actor MangaBubbleTranslationEngine {
                         role: finalRole,
                         customFontID: resolvedFontID,
                         emphasis: finalEmphasis,
-                        alignment: styled.alignment,
+                        alignment: reconciled.alignment,
                         outline: finalOutline
                     ))
                 }
@@ -4168,26 +4201,35 @@ actor MangaBubbleTranslationEngine {
         do {
             let result = try await bubblesTask.value
             inFlight.removeValue(forKey: key)
-            storeMemory(result, for: key)
-            let newPairs = result.filter { $0.role != .sfx }.map { ($0.originalText, $0.translatedText) }
-            if !newPairs.isEmpty {
-                var history = recentSeriesPairs[seriesKey] ?? []
-                history.append(contentsOf: newPairs)
-                if history.count > 8 {
-                    history.removeFirst(history.count - 8)
+            let nonTrivial = result.filter { $0.role != .sfx && $0.originalText.count >= 4 }
+            let untranslatedCount = nonTrivial.filter {
+                $0.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(
+                    $0.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                ) == .orderedSame
+            }.count
+            let isLikelyUntranslatedFallback = !nonTrivial.isEmpty && untranslatedCount * 2 > nonTrivial.count
+            if !isLikelyUntranslatedFallback {
+                storeMemory(result, for: key)
+                let newPairs = result.filter { $0.role != .sfx }.map { ($0.originalText, $0.translatedText) }
+                if !newPairs.isEmpty {
+                    var history = recentSeriesPairs[seriesKey] ?? []
+                    history.append(contentsOf: newPairs)
+                    if history.count > 8 {
+                        history.removeFirst(history.count - 8)
+                    }
+                    recentSeriesPairs[seriesKey] = history
                 }
-                recentSeriesPairs[seriesKey] = history
-            }
-            diskWriteCount &+= 1
-            let shouldTrim = (diskWriteCount % 16 == 0)
-            let file = cacheRoot.appendingPathComponent("\(key).json")
-            let rootCopy = cacheRoot
-            Task.detached(priority: .utility) {
-                if let encoded = try? JSONEncoder().encode(result) {
-                    try? encoded.write(to: file, options: .atomic)
-                }
-                if shouldTrim {
-                    Self.trimDiskCacheOffActor(at: rootCopy, maxBytes: 40 * 1024 * 1024)
+                diskWriteCount &+= 1
+                let shouldTrim = (diskWriteCount % 16 == 0)
+                let file = cacheRoot.appendingPathComponent("\(key).json")
+                let rootCopy = cacheRoot
+                Task.detached(priority: .utility) {
+                    if let encoded = try? JSONEncoder().encode(result) {
+                        try? encoded.write(to: file, options: .atomic)
+                    }
+                    if shouldTrim {
+                        Self.trimDiskCacheOffActor(at: rootCopy, maxBytes: 40 * 1024 * 1024)
+                    }
                 }
             }
             return result
@@ -4430,14 +4472,31 @@ actor MangaBubbleTranslationEngine {
                         bgConfidence: wb.appearance.confidence,
                         relativeScale: wb.cluster.relativeScale
                     )
-                let role: MangaFontRole = tagged?.role ?? styled.role
+                let reconciled: MangaBubbleStyleClassifier.ClassifiedStyle = {
+                    if let aiRole = tagged?.role {
+                        return MangaBubbleStyleClassifier.reconcileAIRole(
+                            aiRole: aiRole,
+                            aiEmphasis: aiRole == .dialogue ? .normal : styled.emphasis,
+                            aiOutline: (aiRole == .dialogue && wb.appearance.shape != .floating) ? .none : styled.outline,
+                            aiAlignment: styled.alignment,
+                            originalText: wb.cluster.text,
+                            translatedText: fixedTrans,
+                            shape: wb.appearance.shape,
+                            bgLuminance: bgLum,
+                            bgConfidence: wb.appearance.confidence,
+                            relativeScale: wb.cluster.relativeScale
+                        )
+                    }
+                    return styled
+                }()
+                let role: MangaFontRole = reconciled.role
                 let resolvedFontID: String? = {
                     if let fid = tagged?.customFontID, validCustomFontIDs.contains(fid) {
                         return fid
                     }
                     return nil
                 }()
-                let finalEmphasis: MangaTextEmphasis = (role == .shout && styled.emphasis == .normal) ? .bold : styled.emphasis
+                let finalEmphasis: MangaTextEmphasis = (role == .shout && reconciled.emphasis == .normal) ? .bold : reconciled.emphasis
                 // Never persist Google-fallback translations under backend = aiGateway!
                 if tagged != nil && !rawTrans.isEmpty && rawTrans != wb.cluster.text && wb.cluster.text.count <= 96 {
                     storyPairs.append((wb.cluster.text, fixedTrans))
@@ -4447,12 +4506,12 @@ actor MangaBubbleTranslationEngine {
                             translated: fixedTrans,
                             role: role,
                             emphasis: finalEmphasis,
-                            alignment: styled.alignment,
-                            outline: styled.outline
+                            alignment: reconciled.alignment,
+                            outline: reconciled.outline
                         )
                     ))
                 }
-                let shouldSkip = styled.skipOverlay || role == .sfx || fixedTrans.uppercased() == "SKIP"
+                let shouldSkip = reconciled.skipOverlay || role == .sfx || fixedTrans.uppercased() == "SKIP"
                 waveOut.append(TurboWaveItemResult(
                     pageArrayIdx: wb.pageArrayIdx,
                     bubbleIdx: wb.bubbleIdx,
@@ -4461,8 +4520,8 @@ actor MangaBubbleTranslationEngine {
                         role: role,
                         customFontID: resolvedFontID,
                         emphasis: finalEmphasis,
-                        alignment: styled.alignment,
-                        outline: styled.outline,
+                        alignment: reconciled.alignment,
+                        outline: reconciled.outline,
                         skipOverlay: shouldSkip
                     )
                 ))
@@ -4981,8 +5040,17 @@ actor MangaBubbleTranslationEngine {
                 }
             }
 
-            storeMemory(finalBubbles, for: pending.cacheKey)
-            pendingDiskSaves.append((cacheRoot.appendingPathComponent("\(pending.cacheKey).json"), finalBubbles))
+            let nonTrivial = finalBubbles.filter { $0.role != .sfx && $0.originalText.count >= 4 }
+            let untranslatedCount = nonTrivial.filter {
+                $0.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(
+                    $0.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                ) == .orderedSame
+            }.count
+            let isLikelyUntranslatedFallback = !nonTrivial.isEmpty && untranslatedCount * 2 > nonTrivial.count
+            if !isLikelyUntranslatedFallback {
+                storeMemory(finalBubbles, for: pending.cacheKey)
+                pendingDiskSaves.append((cacheRoot.appendingPathComponent("\(pending.cacheKey).json"), finalBubbles))
+            }
             completedPages += 1
             onProgress(MangaTurboBatchProgress(
                 completedPages: completedPages,
@@ -5069,7 +5137,7 @@ actor MangaBubbleTranslationEngine {
         contextDigest: String = "none"
     ) -> String {
         let ocrMode = MangaOCREngineMode.current.rawValue
-        return StableHash.sha256Hex(of: "mb15|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(ocrMode)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
+        return StableHash.sha256Hex(of: "mb16|\(pageKey)|\(targetLang)|\(backend.rawValue)|\(ocrSpeed.rawValue)|\(ocrMode)|\(sourceLanguage.rawValue)|\(autoCrop ? 1 : 0)|\(modelID)|\(contextDigest)")
     }
 
     /// Detects the dominant manga script (Japanese/Korean/Chinese/Latin/Russian) from OCR blocks to lock single-script Vision OCR on subsequent pages.
@@ -5526,8 +5594,14 @@ struct MangaBubbleOverlayView: View {
         pageBaseFont: CGFloat,
         clusterStyle: MangaCoreTextTypesetterV2.ClusterUniformStyle? = nil
     ) -> some View {
-        let resolvedFont = resolveFontRecord(for: bubble)
-        let psName = resolvedFont?.postScriptName
+        let resolvedFont: CustomFontRecord? = {
+            if let unifiedPS = clusterStyle?.unifiedPostScriptName, !unifiedPS.isEmpty,
+               let hit = lookupFontRecord(psName: unifiedPS) {
+                return hit
+            }
+            return resolveFontRecord(for: bubble)
+        }()
+        let psName = clusterStyle?.unifiedPostScriptName ?? resolvedFont?.postScriptName
         let bgLum = RelativeLuminance.value(r: bubble.bgR, g: bubble.bgG, b: bubble.bgB)
         let isCleanLightSurface = (bgLum >= 0.72 && bubble.bgConfidence >= 0.55)
         let isFloating = ((bubble.shape == .floating) || (bubble.isEnclosedBalloon == false)) && !isCleanLightSurface
@@ -5537,24 +5611,38 @@ struct MangaBubbleOverlayView: View {
             role: bubble.role,
             isEnclosedBalloon: (bubble.isEnclosedBalloon ?? false) || isCleanLightSurface
         )
-        let isFloatingDisplay = isFloating && (clusterStyle?.unifiedFloatingAllCaps ?? (sig == .floatingDisplay))
+        let isFloatingDisplay = isFloating && (bubble.role == .shout) && (clusterStyle?.unifiedFloatingAllCaps ?? (sig == .floatingDisplay))
         let isAllCaps = (resolvedFont?.isAllCapsOnly ?? false) || isFloatingDisplay
         let effectiveEmphasis: MangaTextEmphasis = {
             if isFloatingDisplay { return .boldUppercase }
             return bubble.emphasis
         }()
 
-        // Strict In-Place Overlay ("ĐÈ LÊN"): anchor text directly over the original OCR box (`ocrRect`)
-        // with zero optical-center drift, expanding only within the wall-clipped `textRect` interior when needed.
+        // Strict 99%-Fidelity Placement:
+        // - Floating text locks strictly to `bubble.ocrRect` size and center (zero drift over artwork!).
+        // - Enclosed speech balloons fit inside `bubble.textRect` centered at `textRect.mid` (with subtle optical
+        //   center pull clamped strictly inside `textRect` so text NEVER shifts outside curved/oval walls!).
         let anchorRect: CGRect = isFloating ? bubble.ocrRect : bubble.textRect
         let textW = max(28, anchorRect.width * w)
         let textH = max(16, anchorRect.height * h)
-        let targetMidX: CGFloat = isFloating
-            ? bubble.ocrRect.midX
-            : (bubble.ocrRect.midX * 0.85 + bubble.textRect.midX * 0.15)
-        let targetMidY: CGFloat = isFloating
-            ? bubble.ocrRect.midY
-            : (bubble.ocrRect.midY * 0.85 + bubble.textRect.midY * 0.15)
+        let targetMidX: CGFloat = {
+            if isFloating { return bubble.ocrRect.midX }
+            if let ocx = bubble.opticalCenterX {
+                let raw = CGFloat(ocx) * 0.35 + bubble.textRect.midX * 0.65
+                let slack = bubble.textRect.width * 0.08
+                return min(max(raw, bubble.textRect.midX - slack), bubble.textRect.midX + slack)
+            }
+            return bubble.textRect.midX
+        }()
+        let targetMidY: CGFloat = {
+            if isFloating { return bubble.ocrRect.midY }
+            if let ocy = bubble.opticalCenterY {
+                let raw = CGFloat(ocy) * 0.35 + bubble.textRect.midY * 0.65
+                let slack = bubble.textRect.height * 0.08
+                return min(max(raw, bubble.textRect.midY - slack), bubble.textRect.midY + slack)
+            }
+            return bubble.textRect.midY
+        }()
         let textCenterX = min(max(textW * 0.5, targetMidX * w), max(textW * 0.5, w - textW * 0.5))
         let textCenterY = min(max(textH * 0.5, targetMidY * h), max(textH * 0.5, h - textH * 0.5))
 
@@ -5587,7 +5675,7 @@ struct MangaBubbleOverlayView: View {
             outlineStyle: effectiveOutline,
             shape: isFloating ? .floating : bubble.shape,
             targetFontSize: desiredPt,
-            maxBoxSize: CGSize(width: max(32, w - 8), height: max(18, h - 8)),
+            maxBoxSize: CGSize(width: textW, height: textH),
             lockedFontSize: clusterStyle?.lockedFontSize
         )
         .position(x: textCenterX, y: textCenterY)

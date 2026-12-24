@@ -1638,9 +1638,25 @@ struct LyricsEditorSheet: View {
             try UserSavedLyricsStore.save(editorText, trackID: trackID, trackURL: localAudioURL)
             let parsed = LyricParser.parseWithMode(editorText)
             onApplyLyrics(editorText, parsed)
+            let parts = trackID.components(separatedBy: "::")
+            let sid = parts.count >= 2 ? parts[0] : "local"
+            let iid = parts.count >= 2 ? parts.dropFirst().joined(separator: "::") : trackID
+            let titleCopy = trackTitle
+            let artistCopy = trackArtist
+            let textCopy = editorText
+            Task.detached(priority: .utility) {
+                _ = try? await PersonalOverlayVault.shared.savePersonalEdit(
+                    kind: .lyrics,
+                    sourceID: sid,
+                    itemID: iid,
+                    displayTitle: titleCopy,
+                    creatorName: artistCopy,
+                    textPayload: textCopy
+                )
+            }
             HapticTap.success()
-            showStatus("Đã lưu và áp dụng ngay (\(parsed.lines.count) dòng · \(parsed.syncMode.label)).")
-            app.showHUD("Đã cập nhật lời bài hát")
+            showStatus("Đã lưu vào Kho chỉnh sửa cá nhân (\(parsed.lines.count) dòng · \(parsed.syncMode.label)).")
+            app.showHUD("Đã lưu lời vào Kho cá nhân")
         } catch {
             showError("Không thể lưu lời: \(error.localizedDescription)")
         }
@@ -1671,6 +1687,17 @@ struct LyricsEditorSheet: View {
         do {
             let container = try await AudioEmbeddedLyricsWriter.embedLyricsAsync(editorText, into: localAudioURL)
             try? UserSavedLyricsStore.save(editorText, trackID: trackID, trackURL: localAudioURL)
+            let parts = trackID.components(separatedBy: "::")
+            let sid = parts.count >= 2 ? parts[0] : "local"
+            let iid = parts.count >= 2 ? parts.dropFirst().joined(separator: "::") : trackID
+            _ = try? await PersonalOverlayVault.shared.savePersonalEdit(
+                kind: .lyrics,
+                sourceID: sid,
+                itemID: iid,
+                displayTitle: trackTitle,
+                creatorName: trackArtist,
+                textPayload: editorText
+            )
             let parsed = LyricParser.parseWithMode(editorText)
             onApplyLyrics(editorText, parsed)
             HapticTap.success()

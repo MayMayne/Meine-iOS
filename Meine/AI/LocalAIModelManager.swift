@@ -181,12 +181,13 @@ enum LocalAIModelCatalog {
     static let voicePacksRawFallbackBaseURL = "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/sources/ai-voices"
     static let voicePacksReleaseBaseURL = "https://github.com/MayMayne/Meine-iOS/releases/download/meine-tts-voices-v7"
 
-    /// Strictly on-demand downloadable standalone neural TTS voice models hosted outside the IPA (Giọng Meine).
+    /// Strictly on-demand downloadable Studio v8 24kHz Flow-Matching voices (Giọng Meine: Nắng · Mưa · Cầu Vồng).
+    /// Shares ONE crystal-clear 24kHz VieNeu-TTS v3 Nano neural core on disk so each voice pack is < 1 MB and 100% free of Piper mud/buzz!
     static let downloadableVoicePacks: [LocalAIVoicePack] = [
         LocalAIVoicePack(
             id: "voice-tiktok-vi",
             displayName: "Nắng",
-            subtitle: "Studio v7 · Nữ trong trẻo kể chuyện · Offline",
+            subtitle: "Studio v8 · 24kHz · Nữ trong trẻo truyền cảm",
             language: "vi",
             gender: "female",
             refText: "Mỗi ngày một vấn đề nghị luận. Hôm nay nói về nỗ lực.",
@@ -194,15 +195,15 @@ enum LocalAIModelCatalog {
             previewAudioURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/preview.wav",
             metadataURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/voice.json",
             vieneuVoiceURL: "\(voicePacksCDNBaseURL)/voice-tiktok-vi/vieneu_voice.json",
-            onnxModelURL: "\(voicePacksReleaseBaseURL)/meine_nang.onnx",
-            onnxConfigURL: "\(voicePacksReleaseBaseURL)/meine_nang.onnx.json",
-            totalKB: 62_450,
+            onnxModelURL: nil,
+            onnxConfigURL: nil,
+            totalKB: 820,
             isUserImported: false
         ),
         LocalAIVoicePack(
             id: "voice-nomadland-vi",
             displayName: "Mưa",
-            subtitle: "Studio v7 · Nữ trầm ấm truyền cảm · Offline",
+            subtitle: "Studio v8 · 24kHz · Nữ trầm ấm sâu lắng",
             language: "vi",
             gender: "female",
             refText: "Có ai đó đã từng nói rằng cuộc đời của con người là những cuộc hành trình.",
@@ -210,15 +211,15 @@ enum LocalAIModelCatalog {
             previewAudioURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/preview.wav",
             metadataURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/voice.json",
             vieneuVoiceURL: "\(voicePacksCDNBaseURL)/voice-nomadland-vi/vieneu_voice.json",
-            onnxModelURL: "\(voicePacksReleaseBaseURL)/meine_mua.onnx",
-            onnxConfigURL: "\(voicePacksReleaseBaseURL)/meine_mua.onnx.json",
-            totalKB: 62_450,
+            onnxModelURL: nil,
+            onnxConfigURL: nil,
+            totalKB: 820,
             isUserImported: false
         ),
         LocalAIVoicePack(
             id: "voice-ducisreal-vi",
-            displayName: "ducisreal",
-            subtitle: "Studio v7 · Nam trầm ấm podcast kể chuyện · Offline",
+            displayName: "Cầu Vồng",
+            subtitle: "Studio v8 · 24kHz · Nam trầm ấm kể chuyện",
             language: "vi",
             gender: "male",
             refText: "Cậu lái chiếc xe hơi quen thuộc đến trường, trong sự háo hức, pha lẫn chút hồi hộp.",
@@ -226,9 +227,9 @@ enum LocalAIModelCatalog {
             previewAudioURL: "\(voicePacksCDNBaseURL)/voice-ducisreal-vi/preview.wav",
             metadataURL: "\(voicePacksCDNBaseURL)/voice-ducisreal-vi/voice.json",
             vieneuVoiceURL: "\(voicePacksCDNBaseURL)/voice-ducisreal-vi/vieneu_voice.json",
-            onnxModelURL: "\(voicePacksReleaseBaseURL)/meine_ducisreal.onnx",
-            onnxConfigURL: "\(voicePacksReleaseBaseURL)/meine_ducisreal.onnx.json",
-            totalKB: 62_450,
+            onnxModelURL: nil,
+            onnxConfigURL: nil,
+            totalKB: 820,
             isUserImported: false
         )
     ]
@@ -560,7 +561,9 @@ enum LocalAIModelCatalog {
         if folded == "mua" || folded == "giong mua" || folded == "voice-nomadland-vi" {
             return "voice-nomadland-vi"
         }
-        if folded == "ducisreal" || folded == "duc" || folded == "ductherealest" || folded == "giong ducisreal" || folded == "voice-ducisreal-vi" {
+        if folded == "cau vong" || folded == "cauvong" || folded == "giong cau vong"
+            || folded == "ducisreal" || folded == "duc" || folded == "ductherealest"
+            || folded == "giong ducisreal" || folded == "voice-ducisreal-vi" {
             return "voice-ducisreal-vi"
         }
         let candidates = downloadableVoicePacks + extraPacks
@@ -796,8 +799,8 @@ final class LocalAIModelManager: ObservableObject {
         customVoicePacksRootURL.appendingPathComponent(voiceID, isDirectory: true)
     }
 
-    nonisolated static let standaloneVoiceModelVersion = "v7-podcast"
-    nonisolated static let vieneuVoiceEmbeddingVersion = "v3-kaldi"
+    nonisolated static let standaloneVoiceModelVersion = "v8-studio-24k"
+    nonisolated static let vieneuVoiceEmbeddingVersion = "v8-studio-24k"
 
     nonisolated static func voicePackStandaloneONNXPaths(for voiceID: String) -> (onnx: URL, json: URL) {
         let dir = voicePackDirectory(for: voiceID)
@@ -819,7 +822,6 @@ final class LocalAIModelManager: ObservableObject {
               onnxSize > 10_000_000, jsonSize > 256 else {
             return false
         }
-        // Automatically invalidate legacy v1-v6 checkpoints on built-in Nắng/Mưa/ducisreal packs so clients upgrade seamlessly to Studio v7 Podcast.
         let isBuiltInStandalone = LocalAIModelCatalog.downloadableVoicePacks.contains(where: { $0.id == voiceID && $0.isStandaloneNeuralModel })
         if isBuiltInStandalone {
             if let marker = try? String(contentsOf: voicePackModelVersionURL(for: voiceID), encoding: .utf8)
@@ -828,12 +830,30 @@ final class LocalAIModelManager: ObservableObject {
                 return true
             }
             if let cfgText = try? String(contentsOf: paths.json, encoding: .utf8),
-               cfgText.contains("v7-podcast") {
+               cfgText.contains(standaloneVoiceModelVersion) {
                 return true
             }
             return false
         }
         return true
+    }
+
+    /// Thread-safe on-disk completeness check for any catalog ONNX model pack (e.g. `vieneu-tts-v3-nano`).
+    nonisolated static func isPackInstalledOnDisk(_ packID: String) -> Bool {
+        guard let pack = LocalAIModelCatalog.allPacks.first(where: { $0.id == packID }) else {
+            return false
+        }
+        let fm = FileManager.default
+        let dir = packDirectory(for: pack.id)
+        return pack.files.allSatisfy { file in
+            if pack.id == "pp-ocrv6-onnx" && file.relativePath == "inference.yml" {
+                return true
+            }
+            let fURL = dir.appendingPathComponent(file.relativePath)
+            guard let attrs = try? fm.attributesOfItem(atPath: fURL.path),
+                  let sz = (attrs[.size] as? NSNumber)?.int64Value else { return false }
+            return sz >= minimumValidBytes(for: fURL)
+        }
     }
 
     /// Returns on-disk standalone Piper VITS ONNX model paths (`model.onnx` + `model.onnx.json`) for a Giọng Meine pack,
@@ -882,7 +902,7 @@ final class LocalAIModelManager: ObservableObject {
     }
 
     /// Ensures the real neural `vieneu_voice.json` (`speaker_emb` [192] + `style` [50, 256]) exists on disk for a Giọng Meine pack,
-    /// transparently upgrading missing or legacy v1 embeddings to multi-clip denoised v2 embeddings (~107 KB).
+    /// transparently upgrading missing or legacy embeddings to Studio v8 24kHz embeddings.
     nonisolated static func ensureVieNeuEmbeddingIfAvailable(for pack: LocalAIVoicePack) async -> URL? {
         let isBuiltIn = LocalAIModelCatalog.downloadableVoicePacks.contains(where: { $0.id == pack.id })
         if let existing = voicePackVieNeuEmbeddingURL(for: pack.id) {
@@ -908,6 +928,7 @@ final class LocalAIModelManager: ObservableObject {
                 try? FileManager.default.removeItem(at: dest)
             }
             try FileManager.default.moveItem(at: tmpURL, to: dest)
+            await LocalONNXRuntimeBridge.shared.invalidateVieNeuVoiceCache(voicePackID: pack.id)
             return voicePackVieNeuEmbeddingURL(for: pack.id)
         } catch {
             return voicePackVieNeuEmbeddingURL(for: pack.id)
@@ -969,9 +990,20 @@ final class LocalAIModelManager: ObservableObject {
               metaSize >= 16 else {
             return false
         }
-        if let builtIn = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == voiceID }),
-           builtIn.isStandaloneNeuralModel {
-            return isVoicePackStandaloneONNXInstalledOnDisk(voiceID)
+        if let builtIn = LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == voiceID }) {
+            if builtIn.isStandaloneNeuralModel {
+                return isVoicePackStandaloneONNXInstalledOnDisk(voiceID)
+            }
+            if !(builtIn.vieneuVoiceURL ?? "").isEmpty {
+                // Studio v8 24kHz Flow-Matching voices require both the v8-studio-24k embedding AND the shared VieNeu-TTS v3 Nano core.
+                // Any legacy v1-v7 Piper checkpoint without the v8 24kHz embedding+core cleanly surfaces "Tải" to upgrade!
+                guard let embURL = voicePackVieNeuEmbeddingURL(for: voiceID),
+                      let embText = try? String(contentsOf: embURL, encoding: .utf8),
+                      embText.contains(vieneuVoiceEmbeddingVersion) else {
+                    return false
+                }
+                return isPackInstalledOnDisk("vieneu-tts-v3-nano")
+            }
         }
         return voicePackAudioURL(for: voiceID, preferPreview: false) != nil
     }
@@ -1414,7 +1446,10 @@ final class LocalAIModelManager: ObservableObject {
                 smallFiles.append(("vieneu_voice.json", embURL))
             }
             let hasStandaloneONNX = !(pack.onnxModelURL ?? "").isEmpty
-            let smallShare = hasStandaloneONNX ? 0.12 : 1.0
+            let needsSharedVieNeuCore = !hasStandaloneONNX
+                && !(pack.vieneuVoiceURL ?? "").isEmpty
+                && !Self.isPackInstalledOnDisk("vieneu-tts-v3-nano")
+            let smallShare = (hasStandaloneONNX || needsSharedVieNeuCore) ? 0.12 : 1.0
 
             do {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1448,6 +1483,58 @@ final class LocalAIModelManager: ObservableObject {
                         encoding: .utf8
                     )
                     LocalAIRuntimeEngine.shared.invalidateVoiceConfigCache(cacheKey: "meine:\(pack.id)")
+                } else if !(pack.vieneuVoiceURL ?? "").isEmpty {
+                    // Studio v8 24kHz Flow-Matching: remove any legacy v1-v7 Piper checkpoint (~63.5 MB saved)
+                    let legacyPaths = Self.voicePackStandaloneONNXPaths(for: pack.id)
+                    try? fm.removeItem(at: legacyPaths.onnx)
+                    try? fm.removeItem(at: legacyPaths.json)
+                    try? fm.removeItem(at: Self.voicePackModelVersionURL(for: pack.id))
+
+                    // Auto-install shared VieNeu-TTS v3 Nano 24kHz core once so 1-tap voice download works immediately offline
+                    if needsSharedVieNeuCore,
+                       let corePack = LocalAIModelCatalog.allPacks.first(where: { $0.id == "vieneu-tts-v3-nano" }) {
+                        let coreDir = Self.packDirectory(for: corePack.id)
+                        try fm.createDirectory(at: coreDir, withIntermediateDirectories: true)
+                        let totalExpected = max(Int64(1), corePack.files.reduce(Int64(0)) { $0 + max($1.expectedBytes, 1024) })
+                        var completedBytes: Int64 = 0
+                        let voiceID = pack.id
+
+                        for file in corePack.files {
+                            if Task.isCancelled { return }
+                            let dest = coreDir.appendingPathComponent(file.relativePath)
+                            let minValid = Self.minimumValidBytes(for: dest)
+                            if let attrs = try? fm.attributesOfItem(atPath: dest.path),
+                               let existingSize = (attrs[.size] as? NSNumber)?.int64Value,
+                               existingSize >= minValid,
+                               existingSize >= Int64(Double(file.expectedBytes) * 0.85) {
+                                completedBytes += max(file.expectedBytes, existingSize)
+                                activeVoicePackDownloads[voiceID] = min(
+                                    0.99,
+                                    smallShare + (1.0 - smallShare) * (Double(completedBytes) / Double(totalExpected))
+                                )
+                                continue
+                            }
+                            let baseBytes = completedBytes
+                            let fileExpected = max(file.expectedBytes, 1024)
+                            try await Self.downloadFileWithProgress(
+                                urlString: file.downloadURL,
+                                destination: dest,
+                                timeout: 300
+                            ) { fileFrac in
+                                let approx = Double(baseBytes) + Double(fileExpected) * fileFrac
+                                let overall = min(0.99, smallShare + (1.0 - smallShare) * (approx / Double(totalExpected)))
+                                Task { @MainActor in
+                                    self.activeVoicePackDownloads[voiceID] = overall
+                                }
+                            }
+                            completedBytes += fileExpected
+                            activeVoicePackDownloads[voiceID] = min(
+                                0.99,
+                                smallShare + (1.0 - smallShare) * (Double(completedBytes) / Double(totalExpected))
+                            )
+                        }
+                    }
+                    await LocalONNXRuntimeBridge.shared.invalidateVieNeuVoiceCache(voicePackID: pack.id)
                 }
 
                 activeVoicePackDownloads[pack.id] = nil

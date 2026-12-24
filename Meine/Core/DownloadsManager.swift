@@ -153,6 +153,7 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
         config.httpMaximumConnectionsPerHost = 6
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        MeineNetworkRoutingManager.shared.applyProxy(to: config)
         return URLSession(configuration: config, delegate: SafeRedirectDelegate.shared, delegateQueue: nil)
     }()
 

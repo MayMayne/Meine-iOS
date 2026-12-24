@@ -3980,6 +3980,10 @@ private struct MangaCachedPageView: View {
     @State private var bubbles: [TranslatedBubble] = []
     @State private var isTranslating = false
     @State private var cachedPageKey: String = ""
+    @State private var lastTranslatedRevision: Int = -1
+    @State private var lastTranslatedBackend: MangaTranslateBackend? = nil
+    @State private var lastTranslatedLang: String = ""
+    @State private var lastTranslatedPageKey: String = ""
 
     private func buildTranslateTaskID(modelID: String, hasDisplayedPage: Bool) -> String {
         guard translateEnabled else { return "off" }
@@ -4078,7 +4082,7 @@ private struct MangaCachedPageView: View {
                 }
             }
 
-            if translateEnabled && isTranslating {
+            if translateEnabled && isTranslating && bubbles.isEmpty {
                 translatingStatusBadge
             }
         }
@@ -4161,6 +4165,16 @@ private struct MangaCachedPageView: View {
         let pageKey = await cache.pageCacheKey(at: index)
         self.cachedPageKey = pageKey
         let srcLang = translationSettings.sourceLanguage
+
+        // Resolve effective AI config BEFORE cache lookup so modelID is 100% consistent across cache reads & writes
+        let effectiveAIConfig: AIGatewayConfig
+        if translateBackend == .aiGateway, let refreshAIConfig {
+            effectiveAIConfig = await refreshAIConfig()
+        } else {
+            effectiveAIConfig = aiConfig
+        }
+        let resolvedModelID = (translateBackend == .aiGateway) ? effectiveAIConfig.model : modelID
+
         if let hit = await MangaBubbleTranslationEngine.shared.cachedBubbles(
             pageKey: pageKey,
             targetLang: targetLanguage.code,
@@ -4168,25 +4182,29 @@ private struct MangaCachedPageView: View {
             ocrSpeed: ocrSpeed,
             sourceLanguage: srcLang,
             autoCrop: autoCrop,
-            modelID: modelID,
+            modelID: resolvedModelID,
             storyContext: storyContext
         ) {
             bubbles = hit
             isTranslating = false
             return
         }
+        // If this exact page already has rendered translations (e.g., background story-context enrichment
+        // changed contextDigest mid-chapter), keep them intact without flashing "Đang dịch…" again!
+        if !bubbles.isEmpty && lastTranslatedRevision == translateRevision
+            && lastTranslatedBackend == translateBackend
+            && lastTranslatedLang == targetLanguage.code
+            && lastTranslatedPageKey == pageKey {
+            isTranslating = false
+            return
+        }
+
         isTranslating = true
         defer { isTranslating = false }
         let fontHints: [(id: String, role: String, name: String)] = customFonts
             .filter { $0.supportsVietnamese }
             .prefix(12)
             .map { (id: $0.postScriptName, role: ($0.suggestedRole ?? .dialogue).rawValue, name: $0.displayName) }
-        let effectiveAIConfig: AIGatewayConfig
-        if let refreshAIConfig {
-            effectiveAIConfig = await refreshAIConfig()
-        } else {
-            effectiveAIConfig = aiConfig
-        }
         do {
             let translated = try await MangaBubbleTranslationEngine.shared.translatePage(
                 image: page.singleImage,
@@ -4208,6 +4226,11 @@ private struct MangaCachedPageView: View {
             )
             guard !Task.isCancelled else { return }
             bubbles = translated
+            lastTranslatedRevision = translateRevision
+            lastTranslatedBackend = translateBackend
+            lastTranslatedLang = targetLanguage.code
+            lastTranslatedPageKey = pageKey
+            isTranslating = false
             if translateBackend == .aiGateway,
                translationSettings.autoStoryContextMemory,
                translated.count >= 3 {
@@ -4238,6 +4261,7 @@ private struct MangaCachedPageView: View {
             }
         } catch {
             guard !Task.isCancelled else { return }
+            isTranslating = false
             onTranslateError("Dịch trang \(index + 1): \(error.localizedDescription)")
         }
     }

@@ -2394,15 +2394,282 @@ struct GenreVisualStyle: Equatable, Sendable {
     }
 }
 
+enum CreatorRole: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    case author
+    case artist
+    case director
+    case cast
+    case singer
+    case studio
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .author: return "Tác giả"
+        case .artist: return "Họa sĩ"
+        case .director: return "Đạo diễn"
+        case .cast: return "Diễn viên"
+        case .singer: return "Ca sĩ"
+        case .studio: return "Studio"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .author: return "pencil.line"
+        case .artist: return "paintbrush.pointed.fill"
+        case .director: return "megaphone.fill"
+        case .cast: return "person.2.fill"
+        case .singer: return "music.mic"
+        case .studio: return "building.2.fill"
+        }
+    }
+}
+
+struct SourceSubPageTarget: Identifiable, Codable, Hashable, Sendable {
+    var id: String
+    var sourceID: String
+    var upstreamID: String?
+    var categorySlug: String?
+    var endpointURL: String?
+    var label: String
+
+    init(
+        id: String = UUID().uuidString,
+        sourceID: String,
+        upstreamID: String? = nil,
+        categorySlug: String? = nil,
+        endpointURL: String? = nil,
+        label: String
+    ) {
+        self.id = id
+        self.sourceID = sourceID
+        self.upstreamID = upstreamID
+        self.categorySlug = categorySlug
+        self.endpointURL = endpointURL
+        self.label = label
+    }
+}
+
+struct SourceSubPageMergePreset: Identifiable, Codable, Hashable, Sendable {
+    var id: String
+    var sourceID: String
+    var name: String
+    var upstreamIDs: [String]
+    var customEndpointURLs: [String]
+
+    init(
+        id: String = UUID().uuidString,
+        sourceID: String,
+        name: String,
+        upstreamIDs: [String],
+        customEndpointURLs: [String] = []
+    ) {
+        self.id = id
+        self.sourceID = sourceID
+        self.name = name
+        self.upstreamIDs = upstreamIDs
+        self.customEndpointURLs = customEndpointURLs
+    }
+}
+
 struct CustomSourceMergeGroup: Identifiable, Codable, Hashable, Sendable {
     var id: String
     var name: String
     var sourceIDs: [String]
+    var upstreamIDsBySource: [String: [String]]?
+    var subPageTargets: [SourceSubPageTarget]?
 
-    init(id: String = UUID().uuidString, name: String, sourceIDs: [String]) {
+    init(
+        id: String = UUID().uuidString,
+        name: String,
+        sourceIDs: [String],
+        upstreamIDsBySource: [String: [String]]? = nil,
+        subPageTargets: [SourceSubPageTarget]? = nil
+    ) {
         self.id = id
         self.name = name
         self.sourceIDs = sourceIDs
+        self.upstreamIDsBySource = upstreamIDsBySource
+        self.subPageTargets = subPageTargets
+    }
+
+    var selectedSubPageCount: Int {
+        let upCount = upstreamIDsBySource?.values.reduce(0) { $0 + $1.count } ?? 0
+        let targetCount = subPageTargets?.count ?? 0
+        return upCount + targetCount
+    }
+
+    var summaryLabel: String {
+        let sub = selectedSubPageCount
+        if sub > 0 {
+            return "\(sourceIDs.count) nguồn · \(sub) trang/API"
+        }
+        return "\(sourceIDs.count) nguồn"
+    }
+}
+
+struct SearchMatchAnnotation: Hashable, Sendable {
+    var score: Int
+    var matchedCreatorRole: CreatorRole?
+    var matchedCreatorName: String?
+}
+
+enum SearchRelevanceScorer {
+    static func fold(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi"))
+    }
+
+    static func splitCreatorNames(_ raw: String?) -> [String] {
+        guard let raw, !raw.isEmpty else { return [] }
+        return raw
+            .components(separatedBy: CharacterSet(charactersIn: ",;•|/&\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 }
+    }
+
+    static func score(
+        query: String,
+        title: String,
+        subtitle: String,
+        creators: [(role: CreatorRole, name: String)],
+        genres: [String],
+        tags: [String],
+        episodeTitles: [String]
+    ) -> SearchMatchAnnotation? {
+        let needle = fold(query)
+        guard !needle.isEmpty else { return nil }
+        let tokens = needle.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return nil }
+
+        let fTitle = fold(title)
+        let fSub = fold(subtitle)
+
+        var bestScore = 0
+        var matchedRole: CreatorRole? = nil
+        var matchedName: String? = nil
+
+        // 1. Title relevance (highest authority)
+        if !fTitle.isEmpty {
+            if fTitle == needle {
+                bestScore = max(bestScore, 1000)
+            } else if fTitle.hasPrefix(needle) {
+                bestScore = max(bestScore, 800 - min(40, fTitle.count - needle.count))
+            } else if fTitle.contains(needle) {
+                let lenPenalty = min(80, max(0, fTitle.count - needle.count))
+                bestScore = max(bestScore, 700 - lenPenalty)
+            } else if tokens.allSatisfy({ fTitle.contains($0) }) {
+                let coverageBonus = min(60, (needle.count * 60) / max(1, fTitle.count))
+                bestScore = max(bestScore, 560 + coverageBonus)
+            }
+        }
+
+        // 2. Creator relevance (Author / Artist / Director / Cast / Singer / Studio)
+        for creator in creators {
+            let fCreator = fold(creator.name)
+            guard !fCreator.isEmpty else { continue }
+            var cScore = 0
+            if fCreator == needle {
+                cScore = 540
+            } else if fCreator.hasPrefix(needle) {
+                cScore = 440
+            } else if fCreator.contains(needle) {
+                cScore = 390
+            } else if tokens.count >= 1 && tokens.allSatisfy({ fCreator.contains($0) }) {
+                cScore = 350
+            }
+            if cScore > bestScore {
+                bestScore = cScore
+                matchedRole = creator.role
+                matchedName = creator.name
+            } else if cScore >= 350 && matchedName == nil {
+                matchedRole = creator.role
+                matchedName = creator.name
+            }
+        }
+
+        // 3. Subtitle / album
+        if bestScore < 260 && !fSub.isEmpty {
+            if fSub == needle {
+                bestScore = max(bestScore, 260)
+            } else if fSub.contains(needle) {
+                bestScore = max(bestScore, 230)
+            } else if tokens.allSatisfy({ fSub.contains($0) }) {
+                bestScore = max(bestScore, 200)
+            }
+        }
+
+        // 4. Genres & tags
+        if bestScore < 150 {
+            for g in genres + tags {
+                let fg = fold(g)
+                if fg == needle {
+                    bestScore = max(bestScore, 150)
+                    break
+                } else if fg.contains(needle) || (tokens.count > 1 && tokens.allSatisfy({ fg.contains($0) })) {
+                    bestScore = max(bestScore, 120)
+                }
+            }
+        }
+
+        // 5. Episode / chapter titles
+        if bestScore < 95 {
+            for ep in episodeTitles {
+                let fep = fold(ep)
+                if fep.contains(needle) || tokens.allSatisfy({ fep.contains($0) }) {
+                    bestScore = max(bestScore, 90)
+                    break
+                }
+            }
+        }
+
+        // 6. Cross-field all-tokens match (e.g., "One Piece Oda")
+        if bestScore == 0 && tokens.count > 1 {
+            let combined = ([fTitle, fSub] + creators.map { fold($0.name) } + genres.map(fold)).joined(separator: " ")
+            if tokens.allSatisfy({ combined.contains($0) }) {
+                bestScore = 310
+            }
+        }
+
+        guard bestScore > 0 else { return nil }
+        return SearchMatchAnnotation(score: bestScore, matchedCreatorRole: matchedRole, matchedCreatorName: matchedName)
+    }
+
+    static func matchesGenres(
+        workGenres: [String],
+        workTags: [String],
+        selectedGenres: Set<String>,
+        matchAll: Bool
+    ) -> Bool {
+        guard !selectedGenres.isEmpty else { return true }
+        let foldedWork = Set((workGenres + workTags).map(fold).filter { !$0.isEmpty })
+        guard !foldedWork.isEmpty else { return false }
+        let targets = selectedGenres.map(fold).filter { !$0.isEmpty }
+        guard !targets.isEmpty else { return true }
+        if matchAll {
+            return targets.allSatisfy { target in
+                foldedWork.contains(target) || foldedWork.contains(where: { $0.contains(target) || target.contains($0) })
+            }
+        } else {
+            return targets.contains { target in
+                foldedWork.contains(target) || foldedWork.contains(where: { $0.contains(target) || target.contains($0) })
+            }
+        }
+    }
+
+    static func matchesCreator(
+        queryName: String,
+        creators: [(role: CreatorRole, name: String)]
+    ) -> Bool {
+        let needle = fold(queryName)
+        guard !needle.isEmpty else { return false }
+        let tokens = needle.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        return creators.contains { pair in
+            let f = fold(pair.name)
+            return f == needle || f.contains(needle) || needle.contains(f) || (tokens.count >= 2 && tokens.allSatisfy({ f.contains($0) }))
+        }
     }
 }
 

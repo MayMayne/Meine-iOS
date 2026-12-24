@@ -814,9 +814,63 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func phonemizeWord(_ word: String) -> String {
+    /// Exact `sea-g2p` Vietnamese IPA phonemizer for VieNeu-TTS v3 Nano (24 kHz Flow-Matching):
+    /// maps initial `r -> ɹ` and omits ngang level-tone digits (`1` / `7`) while preserving all 5 marked tones (`2`, `ɜ`, `4`, `5`, `6`) and stress marks.
+    func phonemizeForVieNeu(_ rawText: String) -> String {
+        let normalized = normalizeVietnameseText(rawText).lowercased()
+        guard !normalized.isEmpty else { return "" }
+
+        var tokens: [String] = []
+        var currentWord = ""
+
+        func flushWord() {
+            guard !currentWord.isEmpty else { return }
+            let ipa = phonemizeWord(currentWord, vieNeuMode: true)
+            if !ipa.isEmpty {
+                tokens.append(ipa)
+            }
+            currentWord = ""
+        }
+
+        for ch in normalized {
+            if ch == "①" || ch == "②" || ch == "③" {
+                flushWord()
+                tokens.append(String(ch))
+            } else if ch.isLetter {
+                currentWord.append(ch)
+            } else if ",.!?;:-…".contains(ch) {
+                flushWord()
+                let mappedPunct: String = (ch == ";" || ch == ":") ? "," : (ch == "…" ? "." : String(ch))
+                if tokens.last != mappedPunct {
+                    tokens.append(mappedPunct)
+                }
+            } else if ch.isWhitespace {
+                flushWord()
+            }
+        }
+        flushWord()
+
+        var out = ""
+        for tok in tokens {
+            if tok.count == 1 && ",.!?-".contains(tok) {
+                out += tok
+            } else {
+                if !out.isEmpty && !out.hasSuffix(" ") && !out.hasSuffix("-") {
+                    out += " "
+                }
+                out += tok
+            }
+        }
+        var result = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let last = result.last, !",.!?".contains(last) {
+            result.append(".")
+        }
+        return result
+    }
+
+    private func phonemizeWord(_ word: String, vieNeuMode: Bool = false) -> String {
         let w = word.precomposedStringWithCanonicalMapping
-        let rawIPA: String
+        var rawIPA: String
         if let sp = special[w] {
             rawIPA = sp
         } else if let rh = rhymes[w] {
@@ -827,12 +881,22 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                 if w.hasPrefix(initPair.grapheme) && w.count > initPair.grapheme.count {
                     let rem = String(w.dropFirst(initPair.grapheme.count))
                     if let rh = rhymes[rem] {
-                        matched = initPair.ipa + rh
+                        let effectiveInit = (vieNeuMode && initPair.grapheme == "r") ? "ɹ" : initPair.ipa
+                        matched = effectiveInit + rh
                         break
                     }
                 }
             }
             rawIPA = matched ?? fallbackPhonemizeLoanword(w)
+        }
+        if vieNeuMode {
+            // sea-g2p uses ɹ for initial r (even on special-table words) and omits ngang tone markers 1 / 7
+            if w.hasPrefix("r") && rawIPA.hasPrefix("z") {
+                rawIPA = "ɹ" + String(rawIPA.dropFirst())
+            }
+            if rawIPA.contains("1") || rawIPA.contains("7") {
+                rawIPA = rawIPA.replacingOccurrences(of: "1", with: "").replacingOccurrences(of: "7", with: "")
+            }
         }
         if Self.functionWords.contains(w) && rawIPA.contains("ˈ") {
             return rawIPA.replacingOccurrences(of: "ˈ", with: "ˌ")
@@ -1516,6 +1580,18 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
           const decOut = await eng.sDec.run({ x: new ort.Tensor('float32', x, [1, 144, T]) });
           const wav = decOut[eng.sDec.outputNames[0]].data;
           return { pcm16Base64: floatToPCM16Base64(wav, 288, 24000) };
+        },
+
+        invalidateVieNeuVoiceCache: async function(payload) {
+          if (state.vieneu && state.vieneu.customVoices) {
+            const rawID = payload && payload.voicePackID ? String(payload.voicePackID).replace(/[^a-zA-Z0-9_-]/g, '') : '';
+            if (rawID) {
+              delete state.vieneu.customVoices[rawID];
+            } else {
+              state.vieneu.customVoices = {};
+            }
+          }
+          return { ok: true };
         },
 
         runSileroVAD: async function(payload) {
@@ -2575,6 +2651,18 @@ final class LocalONNXRuntimeBridge {
         }
     }
 
+    @MainActor
+    func invalidateVieNeuVoiceCache(voicePackID: String? = nil) async {
+        guard let wv = webView, navWaiter.isLoaded else { return }
+        let payload: [String: Any] = voicePackID.map { ["voicePackID": $0] } ?? [:]
+        _ = try? await wv.callAsyncJavaScript(
+            "return await window.MeineLocalAI.invalidateVieNeuVoiceCache(payload);",
+            arguments: ["payload": payload],
+            in: nil,
+            contentWorld: .page
+        )
+    }
+
     private static func jsQuoted(_ s: String) -> String {
         let escaped = s
             .replacingOccurrences(of: "\\", with: "\\\\")
@@ -2741,7 +2829,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             let total = clauses.count
             for (idx, item) in clauses.enumerated() {
                 try Task.checkCancellation()
-                let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                let ipa = VietnameseIPAEngine.shared.phonemizeForVieNeu(item.clause)
                 let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
                 guard ids.count > 2 else { continue }
                 let prosody = VietnameseIPAEngine.expressiveProsody(
@@ -2944,7 +3032,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 let total = clauses.count
                 for (idx, item) in clauses.enumerated() {
                     try Task.checkCancellation()
-                    let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                    let ipa = VietnameseIPAEngine.shared.phonemizeForVieNeu(item.clause)
                     let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
                     guard ids.count > 2 else { continue }
                     let prosody = VietnameseIPAEngine.expressiveProsody(
@@ -3167,7 +3255,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         var prepared: [(ids: [Int], item: VietnameseIPAEngine.SynthesisClauseItem)] = []
                         prepared.reserveCapacity(rawClauses.count)
                         for item in rawClauses {
-                            let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                            let ipa = VietnameseIPAEngine.shared.phonemizeForVieNeu(item.clause)
                             let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
                             if ids.count > 2 {
                                 prepared.append((ids, item))
@@ -3411,7 +3499,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         if vieNeuReady, await LocalAIModelManager.ensureVieNeuEmbeddingIfAvailable(for: pack) != nil {
                             let sampleRate = 24_000
                             let prepared: [(ids: [Int], item: VietnameseIPAEngine.SynthesisClauseItem)] = rawClauses.compactMap { item in
-                                let ipa = VietnameseIPAEngine.shared.phonemize(item.clause)
+                                let ipa = VietnameseIPAEngine.shared.phonemizeForVieNeu(item.clause)
                                 let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
                                 return ids.count > 2 ? (ids: ids, item: item) : nil
                             }
@@ -3929,7 +4017,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         // 2. Next prefer VieNeu-TTS v3 Nano 24kHz neural backbone when installed
         if snapshot.vieNeuInstalled {
             let voiceName = isMale ? "Đức Trí" : "Mỹ Duyên"
-            let ipa = VietnameseIPAEngine.shared.phonemize(clause)
+            let ipa = VietnameseIPAEngine.shared.phonemizeForVieNeu(clause)
             let ids = VietnameseIPAEngine.shared.encodeForVieNeu(ipa: ipa)
             if ids.count > 2 {
                 do {
@@ -4747,7 +4835,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         }
 
         work = trimSpeechSilenceEdges(work, sampleRate: sampleRate)
-        if applyClarityDSP {
+        if applyClarityDSP && sampleRate < 24_000 {
             work = applyTransparentNoiseFloorExpander(work, sampleRate: sampleRate)
         }
 

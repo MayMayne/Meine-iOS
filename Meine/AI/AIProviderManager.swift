@@ -2701,7 +2701,7 @@ struct ManageProvidersView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Giọng Meine Studio")
                                 .font(.body.weight(.medium))
-                            Text("Nắng · Mưa · ducisreal (\(localMgr.installedVoicePackIDs.count)/\(LocalAIModelCatalog.downloadableVoicePacks.count) đã tải)")
+                            Text("Nắng · Mưa · Cầu Vồng (\(localMgr.installedVoicePackIDs.count)/\(LocalAIModelCatalog.downloadableVoicePacks.count) đã tải)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -4772,15 +4772,16 @@ private struct CompatPasteStringButton: View {
     }
 }
 
-// MARK: - Open Minis-Style Voice Detail Screen (Giọng Meine Studio: Nắng · Mưa · ducisreal)
+// MARK: - Open Minis-Style Voice Detail Screen (Giọng Meine Studio v8 24kHz: Nắng · Mưa · Cầu Vồng)
 
 struct MeineStudioVoicesDetailView: View {
     @EnvironmentObject private var app: AppModel
     @ObservedObject private var manager = LocalAIModelManager.shared
 
     var body: some View {
+        let sharedCoreReady = manager.installedPackIDs.contains("vieneu-tts-v3-nano")
         List {
-            Section("Giọng Meine Studio (Offline)") {
+            Section {
                 ForEach(manager.allAvailableVoicePacks) { vp in
                     let isInstalled = manager.installedVoicePackIDs.contains(vp.id)
                     let progress = manager.activeVoicePackDownloads[vp.id]
@@ -4818,6 +4819,12 @@ struct MeineStudioVoicesDetailView: View {
                                 ProgressView(value: progress)
                                     .tint(app.theme.filledAccentColor)
                                     .padding(.top, 2)
+                            }
+                            if let err = manager.lastErrorByVoicePack[vp.id], !err.isEmpty {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                                    .lineLimit(2)
                             }
                         }
 
@@ -4888,6 +4895,14 @@ struct MeineStudioVoicesDetailView: View {
                             }
                         }
                     }
+                }
+            } header: {
+                Text("Giọng Meine Studio 24kHz (Offline)")
+            } footer: {
+                if !sharedCoreReady {
+                    Text("Lần tải đầu tiên tự động cài lõi tổng hợp Studio 24kHz dùng chung (~282 MB). Các giọng tiếp theo chỉ tải thêm ~0.8 MB.")
+                } else {
+                    Text("Lõi Studio 24kHz đã sẵn sàng — tải thêm giọng chỉ ~0.8 MB.")
                 }
             }
 

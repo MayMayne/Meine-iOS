@@ -7893,6 +7893,20 @@ struct AudioPlayerView: View {
             if let rawToSave = first.inlineText,
                !rawToSave.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 _ = try? UserSavedLyricsStore.save(rawToSave, trackID: persistKey, trackURL: localAudioURL)
+                let sidRaw = currentSourceID.rawValue
+                let iid = current.id
+                let titleCopy = current.title
+                let artistCopy = current.artist
+                Task.detached(priority: .utility) {
+                    _ = try? await PersonalOverlayVault.shared.savePersonalEdit(
+                        kind: .lyrics,
+                        sourceID: sidRaw,
+                        itemID: iid,
+                        displayTitle: titleCopy,
+                        creatorName: artistCopy,
+                        textPayload: rawToSave
+                    )
+                }
             }
             selectLyricOption(first)
         }
@@ -8593,9 +8607,36 @@ struct AudioPlayerView: View {
             collected.append(opt)
         }
 
-        // Phase 0 (0ms): Persisted UserSavedLyricsStore edits + user-imported + manifest/Drive sidecar lyrics
+        // Phase 0 (0ms): Persisted PersonalOverlayVault (local + Cloud/Drive synced + community repos) + UserSavedLyricsStore edits
         let persistKey = lyricsPersistenceTrackID(for: track, sourceID: sid)
         let localAudioURL = resolvedLocalAudioFileURL(for: track, sourceID: sid)
+        if let overlayHit = await PersonalOverlayVault.shared.loadOverlayText(
+            kind: .lyrics,
+            sourceID: sid.rawValue,
+            itemID: track.id,
+            title: track.title,
+            creator: track.artist
+        ) {
+            let parsed = LyricParser.parseWithMode(overlayHit.text)
+            if !parsed.lines.isEmpty {
+                let hasTrans = parsed.lines.contains { ($0.translation?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) }
+                let preview = parsed.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text
+                let originBadge = overlayHit.meta.isCommunityEntry ? "Kho chia sẻ" : "Kho cá nhân"
+                let vaultOpt = LyricTrackOption(
+                    id: "overlay:\(overlayHit.meta.id)",
+                    label: "\(parsed.format.badge) · \(originBadge)",
+                    formatRaw: parsed.format.rawValue,
+                    url: nil,
+                    inlineText: overlayHit.text,
+                    isEmbedded: false,
+                    isWordSynced: parsed.syncMode == .wordSynced,
+                    hasTranslation: hasTrans,
+                    previewLine: preview
+                )
+                LyricOptionSyncModeCache.shared.store(parsed.syncMode, for: vaultOpt)
+                addOption(vaultOpt)
+            }
+        }
         if let savedRaw = UserSavedLyricsStore.load(trackID: persistKey, trackURL: localAudioURL),
            !savedRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let parsed = LyricParser.parseWithMode(savedRaw)

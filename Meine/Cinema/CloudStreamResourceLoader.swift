@@ -682,6 +682,7 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         cfg.httpMaximumConnectionsPerHost = 6
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 18
+        MeineNetworkRoutingManager.shared.applyProxy(to: cfg)
         let opQueue = OperationQueue()
         opQueue.name = "app.meine.cloud.prefix.probe"
         opQueue.maxConcurrentOperationCount = 1
@@ -698,6 +699,7 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         pubCfg.httpMaximumConnectionsPerHost = 2
         pubCfg.timeoutIntervalForRequest = 12
         pubCfg.timeoutIntervalForResource = 18
+        MeineNetworkRoutingManager.shared.applyProxy(to: pubCfg)
         let pubQueue = OperationQueue()
         pubQueue.name = "app.meine.cloud.prefix.publicdrive"
         pubQueue.maxConcurrentOperationCount = 1
@@ -715,6 +717,7 @@ final class BoundedPrefixFetcher: @unchecked Sendable {
         signedCfg.httpMaximumConnectionsPerHost = 2
         signedCfg.timeoutIntervalForRequest = 15
         signedCfg.timeoutIntervalForResource = 22
+        MeineNetworkRoutingManager.shared.applyProxy(to: signedCfg)
         let signedQueue = OperationQueue()
         signedQueue.name = "app.meine.cloud.prefix.signeddrive"
         signedQueue.maxConcurrentOperationCount = 1

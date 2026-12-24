@@ -267,6 +267,38 @@ jobs:
             echo "ERROR: Expected MinimumOSVersion 15.0, got $MIN_OS" >&2
             exit 1
           fi
+          python3 - "$APP_DIR" << 'PY'
+          import os, plistlib, sys
+          app_dir = sys.argv[1]
+          with open(os.path.join(app_dir, "Info.plist"), "rb") as f:
+              info = plistlib.load(f)
+          alt_icons = info.get("CFBundleIcons", {}).get("CFBundleAlternateIcons", {})
+          expected = [
+              "AppIconTet", "AppIconChristmas", "AppIconGoat",
+              "AppIconMidnight", "AppIconObsidianGold", "AppIconSakura",
+              "AppIconEmerald", "AppIconSunset", "AppIconLiquidGlass",
+              "AppIconMonochrome",
+          ]
+          missing_keys = [k for k in expected if k not in alt_icons]
+          if missing_keys:
+              print(f"ERROR: Missing CFBundleAlternateIcons keys: {missing_keys}", file=sys.stderr)
+              sys.exit(1)
+          missing_pngs = []
+          for k in expected:
+              files = alt_icons[k].get("CFBundleIconFiles", [])
+              if not files:
+                  missing_pngs.append(f"{k}: empty CFBundleIconFiles")
+                  continue
+              base = files[0]
+              for suffix in ("@2x.png", "@3x.png"):
+                  p = os.path.join(app_dir, base + suffix)
+                  if not os.path.isfile(p) or os.path.getsize(p) < 1024:
+                      missing_pngs.append(base + suffix)
+          if missing_pngs:
+              print(f"ERROR: Missing alternate icon PNGs in bundle root: {missing_pngs}", file=sys.stderr)
+              sys.exit(1)
+          print(f"=== Verified all {len(expected)} CFBundleAlternateIcons + @2x/@3x bundle PNGs ===")
+          PY
           echo "=== Linked frameworks (otool -L) ==="
           otool -L "$APP_DIR/Meine" | head -60 || true
 
