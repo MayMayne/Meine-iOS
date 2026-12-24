@@ -2,9 +2,9 @@
   "schema": "meine.repo.v1",
   "category": "movie",
   "name": "Meine Phim (Tổng Hợp HD/4K)",
-  "description": "Kho nguồn phim lẻ & phim bộ định dạng ngang chuẩn (40 nguồn).",
+  "description": "Kho nguồn phim lẻ & phim bộ định dạng ngang chuẩn (42 nguồn).",
   "rawBaseURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie",
-  "verifiedAt": "2026-12-11T00:50:09Z",
+  "verifiedAt": "2026-12-24T13:26:00Z",
   "plugins": [
     {
       "key": "kkphim",
@@ -524,6 +524,32 @@
       "iconUrl": "https://vaxplugin.alokillgtv.workers.dev/img/icon2/zophim.png",
       "author": "alokillgtv",
       "description": "Kho phim lẻ & phim bộ Vietsub cập nhật nhanh từ ZoPhim.",
+      "isNSFW": false
+    },
+    {
+      "key": "mephim4k",
+      "id": "mephim4k",
+      "name": "MePhim4K",
+      "version": "1.0.0",
+      "type": "MOVIE",
+      "file": "mephim4k_plugin.js",
+      "baseUrl": "https://mephim4k.com",
+      "iconUrl": "https://mephim4k.com/favicon.ico",
+      "author": "Meine",
+      "description": "Kho phim bộ, phim lẻ & TV Shows Vietsub / Thuyết minh Full HD từ MePhim4K.",
+      "isNSFW": false
+    },
+    {
+      "key": "chophim",
+      "id": "chophim",
+      "name": "Chợ Phim",
+      "version": "2.0.0",
+      "type": "MOVIE",
+      "file": "chophim_plugin.js",
+      "baseUrl": "https://www.chophim.skin",
+      "iconUrl": "https://www.chophim.skin/branding/logo.png",
+      "author": "Meine",
+      "description": "Kho phim bộ, phim lẻ, chiếu rạp & song ngữ HD/4K từ Chợ Phim (chophim.skin).",
       "isNSFW": false
     }
   ]

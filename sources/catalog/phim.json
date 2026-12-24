@@ -1,7 +1,7 @@
 {
   "id": "meine.catalog.movie",
   "name": "Meine · Phim",
-  "version": "5.50.2",
+  "version": "5.50.3",
   "updateURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/catalog/phim.json",
   "passwordProtected": false,
   "design": {
@@ -1076,6 +1076,58 @@
         "defaultKind": "cinema",
         "description": "Phim tổng hợp đa thể loại Vietsub & Thuyết minh ổn định.",
         "iconURL": "https://vaxplugin.alokillgtv02.workers.dev/img/icon2/vaxtv.png",
+        "locale": "vi"
+      }
+    },
+    {
+      "id": "vax.movie.mephim4k",
+      "kind": "vaxJS",
+      "name": "MePhim4K",
+      "category": "Phim",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "mephim4k",
+        "pluginID": "mephim4k",
+        "name": "MePhim4K",
+        "category": "movie",
+        "type": "MOVIE",
+        "file": "mephim4k_plugin.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/mephim4k_plugin.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie",
+        "version": "1.0.0",
+        "nsfw": false,
+        "defaultKind": "cinema",
+        "baseURL": "https://mephim4k.com",
+        "sourceURL": "https://mephim4k.com",
+        "description": "Kho phim bộ, phim lẻ & TV Shows Vietsub / Thuyết minh Full HD từ MePhim4K.",
+        "iconURL": "https://mephim4k.com/favicon.ico",
+        "locale": "vi"
+      }
+    },
+    {
+      "id": "vax.movie.chophim",
+      "kind": "vaxJS",
+      "name": "Chợ Phim",
+      "category": "Phim",
+      "isNSFW": false,
+      "enabled": true,
+      "config": {
+        "key": "chophim",
+        "pluginID": "chophim",
+        "name": "Chợ Phim",
+        "category": "movie",
+        "type": "MOVIE",
+        "file": "chophim_plugin.js",
+        "scriptURL": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie/chophim_plugin.js",
+        "repoRawBase": "https://cdn.jsdelivr.net/gh/MayMayne/Meine-iOS@main/sources/meine/movie",
+        "version": "2.0.0",
+        "nsfw": false,
+        "defaultKind": "cinema",
+        "baseURL": "https://www.chophim.skin",
+        "sourceURL": "https://www.chophim.skin",
+        "description": "Kho phim bộ, phim lẻ, chiếu rạp & song ngữ HD/4K từ Chợ Phim (chophim.skin).",
+        "iconURL": "https://www.chophim.skin/branding/logo.png",
         "locale": "vi"
       }
     },
