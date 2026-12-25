@@ -16008,7 +16008,7 @@ final class MeineLogicTests: XCTestCase {
 
         XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v7"))
         XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v8-studio-24k")
-        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k-v87")
+        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k-v88")
 
         // 3. Compact, Crisp, Restrained-Bloom Metal GPU Visualizers (24 Presets, 8 Palettes)
         XCTAssertEqual(AudioVisualizerPreset.allCases.count, 25)
