@@ -4796,6 +4796,8 @@ private final class LocalClauseStreamPlayer {
     private var connectedSampleRate: Double = 0
     private var playbackGeneration: UInt64 = 0
     private var scheduledBuffersInFlight: Int = 0
+    private var nextBufferID: UInt64 = 0
+    private var completionCallbacks: [UInt64: () -> Void] = [:]
     private var configObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
 
@@ -4835,6 +4837,7 @@ private final class LocalClauseStreamPlayer {
     func beginSession() -> UInt64 {
         playbackGeneration &+= 1
         scheduledBuffersInFlight = 0
+        completionCallbacks.removeAll()
         if attached && playerNode.isPlaying {
             playerNode.stop()
         }
@@ -4851,7 +4854,7 @@ private final class LocalClauseStreamPlayer {
     func enqueue(
         chunk: LocalTTSPCMClauseChunk,
         generation: UInt64,
-        onPlayedBack: (@MainActor @Sendable () -> Void)? = nil
+        onPlayedBack: (() -> Void)? = nil
     ) throws {
         guard generation == playbackGeneration, !chunk.pcmSamples.isEmpty else { return }
         let sr = Double(max(8_000, chunk.sampleRate))
@@ -4892,6 +4895,15 @@ private final class LocalClauseStreamPlayer {
         scheduledBuffersInFlight += 1
         NovelBackgroundMusicEngine.shared.notifyTTSSpeechActivity(true)
         let capturedGen = generation
+        let capturedCallbackID: UInt64
+        if let onPlayedBack {
+            nextBufferID &+= 1
+            if nextBufferID == 0 { nextBufferID = 1 }
+            capturedCallbackID = nextBufferID
+            completionCallbacks[capturedCallbackID] = onPlayedBack
+        } else {
+            capturedCallbackID = 0
+        }
         playerNode.scheduleBuffer(pcmBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.playbackGeneration == capturedGen else { return }
@@ -4899,7 +4911,10 @@ private final class LocalClauseStreamPlayer {
                 if self.scheduledBuffersInFlight == 0 {
                     NovelBackgroundMusicEngine.shared.notifyTTSSpeechActivity(false)
                 }
-                onPlayedBack?()
+                if capturedCallbackID != 0,
+                   let cb = self.completionCallbacks.removeValue(forKey: capturedCallbackID) {
+                    cb()
+                }
             }
         }
         if !playerNode.isPlaying {
@@ -4908,7 +4923,7 @@ private final class LocalClauseStreamPlayer {
     }
 
     /// Enqueues a tiny 1 ms silent completion marker in exact FIFO order (fallback when a stream ends without matching `clauseIndex == totalClauses - 1`).
-    func enqueueCompletionMarker(generation: UInt64, onPlayedBack: @escaping @MainActor @Sendable () -> Void) {
+    func enqueueCompletionMarker(generation: UInt64, onPlayedBack: @escaping () -> Void) {
         guard generation == playbackGeneration else { return }
         let sr = connectedSampleRate > 0 ? connectedSampleRate : 24_000
         let tiny = LocalTTSPCMClauseChunk(
@@ -4925,6 +4940,7 @@ private final class LocalClauseStreamPlayer {
     func stop() {
         playbackGeneration &+= 1
         scheduledBuffersInFlight = 0
+        completionCallbacks.removeAll()
         if attached {
             playerNode.stop()
             playerNode.reset()
@@ -5188,6 +5204,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         return nil
     }
 
+    private func makeParagraphCompletion(idx: Int, sessionGen: UInt64) -> () -> Void {
+        { [weak self] in
+            self?.handleParagraphPlaybackCompleted(idx: idx, sessionGen: sessionGen)
+        }
+    }
+
     /// Pre-chains up to 2 already-synthesized upcoming paragraphs directly onto `AVAudioPlayerNode`'s hardware FIFO queue
     /// while the current paragraph is still playing — eliminating 150–300 ms HAL drain stalls at every newline/paragraph break!
     private func chainReadyNextParagraphs(sessionGen: UInt64) {
@@ -5204,13 +5226,16 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             do {
                 let lastPos = cachedChunks.count - 1
                 for (pos, chunk) in cachedChunks.enumerated() {
-                    let isLast = (pos == lastPos)
+                    let cb: (() -> Void)?
+                    if pos == lastPos {
+                        cb = makeParagraphCompletion(idx: nextIdx, sessionGen: sessionGen)
+                    } else {
+                        cb = nil
+                    }
                     try localStreamPlayer.enqueue(
                         chunk: chunk,
                         generation: sessionGen,
-                        onPlayedBack: isLast ? { [weak self] in
-                            self?.handleParagraphPlaybackCompleted(idx: nextIdx, sessionGen: sessionGen)
-                        } : nil
+                        onPlayedBack: cb
                     )
                 }
                 preChainedParagraphIndices.insert(nextIdx)
@@ -5404,13 +5429,16 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                     do {
                         let lastPos = prefetched.count - 1
                         for (pos, chunk) in prefetched.enumerated() {
-                            let isLast = (pos == lastPos)
+                            let cb: (() -> Void)?
+                            if pos == lastPos {
+                                cb = makeParagraphCompletion(idx: currentIdx, sessionGen: sessionGen)
+                            } else {
+                                cb = nil
+                            }
                             try localStreamPlayer.enqueue(
                                 chunk: chunk,
                                 generation: sessionGen,
-                                onPlayedBack: isLast ? { [weak self] in
-                                    self?.handleParagraphPlaybackCompleted(idx: currentIdx, sessionGen: sessionGen)
-                                } : nil
+                                onPlayedBack: cb
                             )
                         }
                         currentParagraphStreamingIndex = nil
@@ -5432,9 +5460,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
 
                     for readyChunk in inFlight.chunks {
                         let isLast = (readyChunk.clauseIndex == readyChunk.totalClauses - 1)
-                        let cb: (@MainActor @Sendable () -> Void)? = (isLast && !attachedCompletion) ? { [weak self] in
-                            self?.handleParagraphPlaybackCompleted(idx: currentIdx, sessionGen: sessionGen)
-                        } : nil
+                        let cb: (() -> Void)?
+                        if isLast && !attachedCompletion {
+                            cb = makeParagraphCompletion(idx: currentIdx, sessionGen: sessionGen)
+                        } else {
+                            cb = nil
+                        }
                         if (try? localStreamPlayer.enqueue(chunk: readyChunk, generation: sessionGen, onPlayedBack: cb)) != nil {
                             enqueuedCount += 1
                             if cb != nil { attachedCompletion = true }
@@ -5446,9 +5477,10 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                             advanceParagraph()
                         } else {
                             if !attachedCompletion {
-                                localStreamPlayer.enqueueCompletionMarker(generation: sessionGen) { [weak self] in
-                                    self?.handleParagraphPlaybackCompleted(idx: currentIdx, sessionGen: sessionGen)
-                                }
+                                localStreamPlayer.enqueueCompletionMarker(
+                                    generation: sessionGen,
+                                    onPlayedBack: makeParagraphCompletion(idx: currentIdx, sessionGen: sessionGen)
+                                )
                             }
                             highestScheduledParagraph = max(highestScheduledParagraph, currentIdx)
                             endBackgroundTaskOnly()
@@ -5460,9 +5492,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                     inFlight.onChunkArrived = { [weak self] chunk in
                         guard let self, self.isSpeaking, self.localSessionGen == sessionGen, self.currentParagraphStreamingIndex == currentIdx else { return }
                         let isLast = (chunk.clauseIndex == chunk.totalClauses - 1)
-                        let cb: (@MainActor @Sendable () -> Void)? = (isLast && !attachedCompletion) ? { [weak self] in
-                            self?.handleParagraphPlaybackCompleted(idx: currentIdx, sessionGen: sessionGen)
-                        } : nil
+                        let cb: (() -> Void)?
+                        if isLast && !attachedCompletion {
+                            cb = self.makeParagraphCompletion(idx: currentIdx, sessionGen: sessionGen)
+                        } else {
+                            cb = nil
+                        }
                         if (try? self.localStreamPlayer.enqueue(chunk: chunk, generation: sessionGen, onPlayedBack: cb)) != nil {
                             enqueuedCount += 1
                             if cb != nil { attachedCompletion = true }
@@ -5480,9 +5515,10 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                             self.advanceParagraph()
                         } else {
                             if !attachedCompletion {
-                                self.localStreamPlayer.enqueueCompletionMarker(generation: sessionGen) { [weak self] in
-                                    self?.handleParagraphPlaybackCompleted(idx: currentIdx, sessionGen: sessionGen)
-                                }
+                                self.localStreamPlayer.enqueueCompletionMarker(
+                                    generation: sessionGen,
+                                    onPlayedBack: self.makeParagraphCompletion(idx: currentIdx, sessionGen: sessionGen)
+                                )
                             }
                             self.highestScheduledParagraph = max(self.highestScheduledParagraph, currentIdx)
                             self.endBackgroundTaskOnly()
@@ -5543,9 +5579,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                         for try await chunk in stream {
                             guard !Task.isCancelled, self.isSpeaking, self.localSessionGen == sessionGen else { return }
                             let isLast = (chunk.clauseIndex == chunk.totalClauses - 1)
-                            let cb: (@MainActor @Sendable () -> Void)? = (isLast && !attachedCompletion) ? { [weak self] in
-                                self?.handleParagraphPlaybackCompleted(idx: currentIdx, sessionGen: sessionGen)
-                            } : nil
+                            let cb: (() -> Void)?
+                            if isLast && !attachedCompletion {
+                                cb = self.makeParagraphCompletion(idx: currentIdx, sessionGen: sessionGen)
+                            } else {
+                                cb = nil
+                            }
                             try self.localStreamPlayer.enqueue(chunk: chunk, generation: sessionGen, onPlayedBack: cb)
                             enqueuedCount += 1
                             if cb != nil { attachedCompletion = true }
@@ -5561,9 +5600,10 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                             return
                         }
                         if !attachedCompletion {
-                            self.localStreamPlayer.enqueueCompletionMarker(generation: sessionGen) { [weak self] in
-                                self?.handleParagraphPlaybackCompleted(idx: currentIdx, sessionGen: sessionGen)
-                            }
+                            self.localStreamPlayer.enqueueCompletionMarker(
+                                generation: sessionGen,
+                                onPlayedBack: self.makeParagraphCompletion(idx: currentIdx, sessionGen: sessionGen)
+                            )
                         }
                         self.highestScheduledParagraph = max(self.highestScheduledParagraph, currentIdx)
                         self.endBackgroundTaskOnly()
