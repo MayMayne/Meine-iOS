@@ -274,6 +274,15 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         "là", "không", "đã", "nhưng", "chưa", "như"
     ]
 
+    /// Exact `sea-g2p` unstressed Vietnamese particles/prepositions/auxiliaries marked with secondary stress (`ˌ`)
+    /// during VieNeu-TTS v3 Nano training, preserving natural Vietnamese cadence and rhythm.
+    private static let vieNeuFunctionWords: Set<String> = [
+        "bị", "bởi", "cho", "chưa", "con", "các", "cái", "còn", "của",
+        "hoặc", "khi", "không", "là", "mà", "mọi", "mỗi", "như", "nhưng",
+        "những", "nên", "nếu", "phải", "sẽ", "thì", "từ", "và", "vì",
+        "vẫn", "với", "đang", "đã", "được", "đến", "để"
+    ]
+
     /// Expressive broadcaster prosody contour derived from punctuation (`!`, `?`, `...`, `.`, `,`), quoted dialogue, chapter headings, and soft/whisper cues.
     /// Vietnamese is a 6-tone language where F0 contour encodes lexical meaning: automatic `pitchCentsDelta` MUST stay `0`
     /// so phase-vocoder pitch shifting never distorts tones (`ngang/huyền/sắc/hỏi/ngã/nặng`) or introduces metallic warble ("rè").
@@ -974,13 +983,23 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             rawIPA = matched ?? fallbackPhonemizeLoanword(w)
         }
         if vieNeuMode {
-            // sea-g2p uses ɹ for initial r (even on special-table words) and omits ngang tone markers 1 / 7
+            // sea-g2p uses ɹ for initial r (even on special-table words) and omits ngang tone markers 1 / 7,
+            // EXCEPT diphthongs `ə1w` ("đâu/sâu/lâu/câu") and `e1w` ("kêu/nêu/bêu") where sea-g2p preserves `1`.
             if w.hasPrefix("r") && rawIPA.hasPrefix("z") {
                 rawIPA = "ɹ" + String(rawIPA.dropFirst())
             }
             if rawIPA.contains("1") || rawIPA.contains("7") {
-                rawIPA = rawIPA.replacingOccurrences(of: "1", with: "").replacingOccurrences(of: "7", with: "")
+                let keepDiphthongTone1 = rawIPA.contains("ə1w") || rawIPA.contains("e1w")
+                if keepDiphthongTone1 {
+                    rawIPA = rawIPA.replacingOccurrences(of: "7", with: "")
+                } else {
+                    rawIPA = rawIPA.replacingOccurrences(of: "1", with: "").replacingOccurrences(of: "7", with: "")
+                }
             }
+            if Self.vieNeuFunctionWords.contains(w) && rawIPA.contains("ˈ") {
+                return rawIPA.replacingOccurrences(of: "ˈ", with: "ˌ")
+            }
+            return rawIPA
         }
         if Self.functionWords.contains(w) && rawIPA.contains("ˈ") {
             return rawIPA.replacingOccurrences(of: "ˈ", with: "ˌ")
@@ -1170,6 +1189,15 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
         graphOptimizationLevel: 'all',
         enableCpuMemArena: false,
         enableMemPattern: false
+      };
+
+      // VieNeu-TTS v3 Nano runs 16 flow-matching ODE steps (32 vector_estimator passes) per clause:
+      // reusing its compact CPU arena + memory pattern avoids hundreds of WASM heap alloc/free stalls per sentence.
+      const vieNeuSessOpts = {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+        enableCpuMemArena: true,
+        enableMemPattern: true
       };
 
       async function releaseSession(s) {
@@ -1444,10 +1472,10 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
         const voices = rawVoices.presets ? rawVoices.presets : rawVoices;
 
         const base = 'meine-localai://models/vieneu-tts-v3-nano/';
-        const sText = await ort.InferenceSession.create(base + 'text_encoder.onnx', sessOpts);
-        const sDur = await ort.InferenceSession.create(base + 'duration_predictor.onnx', sessOpts);
-        const sVe = await ort.InferenceSession.create(base + 'vector_estimator.onnx', sessOpts);
-        const sDec = await ort.InferenceSession.create(base + 'codec_decoder.onnx', sessOpts);
+        const sText = await ort.InferenceSession.create(base + 'text_encoder.onnx', vieNeuSessOpts);
+        const sDur = await ort.InferenceSession.create(base + 'duration_predictor.onnx', vieNeuSessOpts);
+        const sVe = await ort.InferenceSession.create(base + 'vector_estimator.onnx', vieNeuSessOpts);
+        const sDec = await ort.InferenceSession.create(base + 'codec_decoder.onnx', vieNeuSessOpts);
 
         const nullSpk = Float32Array.from(meta.null_spk);
         const flatNullStyle = new Float32Array(50 * 256);
@@ -1584,8 +1612,24 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
           if (!preset._spkTensor || !preset._styleTensor) {
             const spkArr = Float32Array.from(preset.speaker_emb);
             const styleArr = new Float32Array(50 * 256);
-            for (let r = 0; r < 50; r++) {
-              styleArr.set(preset.style[r], r * 256);
+            if (Array.isArray(preset.style) && preset.style.length > 0) {
+              if (Array.isArray(preset.style[0])) {
+                const rows = Math.min(50, preset.style.length);
+                for (let r = 0; r < rows; r++) {
+                  const row = preset.style[r];
+                  if (Array.isArray(row)) {
+                    const cols = Math.min(256, row.length);
+                    for (let c = 0; c < cols; c++) {
+                      styleArr[r * 256 + c] = Number(row[c]) || 0.0;
+                    }
+                  }
+                }
+              } else {
+                const nFlat = Math.min(50 * 256, preset.style.length);
+                for (let k = 0; k < nFlat; k++) {
+                  styleArr[k] = Number(preset.style[k]) || 0.0;
+                }
+              }
             }
             preset._spkTensor = new ort.Tensor('float32', spkArr, [1, 192]);
             preset._styleTensor = new ort.Tensor('float32', styleArr, [1, 50, 256]);
@@ -1611,7 +1655,7 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
           const durOut = await eng.sDur.run({ ctx: ctxTensor, ctx_mask: maskTensor, spk: spkTensor });
           const logSec = durOut[eng.sDur.outputNames[0]].data[0];
           const speed = Math.max(0.25, payload.speed || 1.0);
-          const secs = Math.min(Math.exp(logSec) / speed, 15.5);
+          const secs = Math.min(Math.exp(logSec) / speed, 15.0);
           const fps = eng.meta.flow_fps || 15.625;
           const T = Math.max(4, Math.round(secs * fps));
 
@@ -1630,9 +1674,12 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
             if (i + 1 < xLen) x[i + 1] = mag * Math.sin(2.0 * Math.PI * u2);
           }
 
-          // Official VieNeu-TTS v3 Nano flow schedule with high-t CFG interval (identical vocal clarity, ~30% faster on iPhone CPU!)
-          const steps = payload.steps || 14;
-          const cfg = payload.cfg !== undefined ? payload.cfg : 2.5;
+          // Exact official VieNeu-TTS v3 Nano flow schedule with FULL CFG on all steps
+          // (preserving final-step consonant articulation, vowel clarity, expressiveness & speaker lock!)
+          const steps = payload.steps || (typeof preset.steps === 'number' ? preset.steps : 16);
+          const cfg = (typeof preset.recommendedCfg === 'number' && !payload.forceCfg)
+            ? preset.recommendedCfg
+            : (payload.cfg !== undefined ? payload.cfg : 2.5);
           const sway = payload.sway !== undefined ? payload.sway : 0.0;
           const ts = new Float32Array(steps + 1);
           for (let k = 0; k <= steps; k++) {
@@ -1650,8 +1697,7 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
               x: xTensor, t: tTensor, ctx: ctxTensor, ctx_mask: maskTensor, spk: spkTensor, style: styleTensor
             });
             const v = vOut[eng.sVe.outputNames[0]].data;
-            // Apply classifier-free guidance across core trajectory (t < 0.80); final 2 refinement steps run conditional only
-            if (cfg > 0 && (steps <= 8 || t0 < 0.80)) {
+            if (cfg > 0) {
               const vuOut = await eng.sVe.run({
                 x: xTensor, t: tTensor,
                 ctx: eng.nullCtxTensor, ctx_mask: eng.nullMaskTensor,
@@ -2885,14 +2931,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         dialogueModulation: Bool = true,
         trailingParagraphPauseMs: Int = 0
     ) async throws -> Data {
-        let clauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
-            text,
-            maxChars: 175,
-            firstClauseMaxChars: 115,
-            dialogueModulation: dialogueModulation,
-            trailingParagraphPauseMs: trailingParagraphPauseMs
-        )
-        guard !clauses.isEmpty else {
+        guard VietnameseIPAEngine.hasSpeakableContent(text) else {
             throw LocalAIRuntimeError.emptyInput
         }
 
@@ -2903,6 +2942,22 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
             preferMeineClone: preferMeineClone,
             preferStudio: preferStudio
         )
+        let usesVieNeuLimits: Bool = {
+            switch target {
+            case .vieNeu, .meineClone: return true
+            default: return false
+            }
+        }()
+        let clauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            text,
+            maxChars: usesVieNeuLimits ? 130 : 175,
+            firstClauseMaxChars: usesVieNeuLimits ? 90 : 115,
+            dialogueModulation: dialogueModulation,
+            trailingParagraphPauseMs: trailingParagraphPauseMs
+        )
+        guard !clauses.isEmpty else {
+            throw LocalAIRuntimeError.emptyInput
+        }
         let clampedSpeed = max(0.5, min(2.0, speed))
         let safeTrailingPause = max(0, trailingParagraphPauseMs)
 
@@ -2936,7 +2991,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         "voice": voiceName,
                         "ids": ids,
                         "speed": clauseSpeed,
-                        "steps": idx == 0 ? 12 : 14,
+                        "steps": 16,
                         "cfg": 2.5,
                         "sway": 0.0,
                         "seedOffset": idx * 97
@@ -3140,7 +3195,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "voice": pack.displayName,
                             "ids": ids,
                             "speed": clauseSpeed,
-                            "steps": idx == 0 ? 12 : 14,
+                            "steps": 16,
                             "cfg": 2.5,
                             "sway": 0.0,
                             "seedOffset": idx * 97
@@ -3312,14 +3367,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         return AsyncThrowingStream { continuation in
             let worker = Task {
                 do {
-                    let rawClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
-                        text,
-                        maxChars: 175,
-                        firstClauseMaxChars: 115,
-                        dialogueModulation: dialogueModulation,
-                        trailingParagraphPauseMs: trailingParagraphPauseMs
-                    )
-                    guard !rawClauses.isEmpty else {
+                    guard VietnameseIPAEngine.hasSpeakableContent(text) else {
                         throw LocalAIRuntimeError.emptyInput
                     }
 
@@ -3330,6 +3378,22 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         preferMeineClone: preferMeineClone,
                         preferStudio: preferStudio
                     )
+                    let usesVieNeuLimits: Bool = {
+                        switch target {
+                        case .vieNeu, .meineClone: return true
+                        default: return false
+                        }
+                    }()
+                    let rawClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+                        text,
+                        maxChars: usesVieNeuLimits ? 130 : 175,
+                        firstClauseMaxChars: usesVieNeuLimits ? 90 : 115,
+                        dialogueModulation: dialogueModulation,
+                        trailingParagraphPauseMs: trailingParagraphPauseMs
+                    )
+                    guard !rawClauses.isEmpty else {
+                        throw LocalAIRuntimeError.emptyInput
+                    }
                     let clampedSpeed = max(0.5, min(2.0, speed))
                     let safeTrailingPause = max(0, trailingParagraphPauseMs)
 
@@ -3371,7 +3435,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     "voice": voiceName,
                                     "ids": entry.ids,
                                     "speed": clauseSpeed,
-                                    "steps": idx == 0 ? 12 : 14,
+                                    "steps": 16,
                                     "cfg": 2.5,
                                     "sway": 0.0,
                                     "seedOffset": idx * 97
@@ -3612,7 +3676,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                             "voice": pack.displayName,
                                             "ids": entry.ids,
                                             "speed": clauseSpeed,
-                                            "steps": idx == 0 ? 12 : 14,
+                                            "steps": 16,
                                             "cfg": 2.5,
                                             "sway": 0.0,
                                             "seedOffset": idx * 97
@@ -4118,7 +4182,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "voice": voiceName,
                             "ids": ids,
                             "speed": speed,
-                            "steps": 12,
+                            "steps": 16,
                             "cfg": 2.5,
                             "sway": 0.0
                         ],
@@ -4726,6 +4790,117 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         return trimmed
     }
 
+    /// Soft-knee zero-click internal silence compressor: tames overly long dead-air gaps (`400–700 ms`) that neural flow-matching
+    /// models occasionally insert at internal commas (`,`) or periods (`.`) down to crisp, natural Vietnamese audiobook cadence (`165–230 ms`),
+    /// leaving short natural breaths and plosive closures (`<= 165 ms`) 100% untouched.
+    nonisolated static func compressExcessiveInternalSilences(
+        _ samples: [Float],
+        sampleRate: Int,
+        speed: Double = 1.0,
+        kneeMs: Double = 165.0,
+        maxPauseMs: Double = 230.0
+    ) -> [Float] {
+        guard !samples.isEmpty, sampleRate >= 8_000 else { return samples }
+        let frameSize = max(64, sampleRate / 100) // 10 ms frames
+        let frameCount = samples.count / frameSize
+        guard frameCount >= 24 else { return samples }
+
+        let safeSpeed = max(0.5, min(2.0, speed))
+        let speedScale = max(0.55, min(1.45, 1.0 / pow(safeSpeed, 0.72)))
+        let kneeSamples = max(frameSize * 8, Int((Double(sampleRate) * (kneeMs * speedScale) / 1_000.0).rounded()))
+        let maxCapSamples = max(kneeSamples + frameSize * 2, Int((Double(sampleRate) * (maxPauseMs * speedScale) / 1_000.0).rounded()))
+        let xfadeBase = max(32, Int((Double(sampleRate) * 0.012).rounded())) // 12 ms raised-cosine splice
+
+        let silenceThresh: Float = 0.0042 // ~ -47.5 dBFS (strictly below soft breathy Vietnamese initials)
+        var isSilent = [Bool](repeating: false, count: frameCount)
+        var firstActive: Int?
+        var lastActive: Int?
+
+        for f in 0..<frameCount {
+            let s0 = f * frameSize
+            let s1 = s0 + frameSize
+            var sumSq: Float = 0
+            for i in s0..<s1 {
+                let v = samples[i].isFinite ? samples[i] : 0
+                sumSq += v * v
+            }
+            let rms = sqrt(sumSq / Float(frameSize))
+            if rms < silenceThresh {
+                isSilent[f] = true
+            } else {
+                if firstActive == nil { firstActive = f }
+                lastActive = f
+            }
+        }
+
+        guard let startSpeech = firstActive, let endSpeech = lastActive, endSpeech > startSpeech + 16 else {
+            return samples
+        }
+
+        var silentSpans: [(start: Int, end: Int, target: Int)] = []
+        var f = startSpeech + 1
+        while f < endSpeech {
+            if isSilent[f] {
+                let runStartFrame = f
+                while f < endSpeech && isSilent[f] { f += 1 }
+                let runStart = runStartFrame * frameSize
+                let runEnd = f * frameSize
+                let runSamples = runEnd - runStart
+                if runSamples > kneeSamples {
+                    let excess = Double(runSamples - kneeSamples)
+                    let target = min(maxCapSamples, kneeSamples + Int((excess * 0.22).rounded()))
+                    let xfade = min(xfadeBase, target / 4)
+                    if runSamples > target + xfade && target > xfade * 2 {
+                        silentSpans.append((runStart, runEnd, target))
+                    }
+                }
+            } else {
+                f += 1
+            }
+        }
+
+        guard !silentSpans.isEmpty else { return samples }
+
+        var out: [Float] = []
+        out.reserveCapacity(samples.count)
+        var cursor = 0
+
+        for span in silentSpans {
+            if span.start > cursor {
+                out.append(contentsOf: samples[cursor..<span.start])
+            }
+            let xfade = min(xfadeBase, span.target / 4)
+            let leftTotal = Int((Double(span.target) * 0.55).rounded()) + (xfade / 2)
+            let rightTotal = span.target - leftTotal + xfade
+            let leftPure = max(0, leftTotal - xfade)
+            let rightPure = max(0, rightTotal - xfade)
+
+            if leftPure > 0 {
+                out.append(contentsOf: samples[span.start..<(span.start + leftPure)])
+            }
+            if xfade > 1 {
+                let leftXStart = span.start + leftPure
+                let rightXStart = span.end - rightTotal
+                let invDenom = Float.pi / Float(xfade - 1)
+                for k in 0..<xfade {
+                    let fadeOut = 0.5 * (1.0 + cos(Float(k) * invDenom))
+                    let fadeIn = 1.0 - fadeOut
+                    let a = samples[leftXStart + k]
+                    let b = samples[rightXStart + k]
+                    out.append(a * fadeOut + b * fadeIn)
+                }
+            }
+            if rightPure > 0 {
+                out.append(contentsOf: samples[(span.end - rightPure)..<span.end])
+            }
+            cursor = span.end
+        }
+        if cursor < samples.count {
+            out.append(contentsOf: samples[cursor..<samples.count])
+        }
+        return out
+    }
+
     /// Transparent ZERO-DSP passthrough for 24 kHz+ neural TTS (VieNeu-TTS v3 Nano):
     /// Preserves 100% natural vocal clarity, smoothness, and air with ZERO EQ boost,
     /// shelf overdrive, spectral gating, or low-pass dulling.
@@ -4932,6 +5107,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         }
 
         work = trimSpeechSilenceEdges(work, sampleRate: sampleRate)
+        work = compressExcessiveInternalSilences(work, sampleRate: sampleRate, speed: speed)
         if applyClarityDSP && sampleRate < 24_000 {
             work = applyTransparentNoiseFloorExpander(work, sampleRate: sampleRate)
         }

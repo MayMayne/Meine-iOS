@@ -800,7 +800,7 @@ final class LocalAIModelManager: ObservableObject {
     }
 
     nonisolated static let standaloneVoiceModelVersion = "v8-studio-24k"
-    nonisolated static let vieneuVoiceEmbeddingVersion = "v8-studio-24k"
+    nonisolated static let vieneuVoiceEmbeddingVersion = "v8-studio-24k-v88"
 
     nonisolated static func voicePackStandaloneONNXPaths(for voiceID: String) -> (onnx: URL, json: URL) {
         let dir = voicePackDirectory(for: voiceID)
@@ -923,7 +923,7 @@ final class LocalAIModelManager: ObservableObject {
             let dir = voicePackDirectory(for: pack.id)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let dest = dir.appendingPathComponent("vieneu_voice.json")
-            let tmpURL = try await downloadFileWithFallback(primaryURLString: remoteURL)
+            let tmpURL = try await downloadFileWithFallback(primaryURLString: remoteURL, timeout: 45, preferFreshRaw: true)
             if FileManager.default.fileExists(atPath: dest.path) {
                 try? FileManager.default.removeItem(at: dest)
             }
@@ -995,11 +995,12 @@ final class LocalAIModelManager: ObservableObject {
                 return isVoicePackStandaloneONNXInstalledOnDisk(voiceID)
             }
             if !(builtIn.vieneuVoiceURL ?? "").isEmpty {
-                // Studio v8 24kHz Flow-Matching voices require both the v8-studio-24k embedding AND the shared VieNeu-TTS v3 Nano core.
-                // Any legacy v1-v7 Piper checkpoint without the v8 24kHz embedding+core cleanly surfaces "Tải" to upgrade!
+                // Studio v8 24kHz Flow-Matching voices require a v8-studio-24k embedding AND the shared VieNeu-TTS v3 Nano core.
+                // Older v8 revisions remain recognized so users keep their selection while `ensureVieNeuEmbeddingIfAvailable`
+                // transparently upgrades the tiny ~180 KB JSON in-place to `v8-studio-24k-v88`.
                 guard let embURL = voicePackVieNeuEmbeddingURL(for: voiceID),
                       let embText = try? String(contentsOf: embURL, encoding: .utf8),
-                      embText.contains(vieneuVoiceEmbeddingVersion) else {
+                      embText.contains("v8-studio-24k") else {
                     return false
                 }
                 return isPackInstalledOnDisk("vieneu-tts-v3-nano")
@@ -1368,10 +1369,20 @@ final class LocalAIModelManager: ObservableObject {
         return "https://raw.githubusercontent.com/MayMayne/Meine-iOS/main/" + String(urlString.dropFirst(cdnPrefix.count))
     }
 
-    private nonisolated static func downloadFileWithFallback(primaryURLString: String, timeout: TimeInterval = 90) async throws -> URL {
-        var candidates: [String] = [primaryURLString]
-        if let fallback = rawFallbackURL(for: primaryURLString) {
-            candidates.append(fallback)
+    private nonisolated static func downloadFileWithFallback(
+        primaryURLString: String,
+        timeout: TimeInterval = 90,
+        preferFreshRaw: Bool = false
+    ) async throws -> URL {
+        var candidates: [String] = []
+        if preferFreshRaw, let raw = rawFallbackURL(for: primaryURLString) {
+            candidates.append(raw)
+            candidates.append(primaryURLString)
+        } else {
+            candidates.append(primaryURLString)
+            if let fallback = rawFallbackURL(for: primaryURLString) {
+                candidates.append(fallback)
+            }
         }
         var lastErr: Error = URLError(.badServerResponse)
         for urlStr in candidates {
@@ -1381,7 +1392,10 @@ final class LocalAIModelManager: ObservableObject {
             }
             var req = URLRequest(url: remoteURL)
             req.timeoutInterval = timeout
-            req.setValue("MeineiOS/5.39", forHTTPHeaderField: "User-Agent")
+            if preferFreshRaw {
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+            }
+            req.setValue("MeineiOS/6.9.1", forHTTPHeaderField: "User-Agent")
             do {
                 let (tmpURL, response) = try await URLSession.shared.download(for: req)
                 if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
@@ -1456,7 +1470,10 @@ final class LocalAIModelManager: ObservableObject {
                 for (idx, item) in smallFiles.enumerated() {
                     if Task.isCancelled { return }
                     let dest = dir.appendingPathComponent(item.filename)
-                    let tmpURL = try await Self.downloadFileWithFallback(primaryURLString: item.url)
+                    let tmpURL = try await Self.downloadFileWithFallback(
+                        primaryURLString: item.url,
+                        preferFreshRaw: item.filename == "vieneu_voice.json"
+                    )
                     try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     if fm.fileExists(atPath: dest.path) {
                         try? fm.removeItem(at: dest)

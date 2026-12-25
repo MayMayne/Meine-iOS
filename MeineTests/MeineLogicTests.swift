@@ -16008,7 +16008,7 @@ final class MeineLogicTests: XCTestCase {
 
         XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v7"))
         XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v8-studio-24k")
-        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k")
+        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k-v87")
 
         // 3. Compact, Crisp, Restrained-Bloom Metal GPU Visualizers (24 Presets, 8 Palettes)
         XCTAssertEqual(AudioVisualizerPreset.allCases.count, 25)
@@ -16442,8 +16442,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Nắng"), "voice-tiktok-vi")
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Mưa"), "voice-nomadland-vi")
         let sampleParas = ["Chương 1: Khởi đầu", "Cơn gió nhẹ thổi qua hiên nhà.", "Đoạn cuối cùng."]
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: sampleParas), 270)
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 1, in: sampleParas), 185)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: sampleParas), 220)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 1, in: sampleParas), 140)
         XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 2, in: sampleParas), 0)
 
         // 3. Surgical Manga Typography Unification, De-Hyphenation & Floating SFX Filtering
@@ -16559,7 +16559,7 @@ final class MeineLogicTests: XCTestCase {
         let cauVongPack = try XCTUnwrap(LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-ducisreal-vi" }))
         XCTAssertEqual(cauVongPack.displayName, "Cầu Vồng")
         XCTAssertFalse(cauVongPack.isStandaloneNeuralModel, "Studio v8 24kHz voices must route via shared VieNeu-TTS v3 Nano core, not muddy 22kHz Piper")
-        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k")
+        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k-v88")
 
         let vieNeuIPA = VietnameseIPAEngine.shared.phonemizeForVieNeu("Trời mưa rả rích đêm khuya")
         XCTAssertTrue(vieNeuIPA.contains("ɹ"), "sea-g2p VieNeu IPA must use ɹ for initial r")
@@ -16892,9 +16892,57 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(inlineQuoteClauses.count, 1, "Short inline quoted skill name must stay unbroken inside one fluid sentence")
 
         let dialogueParas = ["\"Không sao đâu!\"", "Đoạn cuối cùng."]
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: dialogueParas), 145)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: dialogueParas), 105)
         let ellipsisParas = ["Cơn gió lặng lẽ trôi...", "Đoạn tiếp theo."]
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: ellipsisParas), 220)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: ellipsisParas), 180)
+    }
+
+    func testV691TTSRealStyleInternalSilenceCompressionAndSeaG2PParity() throws {
+        let sr = 24_000
+        func makeTone(ms: Int, freq: Float = 260) -> [Float] {
+            let count = Int(Double(sr) * Double(ms) / 1_000.0)
+            return (0..<count).map { i in
+                0.22 * sin(2 * Float.pi * freq * Float(i) / Float(sr))
+            }
+        }
+        func makeSilence(ms: Int) -> [Float] {
+            [Float](repeating: 0, count: Int(Double(sr) * Double(ms) / 1_000.0))
+        }
+
+        // 1. Excessive internal silence (650 ms VieNeu period void) must compress cleanly into crisp audiobook cadence (~210-240 ms)
+        var longGapSpeech: [Float] = []
+        longGapSpeech.append(contentsOf: makeTone(ms: 300, freq: 240))
+        longGapSpeech.append(contentsOf: makeSilence(ms: 650))
+        longGapSpeech.append(contentsOf: makeTone(ms: 300, freq: 310))
+        let compressed = LocalAIRuntimeEngine.compressExcessiveInternalSilences(longGapSpeech, sampleRate: sr, speed: 1.0)
+        let compressedMs = Double(compressed.count) * 1_000.0 / Double(sr)
+        XCTAssertLessThan(compressedMs, 860.0, "650ms dead internal gap must be compressed below 260ms (total < 860ms), got \(compressedMs)ms")
+        XCTAssertGreaterThan(compressedMs, 760.0, "Both 300ms speech bodies plus >= 165ms natural pause must remain intact, got \(compressedMs)ms")
+        XCTAssertTrue(compressed.allSatisfy { $0.isFinite })
+
+        // 2. Short natural comma/plosive breath (110 ms) must remain 100% untouched
+        var shortGapSpeech: [Float] = []
+        shortGapSpeech.append(contentsOf: makeTone(ms: 280, freq: 240))
+        shortGapSpeech.append(contentsOf: makeSilence(ms: 110))
+        shortGapSpeech.append(contentsOf: makeTone(ms: 280, freq: 310))
+        let untouched = LocalAIRuntimeEngine.compressExcessiveInternalSilences(shortGapSpeech, sampleRate: sr, speed: 1.0)
+        XCTAssertEqual(untouched.count, shortGapSpeech.count, "Natural <= 165ms internal breath must stay 100% untouched")
+
+        // 3. Exact sea-g2p VieNeu parity: ə1w/e1w diphthongs + unstressed function words (ˌ) without breaking Piper functionWords
+        let vieNeuSentence = VietnameseIPAEngine.shared.phonemizeForVieNeu("Không sao đâu, anh sẽ luôn ở với em khi tiếng gió kêu rì rào của cơn mưa.")
+        XCTAssertTrue(vieNeuSentence.contains("ɗˈə1w"), "sea-g2p must keep tone-1 marker on 'đâu' (ɗˈə1w), got: \(vieNeuSentence)")
+        XCTAssertTrue(vieNeuSentence.contains("kˈe1w"), "sea-g2p must keep tone-1 marker on 'kêu' (kˈe1w), got: \(vieNeuSentence)")
+        XCTAssertTrue(vieNeuSentence.contains("kˌuə4"), "sea-g2p must apply secondary stress ˌ on 'của', got: \(vieNeuSentence)")
+        XCTAssertTrue(vieNeuSentence.contains("vˌəːɜj"), "sea-g2p must apply secondary stress ˌ on 'với', got: \(vieNeuSentence)")
+        XCTAssertTrue(vieNeuSentence.contains("sˌɛ5"), "sea-g2p must apply secondary stress ˌ on 'sẽ', got: \(vieNeuSentence)")
+        XCTAssertTrue(vieNeuSentence.contains("ɹˈi2"), "sea-g2p must map initial r -> ɹ, got: \(vieNeuSentence)")
+
+        // 4. Universal JS style loader in runnerHTML must support both 2D [50][256] and flat 1D [12800] style arrays + full CFG
+        let html = String(decoding: LocalONNXSchemeHandler.runnerHTML, as: UTF8.self)
+        XCTAssertTrue(html.contains("Array.isArray(preset.style[0])"), "runVieNeu must guard both 2D and 1D style arrays so styleTensor can never silently zero-fill")
+        XCTAssertTrue(html.contains("enableCpuMemArena: true"), "VieNeu WASM sessions must enable CPU arena reuse to prevent inter-clause underruns")
+        XCTAssertTrue(html.contains("preset.recommendedCfg"), "runVieNeu must honor per-voice recommendedCfg for zero-tremor tuning")
+        XCTAssertFalse(html.contains("t0 < 0.80"), "runVieNeu must run full CFG across all flow-matching steps without final-step cutoff")
     }
 }
 
