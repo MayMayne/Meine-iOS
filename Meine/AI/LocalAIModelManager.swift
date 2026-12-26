@@ -543,7 +543,44 @@ enum LocalAIModelCatalog {
         return "meine:\(trimmed)"
     }
 
-    /// Maps a Giọng Meine voice ID (`"meine:voice-tiktok-vi"`, `"voice-tiktok-vi"`, `"Nắng"`, `"Mưa"`, or any imported pack) to its canonical pack ID.
+    /// Clean user-facing voice code for Giọng Meine packs (`Meine 1`, `Meine 2`, `Meine 3`, `Meine 4+`),
+    /// hiding raw internal slugs like `meine:voice-tiktok-vi` in UI fields while passing non-Meine voice IDs through untouched.
+    nonisolated static func displayVoiceCode(
+        for raw: String,
+        extraPacks: [LocalAIVoicePack] = []
+    ) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard let packID = canonicalMeineVoicePackID(for: trimmed, extraPacks: extraPacks) else {
+            return trimmed
+        }
+        if packID == "voice-tiktok-vi" { return "Meine 1" }
+        if packID == "voice-nomadland-vi" { return "Meine 2" }
+        if packID == "voice-ducisreal-vi" { return "Meine 3" }
+        let ordered = downloadableVoicePacks + extraPacks.filter { ex in
+            !downloadableVoicePacks.contains(where: { $0.id == ex.id })
+        }
+        if let idx = ordered.firstIndex(where: { $0.id == packID }) {
+            return "Meine \(idx + 1)"
+        }
+        return "Meine"
+    }
+
+    /// Converts a user-typed display code (`"Meine 1"`, `"Meine 2"`, `"Meine 3"`, ...) back into the canonical storage token
+    /// (`"meine:voice-tiktok-vi"` etc.) while keeping arbitrary cloud/custom voice IDs untouched.
+    nonisolated static func normalizeVoiceInputToStorageToken(
+        _ input: String,
+        extraPacks: [LocalAIVoicePack] = []
+    ) -> String {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let packID = canonicalMeineVoicePackID(for: trimmed, extraPacks: extraPacks) {
+            return meineVoiceToken(for: packID)
+        }
+        return input
+    }
+
+    /// Maps a Giọng Meine voice ID (`"Meine 1"`, `"Meine 2"`, `"Meine 3"`, `"meine:voice-tiktok-vi"`, `"voice-tiktok-vi"`, `"Nắng"`, `"Mưa"`, `"Cầu Vồng"`, or any imported pack) to its canonical pack ID.
     nonisolated static func canonicalMeineVoicePackID(
         for raw: String,
         extraPacks: [LocalAIVoicePack] = []
@@ -555,6 +592,29 @@ enum LocalAIModelCatalog {
         }
         guard !trimmed.isEmpty else { return nil }
         let folded = trimmed.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
+        let compact = folded
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+        if compact == "meine1" || compact == "1" {
+            return "voice-tiktok-vi"
+        }
+        if compact == "meine2" || compact == "2" {
+            return "voice-nomadland-vi"
+        }
+        if compact == "meine3" || compact == "3" {
+            return "voice-ducisreal-vi"
+        }
+        if compact.hasPrefix("meine"),
+           let num = Int(compact.dropFirst("meine".count)),
+           num >= 1 {
+            let ordered = downloadableVoicePacks + extraPacks.filter { ex in
+                !downloadableVoicePacks.contains(where: { $0.id == ex.id })
+            }
+            if num <= ordered.count {
+                return ordered[num - 1].id
+            }
+        }
         if folded == "nang" || folded == "giong nang" || folded == "voice-tiktok-vi" {
             return "voice-tiktok-vi"
         }
@@ -800,7 +860,7 @@ final class LocalAIModelManager: ObservableObject {
     }
 
     nonisolated static let standaloneVoiceModelVersion = "v8-studio-24k"
-    nonisolated static let vieneuVoiceEmbeddingVersion = "v8-studio-24k-v88"
+    nonisolated static let vieneuVoiceEmbeddingVersion = "v8-studio-24k-v89"
 
     nonisolated static func voicePackStandaloneONNXPaths(for voiceID: String) -> (onnx: URL, json: URL) {
         let dir = voicePackDirectory(for: voiceID)
@@ -1395,7 +1455,7 @@ final class LocalAIModelManager: ObservableObject {
             if preferFreshRaw {
                 req.cachePolicy = .reloadIgnoringLocalCacheData
             }
-            req.setValue("MeineiOS/6.9.3", forHTTPHeaderField: "User-Agent")
+            req.setValue("MeineiOS/6.9.4", forHTTPHeaderField: "User-Agent")
             do {
                 let (tmpURL, response) = try await URLSession.shared.download(for: req)
                 if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
@@ -2438,6 +2498,12 @@ struct LocalAIModelsView: View {
                                 HStack(spacing: 5) {
                                     Text(vp.displayName)
                                         .font(.subheadline.weight(installed ? .semibold : .regular))
+                                    Text(LocalAIModelCatalog.displayVoiceCode(for: vp.id, extraPacks: manager.userImportedVoicePacks))
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(app.theme.chipUnselectedFill, in: Capsule())
                                     if isSelected {
                                         Image(systemName: "checkmark.seal.fill")
                                             .font(.caption)

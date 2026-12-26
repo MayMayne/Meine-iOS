@@ -1860,6 +1860,7 @@ enum MangaDialogueDetectorV2 {
             )
             results.append((cluster: cluster, appearance: appearance))
         }
+        MangaBubbleColorSampler.resolveOverlappingTextRects(&results)
         return results
     }
 
@@ -3341,10 +3342,14 @@ enum MangaCoreTextTypesetterV2 {
                 if outlineStyle == .comicStroke { return 3.0 }
                 return outlineStyle == .none ? 0.0 : 1.5
             }()
-            let basePadX: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 4 : 3
-            let basePadY: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 3 : 2
-            let pX = min(basePadX, rawW * 0.08) + strokePad
-            let pY = min(basePadY, rawH * 0.10) + strokePad
+            let basePadX: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 6 : 3
+            let basePadY: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky) ? 5 : 2
+            let pX: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky)
+                ? max(basePadX, min(14.0, rawW * 0.095)) + strokePad
+                : min(basePadX, rawW * 0.08) + strokePad
+            let pY: CGFloat = (shape == .oval || shape == .cloud || shape == .spiky)
+                ? max(basePadY, min(12.0, rawH * 0.085)) + strokePad
+                : min(basePadY, rawH * 0.10) + strokePad
             let iW = max(18, rawW - pX)
             let iH = max(14, rawH - pY)
             self.padX = pX
@@ -3815,6 +3820,51 @@ enum MangaCoreTextTypesetterV2 {
             chosenRectFallback = (shape != .floating)
             chosenTight = true
             solved = s4
+        }
+
+        // 5) Tall narrow bubble anti-column-shredding: if a multi-word Vietnamese sentence wraps into > 5 stubby 1-2 word lines,
+        // modestly step down font size (down to >= 8.5pt) when it cuts >= 2 lines for clean comic readability!
+        let wordCount = processed.split(whereSeparator: \.isWhitespace).count
+        if solved.ok && lockedFontSize == nil && wordCount >= 5 && solved.geom.innerW < solved.geom.innerH * 0.90 && solved.size > 9.5 {
+            func countRenderedLines(at pt: CGFloat) -> (lines: Int, measured: CGSize, ok: Bool) {
+                let attr = buildAttributedString(
+                    text: processed,
+                    fontSize: pt,
+                    postScriptName: postScriptName,
+                    role: role,
+                    emphasis: emphasis,
+                    alignment: alignment,
+                    ink: UIColor.black,
+                    tightLineHeight: chosenTight
+                )
+                let fs = CTFramesetterCreateWithAttributedString(attr)
+                let path = framePath(for: solved.geom.innerRect, shape: (shape == .floating) ? .floating : (chosenRectFallback ? .rectBox : shape))
+                let frame = CTFramesetterCreateFrame(fs, CFRange(location: 0, length: attr.length), path, nil)
+                let vis = CTFrameGetVisibleStringRange(frame)
+                let lines = (CTFrameGetLines(frame) as NSArray).count
+                let sug = CTFramesetterSuggestFrameSizeWithConstraints(
+                    fs,
+                    CFRange(location: 0, length: attr.length),
+                    nil,
+                    CGSize(width: solved.geom.innerW, height: .greatestFiniteMagnitude),
+                    nil
+                )
+                return (lines, sug, vis.length >= attr.length)
+            }
+            let baseCheck = countRenderedLines(at: solved.size)
+            if baseCheck.lines > 5 {
+                let minReadable = max(8.5, solved.size * 0.74)
+                for mult in [0.90, 0.82, 0.76] as [CGFloat] {
+                    let candPt = max(minReadable, solved.size * mult)
+                    guard candPt < solved.size - 0.35 else { continue }
+                    let cand = countRenderedLines(at: candPt)
+                    if cand.ok && (cand.lines <= baseCheck.lines - 2 || cand.lines <= 5) {
+                        solved.size = candPt
+                        solved.measured = cand.measured
+                        break
+                    }
+                }
+            }
         }
 
         // If a single word fits comfortably on 1 line at `bestSize`, try balanced line breaks only when multi-line improves silhouette

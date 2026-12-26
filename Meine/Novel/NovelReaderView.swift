@@ -2881,9 +2881,17 @@ struct NovelReaderView: View {
 
                             HStack(spacing: 8) {
                                 TextField("Mã giọng tùy chỉnh…", text: Binding(
-                                    get: { app.novelAIVoiceOverride },
+                                    get: {
+                                        LocalAIModelCatalog.displayVoiceCode(
+                                            for: app.novelAIVoiceOverride,
+                                            extraPacks: LocalAIModelManager.shared.userImportedVoicePacks
+                                        )
+                                    },
                                     set: { next in
-                                        app.novelAIVoiceOverride = next
+                                        app.novelAIVoiceOverride = LocalAIModelCatalog.normalizeVoiceInputToStorageToken(
+                                            next,
+                                            extraPacks: LocalAIModelManager.shared.userImportedVoicePacks
+                                        )
                                         app.persistSoon()
                                     }
                                 ))
@@ -5277,16 +5285,16 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         guard hasNextSpoken else { return 0 }
         let trimmed = paragraphs[index].trimmingCharacters(in: .whitespacesAndNewlines)
         if VietnameseIPAEngine.isChapterOrSectionHeading(trimmed) {
-            return 240
+            return 190
         }
         if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") {
-            return 270
+            return 195
         }
         let startsDialogue = trimmed.hasPrefix("—") || trimmed.hasPrefix("-") || trimmed.hasPrefix("–") || trimmed.hasPrefix("\"") || trimmed.hasPrefix("“")
         if startsDialogue && trimmed.count <= 90 {
-            return 165
+            return 120
         }
-        return 220
+        return 155
     }
 
     private func nextSpeakableParagraphIndex(after index: Int) -> Int? {

@@ -35,6 +35,6 @@ enum MeineShieldVaultKeyMaterial {
 
     static func expectedVaultDigestPrefix() -> UInt64 {
         let m: UInt64 = (0x957A8F7376A70AE1 ^ 0xB8902ADD3F2FF29F ^ 0xA5C3_5A3C_91E7_4B2D)
-        return 0x26199B76092C580E ^ m
+        return 0xE48FD810F6CB52F5 ^ m
     }
 }

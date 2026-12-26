@@ -3445,9 +3445,17 @@ struct CinemaPlayerView: View {
                                     }
                                     HStack(spacing: 8) {
                                         TextField("Voice ID AI tùy chỉnh…", text: Binding(
-                                            get: { app.cinemaDefaults.subtitleDubbingAIVoiceOverride },
+                                            get: {
+                                                LocalAIModelCatalog.displayVoiceCode(
+                                                    for: app.cinemaDefaults.subtitleDubbingAIVoiceOverride,
+                                                    extraPacks: LocalAIModelManager.shared.userImportedVoicePacks
+                                                )
+                                            },
                                             set: { next in
-                                                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = next
+                                                app.cinemaDefaults.subtitleDubbingAIVoiceOverride = LocalAIModelCatalog.normalizeVoiceInputToStorageToken(
+                                                    next,
+                                                    extraPacks: LocalAIModelManager.shared.userImportedVoicePacks
+                                                )
                                                 app.persistSoon()
                                             }
                                         ))

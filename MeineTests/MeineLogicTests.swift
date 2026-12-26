@@ -16010,7 +16010,7 @@ final class MeineLogicTests: XCTestCase {
 
         XCTAssertTrue(LocalAIModelCatalog.voicePacksReleaseBaseURL.hasSuffix("/meine-tts-voices-v7"))
         XCTAssertEqual(LocalAIModelManager.standaloneVoiceModelVersion, "v8-studio-24k")
-        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k-v88")
+        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k-v89")
 
         // 3. Compact, Crisp, Restrained-Bloom Metal GPU Visualizers (24 Presets, 8 Palettes)
         XCTAssertEqual(AudioVisualizerPreset.allCases.count, 25)
@@ -16281,9 +16281,9 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertGreaterThanOrEqual(richClauses.count, 4)
         XCTAssertTrue(richClauses[0].isHeading, "Chapter title must be flagged as heading")
-        XCTAssertEqual(richClauses[0].pauseMs, 260, "Chapter heading followed by single newline should pause 260ms (crisp audiobook cadence)")
+        XCTAssertEqual(richClauses[0].pauseMs, 190, "Chapter heading followed by single newline should pause 190ms (crisp audiobook cadence)")
         XCTAssertEqual(richClauses[1].clause, "Trời đã sẩm tối, những giọt mưa bắt đầu rơi.", "Short/medium sentence with comma must stay fluid and unbroken")
-        XCTAssertEqual(richClauses[1].pauseMs, 190, "Blank line paragraph break (\\n\\n) must pause 190ms (eliminating long dead-air stalls)")
+        XCTAssertEqual(richClauses[1].pauseMs, 150, "Blank line paragraph break (\\n\\n) must pause 150ms (eliminating long dead-air stalls)")
         XCTAssertTrue(richClauses.contains(where: { $0.isDialogue && $0.clause.contains("tiếng gió không?") }), "Quoted speech must be tagged as dialogue")
         XCTAssertEqual(richClauses.last?.pauseMs, 680, "Final clause must honor requested trailingParagraphPauseMs")
 
@@ -16293,7 +16293,7 @@ final class MeineLogicTests: XCTestCase {
             trailingParagraphPauseMs: 0
         )
         XCTAssertEqual(singleNewlineClauses.count, 2)
-        XCTAssertEqual(singleNewlineClauses[0].pauseMs, 145, "Single line break (\\n) must pause 145ms")
+        XCTAssertEqual(singleNewlineClauses[0].pauseMs, 100, "Single line break (\\n) must pause 100ms")
 
         let headingProsody = VietnameseIPAEngine.expressiveProsody(for: "Chương mười hai.", isDialogue: false, isHeading: true)
         let dialogueProsody = VietnameseIPAEngine.expressiveProsody(for: "Đi thôi nào!", isDialogue: true, isHeading: false)
@@ -16334,7 +16334,7 @@ final class MeineLogicTests: XCTestCase {
             speed: 1.0,
             pauseMs: 400
         )
-        XCTAssertTrue(polished.allSatisfy { $0.isFinite && abs($0) <= 0.95 })
+        XCTAssertTrue(polished.allSatisfy { $0.isFinite && abs($0) <= 0.965 })
         XCTAssertTrue(polished.suffix(pause1x).allSatisfy { $0 == 0 }, "Calibrated trailing pause silence must be cleanly appended")
     }
 
@@ -16369,7 +16369,7 @@ final class MeineLogicTests: XCTestCase {
         let exceptionIPA = VietnameseIPAEngine.shared.phonemize("Không sao đâu.")
         XCTAssertTrue(exceptionIPA.contains("ɗˈə1w."), "Diphthong ə1w ('đâu') must preserve tone 1 matching espeak-ng")
 
-        // 3. Linear peak-safe 0% THD mastering (high-amplitude sine must stay <= 0.88 linearly with zero tanh saturation)
+        // 3. Linear peak-safe 0% THD mastering (high-amplitude sine must stay <= 0.93 linearly with zero tanh saturation)
         let sr = 22_050
         var loudSine = [Float](repeating: 0, count: sr / 4)
         for i in loudSine.indices {
@@ -16385,8 +16385,8 @@ final class MeineLogicTests: XCTestCase {
             applyClarityDSP: false
         )
         let maxAbs = mastered.map(abs).max() ?? 0
-        XCTAssertLessThanOrEqual(maxAbs, 0.885, "Linear peak-safe mastering must cap peaks cleanly at 0.88 without tanh distortion")
-        XCTAssertGreaterThan(maxAbs, 0.12, "Mastered signal must remain comfortably audible")
+        XCTAssertLessThanOrEqual(maxAbs, 0.935, "Linear peak-safe mastering must cap peaks cleanly at 0.93 without tanh distortion")
+        XCTAssertGreaterThan(maxAbs, 0.16, "Mastered signal must remain comfortably audible")
 
         // 4. Mai Linh Vietnamese Broadcaster voice integration in TTSVN catalog
         XCTAssertEqual(LocalAIModelCatalog.canonicalTTSVNVoiceID(for: "mai_linh"), "mai_linh")
@@ -16444,8 +16444,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Nắng"), "voice-tiktok-vi")
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Mưa"), "voice-nomadland-vi")
         let sampleParas = ["Chương 1: Khởi đầu", "Cơn gió nhẹ thổi qua hiên nhà.", "Đoạn cuối cùng."]
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: sampleParas), 240)
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 1, in: sampleParas), 220)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: sampleParas), 190)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 1, in: sampleParas), 155)
         XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 2, in: sampleParas), 0)
 
         // 3. Surgical Manga Typography Unification, De-Hyphenation & Floating SFX Filtering
@@ -16561,7 +16561,7 @@ final class MeineLogicTests: XCTestCase {
         let cauVongPack = try XCTUnwrap(LocalAIModelCatalog.downloadableVoicePacks.first(where: { $0.id == "voice-ducisreal-vi" }))
         XCTAssertEqual(cauVongPack.displayName, "Cầu Vồng")
         XCTAssertFalse(cauVongPack.isStandaloneNeuralModel, "Studio v8 24kHz voices must route via shared VieNeu-TTS v3 Nano core, not muddy 22kHz Piper")
-        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k-v88")
+        XCTAssertEqual(LocalAIModelManager.vieneuVoiceEmbeddingVersion, "v8-studio-24k-v89")
 
         let vieNeuIPA = VietnameseIPAEngine.shared.phonemizeForVieNeu("Trời mưa rả rích đêm khuya")
         XCTAssertTrue(vieNeuIPA.contains("ɹ"), "sea-g2p VieNeu IPA must use ɹ for initial r")
@@ -16894,9 +16894,9 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(inlineQuoteClauses.count, 1, "Short inline quoted skill name must stay unbroken inside one fluid sentence")
 
         let dialogueParas = ["\"Không sao đâu!\"", "Đoạn cuối cùng."]
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: dialogueParas), 165)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: dialogueParas), 120)
         let ellipsisParas = ["Cơn gió lặng lẽ trôi...", "Đoạn tiếp theo."]
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: ellipsisParas), 270)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: ellipsisParas), 195)
     }
 
     func testV691TTSRealStyleInternalSilenceCompressionAndSeaG2PParity() throws {
@@ -16911,15 +16911,15 @@ final class MeineLogicTests: XCTestCase {
             [Float](repeating: 0, count: Int(Double(sr) * Double(ms) / 1_000.0))
         }
 
-        // 1. Excessive internal silence (650 ms VieNeu period void) must compress cleanly into crisp audiobook cadence (~210-240 ms)
+        // 1. Excessive internal silence (650 ms VieNeu period void) must compress cleanly into crisp audiobook cadence (~170-190 ms)
         var longGapSpeech: [Float] = []
         longGapSpeech.append(contentsOf: makeTone(ms: 300, freq: 240))
         longGapSpeech.append(contentsOf: makeSilence(ms: 650))
         longGapSpeech.append(contentsOf: makeTone(ms: 300, freq: 310))
         let compressed = LocalAIRuntimeEngine.compressExcessiveInternalSilences(longGapSpeech, sampleRate: sr, speed: 1.0)
         let compressedMs = Double(compressed.count) * 1_000.0 / Double(sr)
-        XCTAssertLessThan(compressedMs, 860.0, "650ms dead internal gap must be compressed below 260ms (total < 860ms), got \(compressedMs)ms")
-        XCTAssertGreaterThan(compressedMs, 760.0, "Both 300ms speech bodies plus >= 165ms natural pause must remain intact, got \(compressedMs)ms")
+        XCTAssertLessThan(compressedMs, 820.0, "650ms dead internal gap must be compressed below 220ms (total < 820ms), got \(compressedMs)ms")
+        XCTAssertGreaterThan(compressedMs, 720.0, "Both 300ms speech bodies plus >= 120ms natural pause must remain intact, got \(compressedMs)ms")
         XCTAssertTrue(compressed.allSatisfy { $0.isFinite })
 
         // 2. Short natural comma/plosive breath (110 ms) must remain 100% untouched
@@ -16928,7 +16928,7 @@ final class MeineLogicTests: XCTestCase {
         shortGapSpeech.append(contentsOf: makeSilence(ms: 110))
         shortGapSpeech.append(contentsOf: makeTone(ms: 280, freq: 310))
         let untouched = LocalAIRuntimeEngine.compressExcessiveInternalSilences(shortGapSpeech, sampleRate: sr, speed: 1.0)
-        XCTAssertEqual(untouched.count, shortGapSpeech.count, "Natural <= 165ms internal breath must stay 100% untouched")
+        XCTAssertEqual(untouched.count, shortGapSpeech.count, "Natural <= 130ms internal breath must stay 100% untouched")
 
         // 3. Exact sea-g2p VieNeu parity: ə1w/e1w diphthongs + unstressed function words (ˌ) without breaking Piper functionWords
         let vieNeuSentence = VietnameseIPAEngine.shared.phonemizeForVieNeu("Không sao đâu, anh sẽ luôn ở với em khi tiếng gió kêu rì rào của cơn mưa.")
@@ -16958,23 +16958,23 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertEqual(multiStop.count, 3, "Every real sentence stop (! / .) must flush deterministically, got: \(multiStop)")
         XCTAssertEqual(multiStop[0].clause, "Không!")
-        XCTAssertEqual(multiStop[0].pauseMs, 225)
+        XCTAssertEqual(multiStop[0].pauseMs, 145)
         XCTAssertEqual(multiStop[1].clause, "Đừng đi!")
-        XCTAssertEqual(multiStop[1].pauseMs, 225)
+        XCTAssertEqual(multiStop[1].pauseMs, 145)
         XCTAssertEqual(multiStop[2].clause, "Anh còn chưa nói hết lời mà.")
 
-        // 2. Multi-comma sentence splits deterministically at commas (>= 3 words on both sides) so NO comma gets swallowed
+        // 2. Long multi-comma sentence (>= 95 chars with 3+ commas) splits cleanly with fluid 55ms breath pauses
         let multiComma = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
-            "Đêm khuya thanh vắng, ánh trăng dịu dàng, mặt hồ yên ả, gió thổi nhẹ qua hàng tre rì rào.",
+            "Đêm khuya thanh vắng ngoài hiên, ánh trăng dịu dàng soi xuống, mặt hồ yên ả lặng im, gió thổi nhẹ qua hàng tre rì rào.",
             maxChars: 220,
             firstClauseMaxChars: 180,
             dialogueModulation: true,
             trailingParagraphPauseMs: 0
         )
-        XCTAssertEqual(multiComma.count, 4, "Multi-comma sentence with >= 3-word clauses must split cleanly at each comma, got: \(multiComma)")
-        XCTAssertEqual(multiComma[0].pauseMs, 115)
-        XCTAssertEqual(multiComma[1].pauseMs, 115)
-        XCTAssertEqual(multiComma[2].pauseMs, 115)
+        XCTAssertEqual(multiComma.count, 4, "Long 3-comma sentence must split cleanly at each comma, got: \(multiComma)")
+        XCTAssertEqual(multiComma[0].pauseMs, 55)
+        XCTAssertEqual(multiComma[1].pauseMs, 55)
+        XCTAssertEqual(multiComma[2].pauseMs, 55)
 
         // 3. Long unpunctuated sentence (< 180 chars) MUST stay 1 unbroken clause with ZERO fake commas or freestyle breaks
         let longUnpunctuated = "Cậu bước chậm rãi dọc theo con đường mòn dẫn ra bờ sông trong buổi chiều lộng gió đầy kỷ niệm năm ấy khi nắng chiều vừa buông xuống."
@@ -17021,8 +17021,7 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(VietnameseIPAEngine.hasInternalPunctuation(in: parenClauses[0].clause))
 
         // 6. Context-aware internal silence compressor:
-        //    When hasInternalPunctuation == false, a 180ms VieNeu freestyle pause MUST compress down to <= 105ms!
-        //    And faint breath floor (~0.006 RMS) during a 400ms gap MUST also be caught and compressed!
+        //    When hasInternalPunctuation == false, a 180ms VieNeu freestyle pause MUST compress down to <= 95ms!
         let sr = 24_000
         func makeTone(ms: Int, amp: Float = 0.20, freq: Float = 260) -> [Float] {
             let count = Int(Double(sr) * Double(ms) / 1_000.0)
@@ -17039,8 +17038,8 @@ final class MeineLogicTests: XCTestCase {
             hasInternalPunctuation: false
         )
         let tamedMs = Double(tamedFreestyle.count) * 1_000.0 / Double(sr)
-        XCTAssertLessThan(tamedMs, 665.0, "180ms freestyle gap in unpunctuated clause must compress down below 105ms (total < 665ms), got \(tamedMs)ms")
-        XCTAssertGreaterThan(tamedMs, 620.0, "Speech bodies must remain intact, got \(tamedMs)ms")
+        XCTAssertLessThan(tamedMs, 660.0, "180ms freestyle gap in unpunctuated clause must compress down below 100ms (total < 660ms), got \(tamedMs)ms")
+        XCTAssertGreaterThan(tamedMs, 610.0, "Speech bodies must remain intact, got \(tamedMs)ms")
     }
 
     func testV693IroncladShieldVaultEncryptionTamperRejectionAndStringTable() throws {
@@ -17135,6 +17134,90 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(audit.isResourceVaultIntact)
         XCTAssertTrue(audit.isBinaryIdentityIntact)
         XCTAssertTrue(audit.activeREThreats.isEmpty, "Clean iOS environment must have 0 active RE threats, got: \(audit.activeREThreats)")
+    }
+
+    func testV694TTSExpressiveCadenceMeineCodesAndMangaClusterTypeset() throws {
+        // 1. Clean Meine 1 / Meine 2 / Meine 3 display codes & round-trip normalization
+        XCTAssertEqual(LocalAIModelCatalog.displayVoiceCode(for: "meine:voice-tiktok-vi"), "Meine 1")
+        XCTAssertEqual(LocalAIModelCatalog.displayVoiceCode(for: "meine:voice-nomadland-vi"), "Meine 2")
+        XCTAssertEqual(LocalAIModelCatalog.displayVoiceCode(for: "meine:voice-ducisreal-vi"), "Meine 3")
+        XCTAssertEqual(LocalAIModelCatalog.displayVoiceCode(for: "alloy"), "alloy")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Meine 1"), "voice-tiktok-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "meine2"), "voice-nomadland-vi")
+        XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "meine:3"), "voice-ducisreal-vi")
+        XCTAssertEqual(LocalAIModelCatalog.normalizeVoiceInputToStorageToken("Meine 1"), "meine:voice-tiktok-vi")
+        XCTAssertEqual(LocalAIModelCatalog.normalizeVoiceInputToStorageToken("Meine 2"), "meine:voice-nomadland-vi")
+        XCTAssertEqual(LocalAIModelCatalog.normalizeVoiceInputToStorageToken("Meine 3"), "meine:voice-ducisreal-vi")
+        XCTAssertEqual(LocalAIModelCatalog.normalizeVoiceInputToStorageToken("alloy"), "alloy")
+
+        // 2. Expressive per-sentence cfgDelta & gain/speed distinction (! vs ? vs ... vs .)
+        let pStmt = VietnameseIPAEngine.expressiveProsody(for: "Trời hôm nay thật yên bình.")
+        let pQues = VietnameseIPAEngine.expressiveProsody(for: "Anh có thật sự nghĩ vậy không?")
+        let pExcl = VietnameseIPAEngine.expressiveProsody(for: "Dừng lại ngay lập tức!")
+        let pEllip = VietnameseIPAEngine.expressiveProsody(for: "Cậu lặng lẽ khép mắt lại...")
+        XCTAssertEqual(pStmt.cfgDelta, 0.0, accuracy: 0.001)
+        XCTAssertGreaterThan(pQues.cfgDelta, 0.20, "Question must lift neural expressiveness cfgDelta")
+        XCTAssertGreaterThan(pExcl.cfgDelta, pQues.cfgDelta, "Exclamation must have stronger cfgDelta than question")
+        XCTAssertLessThan(pEllip.cfgDelta, -0.15, "Ellipsis must soften neural cfgDelta")
+        XCTAssertGreaterThan(pExcl.gainMultiplier, pStmt.gainMultiplier)
+        XCTAssertLessThan(pEllip.gainMultiplier, pStmt.gainMultiplier)
+
+        // 3. Fluid comma handling (<= 125 chars stays unbroken, no choppy cold restarts) + runner.html cfgDelta support
+        let fluidSentence = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            "Ngoài hiên, gió thổi qua hàng tre rì rào, mang theo hương thơm dịu nhẹ của cơn mưa đầu mùa.",
+            dialogueModulation: true,
+            trailingParagraphPauseMs: 0
+        )
+        XCTAssertEqual(fluidSentence.count, 1, "Natural 91-char comma sentence must stay 1 fluid neural utterance without choppy stops")
+
+        let runnerText = String(decoding: LocalONNXSchemeHandler.runnerHTML, as: UTF8.self)
+        XCTAssertTrue(runnerText.contains("payload.cfgDelta"), "Encrypted runner.html must support per-sentence expressive cfgDelta")
+
+        // 4. 24 kHz studio openness DSP produces clean, finite, open audio
+        let sr = 24_000
+        let rawVoice: [Float] = (0..<(sr / 2)).map { i in
+            0.12 * sin(2 * Float.pi * 240 * Float(i) / Float(sr)) + 0.05 * sin(2 * Float.pi * 3200 * Float(i) / Float(sr))
+        }
+        let open24k = LocalAIRuntimeEngine.applyStudioVocalClarityDSP(rawVoice, sampleRate: sr)
+        XCTAssertEqual(open24k.count, rawVoice.count)
+        XCTAssertTrue(open24k.allSatisfy { $0.isFinite })
+
+        // 5. Manga Figure-8 double-bubble waist-pinch detection & non-overlap textRect resolver
+        let pageW = 200, pageH = 300
+        var rgba = [UInt8](repeating: 30, count: pageW * pageH * 4) // dark background artwork
+        for i in stride(from: 3, to: rgba.count, by: 4) { rgba[i] = 255 }
+        func fillEllipse(cx: Double, cy: Double, rx: Double, ry: Double) {
+            for y in 0..<pageH {
+                for x in 0..<pageW {
+                    let nx = (Double(x) - cx) / rx
+                    let ny = (Double(y) - cy) / ry
+                    if nx * nx + ny * ny <= 1.0 {
+                        let off = (y * pageW + x) * 4
+                        rgba[off] = 250; rgba[off + 1] = 250; rgba[off + 2] = 250
+                    }
+                }
+            }
+        }
+        // Connected figure-8: upper-right oval + lower-left oval touching with an open white throat
+        fillEllipse(cx: 132, cy: 95, rx: 46, ry: 52)
+        fillEllipse(cx: 74, cy: 190, rx: 46, ry: 52)
+        let fig8Buf = MangaPageAnalysisBuffer(width: pageW, height: pageH, rgba: rgba)
+        let upperBlock = CGRect(x: 118, y: 65, width: 28, height: 60)
+        let lowerBlock = CGRect(x: 60, y: 160, width: 28, height: 60)
+        XCTAssertTrue(
+            fig8Buf.hasFigureEightWaistPinch(between: upperBlock, and: lowerBlock, pageSize: CGSize(width: pageW, height: pageH)),
+            "Connected diagonal figure-8 double bubble MUST be detected as waist-pinched so both lobes stay separate"
+        )
+
+        // Post-analysis non-overlap resolver must cleanly separate colliding horizontal textRects
+        let c1 = MangaClusteredBubble(rect: CGRect(x: 0.10, y: 0.20, width: 0.10, height: 0.25), lineRects: [], text: "A", isVertical: true, relativeScale: 1.0, isEnclosedBalloon: true)
+        let c2 = MangaClusteredBubble(rect: CGRect(x: 0.26, y: 0.20, width: 0.10, height: 0.25), lineRects: [], text: "B", isVertical: true, relativeScale: 1.0, isEnclosedBalloon: true)
+        let a1 = MangaBubbleAppearance(maskRect: c1.rect, ocrRect: c1.rect, textRect: CGRect(x: 0.08, y: 0.18, width: 0.22, height: 0.28), shape: .oval, bgR: 1, bgG: 1, bgB: 1, confidence: 0.9, fgDark: true, isEnclosedBalloon: true)
+        let a2 = MangaBubbleAppearance(maskRect: c2.rect, ocrRect: c2.rect, textRect: CGRect(x: 0.18, y: 0.18, width: 0.22, height: 0.28), shape: .oval, bgR: 1, bgG: 1, bgB: 1, confidence: 0.9, fgDark: true, isEnclosedBalloon: true)
+        var pair = [(cluster: c1, appearance: a1), (cluster: c2, appearance: a2)]
+        MangaBubbleColorSampler.resolveOverlappingTextRects(&pair)
+        let afterInter = pair[0].appearance.textRect.intersection(pair[1].appearance.textRect)
+        XCTAssertTrue(afterInter.isNull || afterInter.width <= 0.001, "resolveOverlappingTextRects must eliminate colliding translated textRects, got \(afterInter)")
     }
 }
 

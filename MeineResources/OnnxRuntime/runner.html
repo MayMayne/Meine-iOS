@@ -522,10 +522,12 @@
 
       // Exact official VieNeu-TTS v3 Nano flow schedule with FULL CFG on all steps
       // (preserving final-step consonant articulation, vowel clarity, expressiveness & speaker lock!)
-      const steps = payload.steps || (typeof preset.steps === 'number' ? preset.steps : 12);
-      const cfg = (typeof preset.recommendedCfg === 'number' && !payload.forceCfg)
+      const steps = payload.steps || (typeof preset.steps === 'number' ? preset.steps : 14);
+      const baseCfg = (typeof preset.recommendedCfg === 'number' && !payload.forceCfg)
         ? preset.recommendedCfg
-        : (payload.cfg !== undefined ? payload.cfg : 2.5);
+        : (payload.cfg !== undefined ? payload.cfg : 2.4);
+      const cfgDelta = Number.isFinite(payload.cfgDelta) ? Number(payload.cfgDelta) : 0.0;
+      const cfg = Math.max(2.0, Math.min(2.9, baseCfg + cfgDelta));
       const sway = payload.sway !== undefined ? payload.sway : 0.0;
       const ts = new Float32Array(steps + 1);
       for (let k = 0; k <= steps; k++) {

@@ -826,11 +826,12 @@ struct AIVoicePreset: Identifiable, Hashable, Sendable {
             var downloadableRows: [AIVoicePreset] = []
             for pack in allPacks {
                 let token = LocalAIModelCatalog.meineVoiceToken(for: pack.id)
+                let code = LocalAIModelCatalog.displayVoiceCode(for: pack.id, extraPacks: allPacks)
                 let genderTag = pack.gender == "female" ? "Nữ" : (pack.gender == "male" ? "Nam" : "Tùy chỉnh")
                 if LocalAIModelManager.isVoicePackInstalledOnDisk(pack.id) {
-                    installedRows.append(AIVoicePreset(id: token, name: pack.displayName, subtitle: "Đã tải · \(genderTag) · Giọng Meine"))
+                    installedRows.append(AIVoicePreset(id: token, name: pack.displayName, subtitle: "\(code) · Đã tải · \(genderTag)"))
                 } else {
-                    downloadableRows.append(AIVoicePreset(id: token, name: pack.displayName, subtitle: "Tải rời \(pack.formattedSize) · \(genderTag)"))
+                    downloadableRows.append(AIVoicePreset(id: token, name: pack.displayName, subtitle: "\(code) · Tải rời \(pack.formattedSize) · \(genderTag)"))
                 }
             }
             return installedRows + downloadableRows

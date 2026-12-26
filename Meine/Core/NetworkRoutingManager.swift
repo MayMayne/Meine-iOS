@@ -1944,7 +1944,7 @@ final class MeineLyricsDoHTransport: @unchecked Sendable {
                 lines.append("\(k): \(safeV)")
             }
         }
-        if !hasUA { lines.append("User-Agent: Meine/6.9.3 (iOS)") }
+        if !hasUA { lines.append("User-Agent: Meine/6.9.4 (iOS)") }
         if !hasAccept { lines.append("Accept: */*") }
         let body = request.httpBody ?? Data()
         if !body.isEmpty {

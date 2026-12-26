@@ -4066,7 +4066,20 @@ struct AIProviderDetailView: View {
                             .tint(app.theme.filledAccentColor)
                     }
 
-                    TextField("Voice ID tùy chỉnh", text: $draft.ttsVoiceID)
+                    TextField("Voice ID tùy chỉnh", text: Binding(
+                        get: {
+                            LocalAIModelCatalog.displayVoiceCode(
+                                for: draft.ttsVoiceID,
+                                extraPacks: LocalAIModelManager.shared.userImportedVoicePacks
+                            )
+                        },
+                        set: { next in
+                            draft.ttsVoiceID = LocalAIModelCatalog.normalizeVoiceInputToStorageToken(
+                                next,
+                                extraPacks: LocalAIModelManager.shared.userImportedVoicePacks
+                            )
+                        }
+                    ))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }

@@ -311,6 +311,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         var noiseWDelta: Double       // gentle rhythmic cadence variation
         var pitchCentsDelta: Float    // always 0 for automatic prosody (zero phase-vocoder distortion)
         var gainMultiplier: Float     // natural broadcaster dynamic volume nuance
+        var cfgDelta: Double = 0.0    // per-sentence VieNeu neural expressiveness modulation (!, ?, ..., soft)
     }
 
     struct SynthesisClauseItem: Sendable, Equatable {
@@ -350,52 +351,58 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                 noiseScaleDelta: -0.02,
                 noiseWDelta: 0.01,
                 pitchCentsDelta: 0,
-                gainMultiplier: 1.03
+                gainMultiplier: 1.03,
+                cfgDelta: 0.05
             )
         }
         if t.hasSuffix("...") || t.hasSuffix("…") {
             return ExpressiveClauseProsody(
-                speedMultiplier: isSoft ? 0.90 : 0.92,
+                speedMultiplier: isSoft ? 0.89 : 0.91,
                 noiseScaleDelta: -0.02,
                 noiseWDelta: 0.02,
                 pitchCentsDelta: 0,
-                gainMultiplier: 0.94
+                gainMultiplier: 0.93,
+                cfgDelta: -0.20
             )
         }
         if t.hasSuffix("!") {
             return ExpressiveClauseProsody(
-                speedMultiplier: 1.04,
+                speedMultiplier: 1.05,
                 noiseScaleDelta: 0.02,
                 noiseWDelta: 0.03,
                 pitchCentsDelta: 0,
-                gainMultiplier: 1.05
+                gainMultiplier: 1.07,
+                cfgDelta: 0.30
             )
         }
         if t.hasSuffix("?") {
             return ExpressiveClauseProsody(
-                speedMultiplier: 1.00,
+                speedMultiplier: 1.02,
                 noiseScaleDelta: 0.01,
                 noiseWDelta: 0.03,
                 pitchCentsDelta: 0,
-                gainMultiplier: 1.02
+                gainMultiplier: 1.04,
+                cfgDelta: 0.25
             )
         }
         if isDialogue {
             return ExpressiveClauseProsody(
-                speedMultiplier: isSoft ? 0.93 : 0.97,
+                speedMultiplier: isSoft ? 0.93 : 0.98,
                 noiseScaleDelta: 0.01,
                 noiseWDelta: 0.02,
                 pitchCentsDelta: 0,
-                gainMultiplier: isSoft ? 0.95 : 1.02
+                gainMultiplier: isSoft ? 0.95 : 1.03,
+                cfgDelta: isSoft ? -0.10 : 0.10
             )
         }
         if isSoft {
             return ExpressiveClauseProsody(
-                speedMultiplier: 0.95,
+                speedMultiplier: 0.94,
                 noiseScaleDelta: -0.01,
                 noiseWDelta: 0.01,
                 pitchCentsDelta: 0,
-                gainMultiplier: 0.95
+                gainMultiplier: 0.95,
+                cfgDelta: -0.12
             )
         }
         return ExpressiveClauseProsody(
@@ -403,7 +410,8 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             noiseScaleDelta: 0.0,
             noiseWDelta: 0.0,
             pitchCentsDelta: 0,
-            gainMultiplier: 1.0
+            gainMultiplier: 1.0,
+            cfgDelta: 0.0
         )
     }
 
@@ -628,14 +636,14 @@ final class VietnameseIPAEngine: @unchecked Sendable {
     )
     private static let quoteEdgeTrimSet = CharacterSet(charactersIn: "“”\"«»「」—- ").union(.whitespacesAndNewlines)
 
-    /// Deterministic Vietnamese broadcaster clause splitter:
-    /// - ALWAYS honors real sentence-ending punctuation (`.`, `!`, `?`, `...`, `\n`, `\n\n`) with consistent millisecond pauses so VieNeu `soft_attn` never skips stops.
-    /// - Splits long / multi-comma sentences cleanly at `,` / `;` / `:` ONLY when both sides have `>= 3` words and `>= 12` chars (preventing neural stutter on tiny fragments).
-    /// - NEVER chops unpunctuated sentences mid-phrase below `activeLimit` (`180`/`220` chars) and NEVER splits unpunctuated inline quotes with fake periods.
+    /// Deterministic Vietnamese broadcaster clause splitter (v6.9.4):
+    /// - ALWAYS honors real sentence-ending punctuation (`.`, `!`, `?`, `...`, `\n`, `\n\n`) with crisp audiobook pauses (zero sluggish dead air).
+    /// - Keeps normal 1–2 comma sentences (`<= 125` chars) as ONE fluid neural utterance so VieNeu natively inflects commas with rising continuation pitch (zero choppy "khựng lại" cold restarts!).
+    /// - Splits long sentences (`> 125` chars) cleanly at `,` / `;` / `:` with crisp `55 ms` / `90 ms` breath pauses so long passages stay rock-steady without VieNeu `soft_attn` drift.
     func splitIntoRichSynthesisClauses(
         _ raw: String,
-        maxChars: Int = 220,
-        firstClauseMaxChars: Int = 180,
+        maxChars: Int = 130,
+        firstClauseMaxChars: Int = 105,
         dialogueModulation: Bool = true,
         trailingParagraphPauseMs: Int = 0
     ) -> [SynthesisClauseItem] {
@@ -722,7 +730,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             while i < chars.count {
                 let ch = chars[i]
 
-                // Ellipsis "...": ALWAYS honor as a distinct reflective hesitation (270ms) unless buffer is tiny (< 2 words)
+                // Ellipsis "...": ALWAYS honor as a distinct reflective hesitation (180ms) unless buffer is tiny (< 2 words)
                 if ch == "." && i + 2 < chars.count && chars[i + 1] == "." && chars[i + 2] == "." {
                     i += 3
                     while i < chars.count && chars[i] == "." { i += 1 }
@@ -730,11 +738,11 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     let isTail = i >= chars.count
                     if isTail {
                         buffer.append("...")
-                        flushBuffer(pauseMs: max(270, endPauseMs))
+                        flushBuffer(pauseMs: max(180, endPauseMs))
                         sentenceCommaCount = 0
                     } else if Self.speakableWordCount(buffer) >= 2 {
                         buffer.append("...")
-                        flushBuffer(pauseMs: 270)
+                        flushBuffer(pauseMs: 180)
                         sentenceCommaCount = 0
                     } else {
                         buffer.append(", ")
@@ -755,7 +763,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                         i += 1
                     }
                     let isTail = (i + 1 >= chars.count)
-                    let stopPause = (ch == "!" || ch == "?") ? 225 : 205
+                    let stopPause = (ch == "!" || ch == "?") ? 145 : 130
                     if isTail {
                         flushBuffer(pauseMs: endPauseMs > 0 ? endPauseMs : stopPause)
                         sentenceCommaCount = 0
@@ -768,7 +776,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                         }
                     }
                 } else if ch == ";" || ch == ":" {
-                    // Deterministic pause (150ms) on semicolon/colon whenever both sides have >= 3 words & >= 12 chars
+                    // Crisp breath pause (90ms) on semicolon/colon whenever both sides have >= 3 words & >= 14 chars
                     var nextBoundary = i + 1
                     while nextBoundary < chars.count && !".!?;:,".contains(chars[nextBoundary]) {
                         nextBoundary += 1
@@ -776,15 +784,15 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     let nextSeg = String(chars[(i + 1)..<nextBoundary]).trimmingCharacters(in: .whitespacesAndNewlines)
                     let bufTrim = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !isHeading,
-                       bufTrim.count >= 12, Self.speakableWordCount(bufTrim) >= 3,
-                       nextSeg.count >= 12, Self.speakableWordCount(nextSeg) >= 3 {
-                        flushBuffer(pauseMs: 150, terminalFallback: ",")
+                       bufTrim.count >= 14, Self.speakableWordCount(bufTrim) >= 3,
+                       nextSeg.count >= 14, Self.speakableWordCount(nextSeg) >= 3 {
+                        flushBuffer(pauseMs: 90, terminalFallback: ",")
                         sentenceCommaCount += 1
                     }
                 } else if ch == "," {
-                    // Measure the full enclosing sentence (including already-flushed commas in this sentence) so VieNeu soft_attn never skips commas:
-                    // Short 1-comma sentences (< 60 chars) stay 1 fluid arc; multi-comma (>= 2) or long (>= 60 chars)
-                    // sentences split deterministically at `,` (115ms) whenever both sides have >= 3 words & >= 12 chars.
+                    // Keep normal 1–2 comma sentences (<= 125 chars) as ONE fluid neural arc so VieNeu inflects commas
+                    // naturally without choppy stop-start restarts! Only split at `,` when the sentence exceeds safe length
+                    // (or has >= 3 commas & >= 95 chars), using a smooth 55ms breath gap.
                     var k = i + 1
                     var remainingCommas = 0
                     while k < chars.count {
@@ -797,6 +805,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     let commasBefore = buffer.dropLast().filter { $0 == "," || $0 == ";" || $0 == ":" }.count
                     let totalSentenceCommas = sentenceCommaCount + commasBefore + 1 + remainingCommas
                     let totalSentenceLen = buffer.count + distToStop
+                    let activeLimit = results.isEmpty ? safeFirstMax : safeMax
 
                     var nextBoundary = i + 1
                     while nextBoundary < chars.count && !".!?;:,".contains(chars[nextBoundary]) {
@@ -804,12 +813,13 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     }
                     let nextSeg = String(chars[(i + 1)..<nextBoundary]).trimmingCharacters(in: .whitespacesAndNewlines)
                     let bufTrim = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let shouldDeterministicCommaSplit = (totalSentenceCommas >= 2) || (totalSentenceLen >= 60)
+                    let exceedsFluidWindow = totalSentenceLen > min(125, activeLimit)
+                        || (totalSentenceCommas >= 3 && totalSentenceLen >= 95)
                     if !isHeading,
-                       shouldDeterministicCommaSplit,
-                       bufTrim.count >= 12, Self.speakableWordCount(bufTrim) >= 3,
-                       nextSeg.count >= 12, Self.speakableWordCount(nextSeg) >= 3 {
-                        flushBuffer(pauseMs: 115, terminalFallback: ",")
+                       exceedsFluidWindow,
+                       bufTrim.count >= 16, Self.speakableWordCount(bufTrim) >= 3,
+                       nextSeg.count >= 16, Self.speakableWordCount(nextSeg) >= 3 {
+                        flushBuffer(pauseMs: 55, terminalFallback: ",")
                         sentenceCommaCount += 1
                     }
                 }
@@ -818,7 +828,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             flushBuffer(pauseMs: endPauseMs, terminalFallback: ".")
         }
 
-        // Split input into logical lines while tracking crisp Vietnamese podcast breaks (`\n` -> 145ms, `\n\n` -> 190ms, heading -> 260ms)
+        // Split input into logical lines while tracking crisp Vietnamese podcast breaks (`\n` -> 100ms, `\n\n` -> 150ms, heading -> 190ms)
         let nsCleaned = cleaned as NSString
         var lineSegments: [(text: String, breakAfterMs: Int)] = []
         var lineStart = 0
@@ -834,7 +844,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                 }
                 if !lineText.isEmpty && Self.hasSpeakableContent(lineText) {
                     let isHeading = Self.isChapterOrSectionHeading(lineText)
-                    let breakMs = isHeading ? 260 : (nlCount >= 2 ? 190 : 145)
+                    let breakMs = isHeading ? 190 : (nlCount >= 2 ? 150 : 100)
                     lineSegments.append((lineText, breakMs))
                 }
                 lineStart = scanIdx
@@ -1988,8 +1998,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         }()
         let clauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
             text,
-            maxChars: usesVieNeuLimits ? 220 : 175,
-            firstClauseMaxChars: usesVieNeuLimits ? 180 : 115,
+            maxChars: usesVieNeuLimits ? 130 : 165,
+            firstClauseMaxChars: usesVieNeuLimits ? 105 : 110,
             dialogueModulation: dialogueModulation,
             trailingParagraphPauseMs: trailingParagraphPauseMs
         )
@@ -2023,7 +2033,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 )
                 // Always keep VieNeu neural duration near native 1.0x so soft_attn never drops Vietnamese syllables;
                 // user speed scaling is applied cleanly via AVAudioUnitTimePitch.
-                let neuralSpeed = max(0.92, min(1.06, prosody.speedMultiplier))
+                let neuralSpeed = max(0.89, min(1.06, prosody.speedMultiplier))
                 let jobPriority = highPriority ? 2 : 0
                 let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                     "runVieNeu",
@@ -2031,8 +2041,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         "voice": voiceName,
                         "ids": ids,
                         "speed": neuralSpeed,
-                        "steps": 12,
-                        "cfg": 2.5,
+                        "steps": 14,
+                        "cfg": 2.4,
+                        "cfgDelta": prosody.cfgDelta,
                         "sway": 0.0,
                         "seedOffset": idx * 97
                     ],
@@ -2228,7 +2239,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         isDialogue: item.isDialogue,
                         isHeading: item.isHeading
                     )
-                    let neuralSpeed = max(0.92, min(1.06, prosody.speedMultiplier))
+                    let neuralSpeed = max(0.89, min(1.06, prosody.speedMultiplier))
                     let jobPriority = highPriority ? 2 : 0
                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                         "runVieNeu",
@@ -2237,8 +2248,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             "voice": pack.displayName,
                             "ids": ids,
                             "speed": neuralSpeed,
-                            "steps": 12,
-                            "cfg": 2.5,
+                            "steps": 14,
+                            "cfg": 2.4,
+                            "cfgDelta": prosody.cfgDelta,
                             "sway": 0.0,
                             "seedOffset": idx * 97
                         ],
@@ -2431,8 +2443,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                     }()
                     let rawClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
                         text,
-                        maxChars: usesVieNeuLimits ? 220 : 175,
-                        firstClauseMaxChars: usesVieNeuLimits ? 180 : 115,
+                        maxChars: usesVieNeuLimits ? 130 : 165,
+                        firstClauseMaxChars: usesVieNeuLimits ? 105 : 110,
                         dialogueModulation: dialogueModulation,
                         trailingParagraphPauseMs: trailingParagraphPauseMs
                     )
@@ -2477,7 +2489,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                 isHeading: entry.item.isHeading
                             )
                             // Keep VieNeu at clean native 1.0x prosody (live user playback speed is applied in hardware by LocalClauseStreamPlayer.AVAudioUnitTimePitch)
-                            let neuralSpeed = max(0.92, min(1.06, prosody.speedMultiplier))
+                            let neuralSpeed = max(0.89, min(1.06, prosody.speedMultiplier))
                             let jobPriority = currentJobPriority()
                             let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                 "runVieNeu",
@@ -2485,8 +2497,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     "voice": voiceName,
                                     "ids": entry.ids,
                                     "speed": neuralSpeed,
-                                    "steps": 12,
-                                    "cfg": 2.5,
+                                    "steps": 14,
+                                    "cfg": 2.4,
+                                    "cfgDelta": prosody.cfgDelta,
                                     "sway": 0.0,
                                     "seedOffset": idx * 97
                                 ],
@@ -2718,7 +2731,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                         isDialogue: entry.item.isDialogue,
                                         isHeading: entry.item.isHeading
                                     )
-                                    let neuralSpeed = max(0.92, min(1.06, prosody.speedMultiplier))
+                                    let neuralSpeed = max(0.89, min(1.06, prosody.speedMultiplier))
                                     let jobPriority = currentJobPriority()
                                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                         "runVieNeu",
@@ -2727,8 +2740,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                             "voice": pack.displayName,
                                             "ids": entry.ids,
                                             "speed": neuralSpeed,
-                                            "steps": 12,
-                                            "cfg": 2.5,
+                                            "steps": 14,
+                                            "cfg": 2.4,
+                                            "cfgDelta": prosody.cfgDelta,
                                             "sway": 0.0,
                                             "seedOffset": idx * 97
                                         ],
@@ -3233,9 +3247,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         payload: [
                             "voice": voiceName,
                             "ids": ids,
-                            "speed": max(0.92, min(1.06, speed)),
-                            "steps": 12,
-                            "cfg": 2.5,
+                            "speed": max(0.89, min(1.06, speed)),
+                            "steps": 14,
+                            "cfg": 2.4,
                             "sway": 0.0
                         ],
                         priority: priority
@@ -3850,8 +3864,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         _ samples: [Float],
         sampleRate: Int,
         speed: Double = 1.0,
-        kneeMs: Double = 165.0,
-        maxPauseMs: Double = 230.0,
+        kneeMs: Double = 130.0,
+        maxPauseMs: Double = 180.0,
         hasInternalPunctuation: Bool = true
     ) -> [Float] {
         guard !samples.isEmpty, sampleRate >= 8_000 else { return samples }
@@ -3861,8 +3875,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
         let safeSpeed = max(0.5, min(2.0, speed))
         let speedScale = max(0.55, min(1.45, 1.0 / pow(safeSpeed, 0.72)))
-        let effKneeMs = hasInternalPunctuation ? kneeMs : min(kneeMs, 80.0)
-        let effMaxMs = hasInternalPunctuation ? maxPauseMs : min(maxPauseMs, 95.0)
+        let effKneeMs = hasInternalPunctuation ? kneeMs : min(kneeMs, 65.0)
+        let effMaxMs = hasInternalPunctuation ? maxPauseMs : min(maxPauseMs, 85.0)
         let kneeSamples = max(frameSize * 6, Int((Double(sampleRate) * (effKneeMs * speedScale) / 1_000.0).rounded()))
         let maxCapSamples = max(kneeSamples + frameSize, Int((Double(sampleRate) * (effMaxMs * speedScale) / 1_000.0).rounded()))
         let xfadeBase = max(32, Int((Double(sampleRate) * 0.012).rounded())) // 12 ms raised-cosine splice
@@ -3984,15 +3998,27 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         return out
     }
 
-    /// Transparent ZERO-DSP passthrough for 24 kHz+ neural TTS (VieNeu-TTS v3 Nano):
-    /// Preserves 100% natural vocal clarity, smoothness, and air with ZERO EQ boost,
-    /// shelf overdrive, spectral gating, or low-pass dulling.
-    /// Lower sample rates still receive subsonic HPF 60 Hz + anti-alias guard above 9.2 kHz.
+    /// Ear-verified ultra-gentle studio openness polish for 24 kHz+ neural TTS (VieNeu-TTS v3 Nano):
+    /// Removes subsonic rumble (65 Hz HPF), trims subtle low-mid boxiness (-1.5 dB @ 250 Hz), and lifts natural vocal projection
+    /// (+1.5 dB @ 3.2 kHz, Q=0.85) so Vietnamese voices project openly ("thoát tiếng") with ZERO buzz, harshness, or sibilance.
+    /// Lower sample rates receive subsonic HPF 60 Hz + anti-alias guard above 9.2 kHz.
     nonisolated static func applyStudioVocalClarityDSP(_ samples: [Float], sampleRate: Int) -> [Float] {
         guard samples.count >= 64, sampleRate >= 8_000 else { return samples }
         let fs = Double(sampleRate)
         if fs >= 23_500.0 {
-            return samples
+            var hp65 = StudioBiquadFilter.highPass(fs: fs, fc: 65.0, q: 0.70710678)
+            var mudTrim = StudioBiquadFilter.peaking(fs: fs, fc: 250.0, gainDB: -1.5, q: 0.90)
+            var vocalOpen = StudioBiquadFilter.peaking(fs: fs, fc: 3_200.0, gainDB: 1.5, q: 0.85)
+            var out = [Float](repeating: 0, count: samples.count)
+            for i in 0..<samples.count {
+                let raw = samples[i]
+                var y = raw.isFinite ? Double(raw) : 0.0
+                y = hp65.process(y)
+                y = mudTrim.process(y)
+                y = vocalOpen.process(y)
+                out[i] = y.isFinite ? Float(y) : 0.0
+            }
+            return out
         }
 
         var hp60 = StudioBiquadFilter.highPass(fs: fs, fc: 60.0, q: 0.70710678)
@@ -4232,23 +4258,23 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         var gain: Float = 1.0
         if activeCount > 64 {
             let activeRMS = Float(sqrt(activeSqSum / Double(activeCount)))
-            let targetRMS: Float = 0.105 * max(0.85, min(1.12, prosody.gainMultiplier))
+            let targetRMS: Float = 0.162 * max(0.86, min(1.12, prosody.gainMultiplier))
             if activeRMS > 0.004 {
-                gain = max(0.60, min(1.65, targetRMS / activeRMS))
+                gain = max(0.55, min(2.35, targetRMS / activeRMS))
             }
         }
-        let peakCeiling: Float = 0.88
+        let peakCeiling: Float = 0.93
         if maxPeak > 1e-6 && maxPeak * gain > peakCeiling {
             gain = peakCeiling / maxPeak
         }
 
         for i in work.indices {
             let v = (work[i].isFinite ? work[i] : 0.0) * gain
-            work[i] = max(-0.95, min(0.95, v))
+            work[i] = max(-0.96, min(0.96, v))
         }
 
         // Symmetric 10ms RMS head+tail trim after loudness leveling (immune to single-sample noise spikes!)
-        // Keeps crisp 14ms head + 20ms tail so clause/paragraph silence never stacks unpredictably.
+        // Keeps crisp 10ms head + 16ms tail so clause/paragraph silence flows cleanly without sluggish dead air.
         let rmsWin = max(64, sampleRate / 100)
         let rmsFrames = work.count / rmsWin
         if rmsFrames >= 6 {
@@ -4268,8 +4294,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 }
             }
             if let f0 = firstF, let f1 = lastF, f1 >= f0 {
-                let keepHead = max(64, Int(Double(sampleRate) * 0.014))
-                let keepTail = max(64, Int(Double(sampleRate) * 0.020))
+                let keepHead = max(64, Int(Double(sampleRate) * 0.010))
+                let keepTail = max(64, Int(Double(sampleRate) * 0.016))
                 let lo = max(0, f0 * rmsWin - keepHead)
                 let hi = min(work.count, (f1 + 1) * rmsWin + keepTail)
                 if hi > lo + 256 && (lo > 0 || hi < work.count) {

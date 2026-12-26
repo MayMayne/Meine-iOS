@@ -234,6 +234,12 @@ struct MangaPageAnalysisBuffer: Sendable {
     let height: Int
     let rgba: [UInt8]
 
+    init(width: Int, height: Int, rgba: [UInt8]) {
+        self.width = width
+        self.height = height
+        self.rgba = rgba
+    }
+
     init?(cgImage: CGImage, maxWidth: Int = 512) {
         let srcW = cgImage.width
         let srcH = cgImage.height
@@ -399,6 +405,125 @@ struct MangaPageAnalysisBuffer: Sendable {
         let minT = hitTs.min() ?? 0
         let maxT = hitTs.max() ?? 1
         return (maxT - minT) <= 0.28
+    }
+
+    /// Detects a connected Figure-8 / double-bubble waist pinch between two OCR blocks that share one flood-fill component:
+    /// two diagonally offset or pinched speech ovals connected by an open white throat (without a closed black line between centers)
+    /// MUST stay separate so each lobe gets its own clean centered text instead of 1 crooked column cutting across borders!
+    func hasFigureEightWaistPinch(between a: CGRect, and b: CGRect, pageSize: CGSize) -> Bool {
+        guard pageSize.width > 0, pageSize.height > 0, width > 8, height > 8 else { return false }
+        let sx = Double(width) / Double(pageSize.width)
+        let sy = Double(height) / Double(pageSize.height)
+
+        let aMidX = Double(a.midX) * sx, aMidY = Double(a.midY) * sy
+        let bMidX = Double(b.midX) * sx, bMidY = Double(b.midY) * sy
+        let dx = abs(aMidX - bMidX)
+        let dy = abs(aMidY - bMidY)
+        let minW = max(4.0, Double(min(a.width, b.width)) * sx)
+        let minH = max(4.0, Double(min(a.height, b.height)) * sy)
+        let maxW = max(minW, Double(max(a.width, b.width)) * sx)
+        let maxH = max(minH, Double(max(a.height, b.height)) * sy)
+
+        // Must have meaningful separation along primary axis AND diagonal offset along secondary axis
+        let verticallyStaggered = dy > minH * 0.60 && dx > minW * 0.45
+        let horizontallyStaggered = dx > minW * 0.65 && dy > minH * 0.55
+        guard verticallyStaggered || horizontallyStaggered else { return false }
+
+        // Estimate background luma around the corners of both boxes
+        let cornerSamples: [Double] = [
+            lumaAt(x: Int((Double(a.minX) * sx).rounded()), y: Int((Double(a.minY) * sy).rounded())),
+            lumaAt(x: Int((Double(a.maxX) * sx).rounded()), y: Int((Double(a.maxY) * sy).rounded())),
+            lumaAt(x: Int((Double(b.minX) * sx).rounded()), y: Int((Double(b.minY) * sy).rounded())),
+            lumaAt(x: Int((Double(b.maxX) * sx).rounded()), y: Int((Double(b.maxY) * sy).rounded()))
+        ].sorted()
+        let bgLuma = (cornerSamples[1] + cornerSamples[2]) * 0.5
+        let isLightBg = bgLuma > 0.48
+
+        @inline(__always)
+        func isExteriorInk(_ x: Int, _ y: Int) -> Bool {
+            let l = lumaAt(x: x, y: y)
+            if isLightBg {
+                return l < min(0.45, bgLuma - 0.28)
+            } else {
+                return l > max(0.55, bgLuma + 0.28)
+            }
+        }
+
+        // Check if the straight union center or the off-diagonal corners of the combined bounding box fall into dark exterior artwork/border!
+        let unionMidX = Int(((aMidX + bMidX) * 0.5).rounded())
+        let unionMidY = Int(((aMidY + bMidY) * 0.5).rounded())
+        let offCorner1Dark = isExteriorInk(Int(aMidX.rounded()), Int(bMidY.rounded()))
+        let offCorner2Dark = isExteriorInk(Int(bMidX.rounded()), Int(aMidY.rounded()))
+        if offCorner1Dark && offCorner2Dark && (dx > maxW * 0.65 || dy > maxH * 0.65) {
+            return true
+        }
+        if isExteriorInk(unionMidX, unionMidY) {
+            // Confirm it's a wall (>= 2 contiguous dark pixels), not a 1px text dot
+            let darkNeighbors = (isExteriorInk(unionMidX - 1, unionMidY) ? 1 : 0)
+                + (isExteriorInk(unionMidX + 1, unionMidY) ? 1 : 0)
+                + (isExteriorInk(unionMidX, unionMidY - 1) ? 1 : 0)
+                + (isExteriorInk(unionMidX, unionMidY + 1) ? 1 : 0)
+            if darkNeighbors >= 2 {
+                return true
+            }
+        }
+
+        // Measure interior horizontal chord span at lobe A, lobe B, and 5 intermediate rows across the throat
+        func horizontalSpan(atY y: Int, seedX: Int, maxWalk: Int) -> Int {
+            let cy = max(0, min(height - 1, y))
+            let sx0 = max(0, min(width - 1, seedX))
+            // Walk outward allowing tiny 2px interior glyph strokes, stopping at >= 3px dark ink wall or strong gradient wall
+            var left = sx0
+            var darkRun = 0
+            while left > max(0, sx0 - maxWalk) {
+                left -= 1
+                if isExteriorInk(left, cy) {
+                    darkRun += 1
+                    if darkRun >= 2 { left += darkRun; break }
+                } else {
+                    darkRun = 0
+                }
+            }
+            var right = sx0
+            darkRun = 0
+            while right < min(width - 1, sx0 + maxWalk) {
+                right += 1
+                if isExteriorInk(right, cy) {
+                    darkRun += 1
+                    if darkRun >= 2 { right -= darkRun; break }
+                } else {
+                    darkRun = 0
+                }
+            }
+            return max(0, right - left + 1)
+        }
+
+        if verticallyStaggered {
+            let maxWalk = max(32, Int((maxW * 2.4).rounded()))
+            let spanA = horizontalSpan(atY: Int(aMidY.rounded()), seedX: Int(aMidX.rounded()), maxWalk: maxWalk)
+            let spanB = horizontalSpan(atY: Int(bMidY.rounded()), seedX: Int(bMidX.rounded()), maxWalk: maxWalk)
+            let minLobeSpan = min(spanA, spanB)
+            if minLobeSpan >= 10 {
+                var minWaist = Int.max
+                for k in 1...5 {
+                    let t = Double(k) / 6.0
+                    let wy = Int((aMidY + (bMidY - aMidY) * t).rounded())
+                    let wx = Int((aMidX + (bMidX - aMidX) * t).rounded())
+                    let ws = horizontalSpan(atY: wy, seedX: wx, maxWalk: maxWalk)
+                    if ws < minWaist { minWaist = ws }
+                }
+                if Double(minWaist) < Double(minLobeSpan) * 0.72 {
+                    return true
+                }
+            }
+            // Diagonal non-overlapping ovals (`a.maxX < b.minX` or `b.maxX < a.minX`) with vertical gap
+            let xGap = max(0.0, Double(max(a.minX - b.maxX, b.minX - a.maxX)) * sx)
+            let yGap = max(0.0, Double(max(a.minY - b.maxY, b.minY - a.maxY)) * sy)
+            if xGap > 0 && yGap > minH * 0.15 && (offCorner1Dark || offCorner2Dark) {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -793,7 +918,7 @@ enum MangaBalloonSegmenter {
                 ownerComponentGrid[fy * bw + fx] = compID
             }
 
-            let minBodyChord = max(4, Int(Double(maxChordW) * 0.34))
+            let minBodyChord = max(4, Int(Double(maxChordW) * 0.46))
             let bodyRows = rowSpans.filter { ($0.right - $0.left + 1) >= minBodyChord }
             let activeRows = bodyRows.count >= 3 ? bodyRows : rowSpans
             let bodyMinY = activeRows.first?.y ?? minFY
@@ -989,17 +1114,21 @@ enum MangaBubbleClusterer {
                 let bComp = bSeg?.componentID
 
                 // Exact Balloon Component Match: blocks sharing one enclosed speech balloon merge automatically,
-                // EXCEPT when a dark ink border separates two touching double-bubbles across a non-trivial gap!
+                // EXCEPT when a dark ink border OR a Figure-8 double-bubble waist pinch separates two touching ovals!
                 if let cA = aComp, let cB = bComp {
                     if cA == cB {
                         let compHGap = max(0, max(a.minX - b.maxX, b.minX - a.maxX))
                         let compVGap = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
                         let compDist = hypot(compHGap, compVGap)
                         let refLinePx = max(min(a.height, b.height), imgW * 0.015)
-                        if compDist > refLinePx * 0.70,
-                           let buf = buffer,
-                           buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize) {
-                            continue
+                        if let buf = buffer {
+                            if compDist > refLinePx * 0.70,
+                               buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize) {
+                                continue
+                            }
+                            if buf.hasFigureEightWaistPinch(between: a, and: b, pageSize: imageSize) {
+                                continue
+                            }
                         }
                         let merged = clusterBounds[find(i)].union(clusterBounds[find(j)])
                         if merged.width <= imgW * 0.78 && merged.height <= imgW * 1.15 {
@@ -1007,25 +1136,36 @@ enum MangaBubbleClusterer {
                         }
                         continue
                     } else {
-                        // Allow merging when flood-fill split a single box into two halves (e.g. thick letter cutting a narrow interior)
-                        // ONLY if same orientation, tight stacked geometry, matching background luminance, and NO dark ink border between them!
+                        // Allow merging when flood-fill split a single balloon into two halves (e.g. thick letter cutting a narrow interior,
+                        // or adjacent vertical CJK columns inside one tall oval!) ONLY with matching bg luma and NO dark border or waist pinch.
                         let diffHGap = max(0, max(a.minX - b.maxX, b.minX - a.maxX))
                         let diffVGap = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
                         let diffXOv = max(0, min(a.maxX, b.maxX) - max(a.minX, b.minX))
+                        let diffYOv = max(0, min(a.maxY, b.maxY) - max(a.minY, b.minY))
                         let diffRefH = max((a.height + b.height) * 0.5, imgW * 0.015)
                         let diffHRatio = max(a.height, 1.0) / max(b.height, 1.0)
                         let sameBgLum: Bool = {
                             guard let lA = localCornerBgLum(a), let lB = localCornerBgLum(b) else { return false }
                             return abs(lA - lB) < 0.16
                         }()
-                        let noBorder = buffer.map { !$0.hasDarkBarrier(between: a, and: b, pageSize: imageSize) } ?? false
-                        if !aVert && !bVert
+                        let noBorder = buffer.map {
+                            !$0.hasDarkBarrier(between: a, and: b, pageSize: imageSize)
+                                && !$0.hasFigureEightWaistPinch(between: a, and: b, pageSize: imageSize)
+                        } ?? false
+                        let horizontalSplitRecovery = !aVert && !bVert
                             && diffHGap == 0
                             && diffXOv >= min(a.width, b.width) * 0.25
                             && diffVGap <= diffRefH * 1.15
                             && diffHRatio >= 0.62 && diffHRatio <= 1.60
                             && sameBgLum
-                            && noBorder {
+                            && noBorder
+                        let verticalColumnRecovery = ((aVert && bVert) || (aOrphan && bVert) || (bOrphan && aVert))
+                            && diffVGap <= max(a.height, b.height) * 0.35
+                            && diffYOv >= min(a.height, b.height) * 0.22
+                            && diffHGap <= max(max(a.width, b.width) * 1.45, imgW * 0.028)
+                            && sameBgLum
+                            && noBorder
+                        if horizontalSplitRecovery || verticalColumnRecovery {
                             let merged = clusterBounds[find(i)].union(clusterBounds[find(j)])
                             if merged.width <= imgW * 0.78 && merged.height <= imgW * 1.15 {
                                 union(i, j)
@@ -1036,7 +1176,7 @@ enum MangaBubbleClusterer {
                 }
 
                 // Enclosed-vs-unsegmented bridge:
-                // If an unsegmented short line (e.g. "What?", "Umm...", "SO", "Really") sits strictly INSIDE
+                // If an unsegmented short line (e.g. "What?", "Umm...", "SO", "Really") or vertical CJK column sits strictly INSIDE
                 // an enclosed balloon's interior with matching background luma and NO dark border between them,
                 // merge it directly into that balloon so a single bubble NEVER splits into two colliding boxes!
                 var allowHaloFloatBridge = false
@@ -1050,7 +1190,9 @@ enum MangaBubbleClusterer {
                         if let lumA = localCornerBgLum(a), let lumB = localCornerBgLum(b), abs(lumA - lumB) >= 0.18 {
                             continue
                         }
-                        if let buf = buffer, buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize) {
+                        if let buf = buffer,
+                           (buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize)
+                            || buf.hasFigureEightWaistPinch(between: a, and: b, pageSize: imageSize)) {
                             continue
                         }
                         let merged = clusterBounds[find(i)].union(clusterBounds[find(j)])
@@ -1064,15 +1206,20 @@ enum MangaBubbleClusterer {
                             let sArea = max(1e-7, segNorm.width * segNorm.height)
                             return (ebArea / sArea) < 2.25
                         } ?? false
+                        let hGapPre = max(0, max(a.minX - b.maxX, b.minX - a.maxX))
                         let vGapPre = max(0, max(a.minY - b.maxY, b.minY - a.maxY))
                         let xOvPre = max(0, min(a.maxX, b.maxX) - max(a.minX, b.minX))
+                        let yOvPre = max(0, min(a.maxY, b.maxY) - max(a.minY, b.minY))
                         let refHPre = max((a.height + b.height) * 0.5, imgW * 0.015)
                         let hrPre = max(a.height, 1.0) / max(b.height, 1.0)
-                        if looksLikeTinyHalo
-                            && (!aVert && !bVert)
+                        let horizHalo = (!aVert && !bVert)
                             && vGapPre <= refHPre * 1.35
                             && xOvPre > 0
-                            && hrPre >= 0.58 && hrPre <= 1.72 {
+                            && hrPre >= 0.58 && hrPre <= 1.72
+                        let vertHalo = ((aVert && bVert) || (aOrphan && bVert) || (bOrphan && aVert))
+                            && hGapPre <= max(a.width, b.width) * 1.35
+                            && yOvPre > 0
+                        if looksLikeTinyHalo && (horizHalo || vertHalo) {
                             allowHaloFloatBridge = true
                         } else {
                             continue
@@ -1143,7 +1290,8 @@ enum MangaBubbleClusterer {
                         && xOverlap >= min(a.width, b.width) * 0.45
                     if !furiganaLink && !skipBarrierForTightFloating,
                        let buf = buffer,
-                       buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize) {
+                       (buf.hasDarkBarrier(between: a, and: b, pageSize: imageSize)
+                        || buf.hasFigureEightWaistPinch(between: a, and: b, pageSize: imageSize)) {
                         continue
                     }
                     // Guard against runaway transitive cluster spanning > 72% of page width
@@ -1159,6 +1307,15 @@ enum MangaBubbleClusterer {
         var groups: [Int: [Int]] = [:]
         for i in 0..<marked.count {
             groups[find(i), default: []].append(i)
+        }
+
+        // Track which flood-fill component IDs were intentionally split across multiple clusters (e.g. Figure-8 double bubbles)
+        var compClusterCounts: [Int: Int] = [:]
+        for (_, indices) in groups {
+            let cids = Set(indices.compactMap { $0 < segLabels.count ? segLabels[$0].componentID : nil })
+            for cid in cids {
+                compClusterCounts[cid, default: 0] += 1
+            }
         }
 
         // Estimate median glyph size across page to compute relative emphasis scale
@@ -1269,6 +1426,7 @@ enum MangaBubbleClusterer {
                 return true
             }()
             let enclosedSeg: MangaBalloonSegmenter.SegmentedBalloonInfo? = (isEnclosed == true) ? enclosedHits.first : nil
+            let isSplitLobe = enclosedSeg?.componentID.map { (compClusterCounts[$0] ?? 0) > 1 } ?? false
 
             result.append(MangaClusteredBubble(
                 rect: normRect,
@@ -1277,9 +1435,9 @@ enum MangaBubbleClusterer {
                 isVertical: isVertical,
                 relativeScale: relScale,
                 isEnclosedBalloon: isEnclosed,
-                contourWidths: enclosedSeg?.contourWidths,
-                opticalCenter: enclosedSeg?.opticalCenterNorm,
-                interiorBounds: enclosedSeg?.interiorBoundsNorm
+                contourWidths: isSplitLobe ? nil : enclosedSeg?.contourWidths,
+                opticalCenter: isSplitLobe ? nil : enclosedSeg?.opticalCenterNorm,
+                interiorBounds: isSplitLobe ? nil : enclosedSeg?.interiorBoundsNorm
             ))
         }
 
@@ -1596,6 +1754,74 @@ enum MangaPixelInpainter {
                     }
                 }
                 outputMask = nextMask
+            }
+
+            // Sweep isolated small dark strokes strictly inside the wall-guarded interior near active OCR lines
+            // (e.g. thin vertical CJK elongation bar `一` / `|` or stray punctuation missed by Vision) without ever touching balloon borders!
+            let proxPx = max(12, min(42, Int(ceil(Double(max(pw, ph)) * 0.14))))
+            let maxOrphanArea = max(24, (pw * ph) / 14)
+            var orphanVisited = [Bool](repeating: false, count: total)
+            let orphanGuard = max(3, wallGuard + 1)
+            let lineBoxes = activeLines.map { toLocal($0, expand: proxPx) }
+            @inline(__always)
+            func insideLineProx(_ x: Int, _ y: Int) -> Bool {
+                for b in lineBoxes {
+                    if x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1 { return true }
+                }
+                return false
+            }
+            for sy in 1..<(ph - 1) {
+                let lxMin = rowMinX[sy] + orphanGuard
+                let lxMax = rowMaxX[sy] - orphanGuard
+                guard lxMin <= lxMax else { continue }
+                for sx in max(1, lxMin)...min(pw - 2, lxMax) {
+                    let sIdx = sy * pw + sx
+                    if outputMask[sIdx] || orphanVisited[sIdx] || matchesBalloonBg(x: sx, y: sy) { continue }
+                    let lyMin = colMinY[sx] + orphanGuard
+                    let lyMax = colMaxY[sx] - orphanGuard
+                    guard lyMin <= lyMax && sy >= lyMin && sy <= lyMax && insideLineProx(sx, sy) else { continue }
+                    var comp: [Int] = [sIdx]
+                    orphanVisited[sIdx] = true
+                    var touchedWall = false
+                    var qHead = 0
+                    while qHead < comp.count {
+                        let cur = comp[qHead]
+                        qHead += 1
+                        let cx = cur % pw
+                        let cy = cur / pw
+                        if cx <= rowMinX[cy] + wallGuard || cx >= rowMaxX[cy] - wallGuard
+                            || cy <= colMinY[cx] + wallGuard || cy >= colMaxY[cx] - wallGuard {
+                            touchedWall = true
+                        }
+                        if comp.count > maxOrphanArea {
+                            touchedWall = true
+                            break
+                        }
+                        for ny in max(0, cy - 1)...min(ph - 1, cy + 1) {
+                            for nx in max(0, cx - 1)...min(pw - 1, cx + 1) {
+                                let ni = ny * pw + nx
+                                if !orphanVisited[ni] && !outputMask[ni] && !matchesBalloonBg(x: nx, y: ny) {
+                                    orphanVisited[ni] = true
+                                    comp.append(ni)
+                                }
+                            }
+                        }
+                    }
+                    if !touchedWall && !comp.isEmpty && comp.count <= maxOrphanArea {
+                        for idx in comp {
+                            let cx = idx % pw
+                            let cy = idx / pw
+                            for ny in max(0, cy - 1)...min(ph - 1, cy + 1) {
+                                for nx in max(0, cx - 1)...min(pw - 1, cx + 1) {
+                                    if nx >= rowMinX[ny] + wallGuard && nx <= rowMaxX[ny] - wallGuard
+                                        && ny >= colMinY[nx] + wallGuard && ny <= colMaxY[nx] - wallGuard {
+                                        outputMask[ny * pw + nx] = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Final 2px uniform feather expansion over interior background so even high-DPI glyph edges are completely covered (> 1px guaranteed)
@@ -2607,7 +2833,7 @@ enum MangaBubbleColorSampler {
                         }
                     }
                 }
-                let minValidChord = max(4, Int(Double(maxRowW) * 0.35))
+                let minValidChord = max(4, Int(Double(maxRowW) * 0.46))
                 let bodyRows = rowSpans.filter { ($0.right - $0.left) >= minValidChord }
                 if bodyRows.count >= 2 {
                     let bodyMinY = bodyRows.first!.y
@@ -2627,8 +2853,9 @@ enum MangaBubbleColorSampler {
                             width: CGFloat(inscribedRight - inscribedLeft + 1) / CGFloat(bw),
                             height: CGFloat(max(1, bodyMaxY - bodyMinY + 1)) / CGFloat(bh)
                         )
-                        let insetFrac: CGFloat = (shape == .cloud) ? 0.08 : 0.05
-                        expanded = rawOval.insetBy(dx: rawOval.width * insetFrac, dy: rawOval.height * 0.06)
+                        let insetFracX: CGFloat = (shape == .cloud) ? 0.12 : 0.10
+                        let insetFracY: CGFloat = (shape == .cloud) ? 0.10 : 0.085
+                        expanded = rawOval.insetBy(dx: rawOval.width * insetFracX, dy: rawOval.height * insetFracY)
                     } else {
                         expanded = segRect.insetBy(dx: segRect.width * 0.14, dy: segRect.height * 0.12)
                     }
@@ -2771,6 +2998,97 @@ enum MangaBubbleColorSampler {
             fgG: fgRGB?.g,
             fgB: fgRGB?.b
         )
+    }
+
+    /// Post-analysis geometric collision resolver: trims any overlapping `textRect` edges cleanly back to the midpoint
+    /// between their original `ocrRect` anchors (+0.4% breathing gap) so two translated bubbles can NEVER draw on top of each other!
+    static func resolveOverlappingTextRects(
+        _ items: inout [(cluster: MangaClusteredBubble, appearance: MangaBubbleAppearance)]
+    ) {
+        let count = items.count
+        guard count >= 2 else { return }
+        let pad: CGFloat = 0.004
+        let minDim: CGFloat = 0.024
+
+        for i in 0..<count {
+            for j in (i + 1)..<count {
+                var rA = items[i].appearance.textRect
+                var rB = items[j].appearance.textRect
+                let inter = rA.intersection(rB)
+                guard !inter.isNull, inter.width > 0.002, inter.height > 0.002 else { continue }
+
+                let ocrA = items[i].appearance.ocrRect
+                let ocrB = items[j].appearance.ocrRect
+                let dx = abs(ocrA.midX - ocrB.midX)
+                let dy = abs(ocrA.midY - ocrB.midY)
+                let avgW = max(0.01, (ocrA.width + ocrB.width) * 0.5)
+                let avgH = max(0.01, (ocrA.height + ocrB.height) * 0.5)
+
+                if (dx / avgW) >= (dy / avgH) {
+                    // Horizontally adjacent bubbles: split cleanly at midpoint between original OCR anchors
+                    let leftIsA = ocrA.midX <= ocrB.midX
+                    let leftOCR = leftIsA ? ocrA : ocrB
+                    let rightOCR = leftIsA ? ocrB : ocrA
+                    let rawMid = (leftOCR.maxX <= rightOCR.minX)
+                        ? (leftOCR.maxX + rightOCR.minX) * 0.5
+                        : (leftOCR.midX + rightOCR.midX) * 0.5
+                    let splitL = rawMid - pad
+                    let splitR = rawMid + pad
+
+                    if leftIsA {
+                        if rA.maxX > splitL {
+                            let newW = max(minDim, splitL - rA.minX)
+                            rA.size.width = min(rA.width, newW)
+                        }
+                        if rB.minX < splitR {
+                            let newMaxX = max(splitR + minDim, rB.maxX)
+                            rB = CGRect(x: min(splitR, newMaxX - minDim), y: rB.minY, width: max(minDim, newMaxX - min(splitR, newMaxX - minDim)), height: rB.height)
+                        }
+                    } else {
+                        if rB.maxX > splitL {
+                            let newW = max(minDim, splitL - rB.minX)
+                            rB.size.width = min(rB.width, newW)
+                        }
+                        if rA.minX < splitR {
+                            let newMaxX = max(splitR + minDim, rA.maxX)
+                            rA = CGRect(x: min(splitR, newMaxX - minDim), y: rA.minY, width: max(minDim, newMaxX - min(splitR, newMaxX - minDim)), height: rA.height)
+                        }
+                    }
+                } else {
+                    // Vertically adjacent bubbles: split cleanly at midpoint between original OCR anchors
+                    let topIsA = ocrA.midY <= ocrB.midY
+                    let topOCR = topIsA ? ocrA : ocrB
+                    let botOCR = topIsA ? ocrB : ocrA
+                    let rawMid = (topOCR.maxY <= botOCR.minY)
+                        ? (topOCR.maxY + botOCR.minY) * 0.5
+                        : (topOCR.midY + botOCR.midY) * 0.5
+                    let splitT = rawMid - pad
+                    let splitB = rawMid + pad
+
+                    if topIsA {
+                        if rA.maxY > splitT {
+                            let newH = max(minDim, splitT - rA.minY)
+                            rA.size.height = min(rA.height, newH)
+                        }
+                        if rB.minY < splitB {
+                            let newMaxY = max(splitB + minDim, rB.maxY)
+                            rB = CGRect(x: rB.minX, y: min(splitB, newMaxY - minDim), width: rB.width, height: max(minDim, newMaxY - min(splitB, newMaxY - minDim)))
+                        }
+                    } else {
+                        if rB.maxY > splitT {
+                            let newH = max(minDim, splitT - rB.minY)
+                            rB.size.height = min(rB.height, newH)
+                        }
+                        if rA.minY < splitB {
+                            let newMaxY = max(splitB + minDim, rA.maxY)
+                            rA = CGRect(x: rA.minX, y: min(splitB, newMaxY - minDim), width: rA.width, height: max(minDim, newMaxY - min(splitB, newMaxY - minDim)))
+                        }
+                    }
+                }
+                items[i].appearance.textRect = rA
+                items[j].appearance.textRect = rB
+            }
+        }
     }
 
     /// Samples the dominant correlated RGB background along a 2px outer halo around each floating OCR line rect.
