@@ -5068,6 +5068,7 @@ private final class VaxWebViewMediaSniffer: NSObject, WKScriptMessageHandler, WK
         cfg.userContentController.add(weakHandler, name: "vaxLocalFetch")
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 375, height: 667), configuration: cfg)
+        MeineSecurityHardening.hardenWebView(wv)
         let ua = headers.first(where: { $0.key.lowercased() == "user-agent" })?.value ?? LiveMangaSourceEngine.browserUA
         wv.customUserAgent = ua
         wv.navigationDelegate = self
@@ -5300,6 +5301,7 @@ private final class VaxNovelWebViewExtractor: NSObject, WKNavigationDelegate {
         cfg.mediaTypesRequiringUserActionForPlayback = .all
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 640), configuration: cfg)
+        MeineSecurityHardening.hardenWebView(wv)
         wv.customUserAgent = headers["User-Agent"] ?? LiveMangaSourceEngine.browserUA
         wv.navigationDelegate = self
         wv.alpha = 0.01
@@ -7408,6 +7410,7 @@ final class StreamfreeStreamEngine: @unchecked Sendable {
             cfg.userContentController.add(VaxWeakScriptMessageHandler(target: self), name: StreamfreeStreamEngine.handlerName)
 
             let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: cfg)
+            MeineSecurityHardening.hardenWebView(wv)
             wv.customUserAgent = StreamfreeStreamEngine.mobileSafariUA
             wv.navigationDelegate = self
             wv.alpha = 0.01

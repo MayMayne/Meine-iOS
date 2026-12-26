@@ -256,6 +256,7 @@ private struct PikPakAuthWebViewRepresentable: UIViewRepresentable {
         cfg.userContentController.add(WeakPikPakMessageHandler(context.coordinator), name: "meinePikPakAuth")
 
         let wv = WKWebView(frame: .zero, configuration: cfg)
+        MeineSecurityHardening.hardenWebView(wv)
         wv.navigationDelegate = context.coordinator
         wv.allowsBackForwardNavigationGestures = true
         wv.customUserAgent = LiveMangaSourceEngine.browserUA
@@ -404,6 +405,7 @@ final class PikPakOffscreenTokenRefresher: NSObject, WKScriptMessageHandler {
             cfg.userContentController.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             cfg.userContentController.add(WeakPikPakMessageHandler(self), name: "mpSilent")
             let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 640), configuration: cfg)
+            MeineSecurityHardening.hardenWebView(wv)
             wv.customUserAgent = LiveMangaSourceEngine.browserUA
             self.webView = wv
             if let url = URL(string: "https://mypikpak.com/drive/all") {

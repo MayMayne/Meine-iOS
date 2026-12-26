@@ -33,6 +33,7 @@ struct MeineApp: App {
 
     init() {
         MeineSecurityHardening.activateReleaseProtections()
+        MeineSecurityHardening.hardenDirectoryProtection(LocalAIModelManager.storageRootURL)
         MeineNetworkRoutingManager.shared.apply(clearDeadHosts: false)
         _app = StateObject(wrappedValue: AppModel())
         _ = MeineWidgetIntentRegistry.registerAll()

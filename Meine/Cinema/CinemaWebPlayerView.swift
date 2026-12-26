@@ -1854,6 +1854,7 @@ struct CinemaWebPlayerView: UIViewRepresentable {
         config.userContentController.add(proxy, contentWorld: .defaultClient, name: CinemaWebVideoBridge.bridgeHandlerName)
 
         let webView = WKWebView(frame: .zero, configuration: config)
+        MeineSecurityHardening.hardenWebView(webView)
         webView.isOpaque = false
         webView.backgroundColor = .black
         webView.scrollView.backgroundColor = .black

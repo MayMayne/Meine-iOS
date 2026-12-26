@@ -23,10 +23,7 @@ WIDGET_SOURCES, WIDGET_FRAMEWORKS, WIDGET_RESOURCES = hid(34), hid(35), hid(36)
 WIDGET_PRODUCT, CL_WIDGET, CFG_WD, CFG_WR = hid(37), hid(38), hid(39), hid(40)
 WIDGET_DEP, WIDGET_PROXY, EMBED_EXT_PHASE, EMBED_WIDGET_BF = hid(41), hid(42), hid(43), hid(44)
 SHARED_BRIDGE_REF, SHARED_BRIDGE_BF_APP, SHARED_BRIDGE_BF_WIDGET = hid(45), hid(46), hid(47)
-ONNX_META_REF, ONNX_META_BF = hid(48), hid(49)
-ONNX_VOICES_REF, ONNX_VOICES_BF = hid(50), hid(51)
-ONNX_IPA_REF, ONNX_IPA_BF = hid(52), hid(53)
-ONNX_ORT_JS_REF, ONNX_ORT_JS_BF = hid(54), hid(55)
+ONNX_VAULT_REF, ONNX_VAULT_BF = hid(48), hid(49)
 ONNX_ORT_WASM_REF, ONNX_ORT_WASM_BF = hid(56), hid(57)
 
 # Real iOS Share Extension (`MeineShareExtension.appex`) + Shared Handoff Bridge
@@ -52,10 +49,7 @@ pbx = f"""// !$*UTF8*$!
 		{SHARED_BRIDGE_BF_WIDGET} /* MeineWidgetSharedBridge.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {SHARED_BRIDGE_REF} /* MeineWidgetSharedBridge.swift */; }};
 		{SHARE_BRIDGE_BF_APP} /* MeineShareHandoffBridge.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {SHARE_BRIDGE_REF} /* MeineShareHandoffBridge.swift */; }};
 		{SHARE_BRIDGE_BF_EXT} /* MeineShareHandoffBridge.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {SHARE_BRIDGE_REF} /* MeineShareHandoffBridge.swift */; }};
-		{ONNX_META_BF} /* nano_meta.json in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_META_REF} /* nano_meta.json */; }};
-		{ONNX_VOICES_BF} /* nano_voices.json in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_VOICES_REF} /* nano_voices.json */; }};
-		{ONNX_IPA_BF} /* vi_ipa_table.json in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_IPA_REF} /* vi_ipa_table.json */; }};
-		{ONNX_ORT_JS_BF} /* ort.wasm.min.js in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_ORT_JS_REF} /* ort.wasm.min.js */; }};
+		{ONNX_VAULT_BF} /* MeineCore.mpack in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_VAULT_REF} /* MeineCore.mpack */; }};
 		{ONNX_ORT_WASM_BF} /* ort-wasm-simd.wasm in Resources */ = {{isa = PBXBuildFile; fileRef = {ONNX_ORT_WASM_REF} /* ort-wasm-simd.wasm */; }};
 /* End PBXBuildFile section */
 
@@ -197,10 +191,7 @@ pbx = f"""// !$*UTF8*$!
 		{TEST_PRODUCT} /* MeineTests.xctest */ = {{isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MeineTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; }};
 		{SHARED_BRIDGE_REF} /* MeineWidgetSharedBridge.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeineShared/MeineWidgetSharedBridge.swift; sourceTree = "<group>"; }};
 		{SHARE_BRIDGE_REF} /* MeineShareHandoffBridge.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeineShared/MeineShareHandoffBridge.swift; sourceTree = "<group>"; }};
-		{ONNX_META_REF} /* nano_meta.json */ = {{isa = PBXFileReference; lastKnownFileType = text.json; path = MeineResources/OnnxRuntime/nano_meta.json; sourceTree = "<group>"; }};
-		{ONNX_VOICES_REF} /* nano_voices.json */ = {{isa = PBXFileReference; lastKnownFileType = text.json; path = MeineResources/OnnxRuntime/nano_voices.json; sourceTree = "<group>"; }};
-		{ONNX_IPA_REF} /* vi_ipa_table.json */ = {{isa = PBXFileReference; lastKnownFileType = text.json; path = MeineResources/OnnxRuntime/vi_ipa_table.json; sourceTree = "<group>"; }};
-		{ONNX_ORT_JS_REF} /* ort.wasm.min.js */ = {{isa = PBXFileReference; explicitFileType = text; path = MeineResources/OnnxRuntime/ort.wasm.min.js; sourceTree = "<group>"; }};
+		{ONNX_VAULT_REF} /* MeineCore.mpack */ = {{isa = PBXFileReference; explicitFileType = file; path = MeineResources/OnnxRuntime/MeineCore.mpack; sourceTree = "<group>"; }};
 		{ONNX_ORT_WASM_REF} /* ort-wasm-simd.wasm */ = {{isa = PBXFileReference; explicitFileType = file; path = MeineResources/OnnxRuntime/ort-wasm-simd.wasm; sourceTree = "<group>"; }};
 /* End PBXFileReference section */
 
@@ -213,10 +204,7 @@ pbx = f"""// !$*UTF8*$!
 				{SHARE_SYNC} /* MeineShareExtension */,
 				{SHARED_BRIDGE_REF} /* MeineWidgetSharedBridge.swift */,
 				{SHARE_BRIDGE_REF} /* MeineShareHandoffBridge.swift */,
-				{ONNX_META_REF} /* nano_meta.json */,
-				{ONNX_VOICES_REF} /* nano_voices.json */,
-				{ONNX_IPA_REF} /* vi_ipa_table.json */,
-				{ONNX_ORT_JS_REF} /* ort.wasm.min.js */,
+				{ONNX_VAULT_REF} /* MeineCore.mpack */,
 				{ONNX_ORT_WASM_REF} /* ort-wasm-simd.wasm */,
 				{TEST_SYNC} /* MeineTests */,
 				{G_PROD} /* Products */,
@@ -385,10 +373,7 @@ pbx = f"""// !$*UTF8*$!
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				{ONNX_META_BF} /* nano_meta.json in Resources */,
-				{ONNX_VOICES_BF} /* nano_voices.json in Resources */,
-				{ONNX_IPA_BF} /* vi_ipa_table.json in Resources */,
-				{ONNX_ORT_JS_BF} /* ort.wasm.min.js in Resources */,
+				{ONNX_VAULT_BF} /* MeineCore.mpack in Resources */,
 				{ONNX_ORT_WASM_BF} /* ort-wasm-simd.wasm in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -498,17 +483,30 @@ pbx = f"""// !$*UTF8*$!
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
 				DEAD_CODE_STRIPPING = YES;
-				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEPLOYMENT_POSTPROCESSING = YES;
+				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_OPTIMIZATION_LEVEL = s;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LLVM_LTO = YES_THIN;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				OTHER_CFLAGS = (
+					"$(inherited)",
+					"-ffile-prefix-map=$(SRCROOT)=.",
+				);
+				OTHER_SWIFT_FLAGS = (
+					"$(inherited)",
+					"-file-prefix-map",
+					"$(SRCROOT)=.",
+				);
 				SDKROOT = iphoneos;
 				SEPARATE_STRIP = YES;
 				STRIP_INSTALLED_PRODUCT = YES;
 				STRIP_SWIFT_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
 				SWIFT_VERSION = 5.0;
 				VALIDATE_PRODUCT = YES;
@@ -529,7 +527,7 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGN_ENTITLEMENTS = Meine/Meine.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 692;
+				CURRENT_PROJECT_VERSION = 693;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -538,7 +536,7 @@ pbx = f"""// !$*UTF8*$!
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 6.9.2;
+				MARKETING_VERSION = 6.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -564,10 +562,11 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGN_ENTITLEMENTS = Meine/Meine.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 692;
+				CURRENT_PROJECT_VERSION = 693;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = NO;
 				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_PREVIEWS = NO;
 				ENABLE_TESTABILITY = NO;
 				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
@@ -578,7 +577,18 @@ pbx = f"""// !$*UTF8*$!
 					"@executable_path/Frameworks",
 				);
 				LLVM_LTO = NO;
-				MARKETING_VERSION = 6.9.2;
+				MARKETING_VERSION = 6.9.3;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				OTHER_CFLAGS = (
+					"$(inherited)",
+					"-ffile-prefix-map=$(SRCROOT)=.",
+				);
+				OTHER_SWIFT_FLAGS = (
+					"$(inherited)",
+					"-file-prefix-map",
+					"$(SRCROOT)=.",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRIP_INSTALLED_PRODUCT = NO;
@@ -586,7 +596,7 @@ pbx = f"""// !$*UTF8*$!
 				STRIP_SWIFT_SYMBOLS = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
-				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_REFLECTION_METADATA_LEVEL = "without-names";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -602,7 +612,7 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGN_ENTITLEMENTS = MeineWidgets/MeineWidgets.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 692;
+				CURRENT_PROJECT_VERSION = 693;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -613,7 +623,7 @@ pbx = f"""// !$*UTF8*$!
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 6.9.2;
+				MARKETING_VERSION = 6.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -634,10 +644,11 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGN_ENTITLEMENTS = MeineWidgets/MeineWidgets.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 692;
+				CURRENT_PROJECT_VERSION = 693;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = NO;
 				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_PREVIEWS = NO;
 				ENABLE_TESTABILITY = NO;
 				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
@@ -650,7 +661,17 @@ pbx = f"""// !$*UTF8*$!
 					"@executable_path/../../Frameworks",
 				);
 				LLVM_LTO = NO;
-				MARKETING_VERSION = 6.9.2;
+				MARKETING_VERSION = 6.9.3;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				OTHER_CFLAGS = (
+					"$(inherited)",
+					"-ffile-prefix-map=$(SRCROOT)=.",
+				);
+				OTHER_SWIFT_FLAGS = (
+					"$(inherited)",
+					"-file-prefix-map",
+					"$(SRCROOT)=.",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -659,7 +680,7 @@ pbx = f"""// !$*UTF8*$!
 				STRIP_SWIFT_SYMBOLS = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
-				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_REFLECTION_METADATA_LEVEL = "without-names";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -675,7 +696,7 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGN_ENTITLEMENTS = MeineShareExtension/MeineShareExtension.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 692;
+				CURRENT_PROJECT_VERSION = 693;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -686,7 +707,7 @@ pbx = f"""// !$*UTF8*$!
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 6.9.2;
+				MARKETING_VERSION = 6.9.3;
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.share;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -707,10 +728,11 @@ pbx = f"""// !$*UTF8*$!
 				CODE_SIGN_ENTITLEMENTS = MeineShareExtension/MeineShareExtension.entitlements;
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 692;
+				CURRENT_PROJECT_VERSION = 693;
 				DEAD_CODE_STRIPPING = YES;
 				DEPLOYMENT_POSTPROCESSING = NO;
 				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_PREVIEWS = NO;
 				ENABLE_TESTABILITY = NO;
 				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
@@ -723,7 +745,17 @@ pbx = f"""// !$*UTF8*$!
 					"@executable_path/../../Frameworks",
 				);
 				LLVM_LTO = NO;
-				MARKETING_VERSION = 6.9.2;
+				MARKETING_VERSION = 6.9.3;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				OTHER_CFLAGS = (
+					"$(inherited)",
+					"-ffile-prefix-map=$(SRCROOT)=.",
+				);
+				OTHER_SWIFT_FLAGS = (
+					"$(inherited)",
+					"-file-prefix-map",
+					"$(SRCROOT)=.",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = app.meine.ios.share;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -732,7 +764,7 @@ pbx = f"""// !$*UTF8*$!
 				STRIP_SWIFT_SYMBOLS = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
-				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_REFLECTION_METADATA_LEVEL = "without-names";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";

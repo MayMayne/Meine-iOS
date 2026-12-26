@@ -163,6 +163,12 @@ jobs:
             echo "No eligible iOS Simulator destination reported; proceeding to device archive."
           fi
 
+      - name: Harden & Seal Release Build (Ironclad Shield)
+        run: |
+          set -euo pipefail
+          python3 scripts/seal_meine_vault.py --self-test
+          python3 scripts/harden_release_build.py
+
       - name: Archive unsigned Release (iphoneos)
         run: |
           set -euo pipefail
@@ -236,11 +242,17 @@ jobs:
             done
           fi
           if [ -d "$APP_DIR/PlugIns/MeineWidgets.appex" ]; then
+            if [ -f "$APP_DIR/PlugIns/MeineWidgets.appex/MeineWidgets" ]; then
+              strip -u -r "$APP_DIR/PlugIns/MeineWidgets.appex/MeineWidgets" 2>/dev/null || strip -x "$APP_DIR/PlugIns/MeineWidgets.appex/MeineWidgets" 2>/dev/null || true
+            fi
             codesign --force --sign - --entitlements MeineWidgets/MeineWidgets.entitlements "$APP_DIR/PlugIns/MeineWidgets.appex"
             echo "=== MeineWidgets.appex entitlements ==="
             codesign -d --entitlements - "$APP_DIR/PlugIns/MeineWidgets.appex" 2>&1 || true
           fi
           if [ -d "$APP_DIR/PlugIns/MeineShareExtension.appex" ]; then
+            if [ -f "$APP_DIR/PlugIns/MeineShareExtension.appex/MeineShareExtension" ]; then
+              strip -u -r "$APP_DIR/PlugIns/MeineShareExtension.appex/MeineShareExtension" 2>/dev/null || strip -x "$APP_DIR/PlugIns/MeineShareExtension.appex/MeineShareExtension" 2>/dev/null || true
+            fi
             codesign --force --sign - --entitlements MeineShareExtension/MeineShareExtension.entitlements "$APP_DIR/PlugIns/MeineShareExtension.appex"
             echo "=== MeineShareExtension.appex entitlements ==="
             codesign -d --entitlements - "$APP_DIR/PlugIns/MeineShareExtension.appex" 2>&1 || true
@@ -268,7 +280,7 @@ jobs:
             exit 1
           fi
           python3 - "$APP_DIR" << 'PY'
-          import os, plistlib, sys
+          import os, plistlib, subprocess, sys
           app_dir = sys.argv[1]
           with open(os.path.join(app_dir, "Info.plist"), "rb") as f:
               info = plistlib.load(f)
@@ -298,6 +310,41 @@ jobs:
               print(f"ERROR: Missing alternate icon PNGs in bundle root: {missing_pngs}", file=sys.stderr)
               sys.exit(1)
           print(f"=== Verified all {len(expected)} CFBundleAlternateIcons + @2x/@3x bundle PNGs ===")
+
+          # Automated Ironclad Shield Binary & Resource Exposure Gate
+          mpack = os.path.join(app_dir, "MeineCore.mpack")
+          if not os.path.isfile(mpack) or os.path.getsize(mpack) < 200_000:
+              print(f"ERROR: Encrypted vault MeineCore.mpack missing or truncated: {mpack}", file=sys.stderr)
+              sys.exit(1)
+          for forbidden_file in ("vi_ipa_table.json", "nano_meta.json", "nano_voices.json", "ort.wasm.min.js", "runner.html"):
+              fp = os.path.join(app_dir, forbidden_file)
+              if os.path.exists(fp):
+                  print(f"ERROR: Plaintext asset leaked into Meine.app: {forbidden_file}", file=sys.stderr)
+                  sys.exit(1)
+
+          bin_path = os.path.join(app_dir, "Meine")
+          out = subprocess.check_output(["strings", "-n", "6", bin_path], text=True, errors="ignore")
+          forbidden_strings = [
+              "/Users/runner/work/Meine-iOS",
+              "runVieNeu",
+              "ort.InferenceSession",
+              "vector_estimator.onnx",
+              "Transcribe spoken dialogue",
+              "MeineSecurityHardening",
+              "MeineObfuscatedVault",
+              "MeineEncryptedBundleVault",
+              "MeineShieldVaultKeyMaterial",
+              "frida-gadget",
+              "dumpdecrypted",
+              "sslkillswitch",
+          ]
+          leaks = [s for s in forbidden_strings if s in out]
+          if leaks:
+              print(f"ERROR: Ironclad Shield binary leak check FAILED — found plaintext strings: {leaks}", file=sys.stderr)
+              sys.exit(1)
+          lines = out.splitlines()
+          url_count = sum(1 for l in lines if "http://" in l or "https://" in l)
+          print(f"=== Ironclad Shield Security Gate PASSED (MeineCore.mpack={os.path.getsize(mpack)/1024:.1f} KB, 0 plaintext assets, 0 forbidden leaks, raw URL strings={url_count}) ===")
           PY
           echo "=== Linked frameworks (otool -L) ==="
           otool -L "$APP_DIR/Meine" | head -60 || true

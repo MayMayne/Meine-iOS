@@ -1,0 +1,1130 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"></head>
+<body>
+<script src="meine-localai://bundle/ort.wasm.min.js"></script>
+<script>
+(function() {
+  const ALLOW_HEAVY_CORESIDENCY = __MEINE_HEAVY_CORES__;
+  window.__meineAllowHeavyCoResidency = ALLOW_HEAVY_CORESIDENCY;
+
+  if (typeof ort !== 'undefined') {
+    ort.env.wasm.wasmPaths = 'meine-localai://bundle/';
+    ort.env.wasm.numThreads = 1;
+    ort.env.wasm.simd = true;
+    ort.env.logLevel = 'error';
+  }
+
+  const state = {
+    activeHeavyKind: null,
+    ttsvnVoiceID: null,
+    ttsvnSession: null,
+    vieneu: null,
+    korva: null,
+    sileroSession: null,
+    senseVoiceSession: null,
+    genderSession: null,
+    ppocrSession: null,
+    ppocrDetSession: null,
+    demucsSession: null,
+    comicDetSession: null
+  };
+
+  const sessOpts = {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+    enableCpuMemArena: false,
+    enableMemPattern: false
+  };
+
+  // VieNeu-TTS v3 Nano runs 16 flow-matching ODE steps (32 vector_estimator passes) per clause:
+  // reusing its compact CPU arena + memory pattern avoids hundreds of WASM heap alloc/free stalls per sentence.
+  const vieNeuSessOpts = {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+    enableCpuMemArena: true,
+    enableMemPattern: true
+  };
+
+  async function releaseSession(s) {
+    if (s && typeof s.release === 'function') {
+      try { await s.release(); } catch (_) {}
+    }
+  }
+
+  async function releaseVieNeu() {
+    if (!state.vieneu) return;
+    await releaseSession(state.vieneu.sText);
+    await releaseSession(state.vieneu.sDur);
+    await releaseSession(state.vieneu.sVe);
+    await releaseSession(state.vieneu.sDec);
+    state.vieneu = null;
+  }
+
+  async function releaseKorva() {
+    if (!state.korva) return;
+    await releaseSession(state.korva.sDur);
+    await releaseSession(state.korva.sText);
+    await releaseSession(state.korva.sVe);
+    await releaseSession(state.korva.sVoc);
+    state.korva = null;
+  }
+
+  async function releaseDemucs() {
+    if (!state.demucsSession) return;
+    await releaseSession(state.demucsSession);
+    state.demucsSession = null;
+  }
+
+  async function releaseComicDet() {
+    if (!state.comicDetSession) return;
+    await releaseSession(state.comicDetSession);
+    state.comicDetSession = null;
+  }
+
+  async function switchHeavyKind(nextKind) {
+    if (nextKind === 'ttsvn') {
+      // TTSVN (~63MB) always stays co-resident with SenseVoice (~239MB) on all devices; release heavier TTS/Demucs engines
+      await releaseVieNeu();
+      await releaseKorva();
+      if (!ALLOW_HEAVY_CORESIDENCY) {
+        await releaseDemucs();
+        await releaseComicDet();
+      }
+      state.activeHeavyKind = 'ttsvn';
+      return;
+    }
+    if (nextKind === 'vieneu') {
+      if (state.ttsvnSession) {
+        await releaseSession(state.ttsvnSession);
+        state.ttsvnSession = null;
+        state.ttsvnVoiceID = null;
+      }
+      await releaseKorva();
+      // On >= 7.5 GB RAM devices, sensevoice + vieneu stay co-resident; on < 7.5 GB, evict heavy peers to prevent Jetsam
+      if (!ALLOW_HEAVY_CORESIDENCY) {
+        if (state.senseVoiceSession) {
+          await releaseSession(state.senseVoiceSession);
+          state.senseVoiceSession = null;
+        }
+        await releaseDemucs();
+        await releaseComicDet();
+      }
+      state.activeHeavyKind = 'vieneu';
+      return;
+    }
+    if (nextKind === 'korva') {
+      if (state.ttsvnSession) {
+        await releaseSession(state.ttsvnSession);
+        state.ttsvnSession = null;
+        state.ttsvnVoiceID = null;
+      }
+      await releaseVieNeu();
+      if (!ALLOW_HEAVY_CORESIDENCY) {
+        if (state.senseVoiceSession) {
+          await releaseSession(state.senseVoiceSession);
+          state.senseVoiceSession = null;
+        }
+        await releaseDemucs();
+        await releaseComicDet();
+      }
+      state.activeHeavyKind = 'korva';
+      return;
+    }
+    if (nextKind === 'sensevoice') {
+      if (!ALLOW_HEAVY_CORESIDENCY) {
+        await releaseVieNeu();
+        await releaseKorva();
+        await releaseDemucs();
+        await releaseComicDet();
+      }
+      state.activeHeavyKind = 'sensevoice';
+      return;
+    }
+    if (nextKind === 'demucs') {
+      if (!ALLOW_HEAVY_CORESIDENCY) {
+        if (state.ttsvnSession) {
+          await releaseSession(state.ttsvnSession);
+          state.ttsvnSession = null;
+          state.ttsvnVoiceID = null;
+        }
+        await releaseVieNeu();
+        await releaseKorva();
+        if (state.senseVoiceSession) {
+          await releaseSession(state.senseVoiceSession);
+          state.senseVoiceSession = null;
+        }
+        await releaseComicDet();
+      }
+      state.activeHeavyKind = 'demucs';
+      return;
+    }
+    if (nextKind === 'comicdet') {
+      if (!ALLOW_HEAVY_CORESIDENCY) {
+        await releaseVieNeu();
+        await releaseKorva();
+        if (state.senseVoiceSession) {
+          await releaseSession(state.senseVoiceSession);
+          state.senseVoiceSession = null;
+        }
+        await releaseDemucs();
+      }
+      state.activeHeavyKind = 'comicdet';
+      return;
+    }
+    state.activeHeavyKind = nextKind;
+  }
+
+  function floatToPCM16Base64(floatArr, fadeSamples, sampleRate) {
+    const sr = sampleRate || 22050;
+    const n = floatArr.length;
+    if (n <= 0) return '';
+
+    // 1. 1st-order DC-blocking high-pass filter (R = 0.995) removing DC bias clicks + measure true peak
+    const buf = new Float32Array(n);
+    let prevIn = 0.0;
+    let prevOut = 0.0;
+    let maxPeak = 0.0;
+    for (let i = 0; i < n; i++) {
+      let x = floatArr[i];
+      if (!Number.isFinite(x)) x = 0.0;
+      const y = x - prevIn + 0.995 * prevOut;
+      prevIn = x;
+      prevOut = y;
+      buf[i] = y;
+      const ay = y < 0 ? -y : y;
+      if (ay > maxPeak) maxPeak = ay;
+    }
+
+    // 2. Pure linear true-peak headroom guard (0.000% THD — NEVER boosts RMS or waveshapes with tanh here;
+    //    Swift performs the single clean broadcast loudness leveling pass without double saturation!)
+    const scale = maxPeak > 0.94 ? (0.94 / maxPeak) : 1.0;
+
+    // 3. Smooth raised-cosine (Hann) edge fades preventing buffer boundary clicks
+    const pcm = new Int16Array(n);
+    const fadeIn = Math.min(Math.max(fadeSamples || Math.floor(sr * 0.008), 48), Math.floor(n / 6));
+    const fadeOut = Math.min(Math.max(Math.floor(sr * 0.014), fadeIn), Math.floor(n / 6));
+
+    for (let i = 0; i < n; i++) {
+      let v = buf[i] * scale;
+      if (fadeIn > 0 && i < fadeIn) {
+        v *= 0.5 * (1.0 - Math.cos(Math.PI * (i / fadeIn)));
+      } else if (fadeOut > 0 && i >= n - fadeOut) {
+        v *= 0.5 * (1.0 - Math.cos(Math.PI * ((n - 1 - i) / fadeOut)));
+      }
+      if (v > 0.995) v = 0.995;
+      else if (v < -0.995) v = -0.995;
+      pcm[i] = v < 0 ? Math.round(v * 32768) : Math.round(v * 32767);
+    }
+    const bytes = new Uint8Array(pcm.buffer);
+    const chunk = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += chunk) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  // Exact port of upstream KorvaTTS `audio_post.clean_tail`: removes detached trailing vocoder crackle bursts
+  function cleanKorvaTail(wav, sr) {
+    const frame = Math.max(64, Math.floor(0.01 * sr));
+    const searchStart = Math.max(0, wav.length - Math.floor(0.75 * sr));
+    const minGapSamples = Math.floor(0.12 * sr);
+    let gapStart = -1;
+    let run = 0;
+    let best = -1;
+    for (let i = searchStart; i + frame < wav.length; i += frame) {
+      let sq = 0.0;
+      for (let j = 0; j < frame; j++) {
+        const v = wav[i + j];
+        sq += v * v;
+      }
+      const rms = Math.sqrt(sq / frame);
+      if (rms < 0.008) {
+        if (run === 0) gapStart = i;
+        run += frame;
+      } else {
+        if (run >= minGapSamples) best = gapStart;
+        run = 0;
+      }
+    }
+    if (run >= minGapSamples) best = gapStart;
+    if (best >= 0) {
+      const afterStart = best + minGapSamples;
+      let peak = 0.0;
+      for (let i = afterStart; i < wav.length; i++) {
+        const a = wav[i] < 0 ? -wav[i] : wav[i];
+        if (a > peak) peak = a;
+      }
+      const afterLen = wav.length - afterStart;
+      if (peak < 0.05 || (afterLen <= Math.floor(0.35 * sr) && peak >= 0.40)) {
+        const keepEnd = Math.min(wav.length, best + Math.floor(0.05 * sr));
+        return wav.subarray(0, keepEnd);
+      }
+    }
+    return wav;
+  }
+
+  function float32ToBase64(floatArr) {
+    const bytes = new Uint8Array(floatArr.buffer, floatArr.byteOffset, floatArr.byteLength);
+    const chunk = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += chunk) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  function base64ToFloat32(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Float32Array(bytes.buffer);
+  }
+
+  function flattenNestedFloats(node, out) {
+    if (!Array.isArray(node)) {
+      out.push(Number(node) || 0);
+      return out;
+    }
+    for (let i = 0; i < node.length; i++) {
+      const item = node[i];
+      if (Array.isArray(item)) flattenNestedFloats(item, out);
+      else out.push(Number(item) || 0);
+    }
+    return out;
+  }
+
+  function makeIntTensor(session, inputName, values, dims) {
+    const meta = session.inputMetadata && session.inputMetadata[inputName];
+    const dtype = meta && meta.type ? meta.type : 'int64';
+    if (dtype === 'int32') {
+      return new ort.Tensor('int32', Int32Array.from(values), dims);
+    }
+    const big = new BigInt64Array(values.length);
+    for (let i = 0; i < values.length; i++) big[i] = BigInt(values[i]);
+    return new ort.Tensor('int64', big, dims);
+  }
+
+  async function ensureVieNeu() {
+    await switchHeavyKind('vieneu');
+    if (state.vieneu) return state.vieneu;
+    const [metaResp, voicesResp] = await Promise.all([
+      fetch('meine-localai://bundle/nano_meta.json'),
+      fetch('meine-localai://bundle/nano_voices.json')
+    ]);
+    const meta = await metaResp.json();
+    const rawVoices = await voicesResp.json();
+    const voices = rawVoices.presets ? rawVoices.presets : rawVoices;
+
+    const base = 'meine-localai://models/vieneu-tts-v3-nano/';
+    const sText = await ort.InferenceSession.create(base + 'text_encoder.onnx', vieNeuSessOpts);
+    const sDur = await ort.InferenceSession.create(base + 'duration_predictor.onnx', vieNeuSessOpts);
+    const sVe = await ort.InferenceSession.create(base + 'vector_estimator.onnx', vieNeuSessOpts);
+    const sDec = await ort.InferenceSession.create(base + 'codec_decoder.onnx', vieNeuSessOpts);
+
+    const nullSpk = Float32Array.from(meta.null_spk);
+    const flatNullStyle = new Float32Array(50 * 256);
+    for (let r = 0; r < 50; r++) {
+      flatNullStyle.set(meta.null_style[r], r * 256);
+    }
+    const nullSpkTensor = new ort.Tensor('float32', nullSpk, [1, 192]);
+    const nullStyleTensor = new ort.Tensor('float32', flatNullStyle, [1, 50, 256]);
+    const nullIds = new BigInt64Array([BigInt(meta.bos_id || 1), BigInt(meta.eos_id || 2)]);
+    const nullIdsTensor = new ort.Tensor('int64', nullIds, [1, 2]);
+    const nullMaskTensor = new ort.Tensor('bool', new Uint8Array([1, 1]), [1, 2]);
+    const nullTextOut = await sText.run({ ids: nullIdsTensor, style: nullStyleTensor });
+    const nullCtxTensor = nullTextOut[sText.outputNames[0]];
+
+    state.vieneu = {
+      meta, voices, customVoices: {}, sText, sDur, sVe, sDec,
+      nullSpkTensor, nullStyleTensor, nullMaskTensor, nullCtxTensor
+    };
+    return state.vieneu;
+  }
+
+  async function loadCustomVieNeuVoice(eng, voicePackID) {
+    const safeID = String(voicePackID || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeID) return null;
+    if (eng.customVoices && eng.customVoices[safeID]) return eng.customVoices[safeID];
+    const url = 'meine-localai://voices/' + encodeURIComponent(safeID) + '/vieneu_voice.json';
+    const resp = await fetch(url);
+    if (!resp.ok) return null;
+    const parsed = await resp.json();
+    if (!parsed || !Array.isArray(parsed.speaker_emb) || !Array.isArray(parsed.style)) return null;
+    eng.customVoices[safeID] = parsed;
+    return parsed;
+  }
+
+  async function ensureKorva() {
+    await switchHeavyKind('korva');
+    if (state.korva) return state.korva;
+    const base = 'meine-localai://models/korva-tts-onnx/';
+    const [cfgResp, idxResp] = await Promise.all([
+      fetch(base + 'onnx/tts.json'),
+      fetch(base + 'onnx/unicode_indexer.json')
+    ]);
+    if (!cfgResp.ok) throw new Error('Không đọc được korva-tts-onnx/onnx/tts.json');
+    if (!idxResp.ok) throw new Error('Không đọc được korva-tts-onnx/onnx/unicode_indexer.json');
+    const cfg = await cfgResp.json();
+    const indexer = await idxResp.json();
+
+    const sDur = await ort.InferenceSession.create(base + 'onnx/duration_predictor.onnx', sessOpts);
+    const sText = await ort.InferenceSession.create(base + 'onnx/text_encoder.onnx', sessOpts);
+    const sVe = await ort.InferenceSession.create(base + 'onnx/vector_estimator.onnx', sessOpts);
+    const sVoc = await ort.InferenceSession.create(base + 'onnx/vocoder.onnx', sessOpts);
+
+    state.korva = { cfg, indexer, sDur, sText, sVe, sVoc, styles: {} };
+    return state.korva;
+  }
+
+  async function loadKorvaStyle(eng, voiceID) {
+    const safeVoice = String(voiceID || 'ngoc_huyen').replace(/[^a-zA-Z0-9_-]/g, '') || 'ngoc_huyen';
+    if (eng.styles[safeVoice]) return eng.styles[safeVoice];
+    const url = 'meine-localai://models/korva-tts-onnx/voice_styles/' + encodeURIComponent(safeVoice) + '.json';
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error('Chưa tải giọng KorvaTTS: ' + safeVoice);
+    const raw = await resp.json();
+    const ttlNode = raw.style_ttl || raw.ttl;
+    const dpNode = raw.style_dp || raw.dp;
+    if (!ttlNode || !dpNode) throw new Error('Định dạng tệp giọng KorvaTTS không hợp lệ.');
+    const ttlFlat = Float32Array.from(flattenNestedFloats(ttlNode.data || ttlNode, []));
+    const dpFlat = Float32Array.from(flattenNestedFloats(dpNode.data || dpNode, []));
+    const ttlDims = ttlNode.dims || [1, 50, 256];
+    const dpDims = dpNode.dims || [1, 8, 16];
+    const entry = {
+      ttlTensor: new ort.Tensor('float32', ttlFlat, ttlDims),
+      dpTensor: new ort.Tensor('float32', dpFlat, dpDims)
+    };
+    eng.styles[safeVoice] = entry;
+    return entry;
+  }
+
+  window.MeineLocalAI = {
+    runTTSVN: async function(payload) {
+      await switchHeavyKind('ttsvn');
+      const voiceID = payload.voiceID || '';
+      const customURL = payload.modelURL || null;
+      const cacheKey = customURL ? ('url:' + customURL) : ('ttsvn:' + voiceID);
+      if (!state.ttsvnSession || state.ttsvnVoiceID !== cacheKey) {
+        if (state.ttsvnSession) await releaseSession(state.ttsvnSession);
+        const url = customURL || ('meine-localai://models/ttsvn-vi-starter/' + encodeURIComponent(voiceID) + '.onnx');
+        state.ttsvnSession = await ort.InferenceSession.create(url, sessOpts);
+        state.ttsvnVoiceID = cacheKey;
+      }
+      const sess = state.ttsvnSession;
+      const ids = payload.ids;
+      const L = ids.length;
+      const bigIds = new BigInt64Array(L);
+      for (let i = 0; i < L; i++) bigIds[i] = BigInt(ids[i]);
+
+      const feeds = {
+        input: new ort.Tensor('int64', bigIds, [1, L]),
+        input_lengths: new ort.Tensor('int64', new BigInt64Array([BigInt(L)]), [1]),
+        scales: new ort.Tensor('float32', new Float32Array([
+          payload.noiseScale || 0.667,
+          payload.lengthScale || 1.0,
+          payload.noiseW || 0.8
+        ]), [3])
+      };
+      if (sess.inputNames.indexOf('sid') !== -1) {
+        const sidVal = Number.isFinite(payload.speakerID) ? Math.max(0, Math.round(payload.speakerID)) : 0;
+        feeds.sid = new ort.Tensor('int64', new BigInt64Array([BigInt(sidVal)]), [1]);
+      }
+      const out = await sess.run(feeds);
+      const wav = out[sess.outputNames[0]].data;
+      const sr = payload.sampleRate || 22050;
+      return { pcm16Base64: floatToPCM16Base64(wav, Math.floor(sr * 0.010), sr) };
+    },
+
+    runVieNeu: async function(payload) {
+      const eng = await ensureVieNeu();
+      let preset = null;
+      if (payload.voicePackID) {
+        preset = await loadCustomVieNeuVoice(eng, payload.voicePackID);
+      }
+      if (!preset) {
+        const voiceKeys = Object.keys(eng.voices);
+        preset = eng.voices[payload.voice];
+        if (!preset) {
+          const lower = (payload.voice || '').toLowerCase();
+          for (let k of voiceKeys) {
+            if (k.toLowerCase() === lower) { preset = eng.voices[k]; break; }
+          }
+        }
+        if (!preset) preset = eng.voices[voiceKeys[0]];
+      }
+
+      if (!preset._spkTensor || !preset._styleTensor) {
+        const spkArr = Float32Array.from(preset.speaker_emb);
+        const styleArr = new Float32Array(50 * 256);
+        if (Array.isArray(preset.style) && preset.style.length > 0) {
+          if (Array.isArray(preset.style[0])) {
+            const rows = Math.min(50, preset.style.length);
+            for (let r = 0; r < rows; r++) {
+              const row = preset.style[r];
+              if (Array.isArray(row)) {
+                const cols = Math.min(256, row.length);
+                for (let c = 0; c < cols; c++) {
+                  styleArr[r * 256 + c] = Number(row[c]) || 0.0;
+                }
+              }
+            }
+          } else {
+            const nFlat = Math.min(50 * 256, preset.style.length);
+            for (let k = 0; k < nFlat; k++) {
+              styleArr[k] = Number(preset.style[k]) || 0.0;
+            }
+          }
+        }
+        preset._spkTensor = new ort.Tensor('float32', spkArr, [1, 192]);
+        preset._styleTensor = new ort.Tensor('float32', styleArr, [1, 50, 256]);
+      }
+      const spkTensor = preset._spkTensor;
+      const styleTensor = preset._styleTensor;
+
+      const ids = payload.ids;
+      const L = ids.length;
+      const bigIds = new BigInt64Array(L);
+      const maskBytes = new Uint8Array(L);
+      const padId = eng.meta.pad_id || 0;
+      for (let i = 0; i < L; i++) {
+        bigIds[i] = BigInt(ids[i]);
+        maskBytes[i] = ids[i] !== padId ? 1 : 0;
+      }
+      const idsTensor = new ort.Tensor('int64', bigIds, [1, L]);
+      const maskTensor = new ort.Tensor('bool', maskBytes, [1, L]);
+
+      const textOut = await eng.sText.run({ ids: idsTensor, style: styleTensor });
+      const ctxTensor = textOut[eng.sText.outputNames[0]];
+
+      const durOut = await eng.sDur.run({ ctx: ctxTensor, ctx_mask: maskTensor, spk: spkTensor });
+      const logSec = durOut[eng.sDur.outputNames[0]].data[0];
+      const speed = Math.max(0.25, payload.speed || 1.0);
+      const secs = Math.min(Math.exp(logSec) / speed, 15.0);
+      const fps = eng.meta.flow_fps || 15.625;
+      const T = Math.max(4, Math.round(secs * fps));
+
+      const xLen = 144 * T;
+      const x = new Float32Array(xLen);
+      let seed = (1337 + L * 31 + (payload.seedOffset || 0)) >>> 0;
+      function randUniform() {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed + 0.5) / 4294967296.0;
+      }
+      for (let i = 0; i < xLen; i += 2) {
+        const u1 = Math.max(1e-7, randUniform());
+        const u2 = randUniform();
+        const mag = Math.sqrt(-2.0 * Math.log(u1));
+        x[i] = mag * Math.cos(2.0 * Math.PI * u2);
+        if (i + 1 < xLen) x[i + 1] = mag * Math.sin(2.0 * Math.PI * u2);
+      }
+
+      // Exact official VieNeu-TTS v3 Nano flow schedule with FULL CFG on all steps
+      // (preserving final-step consonant articulation, vowel clarity, expressiveness & speaker lock!)
+      const steps = payload.steps || (typeof preset.steps === 'number' ? preset.steps : 12);
+      const cfg = (typeof preset.recommendedCfg === 'number' && !payload.forceCfg)
+        ? preset.recommendedCfg
+        : (payload.cfg !== undefined ? payload.cfg : 2.5);
+      const sway = payload.sway !== undefined ? payload.sway : 0.0;
+      const ts = new Float32Array(steps + 1);
+      for (let k = 0; k <= steps; k++) {
+        const u = k / steps;
+        ts[k] = u + sway * (Math.cos(0.5 * Math.PI * u) - 1.0 + u);
+      }
+      const tBuf = new Float32Array(1);
+      for (let step = 0; step < steps; step++) {
+        const t0 = ts[step];
+        const dt = ts[step + 1] - t0;
+        tBuf[0] = t0;
+        const xTensor = new ort.Tensor('float32', x, [1, 144, T]);
+        const tTensor = new ort.Tensor('float32', tBuf, [1]);
+        const vOut = await eng.sVe.run({
+          x: xTensor, t: tTensor, ctx: ctxTensor, ctx_mask: maskTensor, spk: spkTensor, style: styleTensor
+        });
+        const v = vOut[eng.sVe.outputNames[0]].data;
+        if (cfg > 0) {
+          const vuOut = await eng.sVe.run({
+            x: xTensor, t: tTensor,
+            ctx: eng.nullCtxTensor, ctx_mask: eng.nullMaskTensor,
+            spk: eng.nullSpkTensor, style: eng.nullStyleTensor
+          });
+          const vu = vuOut[eng.sVe.outputNames[0]].data;
+          for (let j = 0; j < xLen; j++) {
+            x[j] += dt * (vu[j] + cfg * (v[j] - vu[j]));
+          }
+        } else {
+          for (let j = 0; j < xLen; j++) {
+            x[j] += dt * v[j];
+          }
+        }
+      }
+
+      const decOut = await eng.sDec.run({ x: new ort.Tensor('float32', x, [1, 144, T]) });
+      const wav = decOut[eng.sDec.outputNames[0]].data;
+      return { pcm16Base64: floatToPCM16Base64(wav, 48, 24000) };
+    },
+
+    invalidateVieNeuVoiceCache: async function(payload) {
+      if (state.vieneu && state.vieneu.customVoices) {
+        const rawID = payload && payload.voicePackID ? String(payload.voicePackID).replace(/[^a-zA-Z0-9_-]/g, '') : '';
+        if (rawID) {
+          delete state.vieneu.customVoices[rawID];
+        } else {
+          state.vieneu.customVoices = {};
+        }
+      }
+      return { ok: true };
+    },
+
+    runSileroVAD: async function(payload) {
+      if (!state.sileroSession) {
+        state.sileroSession = await ort.InferenceSession.create(
+          'meine-localai://models/silero-vad-onnx/silero_vad.onnx', sessOpts
+        );
+      }
+      const sess = state.sileroSession;
+      const samples = base64ToFloat32(payload.pcmFloatBase64);
+      let vadState = new Float32Array(2 * 1 * 128);
+      let context = new Float32Array(64);
+      const srMeta = sess.inputMetadata && sess.inputMetadata.sr;
+      const srDims = (srMeta && srMeta.dimensions && srMeta.dimensions.length > 0) ? [1] : [];
+      const srTensor = new ort.Tensor('int64', new BigInt64Array([16000n]), srDims);
+
+      let maxProb = 0;
+      let speechWindows = 0;
+      let totalWindows = 0;
+      const hop = 512;
+      for (let off = 0; off + hop <= samples.length; off += hop) {
+        const slice = samples.subarray(off, off + hop);
+        const window576 = new Float32Array(64 + 512);
+        window576.set(context, 0);
+        window576.set(slice, 64);
+        context.set(slice.subarray(512 - 64, 512));
+
+        let out;
+        try {
+          out = await sess.run({
+            input: new ort.Tensor('float32', window576, [1, 576]),
+            state: new ort.Tensor('float32', vadState, [2, 1, 128]),
+            sr: srTensor
+          });
+        } catch (_) {
+          out = await sess.run({
+            input: new ort.Tensor('float32', slice, [1, 512]),
+            state: new ort.Tensor('float32', vadState, [2, 1, 128]),
+            sr: srTensor
+          });
+        }
+        const p = out[sess.outputNames[0]].data[0];
+        vadState = Float32Array.from(out[sess.outputNames[1]].data);
+        if (p > maxProb) maxProb = p;
+        if (p >= 0.42) speechWindows++;
+        totalWindows++;
+      }
+      const ratio = totalWindows > 0 ? (speechWindows / totalWindows) : 0;
+      return {
+        hasSpeech: maxProb >= 0.45 && speechWindows >= 1,
+        speechRatio: ratio,
+        maxProbability: maxProb
+      };
+    },
+
+    runSenseVoice: async function(payload) {
+      await switchHeavyKind('sensevoice');
+      if (!state.senseVoiceSession) {
+        state.senseVoiceSession = await ort.InferenceSession.create(
+          'meine-localai://models/sensevoice-stt-int8/model.int8.onnx', sessOpts
+        );
+      }
+      const sess = state.senseVoiceSession;
+      const feats = base64ToFloat32(payload.lfrFloatBase64);
+      const T = payload.numFrames;
+      const names = sess.inputNames;
+      const feeds = {};
+      feeds[names[0]] = new ort.Tensor('float32', feats, [1, T, 560]);
+      if (names.length > 1) feeds[names[1]] = makeIntTensor(sess, names[1], [T], [1]);
+      if (names.length > 2) feeds[names[2]] = makeIntTensor(sess, names[2], [payload.langID || 0], [1]);
+      if (names.length > 3) feeds[names[3]] = makeIntTensor(sess, names[3], [14], [1]);
+
+      const out = await sess.run(feeds);
+      const logitsTensor = out[sess.outputNames[0]];
+      const logits = logitsTensor.data;
+      const dims = logitsTensor.dims;
+      const timeSteps = dims[1];
+      const vocabSize = dims[2];
+
+      const tokenIDs = [];
+      let prev = -1;
+      for (let t = 0; t < timeSteps; t++) {
+        const base = t * vocabSize;
+        let bestIdx = 0;
+        let bestVal = logits[base];
+        for (let v = 1; v < vocabSize; v++) {
+          const val = logits[base + v];
+          if (val > bestVal) { bestVal = val; bestIdx = v; }
+        }
+        if (bestIdx !== 0 && bestIdx !== prev) {
+          tokenIDs.push(bestIdx);
+        }
+        prev = bestIdx;
+      }
+      return { tokenIDs: tokenIDs };
+    },
+
+    runVoiceGender: async function(payload) {
+      if (!state.genderSession) {
+        state.genderSession = await ort.InferenceSession.create(
+          'meine-localai://models/voice-gender-q8/model_quantized.onnx', sessOpts
+        );
+      }
+      const sess = state.genderSession;
+      const samples = base64ToFloat32(payload.pcmFloatBase64);
+      const feeds = {};
+      feeds[sess.inputNames[0]] = new ort.Tensor('float32', samples, [1, samples.length]);
+      const out = await sess.run(feeds);
+      const logits = out[sess.outputNames[0]].data;
+      const m = logits[0] || 0;
+      const f = logits[1] || 0;
+      const maxL = Math.max(m, f);
+      const em = Math.exp(m - maxL);
+      const ef = Math.exp(f - maxL);
+      const pFemale = ef / (em + ef);
+      return {
+        isFemale: pFemale >= 0.5,
+        confidence: pFemale >= 0.5 ? pFemale : (1.0 - pFemale)
+      };
+    },
+
+    runPPOCRDet: async function(payload) {
+      if (!state.ppocrDetSession) {
+        state.ppocrDetSession = await ort.InferenceSession.create(
+          'meine-localai://models/pp-ocrv6-onnx/small_det.onnx', sessOpts
+        );
+      }
+      const sess = state.ppocrDetSession;
+      const pixels = base64ToFloat32(payload.chwFloatBase64);
+      const H = payload.height;
+      const W = payload.width;
+      const feeds = {};
+      feeds[sess.inputNames[0]] = new ort.Tensor('float32', pixels, [1, 3, H, W]);
+      const out = await sess.run(feeds);
+      const mapTensor = out[sess.outputNames[0]];
+      const prob = mapTensor.data;
+      const thresh = payload.thresh || 0.30;
+      const boxThresh = payload.boxThresh || 0.50;
+      const unclipRatio = payload.unclipRatio || 1.50;
+
+      const visited = new Uint8Array(H * W);
+      const qx = new Int32Array(H * W);
+      const qy = new Int32Array(H * W);
+      const boxes = [];
+
+      for (let y = 0; y < H; y++) {
+        const rowOff = y * W;
+        for (let x = 0; x < W; x++) {
+          const idx = rowOff + x;
+          if (visited[idx] || prob[idx] < thresh) continue;
+          let head = 0, tail = 0;
+          visited[idx] = 1;
+          qx[tail] = x;
+          qy[tail] = y;
+          tail++;
+
+          let minX = x, maxX = x, minY = y, maxY = y;
+          let scoreSum = 0;
+          while (head < tail) {
+            const cx = qx[head];
+            const cy = qy[head];
+            head++;
+            const pVal = prob[cy * W + cx];
+            scoreSum += pVal;
+            if (cx < minX) minX = cx;
+            if (cx > maxX) maxX = cx;
+            if (cy < minY) minY = cy;
+            if (cy > maxY) maxY = cy;
+
+            if (cx > 0) {
+              const ni = cy * W + (cx - 1);
+              if (!visited[ni] && prob[ni] >= thresh) { visited[ni] = 1; qx[tail] = cx - 1; qy[tail] = cy; tail++; }
+            }
+            if (cx + 1 < W) {
+              const ni = cy * W + (cx + 1);
+              if (!visited[ni] && prob[ni] >= thresh) { visited[ni] = 1; qx[tail] = cx + 1; qy[tail] = cy; tail++; }
+            }
+            if (cy > 0) {
+              const ni = (cy - 1) * W + cx;
+              if (!visited[ni] && prob[ni] >= thresh) { visited[ni] = 1; qx[tail] = cx; qy[tail] = cy - 1; tail++; }
+            }
+            if (cy + 1 < H) {
+              const ni = (cy + 1) * W + cx;
+              if (!visited[ni] && prob[ni] >= thresh) { visited[ni] = 1; qx[tail] = cx; qy[tail] = cy + 1; tail++; }
+            }
+          }
+
+          const area = tail;
+          if (area < 12) continue;
+          const meanScore = scoreSum / area;
+          if (meanScore < boxThresh) continue;
+
+          const bw = (maxX - minX + 1);
+          const bh = (maxY - minY + 1);
+          if (bw < 4 || bh < 4) continue;
+          const perim = 2.0 * (bw + bh);
+          const dist = (area * unclipRatio) / Math.max(1.0, perim);
+          const ux0 = Math.max(0, minX - dist);
+          const uy0 = Math.max(0, minY - dist);
+          const ux1 = Math.min(W, maxX + 1 + dist);
+          const uy1 = Math.min(H, maxY + 1 + dist);
+          boxes.push({ x0: ux0, y0: uy0, x1: ux1, y1: uy1, score: meanScore });
+        }
+      }
+      boxes.sort(function(a, b) { return (a.y0 - b.y0) || (a.x0 - b.x0); });
+      return { boxes: boxes.slice(0, 64) };
+    },
+
+    runPPOCRRec: async function(payload) {
+      if (!state.ppocrSession) {
+        state.ppocrSession = await ort.InferenceSession.create(
+          'meine-localai://models/pp-ocrv6-onnx/tiny_rec.onnx', sessOpts
+        );
+      }
+      const sess = state.ppocrSession;
+      const pixels = base64ToFloat32(payload.chwFloatBase64);
+      const W = payload.width;
+      const feeds = {};
+      feeds[sess.inputNames[0]] = new ort.Tensor('float32', pixels, [1, 3, 48, W]);
+      const out = await sess.run(feeds);
+      const predTensor = out[sess.outputNames[0]];
+      const data = predTensor.data;
+      const dims = predTensor.dims;
+      const T = dims[1];
+      const V = dims[2];
+
+      const indices = [];
+      let probSum = 0;
+      let prev = -1;
+      for (let t = 0; t < T; t++) {
+        const base = t * V;
+        let bestIdx = 0;
+        let bestVal = data[base];
+        for (let v = 1; v < V; v++) {
+          const val = data[base + v];
+          if (val > bestVal) { bestVal = val; bestIdx = v; }
+        }
+        if (bestIdx > 0 && bestIdx !== prev) {
+          indices.push(bestIdx);
+          probSum += Math.min(1.0, Math.max(0.0, bestVal));
+        }
+        prev = bestIdx;
+      }
+      return {
+        indices: indices,
+        confidence: indices.length > 0 ? (probSum / indices.length) : 0
+      };
+    },
+
+    runKorvaTTS: async function(payload) {
+      const eng = await ensureKorva();
+      const style = await loadKorvaStyle(eng, payload.voice || 'ngoc_huyen');
+
+      let rawText = String(payload.text || '').trim();
+      if (!rawText) throw new Error('Nội dung văn bản trống.');
+      // Exact port of upstream KorvaTTS `text_processor.normalize_text`
+      rawText = rawText
+        .normalize('NFKD')
+        .replace(/[–‑—]/g, '-')
+        .replace(/[“”]/g, '"')
+        .replace(/[‘’´`]/g, "'")
+        .replace(/[_\[\]|\/#→←]/g, ' ')
+        .replace(/[♥☆♡©\\]/g, '')
+        .replace(/ ([,.!?;:'])/g, '$1')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const lastCh = rawText.charAt(rawText.length - 1);
+      if ('.!?;:,'.indexOf(lastCh) === -1) rawText += '.';
+      const lang = String(payload.lang || 'vi').toLowerCase() === 'en' ? 'en' : 'vi';
+      const tagged = '<' + lang + '>' + rawText + '</' + lang + '>';
+
+      const tokenIds = [];
+      const indexer = eng.indexer;
+      const isArr = Array.isArray(indexer);
+      for (const ch of tagged) {
+        const cp = ch.codePointAt(0);
+        let mapped = -1;
+        if (isArr) {
+          if (cp >= 0 && cp < indexer.length) mapped = indexer[cp];
+        } else if (indexer) {
+          if (indexer[cp] !== undefined) mapped = indexer[cp];
+          else if (indexer[ch] !== undefined) mapped = indexer[ch];
+        }
+        if (typeof mapped === 'number' && mapped >= 0) {
+          tokenIds.push(mapped);
+        }
+      }
+      if (tokenIds.length === 0) {
+        throw new Error('KorvaTTS không ánh xạ được ký tự đầu vào.');
+      }
+
+      const L = tokenIds.length;
+      const textMaskArr = new Float32Array(L);
+      textMaskArr.fill(1.0);
+      const textMaskTensor = new ort.Tensor('float32', textMaskArr, [1, 1, L]);
+
+      const dpOut = await eng.sDur.run({
+        text_ids: makeIntTensor(eng.sDur, 'text_ids', tokenIds, [1, L]),
+        style_dp: style.dpTensor,
+        text_mask: textMaskTensor
+      });
+      const rawDur = dpOut[eng.sDur.outputNames[0]].data[0];
+      const speed = Math.max(0.5, Math.min(2.0, payload.speed || 1.05));
+      const dur = Math.max(0.15, Math.min(25.0, (Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 1.0) / speed));
+
+      const teOut = await eng.sText.run({
+        text_ids: makeIntTensor(eng.sText, 'text_ids', tokenIds, [1, L]),
+        style_ttl: style.ttlTensor,
+        text_mask: textMaskTensor
+      });
+      const textEmbTensor = teOut[eng.sText.outputNames[0]];
+
+      const ae = eng.cfg.ae || {};
+      const ttl = eng.cfg.ttl || {};
+      const sampleRate = ae.sample_rate || 44100;
+      const baseChunkSize = ae.base_chunk_size || 512;
+      const chunkCompress = ttl.chunk_compress_factor || 6;
+      const rawLatentDim = ttl.latent_dim || 24;
+      const chunkSize = baseChunkSize * chunkCompress;
+      const latentDim = rawLatentDim * chunkCompress;
+      const wavLen = Math.max(1, Math.floor(dur * sampleRate));
+      const latentLen = Math.max(1, Math.ceil(wavLen / chunkSize));
+
+      const latentMaskArr = new Float32Array(latentLen);
+      latentMaskArr.fill(1.0);
+      const latentMaskTensor = new ort.Tensor('float32', latentMaskArr, [1, 1, latentLen]);
+
+      const xLen = latentDim * latentLen;
+      let xt = new Float32Array(xLen);
+      let seed = (202607 + L * 97) >>> 0;
+      function randU() {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed + 0.5) / 4294967296.0;
+      }
+      for (let i = 0; i < xLen; i += 2) {
+        const u1 = Math.max(1e-7, randU());
+        const u2 = randU();
+        const mag = Math.sqrt(-2.0 * Math.log(u1));
+        xt[i] = mag * Math.cos(2.0 * Math.PI * u2);
+        if (i + 1 < xLen) xt[i + 1] = mag * Math.sin(2.0 * Math.PI * u2);
+      }
+      for (let d = 0; d < latentDim; d++) {
+        const rowOff = d * latentLen;
+        for (let t = 0; t < latentLen; t++) {
+          xt[rowOff + t] *= latentMaskArr[t];
+        }
+      }
+
+      const totalSteps = Math.max(1, Math.min(32, Math.round(payload.totalSteps || 24)));
+      const totalStepTensor = new ort.Tensor('float32', new Float32Array([totalSteps]), [1]);
+      for (let step = 0; step < totalSteps; step++) {
+        const curStepTensor = new ort.Tensor('float32', new Float32Array([step]), [1]);
+        const veOut = await eng.sVe.run({
+          noisy_latent: new ort.Tensor('float32', xt, [1, latentDim, latentLen]),
+          text_emb: textEmbTensor,
+          style_ttl: style.ttlTensor,
+          text_mask: textMaskTensor,
+          latent_mask: latentMaskTensor,
+          current_step: curStepTensor,
+          total_step: totalStepTensor
+        });
+        xt = Float32Array.from(veOut[eng.sVe.outputNames[0]].data);
+      }
+
+      const vocFeeds = {};
+      vocFeeds[eng.sVoc.inputNames[0] || 'latent'] = new ort.Tensor('float32', xt, [1, latentDim, latentLen]);
+      const vocOut = await eng.sVoc.run(vocFeeds);
+      const fullWav = vocOut[eng.sVoc.outputNames[0]].data;
+      const trimmedLen = Math.min(fullWav.length, Math.max(1, wavLen));
+      const cleanedWav = cleanKorvaTail(fullWav.subarray(0, trimmedLen), sampleRate);
+      return {
+        pcm16Base64: floatToPCM16Base64(cleanedWav, Math.floor(sampleRate * 0.012), sampleRate),
+        sampleRate: sampleRate
+      };
+    },
+
+    runDemucsChunk: async function(payload) {
+      await switchHeavyKind('demucs');
+      if (!state.demucsSession) {
+        state.demucsSession = await ort.InferenceSession.create(
+          'meine-localai://models/htdemucs-ft-vocals-onnx/htdemucs_ft_vocals_fp16weights.onnx',
+          sessOpts
+        );
+      }
+      const sess = state.demucsSession;
+      const segLen = payload.segmentLength || 343980;
+      const expectedLen = 2 * segLen;
+      const rawMix = base64ToFloat32(payload.mixFloatBase64);
+      let mixBuf;
+      if (rawMix.length === expectedLen) {
+        mixBuf = rawMix;
+      } else {
+        mixBuf = new Float32Array(expectedLen);
+        mixBuf.set(rawMix.subarray(0, Math.min(rawMix.length, expectedLen)), 0);
+      }
+
+      const feeds = {};
+      feeds[sess.inputNames[0] || 'mix'] = new ort.Tensor('float32', mixBuf, [1, 2, segLen]);
+      const out = await sess.run(feeds);
+      const stemsTensor = out.stems || out[sess.outputNames[0]];
+      const stemsData = stemsTensor.data;
+      const dims = stemsTensor.dims || [];
+      const vocalOffset = (dims.length === 4 && dims[1] >= 4) ? (3 * expectedLen) : 0;
+
+      const vocals = new Float32Array(expectedLen);
+      const instrumental = new Float32Array(expectedLen);
+      for (let i = 0; i < expectedLen; i++) {
+        let v = stemsData[vocalOffset + i];
+        if (!Number.isFinite(v)) v = 0;
+        vocals[i] = v;
+        instrumental[i] = mixBuf[i] - v;
+      }
+      return {
+        vocalsFloatBase64: float32ToBase64(vocals),
+        instrumentalFloatBase64: float32ToBase64(instrumental)
+      };
+    },
+
+    runComicTextDet: async function(payload) {
+      await switchHeavyKind('comicdet');
+      if (!state.comicDetSession) {
+        state.comicDetSession = await ort.InferenceSession.create(
+          'meine-localai://models/comic-text-detector-onnx/comictextdetector.onnx',
+          sessOpts
+        );
+      }
+      const sess = state.comicDetSession;
+      const pixels = base64ToFloat32(payload.chwFloatBase64);
+      const inputSize = payload.inputSize || 1024;
+      const scaledW = payload.scaledWidth || inputSize;
+      const scaledH = payload.scaledHeight || inputSize;
+      const confThresh = payload.confThresh || 0.40;
+      const iouThresh = payload.iouThresh || 0.35;
+
+      const feeds = {};
+      feeds[sess.inputNames[0]] = new ort.Tensor('float32', pixels, [1, 3, inputSize, inputSize]);
+      const out = await sess.run(feeds);
+
+      let blkTensor = out.blk || null;
+      if (!blkTensor) {
+        for (let k = 0; k < sess.outputNames.length; k++) {
+          const cand = out[sess.outputNames[k]];
+          if (cand && cand.dims && cand.dims.length === 3) {
+            blkTensor = cand;
+            break;
+          }
+        }
+      }
+      if (!blkTensor) blkTensor = out[sess.outputNames[0]];
+      const data = blkTensor.data;
+      const dims = blkTensor.dims || [];
+      if (dims.length < 2) return { boxes: [] };
+
+      let numAnchors = 0;
+      let stride = 0;
+      let transposed = false;
+      if (dims.length === 3) {
+        if (dims[2] >= 5 && dims[2] <= 64 && (dims[1] >= dims[2] || dims[1] < 5)) {
+          numAnchors = dims[1];
+          stride = dims[2];
+        } else if (dims[1] >= 5 && dims[1] <= 64 && dims[2] > dims[1]) {
+          numAnchors = dims[2];
+          stride = dims[1];
+          transposed = true;
+        } else if (dims[2] >= 5) {
+          numAnchors = dims[1];
+          stride = dims[2];
+        }
+      } else if (dims.length === 2 && dims[1] >= 5) {
+        numAnchors = dims[0];
+        stride = dims[1];
+      }
+      if (numAnchors === 0 || stride < 5) return { boxes: [] };
+
+      const cands = [];
+      for (let i = 0; i < numAnchors; i++) {
+        const objConf = transposed ? data[4 * numAnchors + i] : data[i * stride + 4];
+        if (objConf < confThresh) continue;
+        let score = objConf;
+        if (stride > 5) {
+          let maxCls = 0;
+          for (let c = 5; c < stride; c++) {
+            const cv = transposed ? data[c * numAnchors + i] : data[i * stride + c];
+            if (cv > maxCls) maxCls = cv;
+          }
+          score = objConf * maxCls;
+        }
+        if (score < confThresh) continue;
+
+        let cx = transposed ? data[0 * numAnchors + i] : data[i * stride + 0];
+        let cy = transposed ? data[1 * numAnchors + i] : data[i * stride + 1];
+        let bw = transposed ? data[2 * numAnchors + i] : data[i * stride + 2];
+        let bh = transposed ? data[3 * numAnchors + i] : data[i * stride + 3];
+        if (cx <= 1.5 && cy <= 1.5 && bw <= 1.5 && bh <= 1.5) {
+          cx *= inputSize;
+          cy *= inputSize;
+          bw *= inputSize;
+          bh *= inputSize;
+        }
+        const x0 = Math.max(0, Math.min(scaledW, cx - bw * 0.5));
+        const y0 = Math.max(0, Math.min(scaledH, cy - bh * 0.5));
+        const x1 = Math.max(0, Math.min(scaledW, cx + bw * 0.5));
+        const y1 = Math.max(0, Math.min(scaledH, cy + bh * 0.5));
+        if ((x1 - x0) < 6 || (y1 - y0) < 6) continue;
+        cands.push({ x0, y0, x1, y1, score });
+      }
+
+      cands.sort(function(a, b) { return b.score - a.score; });
+      const topCands = cands.slice(0, 500);
+      const kept = [];
+      for (let i = 0; i < topCands.length; i++) {
+        const a = topCands[i];
+        const areaA = (a.x1 - a.x0) * (a.y1 - a.y0);
+        let suppressed = false;
+        for (let j = 0; j < kept.length; j++) {
+          const b = kept[j];
+          const ix0 = Math.max(a.x0, b.x0);
+          const iy0 = Math.max(a.y0, b.y0);
+          const ix1 = Math.min(a.x1, b.x1);
+          const iy1 = Math.min(a.y1, b.y1);
+          if (ix1 > ix0 && iy1 > iy0) {
+            const inter = (ix1 - ix0) * (iy1 - iy0);
+            const areaB = (b.x1 - b.x0) * (b.y1 - b.y0);
+            const iou = inter / Math.max(1e-6, areaA + areaB - inter);
+            if (iou > iouThresh) {
+              suppressed = true;
+              break;
+            }
+          }
+        }
+        if (!suppressed) {
+          kept.push(a);
+          if (kept.length >= 80) break;
+        }
+      }
+
+      const normBoxes = kept.map(function(b) {
+        return {
+          x: b.x0 / scaledW,
+          y: b.y0 / scaledH,
+          w: (b.x1 - b.x0) / scaledW,
+          h: (b.y1 - b.y0) / scaledH,
+          score: b.score
+        };
+      });
+      return { boxes: normBoxes };
+    }
+  };
+  window.__meineOrtReady = (typeof ort !== 'undefined');
+})();
+</script>
+</body>
+</html>

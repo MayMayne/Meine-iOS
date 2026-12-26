@@ -962,6 +962,7 @@ final class ParkJSRuntimeHost: NSObject, WKNavigationDelegate, WKScriptMessageHa
         cfg.userContentController = ucc
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), configuration: cfg)
+        MeineSecurityHardening.hardenWebView(wv)
         wv.navigationDelegate = self
         wv.customUserAgent = LiveMangaSourceEngine.browserUA
         self.webView = wv

@@ -17042,6 +17042,99 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertLessThan(tamedMs, 665.0, "180ms freestyle gap in unpunctuated clause must compress down below 105ms (total < 665ms), got \(tamedMs)ms")
         XCTAssertGreaterThan(tamedMs, 620.0, "Speech bodies must remain intact, got \(tamedMs)ms")
     }
+
+    func testV693IroncladShieldVaultEncryptionTamperRejectionAndStringTable() throws {
+        // 1. Live AES-256-GCM + RFC-1951 Deflate encrypted bundle vault (`MeineCore.mpack`) must open cleanly in RAM
+        let vault = MeineEncryptedBundleVault.shared
+        XCTAssertTrue(vault.isVaultIntact, "MeineCore.mpack must pass SHA-256 + AES-256-GCM manifest verification")
+        XCTAssertGreaterThanOrEqual(vault.sealedEntryCount, 5)
+
+        let runnerData = try XCTUnwrap(vault.assetData(named: "runner.html"), "Encrypted runner.html must decrypt in RAM")
+        let runnerText = String(decoding: runnerData, as: UTF8.self)
+        XCTAssertTrue(runnerText.contains("runVieNeu"), "Decrypted runner.html must contain VieNeu runner")
+        XCTAssertTrue(runnerText.contains("__MEINE_HEAVY_CORES__"), "Decrypted runner.html must retain hardware concurrency placeholder")
+
+        // Verify LocalONNXSchemeHandler.runnerHTML substitutes hardware concurrency placeholder cleanly
+        let hydratedHTML = String(decoding: LocalONNXSchemeHandler.runnerHTML, as: UTF8.self)
+        XCTAssertFalse(hydratedHTML.contains("__MEINE_HEAVY_CORES__"))
+        XCTAssertTrue(hydratedHTML.contains("ALLOW_HEAVY_CORESIDENCY = true") || hydratedHTML.contains("ALLOW_HEAVY_CORESIDENCY = false"))
+
+        for jsonAsset in ["vi_ipa_table.json", "nano_meta.json", "nano_voices.json"] {
+            let d = try XCTUnwrap(vault.assetData(named: jsonAsset), "Encrypted \(jsonAsset) must decrypt cleanly")
+            XCTAssertNotNil(try? JSONSerialization.jsonObject(with: d), "Decrypted \(jsonAsset) must be valid JSON")
+        }
+        let ortJS = try XCTUnwrap(vault.assetData(named: "ort.wasm.min.js"), "Encrypted ort.wasm.min.js must decrypt cleanly")
+        XCTAssertGreaterThan(ortJS.count, 50_000)
+
+        // 2. Cryptographic anti-tamper & active-RE / clone-binary key poisoning verification
+        let vaultURL = try XCTUnwrap(MeineEncryptedBundleVault.locateVaultURL())
+        let rawVault = try Data(contentsOf: vaultURL)
+        let authenticKey = MeineShieldVaultKeyMaterial.reconstructMasterKey(binaryMix: 0, integrityPoison: 0)
+        XCTAssertNotNil(
+            MeineEncryptedBundleVault.openVault(
+                data: rawVault,
+                masterKey: authenticKey,
+                expectedDigestPrefix: MeineShieldVaultKeyMaterial.expectedVaultDigestPrefix(),
+                assetName: "runner.html"
+            ),
+            "Authentic master key + intact digest must open MeineCore.mpack"
+        )
+
+        // Flip 1 bit in payload -> MUST fail SHA-256 & AES-GCM tag authentication
+        var tampered = rawVault
+        tampered[tampered.count - 17] ^= 0x01
+        XCTAssertNil(
+            MeineEncryptedBundleVault.openVault(
+                data: tampered,
+                masterKey: authenticKey,
+                expectedDigestPrefix: MeineShieldVaultKeyMaterial.expectedVaultDigestPrefix(),
+                assetName: "runner.html"
+            ),
+            "1-bit tamper in MeineCore.mpack must be rejected"
+        )
+
+        // Renamed/rebranded clone binary salt -> MUST poison key and fail AES-GCM authentication
+        let cloneMix = MeineObfuscatedVault.deriveBinarySalt(executableName: "FakeCloneApp") ^ MeineObfuscatedVault.canonicalSalt
+        let cloneKey = MeineShieldVaultKeyMaterial.reconstructMasterKey(binaryMix: cloneMix, integrityPoison: 0)
+        XCTAssertNil(
+            MeineEncryptedBundleVault.openVault(data: rawVault, masterKey: cloneKey, assetName: "runner.html"),
+            "Clone executable salt must fail AES-256-GCM authentication"
+        )
+
+        // Active RE threat poison mask -> MUST silently lock vault decryption
+        let poisonedKey = MeineShieldVaultKeyMaterial.reconstructMasterKey(binaryMix: 0, integrityPoison: 0xD1B5_4A32_D192_ED03)
+        XCTAssertNil(
+            MeineEncryptedBundleVault.openVault(data: rawVault, masterKey: poisonedKey, assetName: "runner.html"),
+            "Active-RE poison mask must silently reject vault decryption"
+        )
+
+        // 3. Zero-plaintext obfuscated security tokens decode accurately
+        XCTAssertEqual(MeineObfuscatedVault.decode(MeineObfuscatedVault.encodedPtraceSymbol), "ptrace")
+        XCTAssertEqual(MeineObfuscatedVault.decode(MeineObfuscatedVault.encodedDyldInsertEnv), "DYLD_INSERT_LIBRARIES")
+        let decodedActive = MeineObfuscatedVault.encodedActiveRETokens.map { MeineObfuscatedVault.decode($0) }
+        XCTAssertTrue(decodedActive.contains("frida"))
+        XCTAssertTrue(decodedActive.contains("dumpdecrypted"))
+        XCTAssertFalse(decodedActive.contains("ellekit"), "Sideload/TrollStore advisory tokens must stay separate from active RE threats")
+
+        // 4. Binary Release string table (`_MSV.decodeStringTable`) round-trip with Unicode & prompts
+        let samples = ["https://api.example.test/v1/stream", "Bạn là biên dịch viên truyện tranh chuyên nghiệp.", "Bearer token"]
+        var blob = Data()
+        var cnt = UInt32(samples.count).littleEndian
+        withUnsafeBytes(of: &cnt) { blob.append(contentsOf: $0) }
+        for s in samples {
+            let utf8 = Data(s.utf8)
+            var len = UInt32(utf8.count).littleEndian
+            withUnsafeBytes(of: &len) { blob.append(contentsOf: $0) }
+            blob.append(utf8)
+        }
+        XCTAssertEqual(_MSV.decodeStringTable(blob), samples)
+
+        // 5. Security audit reports intact vault & binary identity
+        let audit = MeineSecurityHardening.runAudit()
+        XCTAssertTrue(audit.isResourceVaultIntact)
+        XCTAssertTrue(audit.isBinaryIdentityIntact)
+        XCTAssertTrue(audit.activeREThreats.isEmpty)
+    }
 }
 
 

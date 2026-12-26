@@ -1142,6 +1142,7 @@ private struct NonPersistentWebRepresentable: UIViewRepresentable {
         cfg.websiteDataStore = .nonPersistent()
         cfg.allowsInlineMediaPlayback = true
         let webView = WKWebView(frame: .zero, configuration: cfg)
+        MeineSecurityHardening.hardenWebView(webView)
         webView.customUserAgent = LiveMangaSourceEngine.browserUA
         webView.load(URLRequest(url: url))
         return webView

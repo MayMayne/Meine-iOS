@@ -1119,6 +1119,7 @@ final class HeadlessWebViewFetcher: NSObject {
         }
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 900), configuration: cfg)
+        MeineSecurityHardening.hardenWebView(wv)
         wv.customUserAgent = LiveMangaSourceEngine.browserUA
         wv.navigationDelegate = slot
         slot.webView = wv
@@ -2842,6 +2843,7 @@ final class SourceWebViewController: NSObject, ObservableObject, WKNavigationDel
             closePopupWebView()
             configuration.allowsInlineMediaPlayback = true
             let child = WKWebView(frame: .zero, configuration: configuration)
+            MeineSecurityHardening.hardenWebView(child)
             child.customUserAgent = activeUserAgent
             child.navigationDelegate = self
             child.uiDelegate = self
@@ -3055,6 +3057,7 @@ private struct SourceWKWebViewRepresentable: UIViewRepresentable {
         ))
         cfg.userContentController = ucc
         let webView = WKWebView(frame: .zero, configuration: cfg)
+        MeineSecurityHardening.hardenWebView(webView)
         webView.customUserAgent = controller.configureInitialUserAgent(for: initialURL)
         webView.allowsBackForwardNavigationGestures = true
         controller.attach(webView)
@@ -3209,6 +3212,7 @@ private struct GoogleDriveWKWebViewRepresentable: UIViewRepresentable {
         cfg.allowsPictureInPictureMediaPlayback = enableInlinePlayback
         cfg.mediaTypesRequiringUserActionForPlayback = enableInlinePlayback ? [] : .all
         let webView = WKWebView(frame: .zero, configuration: cfg)
+        MeineSecurityHardening.hardenWebView(webView)
         webView.customUserAgent = controller.useDesktopUA
             ? GoogleDriveWebDataStoreHelper.desktopSafariUA
             : GoogleDriveWebDataStoreHelper.mobileSafariUA
