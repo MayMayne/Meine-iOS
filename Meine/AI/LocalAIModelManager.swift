@@ -250,11 +250,11 @@ enum LocalAIModelCatalog {
             totalMB: 281.7,
             voices: vieNeuNanoVoices,
             files: [
-                LocalAIModelFile(relativePath: "vector_estimator.onnx", downloadURL: "\(vieNeuBase)/vector_estimator.onnx", expectedBytes: 155_132_418),
-                LocalAIModelFile(relativePath: "codec_decoder.onnx", downloadURL: "\(vieNeuBase)/codec_decoder.onnx", expectedBytes: 99_319_941),
-                LocalAIModelFile(relativePath: "text_encoder.onnx", downloadURL: "\(vieNeuBase)/text_encoder.onnx", expectedBytes: 26_519_943),
-                LocalAIModelFile(relativePath: "duration_predictor.onnx", downloadURL: "\(vieNeuBase)/duration_predictor.onnx", expectedBytes: 727_809),
-                LocalAIModelFile(relativePath: "config.json", downloadURL: "\(vieNeuBase)/config.json", expectedBytes: 2_927)
+                LocalAIModelFile(relativePath: "vector_estimator.onnx", downloadURL: vieNeuBase + "/vector_estimator.onnx", expectedBytes: 155_132_418),
+                LocalAIModelFile(relativePath: "codec_decoder.onnx", downloadURL: vieNeuBase + "/codec_decoder.onnx", expectedBytes: 99_319_941),
+                LocalAIModelFile(relativePath: "text_encoder.onnx", downloadURL: vieNeuBase + "/text_encoder.onnx", expectedBytes: 26_519_943),
+                LocalAIModelFile(relativePath: "duration_predictor.onnx", downloadURL: vieNeuBase + "/duration_predictor.onnx", expectedBytes: 727_809),
+                LocalAIModelFile(relativePath: "config.json", downloadURL: vieNeuBase + "/config.json", expectedBytes: 2_927)
             ]
         )
 
@@ -268,13 +268,13 @@ enum LocalAIModelCatalog {
             totalMB: 397.9,
             voices: korvaVoices.map(\.id),
             files: [
-                LocalAIModelFile(relativePath: "onnx/duration_predictor.onnx", downloadURL: "\(korvaBaseURL)/onnx/duration_predictor.onnx", expectedBytes: 3_573_391),
-                LocalAIModelFile(relativePath: "onnx/text_encoder.onnx", downloadURL: "\(korvaBaseURL)/onnx/text_encoder.onnx", expectedBytes: 35_678_255),
-                LocalAIModelFile(relativePath: "onnx/vector_estimator.onnx", downloadURL: "\(korvaBaseURL)/onnx/vector_estimator.onnx", expectedBytes: 256_700_640),
-                LocalAIModelFile(relativePath: "onnx/vocoder.onnx", downloadURL: "\(korvaBaseURL)/onnx/vocoder.onnx", expectedBytes: 101_426_104),
-                LocalAIModelFile(relativePath: "onnx/tts.json", downloadURL: "\(korvaBaseURL)/onnx/tts.json", expectedBytes: 8_493),
-                LocalAIModelFile(relativePath: "onnx/unicode_indexer.json", downloadURL: "\(korvaBaseURL)/onnx/unicode_indexer.json", expectedBytes: 277_676),
-                LocalAIModelFile(relativePath: "voice_styles/ngoc_huyen.json", downloadURL: "\(korvaBaseURL)/voice_styles/ngoc_huyen.json", expectedBytes: 273_504)
+                LocalAIModelFile(relativePath: "onnx/duration_predictor.onnx", downloadURL: korvaBaseURL + "/onnx/duration_predictor.onnx", expectedBytes: 3_573_391),
+                LocalAIModelFile(relativePath: "onnx/text_encoder.onnx", downloadURL: korvaBaseURL + "/onnx/text_encoder.onnx", expectedBytes: 35_678_255),
+                LocalAIModelFile(relativePath: "onnx/vector_estimator.onnx", downloadURL: korvaBaseURL + "/onnx/vector_estimator.onnx", expectedBytes: 256_700_640),
+                LocalAIModelFile(relativePath: "onnx/vocoder.onnx", downloadURL: korvaBaseURL + "/onnx/vocoder.onnx", expectedBytes: 101_426_104),
+                LocalAIModelFile(relativePath: "onnx/tts.json", downloadURL: korvaBaseURL + "/onnx/tts.json", expectedBytes: 8_493),
+                LocalAIModelFile(relativePath: "onnx/unicode_indexer.json", downloadURL: korvaBaseURL + "/onnx/unicode_indexer.json", expectedBytes: 277_676),
+                LocalAIModelFile(relativePath: "voice_styles/ngoc_huyen.json", downloadURL: korvaBaseURL + "/voice_styles/ngoc_huyen.json", expectedBytes: 273_504)
             ]
         )
 
@@ -288,8 +288,8 @@ enum LocalAIModelCatalog {
             totalMB: 73.5,
             voices: studio5Voices.map(\.id),
             files: [
-                LocalAIModelFile(relativePath: "vi_VN-csa-voice-piper-v3-medium.onnx", downloadURL: "\(studio5BaseURL)/vi_VN-csa-voice-piper-v3-medium.onnx", expectedBytes: 77_100_991),
-                LocalAIModelFile(relativePath: "vi_VN-csa-voice-piper-v3-medium.onnx.json", downloadURL: "\(studio5BaseURL)/vi_VN-csa-voice-piper-v3-medium.onnx.json", expectedBytes: 5_200)
+                LocalAIModelFile(relativePath: "vi_VN-csa-voice-piper-v3-medium.onnx", downloadURL: studio5BaseURL + "/vi_VN-csa-voice-piper-v3-medium.onnx", expectedBytes: 77_100_991),
+                LocalAIModelFile(relativePath: "vi_VN-csa-voice-piper-v3-medium.onnx.json", downloadURL: studio5BaseURL + "/vi_VN-csa-voice-piper-v3-medium.onnx.json", expectedBytes: 5_200)
             ]
         )
 
@@ -303,10 +303,10 @@ enum LocalAIModelCatalog {
             totalMB: 127,
             voices: ["viet_thao", "ngoc_huyen_new"],
             files: [
-                LocalAIModelFile(relativePath: "viet_thao.onnx", downloadURL: "\(ttsvnBaseURL)/viet_thao.onnx", expectedBytes: 63_516_050),
-                LocalAIModelFile(relativePath: "viet_thao.onnx.json", downloadURL: "\(ttsvnBaseURL)/viet_thao.onnx.json", expectedBytes: 4_800),
-                LocalAIModelFile(relativePath: "ngoc_huyen_new.onnx", downloadURL: "\(ttsvnBaseURL)/ngoc_huyen_new.onnx", expectedBytes: 63_516_050),
-                LocalAIModelFile(relativePath: "ngoc_huyen_new.onnx.json", downloadURL: "\(ttsvnBaseURL)/ngoc_huyen_new.onnx.json", expectedBytes: 4_800)
+                LocalAIModelFile(relativePath: "viet_thao.onnx", downloadURL: ttsvnBaseURL + "/viet_thao.onnx", expectedBytes: 63_516_050),
+                LocalAIModelFile(relativePath: "viet_thao.onnx.json", downloadURL: ttsvnBaseURL + "/viet_thao.onnx.json", expectedBytes: 4_800),
+                LocalAIModelFile(relativePath: "ngoc_huyen_new.onnx", downloadURL: ttsvnBaseURL + "/ngoc_huyen_new.onnx", expectedBytes: 63_516_050),
+                LocalAIModelFile(relativePath: "ngoc_huyen_new.onnx.json", downloadURL: ttsvnBaseURL + "/ngoc_huyen_new.onnx.json", expectedBytes: 4_800)
             ]
         )
 
@@ -321,8 +321,8 @@ enum LocalAIModelCatalog {
             totalMB: 239.5,
             voices: ["zh", "en", "ja", "ko", "yue"],
             files: [
-                LocalAIModelFile(relativePath: "model.int8.onnx", downloadURL: "\(senseBase)/model.int8.onnx", expectedBytes: 239_233_841),
-                LocalAIModelFile(relativePath: "tokens.txt", downloadURL: "\(senseBase)/tokens.txt", expectedBytes: 315_894)
+                LocalAIModelFile(relativePath: "model.int8.onnx", downloadURL: senseBase + "/model.int8.onnx", expectedBytes: 239_233_841),
+                LocalAIModelFile(relativePath: "tokens.txt", downloadURL: senseBase + "/tokens.txt", expectedBytes: 315_894)
             ]
         )
 

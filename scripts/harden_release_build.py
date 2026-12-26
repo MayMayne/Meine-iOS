@@ -44,7 +44,7 @@ SENSITIVE_DOMAIN_OR_TOKEN_RX = re.compile(
     r"|hhpanda|yanhh3d|api\.x\.ai|deepseek|groq|openrouter|dashscope|moonshot"
     r"|generativelanguage|cloudcode-pa|copilot_internal|speech\.microsoft\.com"
     r"|translate\.google|itunes\.apple\.com|m3u8"
-    r"|vector_estimator\.onnx|text_encoder\.onnx|speech_decoder\.onnx"
+    r"|vector_estimator\.onnx|text_encoder\.onnx|speech_decoder\.onnx|\.onnx\b"
     r"|vi_ipa_table\.json|nano_meta\.json|nano_voices\.json|ort\.wasm\.min\.js|runner\.html|vieneu_voice\.json"
     r"|Mozilla/5\.0|Bearer\s|x-api-key|client_secret|sk-ant-|oauth2|X-Requested-With|Sec-Fetch-|CF-Connecting-IP"
     r"|document\.querySelector|window\.__|JSON\.stringify|XMLHttpRequest|getElementsBy|MutationObserver"
