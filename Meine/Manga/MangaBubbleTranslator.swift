@@ -234,12 +234,6 @@ struct MangaPageAnalysisBuffer: Sendable {
     let height: Int
     let rgba: [UInt8]
 
-    init(width: Int, height: Int, rgba: [UInt8]) {
-        self.width = width
-        self.height = height
-        self.rgba = rgba
-    }
-
     init?(cgImage: CGImage, maxWidth: Int = 512) {
         let srcW = cgImage.width
         let srcH = cgImage.height
