@@ -17114,6 +17114,7 @@ final class MeineLogicTests: XCTestCase {
         let decodedActive = MeineObfuscatedVault.encodedActiveRETokens.map { MeineObfuscatedVault.decode($0) }
         XCTAssertTrue(decodedActive.contains("frida"))
         XCTAssertTrue(decodedActive.contains("dumpdecrypted"))
+        XCTAssertFalse(decodedActive.contains("reveal"), "Bare 'reveal' must not match Apple's built-in Reveal.framework")
         XCTAssertFalse(decodedActive.contains("ellekit"), "Sideload/TrollStore advisory tokens must stay separate from active RE threats")
 
         // 4. Binary Release string table (`_MSV.decodeStringTable`) round-trip with Unicode & prompts
@@ -17129,11 +17130,11 @@ final class MeineLogicTests: XCTestCase {
         }
         XCTAssertEqual(_MSV.decodeStringTable(blob), samples)
 
-        // 5. Security audit reports intact vault & binary identity
+        // 5. Security audit reports intact vault & binary identity with zero false-positive threats on clean iOS
         let audit = MeineSecurityHardening.runAudit()
         XCTAssertTrue(audit.isResourceVaultIntact)
         XCTAssertTrue(audit.isBinaryIdentityIntact)
-        XCTAssertTrue(audit.activeREThreats.isEmpty)
+        XCTAssertTrue(audit.activeREThreats.isEmpty, "Clean iOS environment must have 0 active RE threats, got: \(audit.activeREThreats)")
     }
 }
 
