@@ -16442,8 +16442,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Nắng"), "voice-tiktok-vi")
         XCTAssertEqual(LocalAIModelCatalog.canonicalMeineVoicePackID(for: "Mưa"), "voice-nomadland-vi")
         let sampleParas = ["Chương 1: Khởi đầu", "Cơn gió nhẹ thổi qua hiên nhà.", "Đoạn cuối cùng."]
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: sampleParas), 220)
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 1, in: sampleParas), 140)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: sampleParas), 240)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 1, in: sampleParas), 220)
         XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 2, in: sampleParas), 0)
 
         // 3. Surgical Manga Typography Unification, De-Hyphenation & Floating SFX Filtering
@@ -16892,9 +16892,9 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(inlineQuoteClauses.count, 1, "Short inline quoted skill name must stay unbroken inside one fluid sentence")
 
         let dialogueParas = ["\"Không sao đâu!\"", "Đoạn cuối cùng."]
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: dialogueParas), 105)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: dialogueParas), 165)
         let ellipsisParas = ["Cơn gió lặng lẽ trôi...", "Đoạn tiếp theo."]
-        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: ellipsisParas), 180)
+        XCTAssertEqual(NovelTTSDriver.paragraphTrailingPauseMs(for: 0, in: ellipsisParas), 270)
     }
 
     func testV691TTSRealStyleInternalSilenceCompressionAndSeaG2PParity() throws {
@@ -16943,6 +16943,101 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertTrue(html.contains("enableCpuMemArena: true"), "VieNeu WASM sessions must enable CPU arena reuse to prevent inter-clause underruns")
         XCTAssertTrue(html.contains("preset.recommendedCfg"), "runVieNeu must honor per-voice recommendedCfg for zero-tremor tuning")
         XCTAssertFalse(html.contains("t0 < 0.80"), "runVieNeu must run full CFG across all flow-matching steps without final-step cutoff")
+    }
+
+    func testV692DeterministicPunctuationZeroFreestyleAndLiveSpeed() throws {
+        // 1. Every sentence-ending exclamation/question/period splits deterministically so VieNeu soft_attn NEVER skips stops
+        let multiStop = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            "Không! Đừng đi! Anh còn chưa nói hết lời mà.",
+            maxChars: 220,
+            firstClauseMaxChars: 180,
+            dialogueModulation: true,
+            trailingParagraphPauseMs: 0
+        )
+        XCTAssertEqual(multiStop.count, 3, "Every real sentence stop (! / .) must flush deterministically, got: \(multiStop)")
+        XCTAssertEqual(multiStop[0].clause, "Không!")
+        XCTAssertEqual(multiStop[0].pauseMs, 225)
+        XCTAssertEqual(multiStop[1].clause, "Đừng đi!")
+        XCTAssertEqual(multiStop[1].pauseMs, 225)
+        XCTAssertEqual(multiStop[2].clause, "Anh còn chưa nói hết lời mà.")
+
+        // 2. Multi-comma sentence splits deterministically at commas (>= 3 words on both sides) so NO comma gets swallowed
+        let multiComma = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            "Đêm khuya thanh vắng, ánh trăng dịu dàng, mặt hồ yên ả, gió thổi nhẹ qua hàng tre rì rào.",
+            maxChars: 220,
+            firstClauseMaxChars: 180,
+            dialogueModulation: true,
+            trailingParagraphPauseMs: 0
+        )
+        XCTAssertEqual(multiComma.count, 4, "Multi-comma sentence with >= 3-word clauses must split cleanly at each comma, got: \(multiComma)")
+        XCTAssertEqual(multiComma[0].pauseMs, 115)
+        XCTAssertEqual(multiComma[1].pauseMs, 115)
+        XCTAssertEqual(multiComma[2].pauseMs, 115)
+
+        // 3. Long unpunctuated sentence (< 180 chars) MUST stay 1 unbroken clause with ZERO fake commas or freestyle breaks
+        let longUnpunctuated = "Cậu bước chậm rãi dọc theo con đường mòn dẫn ra bờ sông trong buổi chiều lộng gió đầy kỷ niệm năm ấy khi nắng chiều vừa buông xuống."
+        let unpunctClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            longUnpunctuated,
+            maxChars: 220,
+            firstClauseMaxChars: 180,
+            dialogueModulation: true,
+            trailingParagraphPauseMs: 0
+        )
+        XCTAssertEqual(unpunctClauses.count, 1, "Unpunctuated sentence under 180 chars must NEVER be split mid-phrase, got: \(unpunctClauses)")
+        XCTAssertFalse(VietnameseIPAEngine.hasInternalPunctuation(in: unpunctClauses[0].clause))
+
+        // 4. Unpunctuated inline quote must stay 1 fluid clause (NO fake period injected before the quote!)
+        let inlineUnpunctQuote = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            "Cậu nghĩ thầm \"hôm nay trời thật đẹp mà sao lòng lại nặng trĩu thế này\" rồi bước đi.",
+            maxChars: 220,
+            firstClauseMaxChars: 180,
+            dialogueModulation: true,
+            trailingParagraphPauseMs: 0
+        )
+        XCTAssertEqual(inlineUnpunctQuote.count, 1, "Unpunctuated inline quote must stay 1 unbroken clause without fake periods, got: \(inlineUnpunctQuote)")
+
+        // 5. Abbreviations (`TP.`) must not trigger a false sentence break, and tiny 1-word parentheticals must not split into stuttering shards
+        let abbrevClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            "Anh sống ở TP. Hồ Chí Minh từ nhỏ.",
+            maxChars: 220,
+            firstClauseMaxChars: 180,
+            dialogueModulation: true,
+            trailingParagraphPauseMs: 0
+        )
+        XCTAssertEqual(abbrevClauses.count, 1, "Abbreviation 'TP.' must not split sentence, got: \(abbrevClauses)")
+
+        let parenClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
+            "Hắn (một kẻ điên) cười lớn.",
+            maxChars: 220,
+            firstClauseMaxChars: 180,
+            dialogueModulation: true,
+            trailingParagraphPauseMs: 0
+        )
+        XCTAssertEqual(parenClauses.count, 1, "Short parenthetical with 1-word outer shards must stay in 1 smooth comma-bounded clause without stutter")
+        XCTAssertTrue(parenClauses[0].clause.contains("một kẻ điên,"), "Parenthetical must convert cleanly into comma-bounded aside, got: \(parenClauses[0].clause)")
+        XCTAssertTrue(VietnameseIPAEngine.hasInternalPunctuation(in: parenClauses[0].clause))
+
+        // 6. Context-aware internal silence compressor:
+        //    When hasInternalPunctuation == false, a 180ms VieNeu freestyle pause MUST compress down to <= 105ms!
+        //    And faint breath floor (~0.006 RMS) during a 400ms gap MUST also be caught and compressed!
+        let sr = 24_000
+        func makeTone(ms: Int, amp: Float = 0.20, freq: Float = 260) -> [Float] {
+            let count = Int(Double(sr) * Double(ms) / 1_000.0)
+            return (0..<count).map { i in amp * sin(2 * Float.pi * freq * Float(i) / Float(sr)) }
+        }
+        var freestyleGap: [Float] = []
+        freestyleGap.append(contentsOf: makeTone(ms: 280, amp: 0.20, freq: 240))
+        freestyleGap.append(contentsOf: makeTone(ms: 180, amp: 0.005, freq: 90)) // faint breath floor
+        freestyleGap.append(contentsOf: makeTone(ms: 280, amp: 0.20, freq: 310))
+        let tamedFreestyle = LocalAIRuntimeEngine.compressExcessiveInternalSilences(
+            freestyleGap,
+            sampleRate: sr,
+            speed: 1.0,
+            hasInternalPunctuation: false
+        )
+        let tamedMs = Double(tamedFreestyle.count) * 1_000.0 / Double(sr)
+        XCTAssertLessThan(tamedMs, 665.0, "180ms freestyle gap in unpunctuated clause must compress down below 105ms (total < 665ms), got \(tamedMs)ms")
+        XCTAssertGreaterThan(tamedMs, 620.0, "Speech bodies must remain intact, got \(tamedMs)ms")
     }
 }
 

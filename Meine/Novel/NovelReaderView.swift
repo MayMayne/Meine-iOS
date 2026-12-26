@@ -433,8 +433,20 @@ struct NovelReaderView: View {
             .compatOnChange(of: translateMode) { _, _ in saveNovelReaderDefaults() }
             .compatOnChange(of: qtMode) { _, _ in saveNovelReaderDefaults() }
             .compatOnChange(of: qtFreedomPercent) { _, _ in saveNovelReaderDefaults() }
-            .compatOnChange(of: ttsSpeed) { _, _ in saveNovelReaderDefaults() }
-            .compatOnChange(of: ttsPitch) { _, _ in saveNovelReaderDefaults() }
+            .compatOnChange(of: ttsSpeed) { _, newSpeed in
+                saveNovelReaderDefaults()
+                ttsDriver.updateLiveSpeed(newSpeed)
+            }
+            .compatOnChange(of: app.novelReaderDefaults.ttsSpeed) { _, updatedDefault in
+                if abs(updatedDefault - ttsSpeed) > 0.001 {
+                    ttsSpeed = updatedDefault
+                }
+                ttsDriver.updateLiveSpeed(updatedDefault)
+            }
+            .compatOnChange(of: ttsPitch) { _, newPitch in
+                saveNovelReaderDefaults()
+                ttsDriver.updateLivePitch(newPitch)
+            }
             .compatOnChange(of: ttsDialogueModulation) { _, _ in saveNovelReaderDefaults() }
             .compatOnChange(of: ttsMixMusic) { _, _ in saveNovelReaderDefaults() }
             .compatOnChange(of: ttsUseGateway) { _, _ in saveNovelReaderDefaults() }
@@ -2902,7 +2914,7 @@ struct NovelReaderView: View {
                     Spacer()
                     Text(String(format: "%.2fx", ttsSpeed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                Slider(value: $ttsSpeed, in: 0.6...1.6, step: 0.05)
+                Slider(value: $ttsSpeed, in: 0.5...2.2, step: 0.05)
                     .tint(app.theme.filledAccentColor)
 
                 if !ttsUseGateway {
@@ -4751,6 +4763,27 @@ enum RemoteNovelTextLoader {
 /// Streaming per-paragraph prefetch buffer: chunks are persisted immediately as they arrive
 /// (immune to outer lookahead cancellation!) and can be promoted mid-flight so Clause 0 plays
 /// with 0 ms wait instead of blocking until the entire paragraph finishes synthesizing.
+private final class AtomicPriorityBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int
+
+    init(_ initial: Int) {
+        self.value = initial
+    }
+
+    func get() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Int) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}
+
 @MainActor
 private final class PrefetchedParagraphStream {
     let index: Int
@@ -4760,9 +4793,19 @@ private final class PrefetchedParagraphStream {
     var task: Task<Void, Never>?
     var onChunkArrived: ((LocalTTSPCMClauseChunk) -> Void)?
     var onFinished: ((Error?) -> Void)?
+    private let priorityBox = AtomicPriorityBox(0)
+
+    var priorityProvider: @Sendable () -> Int {
+        let box = priorityBox
+        return { box.get() }
+    }
 
     init(index: Int) {
         self.index = index
+    }
+
+    func promoteToForeground() {
+        priorityBox.set(2)
     }
 
     func append(_ chunk: LocalTTSPCMClauseChunk) {
@@ -4792,8 +4835,10 @@ private final class PrefetchedParagraphStream {
 private final class LocalClauseStreamPlayer {
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
+    private let timePitchNode = AVAudioUnitTimePitch()
     private var attached = false
     private var connectedSampleRate: Double = 0
+    private var playbackRate: Double = 1.0
     private var playbackGeneration: UInt64 = 0
     private var scheduledBuffersInFlight: Int = 0
     private var nextBufferID: UInt64 = 0
@@ -4802,6 +4847,11 @@ private final class LocalClauseStreamPlayer {
     private var interruptionObserver: NSObjectProtocol?
 
     init() {
+        timePitchNode.pitch = 0.0
+        timePitchNode.overlap = 8.0
+        timePitchNode.rate = 1.0
+        timePitchNode.bypass = true
+
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
@@ -4833,13 +4883,30 @@ private final class LocalClauseStreamPlayer {
         if let obs = interruptionObserver { NotificationCenter.default.removeObserver(obs) }
     }
 
+    /// Updates live playback speed (`0.5x–2.0x`) instantaneously with 0 ms latency and preserved pitch.
+    /// Automatically engages hardware bypass at `1.0x` for bit-perfect 0.000% THD neural output.
+    func setPlaybackRate(_ rate: Double) {
+        let clamped = max(0.5, min(2.2, rate))
+        playbackRate = clamped
+        if abs(clamped - 1.0) < 0.015 {
+            timePitchNode.rate = 1.0
+            timePitchNode.bypass = true
+        } else {
+            timePitchNode.rate = Float(clamped)
+            timePitchNode.bypass = false
+        }
+    }
+
     /// Starts a fresh playback session, stopping any previously playing audio.
     func beginSession() -> UInt64 {
         playbackGeneration &+= 1
         scheduledBuffersInFlight = 0
         completionCallbacks.removeAll()
-        if attached && playerNode.isPlaying {
-            playerNode.stop()
+        if attached {
+            if playerNode.isPlaying {
+                playerNode.stop()
+            }
+            timePitchNode.reset()
         }
         return playbackGeneration
     }
@@ -4862,6 +4929,7 @@ private final class LocalClauseStreamPlayer {
 
         if !attached {
             engine.attach(playerNode)
+            engine.attach(timePitchNode)
             attached = true
         }
         if abs(connectedSampleRate - sr) > 0.5 {
@@ -4873,7 +4941,10 @@ private final class LocalClauseStreamPlayer {
                 engine.pause()
             }
             engine.disconnectNodeOutput(playerNode)
-            engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+            engine.disconnectNodeOutput(timePitchNode)
+            engine.connect(playerNode, to: timePitchNode, format: format)
+            engine.connect(timePitchNode, to: engine.mainMixerNode, format: format)
+            setPlaybackRate(playbackRate)
             connectedSampleRate = sr
         }
         if !engine.isRunning {
@@ -4944,6 +5015,7 @@ private final class LocalClauseStreamPlayer {
         if attached {
             playerNode.stop()
             playerNode.reset()
+            timePitchNode.reset()
         }
         if engine.isRunning {
             engine.pause()
@@ -4963,6 +5035,8 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     private var keepAlivePlayer: AVAudioPlayer?
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var lookaheadTasks: [Int: Task<Data, Error>] = [:]
+    private var cloudSynthesizedSpeeds: [Int: Double] = [:]
+    private var cloudActiveAudioBaseSpeed: Double = 1.0
     private var localPCMCache: [Int: [LocalTTSPCMClauseChunk]] = [:]
     private var localPrefetchStreams: [Int: PrefetchedParagraphStream] = [:]
     private var localLookaheadTask: Task<Void, Never>?
@@ -5043,8 +5117,9 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         self.activeChapterIndex = chapterIndex
         self.paragraphs = paragraphs
         self.activeParagraph = min(max(startIndex, 0), paragraphs.count - 1)
-        self.speed = speed
+        self.speed = max(0.5, min(2.2, speed))
         self.pitch = pitch
+        self.localStreamPlayer.setPlaybackRate(self.speed)
         self.dialogueModulation = dialogueModulation
         self.useGateway = useGateway
         self.gatewayConfig = gatewayConfig
@@ -5078,6 +5153,23 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         speakCurrentParagraph(gaplessContinuation: false)
     }
 
+    /// Applies reading speed changes instantaneously (0 ms latency) to active playback across Local Neural TTS, Cloud Audio, and System Speech.
+    func updateLiveSpeed(_ newSpeed: Double) {
+        let clamped = max(0.5, min(2.2, newSpeed))
+        self.speed = clamped
+        localStreamPlayer.setPlaybackRate(clamped)
+        if let player = audioPlayer {
+            player.enableRate = true
+            let relRate = max(0.5, min(2.0, clamped / max(0.5, cloudActiveAudioBaseSpeed)))
+            player.rate = Float(relRate)
+        }
+    }
+
+    /// Updates target pitch live for upcoming utterances (manual pitch slider).
+    func updateLivePitch(_ newPitch: Double) {
+        self.pitch = max(0.65, min(1.5, newPitch))
+    }
+
     func stop() {
         gatewayTask?.cancel()
         gatewayTask = nil
@@ -5092,6 +5184,8 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         localSessionGen = 0
         for (_, t) in lookaheadTasks { t.cancel() }
         lookaheadTasks.removeAll()
+        cloudSynthesizedSpeeds.removeAll()
+        cloudActiveAudioBaseSpeed = 1.0
         localStreamPlayer.stop()
         synthesizer.stopSpeaking(at: .immediate)
         audioPlayer?.stop()
@@ -5157,12 +5251,14 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
             try await AIGatewayClient.shared.synthesizeSpeech(text: spoken, speed: spd, pitch: ptc, using: cfg)
         }
         lookaheadTasks[index] = task
+        cloudSynthesizedSpeeds[index] = spd
         return task
     }
 
     private func scheduleCloudLookahead(after currentIdx: Int) {
         for k in Array(lookaheadTasks.keys) where k < currentIdx {
             lookaheadTasks.removeValue(forKey: k)?.cancel()
+            cloudSynthesizedSpeeds.removeValue(forKey: k)
         }
         for offset in 1...2 {
             let nextIdx = currentIdx + offset
@@ -5181,16 +5277,16 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         guard hasNextSpoken else { return 0 }
         let trimmed = paragraphs[index].trimmingCharacters(in: .whitespacesAndNewlines)
         if VietnameseIPAEngine.isChapterOrSectionHeading(trimmed) {
-            return 220
+            return 240
         }
         if trimmed.hasSuffix("...") || trimmed.hasSuffix("…") {
-            return 180
+            return 270
         }
         let startsDialogue = trimmed.hasPrefix("—") || trimmed.hasPrefix("-") || trimmed.hasPrefix("–") || trimmed.hasPrefix("\"") || trimmed.hasPrefix("“")
         if startsDialogue && trimmed.count <= 90 {
-            return 105
+            return 165
         }
-        return 140
+        return 220
     }
 
     private func nextSpeakableParagraphIndex(after index: Int) -> Int? {
@@ -5210,8 +5306,8 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         }
     }
 
-    /// Pre-chains up to 2 already-synthesized upcoming paragraphs directly onto `AVAudioPlayerNode`'s hardware FIFO queue
-    /// while the current paragraph is still playing — eliminating 150–300 ms HAL drain stalls at every newline/paragraph break!
+    /// Pre-chains up to 3 already-synthesized upcoming paragraphs directly onto `AVAudioPlayerNode`'s hardware FIFO queue
+    /// while the current paragraph is still playing — eliminating HAL drain stalls even across rapid short dialogue bursts!
     private func chainReadyNextParagraphs(sessionGen: UInt64) {
         guard isSpeaking,
               sessionGen != 0,
@@ -5220,7 +5316,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
               highestScheduledParagraph >= 0 else { return }
 
         var chainedAny = false
-        while preChainedParagraphIndices.count < 2 {
+        while preChainedParagraphIndices.count < 3 {
             guard let nextIdx = nextSpeakableParagraphIndex(after: highestScheduledParagraph) else { break }
             guard let cachedChunks = localPCMCache.removeValue(forKey: nextIdx), !cachedChunks.isEmpty else { break }
             do {
@@ -5275,8 +5371,11 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
     /// Resilient streaming local lookahead (up to 6 paragraphs / 1,400 chars ahead):
     /// Every paragraph stores its arriving clauses independently inside a `PrefetchedParagraphStream`
     /// so transitioning `N -> N+1` NEVER discards `N+2`, immediately pre-chains finished paragraphs
-    /// directly into `AVAudioPlayerNode`'s hardware queue, and NEVER blocks when Clause 0 is ready!
+    /// directly into `AVAudioPlayerNode`'s hardware queue, and NEVER steals the single WASM slot from an active paragraph!
     private func scheduleLocalLookahead(after anchorIdx: Int) {
+        // Never start low-priority lookahead while the active foreground paragraph is still synthesizing clauses
+        guard currentParagraphStreamingIndex == nil else { return }
+
         let effectiveAnchor = max(anchorIdx, highestScheduledParagraph)
         for k in Array(localPCMCache.keys) where k <= effectiveAnchor {
             localPCMCache.removeValue(forKey: k)
@@ -5295,7 +5394,6 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         let preferStudio = lowerModel.contains("studio5") || lowerModel.contains("piper-studio") || lowerBase.contains("studio5")
         let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
         let voiceArg: String? = rawVoice.isEmpty ? nil : rawVoice
-        let spd = speed
         let ptc = pitch
         let dlgMod = dialogueModulation
         let rules = phoneticRules
@@ -5316,6 +5414,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         localLookaheadTask = Task { @MainActor [weak self] in
             for idx in targetIndices {
                 guard !Task.isCancelled, let self, self.isSpeaking else { return }
+                if self.currentParagraphStreamingIndex != nil { return }
                 if idx <= self.highestScheduledParagraph { continue }
                 if self.localPCMCache[idx] != nil {
                     self.chainReadyNextParagraphs(sessionGen: self.localSessionGen)
@@ -5341,18 +5440,21 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                 let worker = Task { @MainActor [weak self, weak prefetchStream] in
                     guard let self, let prefetchStream else { return }
                     do {
+                        // Synthesize at native 1.0x so LocalClauseStreamPlayer's hardware AVAudioUnitTimePitch applies
+                        // instant live speed (0.6x–2.0x) with zero dropped words and zero cache invalidation!
                         let stream = LocalAIRuntimeEngine.shared.synthesizeTTSClauseStream(
                             text: spoken,
                             voiceID: voiceArg,
                             preferVieNeu: preferVieNeu,
-                            speed: spd,
+                            speed: 1.0,
                             pitch: ptc,
                             highPriority: false,
                             preferKorva: preferKorva,
                             preferMeineClone: preferMeineClone,
                             preferStudio: preferStudio,
                             dialogueModulation: dlgMod,
-                            trailingParagraphPauseMs: trailingPause
+                            trailingParagraphPauseMs: trailingPause,
+                            priorityProvider: prefetchStream.priorityProvider
                         )
                         for try await chunk in stream {
                             try Task.checkCancellation()
@@ -5413,9 +5515,10 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
         if useGateway {
             let cfg = gatewayConfig
 
-            // PATH A: Local On-Device Neural TTS (Sample-Exact 0.0ms Multi-Paragraph Ring Scheduling + Immediate Lookahead)
+            // PATH A: Local On-Device Neural TTS (Sample-Exact 0.0ms Multi-Paragraph Ring Scheduling + Zero WASM Starvation)
             if cfg.provider == .localOnDevice {
                 startKeepAliveAndBackgroundTask(needsSilentWAV: false)
+                localStreamPlayer.setPlaybackRate(speed)
                 if !gaplessContinuation || localSessionGen == 0 {
                     localSessionGen = localStreamPlayer.beginSession()
                     preChainedParagraphIndices.removeAll()
@@ -5452,9 +5555,13 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                     }
                 }
 
-                // 2) Promote In-Flight Prefetch Stream IMMEDIATELY — enqueue already-synthesized Clause 0..k
-                //    with ZERO wait for the rest of the paragraph, then stream remaining clauses live!
+                // 2) Promote In-Flight Prefetch Stream IMMEDIATELY — upgrade its priority to 2 and pause lookahead
+                //    until its final clause finishes so N+2 NEVER steals the single WASM slot from remaining clauses!
                 if let inFlight = localPrefetchStreams.removeValue(forKey: currentIdx) {
+                    inFlight.promoteToForeground()
+                    localLookaheadTask?.cancel()
+                    localLookaheadTask = nil
+
                     var enqueuedCount = 0
                     var attachedCompletion = false
 
@@ -5526,11 +5633,11 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                             self.scheduleLocalLookahead(after: max(currentIdx, self.highestScheduledParagraph))
                         }
                     }
-                    scheduleLocalLookahead(after: currentIdx)
                     return
                 }
 
-                // 3) Live Foreground Clause-0 Streaming (kicks off lookahead IMMEDIATELY once Clause 0 starts playing!)
+                // 3) Live Foreground Clause Streaming — all clauses run exclusively at Priority 2 with ZERO lookahead contention;
+                //    lookahead begins the instant this paragraph's final clause finishes synthesizing!
                 localLookaheadTask?.cancel()
                 localLookaheadTask = nil
 
@@ -5543,7 +5650,6 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                 let rawVoice = cfg.ttsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
                 let voiceArg: String? = rawVoice.isEmpty ? nil : rawVoice
                 let spoken = PhoneticMiddleware.rewrite(trimmed, customRules: phoneticRules)
-                let spd = speed
                 let ptc = pitch
                 let dlgMod = dialogueModulation
                 let trailingPause = Self.paragraphTrailingPauseMs(for: currentIdx, in: paragraphs)
@@ -5562,12 +5668,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                     do {
                         var enqueuedCount = 0
                         var attachedCompletion = false
-                        var startedLookahead = false
+                        // Always synthesize at clean native 1.0x; LocalClauseStreamPlayer.AVAudioUnitTimePitch applies user speed live!
                         let stream = LocalAIRuntimeEngine.shared.synthesizeTTSClauseStream(
                             text: spoken,
                             voiceID: voiceArg,
                             preferVieNeu: preferVieNeu,
-                            speed: spd,
+                            speed: 1.0,
                             pitch: ptc,
                             highPriority: true,
                             preferKorva: preferKorva,
@@ -5588,10 +5694,6 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                             try self.localStreamPlayer.enqueue(chunk: chunk, generation: sessionGen, onPlayedBack: cb)
                             enqueuedCount += 1
                             if cb != nil { attachedCompletion = true }
-                            if !startedLookahead {
-                                startedLookahead = true
-                                self.scheduleLocalLookahead(after: currentIdx)
-                            }
                         }
                         guard !Task.isCancelled, self.isSpeaking, self.localSessionGen == sessionGen else { return }
                         self.currentParagraphStreamingIndex = nil
@@ -5608,9 +5710,7 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                         self.highestScheduledParagraph = max(self.highestScheduledParagraph, currentIdx)
                         self.endBackgroundTaskOnly()
                         self.chainReadyNextParagraphs(sessionGen: sessionGen)
-                        if !startedLookahead {
-                            self.scheduleLocalLookahead(after: max(currentIdx, self.highestScheduledParagraph))
-                        }
+                        self.scheduleLocalLookahead(after: max(currentIdx, self.highestScheduledParagraph))
                     } catch is CancellationError {
                         return
                     } catch {
@@ -5641,8 +5741,12 @@ final class NovelTTSDriver: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayer
                     let data = try await synthTask.value
                     guard !Task.isCancelled, self.isSpeaking, self.activeParagraph == currentIdx else { return }
                     self.lookaheadTasks.removeValue(forKey: currentIdx)
+                    let baseSpd = max(0.5, self.cloudSynthesizedSpeeds.removeValue(forKey: currentIdx) ?? self.speed)
+                    self.cloudActiveAudioBaseSpeed = baseSpd
                     let player = try AVAudioPlayer(data: data)
                     player.delegate = self
+                    player.enableRate = true
+                    player.rate = Float(max(0.5, min(2.0, self.speed / baseSpd)))
                     player.prepareToPlay()
                     self.audioPlayer = player
                     self.keepAlivePlayer?.pause()

@@ -1395,7 +1395,7 @@ final class LocalAIModelManager: ObservableObject {
             if preferFreshRaw {
                 req.cachePolicy = .reloadIgnoringLocalCacheData
             }
-            req.setValue("MeineiOS/6.9.1", forHTTPHeaderField: "User-Agent")
+            req.setValue("MeineiOS/6.9.2", forHTTPHeaderField: "User-Agent")
             do {
                 let (tmpURL, response) = try await URLSession.shared.download(for: req)
                 if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {

@@ -518,9 +518,26 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             }
         }
 
-        // Collapse multi-punctuation clusters (`?!`, `!?`, `!!`, `??`, `..`) so neural TTS never generates phantom punctuation clauses
+        // Convert inline multi-word parentheticals `(một kẻ điên)` into natural comma-bounded asides instead of fusing words together
+        if let parenRx = try? NSRegularExpression(pattern: #"\(\s*([^\(\)\n]{4,140}?\s+[^\(\)\n]{1,140}?)\s*\)"#) {
+            let matches = parenRx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
+            for m in matches {
+                if let r0 = Range(m.range, in: s),
+                   let rInner = Range(m.range(at: 1), in: s) {
+                    let inner = String(s[rInner]).trimmingCharacters(in: CharacterSet(charactersIn: ",;: ").union(.whitespacesAndNewlines))
+                    if !inner.isEmpty {
+                        s.replaceSubrange(r0, with: ", \(inner), ")
+                    }
+                }
+            }
+        }
+
+        // Collapse multi-punctuation clusters (`?!`, `!?`, `!!`, `??`, `..`) and stray double/spaced commas
         s = s.replacingOccurrences(of: #"[!?]{2,}"#, with: "!", options: .regularExpression)
         s = s.replacingOccurrences(of: #"(?<!\.)\.\.(?!\.)"#, with: ".", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\s+,"#, with: ",", options: .regularExpression)
+        s = s.replacingOccurrences(of: #",\s*,"#, with: ",", options: .regularExpression)
+        s = s.replacingOccurrences(of: #",\s*([.!?])"#, with: "$1", options: .regularExpression)
 
         if preserveNewlines {
             s = s.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
@@ -544,18 +561,48 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         return trimmed + String(fallback)
     }
 
+    /// Returns true if the clause body (excluding trailing terminal punctuation) contains internal punctuation
+    /// that justifies a mid-clause breath pause. When `false`, VieNeu freestyle mid-clause silences can be tamed tightly.
+    static func hasInternalPunctuation(in clause: String) -> Bool {
+        let trimmed = clause.trimmingCharacters(in: CharacterSet(charactersIn: ".,!?;:…—- ").union(.whitespacesAndNewlines))
+        return trimmed.contains { ",;:.!?—".contains($0) }
+    }
+
+    private static func speakableWordCount(_ text: String) -> Int {
+        text.split(whereSeparator: { $0.isWhitespace }).reduce(0) { acc, tok in
+            acc + (tok.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) } ? 1 : 0)
+        }
+    }
+
+    private static let abbreviationTokens: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "st", "no", "tp", "ths", "ts", "pgs", "gs", "bs", "ks", "vs"
+    ]
+
+    private static func endsWithAbbreviation(_ textBeforeDot: String) -> Bool {
+        let trimmed = textBeforeDot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let lastTok = trimmed.split(whereSeparator: { $0.isWhitespace }).last else { return false }
+        let letters = lastTok.lowercased().trimmingCharacters(in: CharacterSet.letters.inverted)
+        guard !letters.isEmpty else { return false }
+        return letters.count == 1 || abbreviationTokens.contains(letters)
+    }
+
+    private static let naturalWrapConjunctions: Set<String> = [
+        "nhưng", "mà", "rồi", "nên", "thì", "khi", "vì", "để", "tuy", "hoặc", "hay", "còn", "bởi", "sau", "trước"
+    ]
+
     private static let dialogueQuoteRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"([“"«「][^”"»」\n]+[”"»」])"#
     )
     private static let quoteEdgeTrimSet = CharacterSet(charactersIn: "“”\"«»「」—- ").union(.whitespacesAndNewlines)
 
-    /// Fluent Vietnamese broadcaster clause splitter preserving line breaks (`\n`), paragraph breaks (`\n\n`),
-    /// chapter headings, and long spoken dialogue while letting neural TTS (VieNeu) speak punctuation (`,`, `;`, `:`, short `.`/`!`/`?`, inline quotes)
-    /// naturally in smooth melodic arcs with zero choppy stops or phantom punctuation utterances.
+    /// Deterministic Vietnamese broadcaster clause splitter:
+    /// - ALWAYS honors real sentence-ending punctuation (`.`, `!`, `?`, `...`, `\n`, `\n\n`) with consistent millisecond pauses so VieNeu `soft_attn` never skips stops.
+    /// - Splits long / multi-comma sentences cleanly at `,` / `;` / `:` ONLY when both sides have `>= 3` words and `>= 12` chars (preventing neural stutter on tiny fragments).
+    /// - NEVER chops unpunctuated sentences mid-phrase below `activeLimit` (`180`/`220` chars) and NEVER splits unpunctuated inline quotes with fake periods.
     func splitIntoRichSynthesisClauses(
         _ raw: String,
         maxChars: Int = 220,
-        firstClauseMaxChars: Int = 120,
+        firstClauseMaxChars: Int = 180,
         dialogueModulation: Bool = true,
         trailingParagraphPauseMs: Int = 0
     ) -> [SynthesisClauseItem] {
@@ -590,32 +637,49 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     ))
                     return
                 }
-                // Word-wrap overly long clauses cleanly, preferring natural comma/semicolon breakpoints
-                let words = t.split(separator: " ")
-                var sub = ""
-                for w in words {
+                // Extreme unpunctuated wall (> activeLimit): split near a natural Vietnamese conjunction with 0 ms extra pause!
+                let words = t.split(separator: " ").map(String.init)
+                var startIdx = 0
+                while startIdx < words.count {
                     let currentLimit = results.isEmpty ? safeFirstMax : safeMax
-                    let wNeedsPunct = w.last.map { !".,!?".contains($0) } ?? false
-                    if !sub.isEmpty && sub.count + 1 + w.count + (wNeedsPunct ? 1 : 0) > currentLimit {
-                        let subPause = (sub.hasSuffix(",") || sub.hasSuffix(";") || sub.hasSuffix(":")) ? 55 : 25
+                    var endIdx = startIdx
+                    var len = 0
+                    while endIdx < words.count {
+                        let wLen = words[endIdx].count + (endIdx > startIdx ? 1 : 0)
+                        if endIdx > startIdx && len + wLen + 1 > currentLimit {
+                            break
+                        }
+                        len += wLen
+                        endIdx += 1
+                    }
+                    let isFinalPiece = (endIdx >= words.count)
+                    if !isFinalPiece {
+                        // Look backward in the second half of this piece for a natural conjunction boundary
+                        let minCut = startIdx + max(3, (endIdx - startIdx) / 2)
+                        var bestCut = endIdx
+                        var probe = endIdx - 1
+                        while probe >= minCut {
+                            let low = words[probe].lowercased().trimmingCharacters(in: CharacterSet.letters.inverted)
+                            if Self.naturalWrapConjunctions.contains(low) && (words.count - probe) >= 3 {
+                                bestCut = probe
+                                break
+                            }
+                            probe -= 1
+                        }
+                        endIdx = bestCut
+                    }
+                    let piece = words[startIdx..<endIdx].joined(separator: " ")
+                    if Self.hasSpeakableContent(piece) {
+                        let pieceFallback: Character = isFinalPiece ? terminalFallback : ","
+                        let piecePause = isFinalPiece ? pauseMs : 0
                         results.append(SynthesisClauseItem(
-                            clause: Self.ensureClauseTerminalPunctuation(sub, fallback: ","),
-                            pauseMs: subPause,
+                            clause: Self.ensureClauseTerminalPunctuation(piece, fallback: pieceFallback),
+                            pauseMs: piecePause,
                             isDialogue: isDialogue,
                             isHeading: isHeading
                         ))
-                        sub = String(w)
-                    } else {
-                        sub = sub.isEmpty ? String(w) : "\(sub) \(w)"
                     }
-                }
-                if !sub.isEmpty && Self.hasSpeakableContent(sub) {
-                    results.append(SynthesisClauseItem(
-                        clause: Self.ensureClauseTerminalPunctuation(sub, fallback: terminalFallback),
-                        pauseMs: pauseMs,
-                        isDialogue: isDialogue,
-                        isHeading: isHeading
-                    ))
+                    startIdx = endIdx
                 }
             }
 
@@ -623,10 +687,8 @@ final class VietnameseIPAEngine: @unchecked Sendable {
             var i = 0
             while i < chars.count {
                 let ch = chars[i]
-                let isFirstClause = results.isEmpty
-                let activeLimit = isFirstClause ? safeFirstMax : safeMax
 
-                // Ellipsis "...": keep mid-sentence hesitations fluent inside the same neural arc unless long or at tail
+                // Ellipsis "...": ALWAYS honor as a distinct reflective hesitation (270ms) unless buffer is tiny (< 2 words)
                 if ch == "." && i + 2 < chars.count && chars[i + 1] == "." && chars[i + 2] == "." {
                     i += 3
                     while i < chars.count && chars[i] == "." { i += 1 }
@@ -634,12 +696,11 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     let isTail = i >= chars.count
                     if isTail {
                         buffer.append("...")
-                        flushBuffer(pauseMs: max(165, endPauseMs))
-                    } else if buffer.count >= 65 {
+                        flushBuffer(pauseMs: max(270, endPauseMs))
+                    } else if Self.speakableWordCount(buffer) >= 2 {
                         buffer.append("...")
-                        flushBuffer(pauseMs: 165)
+                        flushBuffer(pauseMs: 270)
                     } else {
-                        // Brief natural hesitation mid-sentence without killing prosody or running a tiny 1-word VieNeu call
                         buffer.append(", ")
                     }
                     continue
@@ -648,54 +709,68 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                 buffer.append(ch)
 
                 if ch == "!" || ch == "?" || ch == "." {
-                    // Consume any contiguous trailing punctuation (!?, !!, ..) so lone marks never flush separately
+                    // Do not split at abbreviations like `TP. HCM` or `Mr. Nam`
+                    if ch == "." && i + 1 < chars.count && Self.endsWithAbbreviation(String(buffer.dropLast())) {
+                        i += 1
+                        continue
+                    }
+                    // Consume contiguous trailing punctuation (`!?`, `!!`, `..`) so lone marks never flush separately
                     while i + 1 < chars.count && (chars[i + 1] == "!" || chars[i + 1] == "?" || chars[i + 1] == ".") {
                         i += 1
                     }
-                    // Look ahead to the next strong stop to avoid chopping short rapid sentences ("Không! Đừng đi!")
-                    var nextSentenceLen = 0
-                    var k = i + 1
-                    while k < chars.count {
-                        let c = chars[k]
-                        nextSentenceLen += 1
-                        if c == "." || c == "!" || c == "?" { break }
-                        k += 1
-                    }
                     let isTail = (i + 1 >= chars.count)
-                    let minStopFlush = isFirstClause ? 62 : 108
-                    let nextWouldOverflow = (buffer.count + nextSentenceLen) > activeLimit
+                    let stopPause = (ch == "!" || ch == "?") ? 225 : 205
                     if isTail {
-                        flushBuffer(pauseMs: endPauseMs > 0 ? endPauseMs : 115)
-                    } else if buffer.count >= minStopFlush || nextWouldOverflow {
-                        flushBuffer(pauseMs: 115)
+                        flushBuffer(pauseMs: endPauseMs > 0 ? endPauseMs : stopPause)
+                    } else if Self.speakableWordCount(buffer) >= 1 {
+                        // Look ahead: avoid leaving an orphaned 1-word fragment if it's purely non-alphanumeric
+                        let restPreview = String(chars[(i + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if Self.hasSpeakableContent(restPreview) {
+                            flushBuffer(pauseMs: stopPause)
+                        }
                     }
                 } else if ch == ";" || ch == ":" {
-                    var distToStop = 0
-                    var k = i + 1
-                    while k < chars.count {
-                        let c = chars[k]
-                        if c == "." || c == "!" || c == "?" { break }
-                        distToStop += 1
-                        k += 1
+                    // Deterministic pause (150ms) on semicolon/colon whenever both sides have >= 3 words & >= 12 chars
+                    var nextBoundary = i + 1
+                    while nextBoundary < chars.count && !".!?;:,".contains(chars[nextBoundary]) {
+                        nextBoundary += 1
                     }
-                    let wholeTooLong = (buffer.count + distToStop) > activeLimit
-                    if !isHeading && buffer.count >= 75 && distToStop >= 20 && wholeTooLong {
-                        flushBuffer(pauseMs: 70, terminalFallback: ",")
+                    let nextSeg = String(chars[(i + 1)..<nextBoundary]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let bufTrim = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !isHeading,
+                       bufTrim.count >= 12, Self.speakableWordCount(bufTrim) >= 3,
+                       nextSeg.count >= 12, Self.speakableWordCount(nextSeg) >= 3 {
+                        flushBuffer(pauseMs: 150, terminalFallback: ",")
                     }
                 } else if ch == "," {
-                    // Keep commas inside one fluid melodic arc; split only when the sentence exceeds activeLimit
-                    var distToStrongStop = 0
+                    // Measure the full enclosing sentence to decide whether VieNeu soft_attn risks skipping commas:
+                    // Short 1-comma sentences (< 60 chars) stay 1 fluid arc; multi-comma (>= 2) or long (>= 60 chars)
+                    // sentences split deterministically at `,` (115ms) whenever both sides have >= 3 words & >= 12 chars.
                     var k = i + 1
+                    var remainingCommas = 0
                     while k < chars.count {
                         let c = chars[k]
                         if c == "." || c == "!" || c == "?" { break }
-                        distToStrongStop += 1
+                        if c == "," || c == ";" || c == ":" { remainingCommas += 1 }
                         k += 1
                     }
-                    let minCommaSplit = isFirstClause ? 62 : 92
-                    let wholeSentenceTooLong = (buffer.count + distToStrongStop) > activeLimit
-                    if buffer.count >= minCommaSplit && distToStrongStop >= 24 && wholeSentenceTooLong {
-                        flushBuffer(pauseMs: 50, terminalFallback: ",")
+                    let distToStop = k - (i + 1)
+                    let commasBefore = buffer.dropLast().filter { $0 == "," || $0 == ";" || $0 == ":" }.count
+                    let totalSentenceCommas = commasBefore + 1 + remainingCommas
+                    let totalSentenceLen = buffer.count + distToStop
+
+                    var nextBoundary = i + 1
+                    while nextBoundary < chars.count && !".!?;:,".contains(chars[nextBoundary]) {
+                        nextBoundary += 1
+                    }
+                    let nextSeg = String(chars[(i + 1)..<nextBoundary]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let bufTrim = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let shouldDeterministicCommaSplit = (totalSentenceCommas >= 2) || (totalSentenceLen >= 60)
+                    if !isHeading,
+                       shouldDeterministicCommaSplit,
+                       bufTrim.count >= 12, Self.speakableWordCount(bufTrim) >= 3,
+                       nextSeg.count >= 12, Self.speakableWordCount(nextSeg) >= 3 {
+                        flushBuffer(pauseMs: 115, terminalFallback: ",")
                     }
                 }
                 i += 1
@@ -747,10 +822,16 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                let rx = Self.dialogueQuoteRegex {
                 let nsLine = text as NSString
                 let allMatches = rx.matches(in: text, range: NSRange(location: 0, length: nsLine.length))
-                // Only split genuine spoken dialogue (>= 28 chars inside quotes) — NEVER chop inline quoted terms like `"Thiên Lôi Trảm"`!
+                // Only split genuine spoken dialogue (>= 24 chars AND cleanly bounded by real punctuation or line start!)
+                // NEVER chop unpunctuated inline quotes like `Cậu nghĩ thầm "hôm nay trời đẹp quá..." rồi bước đi` with a fake period!
                 let substantiveMatches = allMatches.filter { m in
                     let inner = nsLine.substring(with: m.range).trimmingCharacters(in: Self.quoteEdgeTrimSet)
-                    return inner.count >= 28 && Self.hasSpeakableContent(inner)
+                    guard inner.count >= 24 && Self.hasSpeakableContent(inner) else { return false }
+                    let beforeText = nsLine.substring(to: m.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let startsAtLine = beforeText.isEmpty
+                    let precededByPunct = beforeText.last.map { ":,.;!?—-".contains($0) } ?? false
+                    let innerEndsWithStop = inner.last.map { ".!?…".contains($0) } ?? false
+                    return startsAtLine || precededByPunct || innerEndsWithStop
                 }
                 if !substantiveMatches.isEmpty {
                     var cursor = 0
@@ -760,13 +841,15 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                             let narr = nsLine.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
                                 .trimmingCharacters(in: .whitespacesAndNewlines)
                             if !narr.isEmpty && Self.hasSpeakableContent(narr) {
-                                appendSpan(narr, isDialogue: false, isHeading: false, endPauseMs: 65)
+                                let narrPause = (narr.last.map { ".!?".contains($0) } ?? false) ? 205 : 135
+                                appendSpan(narr, isDialogue: false, isHeading: false, endPauseMs: narrPause)
                             }
                         }
                         let quoted = nsLine.substring(with: match.range)
                             .trimmingCharacters(in: Self.quoteEdgeTrimSet)
                         if !quoted.isEmpty && Self.hasSpeakableContent(quoted) {
-                            appendSpan(quoted, isDialogue: true, isHeading: false, endPauseMs: isLastPart ? linePause : 80)
+                            let quoteEndPause: Int = isLastPart ? linePause : ((quoted.last.map { ".!?…".contains($0) } ?? false) ? 205 : 135)
+                            appendSpan(quoted, isDialogue: true, isHeading: false, endPauseMs: quoteEndPause)
                         }
                         cursor = match.range.location + match.range.length
                     }
@@ -801,7 +884,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         // Guarantee final clause carries exact requested trailingParagraphPauseMs (0 when standalone/end of chapter)
         if !results.isEmpty && trailingParagraphPauseMs == 0 && lineSegments.count == 1 {
             let lastPause = results[results.count - 1].pauseMs
-            if lastPause == 115 || lastPause == 165 || lastPause == 140 || lastPause == 130 || lastPause == 200 {
+            if lastPause == 205 || lastPause == 225 || lastPause == 270 || lastPause == 115 || lastPause == 165 || lastPause == 140 {
                 let lastClause = results[results.count - 1].clause
                 if !lastClause.hasSuffix("!") && !lastClause.hasSuffix("?") && !lastClause.hasSuffix("...") {
                     results[results.count - 1].pauseMs = 0
@@ -1676,7 +1759,7 @@ final class LocalONNXSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked Sen
 
           // Exact official VieNeu-TTS v3 Nano flow schedule with FULL CFG on all steps
           // (preserving final-step consonant articulation, vowel clarity, expressiveness & speaker lock!)
-          const steps = payload.steps || (typeof preset.steps === 'number' ? preset.steps : 16);
+          const steps = payload.steps || (typeof preset.steps === 'number' ? preset.steps : 12);
           const cfg = (typeof preset.recommendedCfg === 'number' && !payload.forceCfg)
             ? preset.recommendedCfg
             : (payload.cfg !== undefined ? payload.cfg : 2.5);
@@ -2950,8 +3033,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         }()
         let clauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
             text,
-            maxChars: usesVieNeuLimits ? 130 : 175,
-            firstClauseMaxChars: usesVieNeuLimits ? 90 : 115,
+            maxChars: usesVieNeuLimits ? 220 : 175,
+            firstClauseMaxChars: usesVieNeuLimits ? 180 : 115,
             dialogueModulation: dialogueModulation,
             trailingParagraphPauseMs: trailingParagraphPauseMs
         )
@@ -2983,15 +3066,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                     isDialogue: item.isDialogue,
                     isHeading: item.isHeading
                 )
-                let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
-                let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                // Always keep VieNeu neural duration near native 1.0x so soft_attn never drops Vietnamese syllables;
+                // user speed scaling is applied cleanly via AVAudioUnitTimePitch.
+                let neuralSpeed = max(0.92, min(1.06, prosody.speedMultiplier))
+                let jobPriority = highPriority ? 2 : 0
                 let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                     "runVieNeu",
                     payload: [
                         "voice": voiceName,
                         "ids": ids,
-                        "speed": clauseSpeed,
-                        "steps": 16,
+                        "speed": neuralSpeed,
+                        "steps": 12,
                         "cfg": 2.5,
                         "sway": 0.0,
                         "seedOffset": idx * 97
@@ -3008,7 +3093,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         prosody: prosody,
                         userPitchMultiplier: pitch,
                         speed: clampedSpeed,
-                        pauseMs: effectivePauseMs(for: item, index: idx, total: total)
+                        pauseMs: effectivePauseMs(for: item, index: idx, total: total),
+                        hasInternalPunctuation: VietnameseIPAEngine.hasInternalPunctuation(in: item.clause),
+                        offlineTimeStretchSpeed: clampedSpeed
                     )
                     combinedPCM.append(Self.floatSamplesToPCM16Data(polished))
                 }
@@ -3186,16 +3273,16 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         isDialogue: item.isDialogue,
                         isHeading: item.isHeading
                     )
-                    let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
-                    let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                    let neuralSpeed = max(0.92, min(1.06, prosody.speedMultiplier))
+                    let jobPriority = highPriority ? 2 : 0
                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                         "runVieNeu",
                         payload: [
                             "voicePackID": pack.id,
                             "voice": pack.displayName,
                             "ids": ids,
-                            "speed": clauseSpeed,
-                            "steps": 16,
+                            "speed": neuralSpeed,
+                            "steps": 12,
                             "cfg": 2.5,
                             "sway": 0.0,
                             "seedOffset": idx * 97
@@ -3212,7 +3299,9 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             prosody: prosody,
                             userPitchMultiplier: pitch,
                             speed: clampedSpeed,
-                            pauseMs: effectivePauseMs(for: item, index: idx, total: total)
+                            pauseMs: effectivePauseMs(for: item, index: idx, total: total),
+                            hasInternalPunctuation: VietnameseIPAEngine.hasInternalPunctuation(in: item.clause),
+                            offlineTimeStretchSpeed: clampedSpeed
                         )
                         combinedPCM.append(Self.floatSamplesToPCM16Data(polished))
                     }
@@ -3362,7 +3451,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         preferMeineClone: Bool = false,
         preferStudio: Bool = false,
         dialogueModulation: Bool = true,
-        trailingParagraphPauseMs: Int = 0
+        trailingParagraphPauseMs: Int = 0,
+        priorityProvider: (@Sendable () -> Int)? = nil
     ) -> AsyncThrowingStream<LocalTTSPCMClauseChunk, Error> {
         return AsyncThrowingStream { continuation in
             let worker = Task {
@@ -3386,8 +3476,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                     }()
                     let rawClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
                         text,
-                        maxChars: usesVieNeuLimits ? 130 : 175,
-                        firstClauseMaxChars: usesVieNeuLimits ? 90 : 115,
+                        maxChars: usesVieNeuLimits ? 220 : 175,
+                        firstClauseMaxChars: usesVieNeuLimits ? 180 : 115,
                         dialogueModulation: dialogueModulation,
                         trailingParagraphPauseMs: trailingParagraphPauseMs
                     )
@@ -3402,6 +3492,10 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             return max(0, pauseMs)
                         }
                         return safeTrailingPause > 0 ? max(pauseMs, safeTrailingPause) : 0
+                    }
+
+                    func currentJobPriority() -> Int {
+                        priorityProvider?() ?? (highPriority ? 2 : 0)
                     }
 
                     switch target {
@@ -3427,15 +3521,16 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                 isDialogue: entry.item.isDialogue,
                                 isHeading: entry.item.isHeading
                             )
-                            let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
-                            let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                            // Keep VieNeu at clean native 1.0x prosody (live user playback speed is applied in hardware by LocalClauseStreamPlayer.AVAudioUnitTimePitch)
+                            let neuralSpeed = max(0.92, min(1.06, prosody.speedMultiplier))
+                            let jobPriority = currentJobPriority()
                             let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                 "runVieNeu",
                                 payload: [
                                     "voice": voiceName,
                                     "ids": entry.ids,
-                                    "speed": clauseSpeed,
-                                    "steps": 16,
+                                    "speed": neuralSpeed,
+                                    "steps": 12,
                                     "cfg": 2.5,
                                     "sway": 0.0,
                                     "seedOffset": idx * 97
@@ -3455,7 +3550,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                 prosody: prosody,
                                 userPitchMultiplier: pitch,
                                 speed: clampedSpeed,
-                                pauseMs: effectivePauseMs(pauseMs: entry.item.pauseMs, index: idx, total: total)
+                                pauseMs: effectivePauseMs(pauseMs: entry.item.pauseMs, index: idx, total: total),
+                                hasInternalPunctuation: VietnameseIPAEngine.hasInternalPunctuation(in: entry.item.clause)
                             )
                             continuation.yield(LocalTTSPCMClauseChunk(
                                 pcmSamples: polished,
@@ -3494,7 +3590,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                             let clauseNoiseScale = max(0.44, min(0.66, voiceCfg.noiseScale + prosody.noiseScaleDelta))
                             let clauseNoiseW = max(0.66, min(0.84, voiceCfg.noiseW + prosody.noiseWDelta))
-                            let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                            let jobPriority = currentJobPriority()
                             let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                 "runTTSVN",
                                 payload: [
@@ -3560,7 +3656,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                             let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                             let clauseNoiseScale = max(0.44, min(0.66, voiceCfg.noiseScale + prosody.noiseScaleDelta))
                             let clauseNoiseW = max(0.66, min(0.84, voiceCfg.noiseW + prosody.noiseWDelta))
-                            let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                            let jobPriority = currentJobPriority()
                             let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                 "runTTSVN",
                                 payload: [
@@ -3609,7 +3705,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                 isHeading: item.isHeading
                             )
                             let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
-                            let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                            let jobPriority = currentJobPriority()
                             let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                 "runKorvaTTS",
                                 payload: [
@@ -3667,16 +3763,16 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                         isDialogue: entry.item.isDialogue,
                                         isHeading: entry.item.isHeading
                                     )
-                                    let clauseSpeed = max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
-                                    let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                                    let neuralSpeed = max(0.92, min(1.06, prosody.speedMultiplier))
+                                    let jobPriority = currentJobPriority()
                                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                         "runVieNeu",
                                         payload: [
                                             "voicePackID": pack.id,
                                             "voice": pack.displayName,
                                             "ids": entry.ids,
-                                            "speed": clauseSpeed,
-                                            "steps": 16,
+                                            "speed": neuralSpeed,
+                                            "steps": 12,
                                             "cfg": 2.5,
                                             "sway": 0.0,
                                             "seedOffset": idx * 97
@@ -3696,7 +3792,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                         prosody: prosody,
                                         userPitchMultiplier: pitch,
                                         speed: clampedSpeed,
-                                        pauseMs: effectivePauseMs(pauseMs: entry.item.pauseMs, index: idx, total: total)
+                                        pauseMs: effectivePauseMs(pauseMs: entry.item.pauseMs, index: idx, total: total),
+                                        hasInternalPunctuation: VietnameseIPAEngine.hasInternalPunctuation(in: entry.item.clause)
                                     )
                                     continuation.yield(LocalTTSPCMClauseChunk(
                                         pcmSamples: polished,
@@ -3740,7 +3837,7 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                                     let clauseLengthScale = voiceCfg.lengthScale / max(0.55, min(2.0, clampedSpeed * prosody.speedMultiplier))
                                     let clauseNoiseScale = max(0.44, min(0.66, voiceCfg.noiseScale + prosody.noiseScaleDelta))
                                     let clauseNoiseW = max(0.66, min(0.84, voiceCfg.noiseW + prosody.noiseWDelta))
-                                    let jobPriority = highPriority ? (idx == 0 ? 2 : 1) : 0
+                                    let jobPriority = currentJobPriority()
                                     let resp = try await LocalONNXRuntimeBridge.shared.executeMethod(
                                         "runTTSVN",
                                         payload: [
@@ -4181,8 +4278,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                         payload: [
                             "voice": voiceName,
                             "ids": ids,
-                            "speed": speed,
-                            "steps": 16,
+                            "speed": max(0.92, min(1.06, speed)),
+                            "steps": 12,
                             "cfg": 2.5,
                             "sway": 0.0
                         ],
@@ -4790,32 +4887,34 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         return trimmed
     }
 
-    /// Soft-knee zero-click internal silence compressor: tames overly long dead-air gaps (`400–700 ms`) that neural flow-matching
-    /// models occasionally insert at internal commas (`,`) or periods (`.`) down to crisp, natural Vietnamese audiobook cadence (`165–230 ms`),
-    /// leaving short natural breaths and plosive closures (`<= 165 ms`) 100% untouched.
+    /// Soft-knee zero-click internal silence compressor:
+    /// - Uses an adaptive breath-floor threshold + 1-frame micro-blip bridging so faint breath pauses (`0.005–0.008` RMS) don't slip through.
+    /// - When `hasInternalPunctuation == true`, tames overly long dead-air gaps (`400–700 ms`) down to crisp audiobook cadence (`165–230 ms`) while leaving natural `<= 165 ms` breaths untouched.
+    /// - When `hasInternalPunctuation == false`, tightly tames VieNeu freestyle mid-clause silences (`> 80 ms`) down to `<= 95 ms` so unpunctuated sentences flow continuously!
     nonisolated static func compressExcessiveInternalSilences(
         _ samples: [Float],
         sampleRate: Int,
         speed: Double = 1.0,
         kneeMs: Double = 165.0,
-        maxPauseMs: Double = 230.0
+        maxPauseMs: Double = 230.0,
+        hasInternalPunctuation: Bool = true
     ) -> [Float] {
         guard !samples.isEmpty, sampleRate >= 8_000 else { return samples }
         let frameSize = max(64, sampleRate / 100) // 10 ms frames
         let frameCount = samples.count / frameSize
-        guard frameCount >= 24 else { return samples }
+        guard frameCount >= 20 else { return samples }
 
         let safeSpeed = max(0.5, min(2.0, speed))
         let speedScale = max(0.55, min(1.45, 1.0 / pow(safeSpeed, 0.72)))
-        let kneeSamples = max(frameSize * 8, Int((Double(sampleRate) * (kneeMs * speedScale) / 1_000.0).rounded()))
-        let maxCapSamples = max(kneeSamples + frameSize * 2, Int((Double(sampleRate) * (maxPauseMs * speedScale) / 1_000.0).rounded()))
+        let effKneeMs = hasInternalPunctuation ? kneeMs : min(kneeMs, 80.0)
+        let effMaxMs = hasInternalPunctuation ? maxPauseMs : min(maxPauseMs, 95.0)
+        let kneeSamples = max(frameSize * 6, Int((Double(sampleRate) * (effKneeMs * speedScale) / 1_000.0).rounded()))
+        let maxCapSamples = max(kneeSamples + frameSize, Int((Double(sampleRate) * (effMaxMs * speedScale) / 1_000.0).rounded()))
         let xfadeBase = max(32, Int((Double(sampleRate) * 0.012).rounded())) // 12 ms raised-cosine splice
 
-        let silenceThresh: Float = 0.0042 // ~ -47.5 dBFS (strictly below soft breathy Vietnamese initials)
-        var isSilent = [Bool](repeating: false, count: frameCount)
-        var firstActive: Int?
-        var lastActive: Int?
-
+        var frameRMS = [Float](repeating: 0, count: frameCount)
+        var activeRMSValues: [Float] = []
+        activeRMSValues.reserveCapacity(frameCount)
         for f in 0..<frameCount {
             let s0 = f * frameSize
             let s1 = s0 + frameSize
@@ -4825,15 +4924,43 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 sumSq += v * v
             }
             let rms = sqrt(sumSq / Float(frameSize))
-            if rms < silenceThresh {
-                isSilent[f] = true
-            } else {
-                if firstActive == nil { firstActive = f }
-                lastActive = f
+            frameRMS[f] = rms
+            if rms > 0.012 {
+                activeRMSValues.append(rms)
             }
         }
 
-        guard let startSpeech = firstActive, let endSpeech = lastActive, endSpeech > startSpeech + 16 else {
+        let medianActiveRMS: Float = {
+            guard activeRMSValues.count >= 6 else { return 0.08 }
+            activeRMSValues.sort()
+            return activeRMSValues[activeRMSValues.count / 2]
+        }()
+        // Adaptive silence floor catches faint VieNeu breath pauses (~0.005-0.008 RMS) while staying safely below Vietnamese fricatives/initials
+        let silenceThresh: Float = max(0.0048, min(0.0085, medianActiveRMS * 0.075))
+
+        var isSilent = [Bool](repeating: false, count: frameCount)
+        for f in 0..<frameCount {
+            if frameRMS[f] < silenceThresh {
+                isSilent[f] = true
+            }
+        }
+        // Bridge isolated 10 ms faint-breath blips inside a silence span so long breathy pauses are still detected cleanly
+        if frameCount >= 3 {
+            for f in 1..<(frameCount - 1) {
+                if !isSilent[f] && isSilent[f - 1] && isSilent[f + 1] && frameRMS[f] < silenceThresh * 1.65 {
+                    isSilent[f] = true
+                }
+            }
+        }
+
+        var firstActive: Int?
+        var lastActive: Int?
+        for f in 0..<frameCount where !isSilent[f] {
+            if firstActive == nil { firstActive = f }
+            lastActive = f
+        }
+
+        guard let startSpeech = firstActive, let endSpeech = lastActive, endSpeech > startSpeech + 12 else {
             return samples
         }
 
@@ -4848,7 +4975,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
                 let runSamples = runEnd - runStart
                 if runSamples > kneeSamples {
                     let excess = Double(runSamples - kneeSamples)
-                    let target = min(maxCapSamples, kneeSamples + Int((excess * 0.22).rounded()))
+                    let slope = hasInternalPunctuation ? 0.22 : 0.15
+                    let target = min(maxCapSamples, kneeSamples + Int((excess * slope).rounded()))
                     let xfade = min(xfadeBase, target / 4)
                     if runSamples > target + xfade && target > xfade * 2 {
                         silentSpans.append((runStart, runEnd, target))
@@ -4930,8 +5058,17 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
 
     /// Phase-clean offline pitch modulation via `AVAudioUnitTimePitch` (invoked ONLY when the user explicitly drags the manual pitch slider).
     nonisolated static func applyExpressivePitchCents(_ samples: [Float], sampleRate: Int, cents: Float) -> [Float] {
+        applyExpressiveTimePitch(samples, sampleRate: sampleRate, rate: 1.0, cents: cents)
+    }
+
+    /// Phase-clean offline rate & pitch modulation via Apple's hardware-quality `AVAudioUnitTimePitch`
+    /// (preserves every Vietnamese syllable cleanly at 0.5x–2.0x without VieNeu soft_attn word dropping!).
+    nonisolated static func applyExpressiveTimePitch(_ samples: [Float], sampleRate: Int, rate: Float = 1.0, cents: Float = 0.0) -> [Float] {
+        let clampedRate = max(0.5, min(2.0, rate))
         let clampedCents = max(-600.0, min(600.0, cents))
-        guard abs(clampedCents) >= 10.0,
+        let needsRate = abs(clampedRate - 1.0) >= 0.025
+        let needsPitch = abs(clampedCents) >= 10.0
+        guard (needsRate || needsPitch),
               samples.count >= 256,
               sampleRate >= 8_000,
               let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1),
@@ -4947,8 +5084,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
         let timePitch = AVAudioUnitTimePitch()
-        timePitch.pitch = clampedCents
-        timePitch.rate = 1.0
+        timePitch.pitch = needsPitch ? clampedCents : 0.0
+        timePitch.rate = needsRate ? clampedRate : 1.0
         timePitch.overlap = 8.0
 
         engine.attach(player)
@@ -4968,7 +5105,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         player.play()
 
         let tailFrames = Int(Double(sampleRate) * 0.045)
-        let targetTotal = samples.count + tailFrames
+        let scaledFrames = Int((Double(samples.count) / Double(clampedRate)).rounded())
+        let targetTotal = max(64, scaledFrames + tailFrames)
         var output: [Float] = []
         output.reserveCapacity(targetTotal)
 
@@ -5077,8 +5215,8 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
     }
 
     /// Unified 0% THD transparent post-synthesis mastering for ALL local neural TTS voices:
-    /// Subsonic HPF guard -> manual-only pitch (NEVER automatic phase-vocoder warping!) -> gentle edge trim + cosine fades
-    /// -> lookahead adaptive studio noise-floor expander -> pure linear peak-safe broadcast loudness leveling (-19.5 dBFS, peak ceiling 0.88, ZERO tanh clipping!) -> calibrated pause silence.
+    /// Subsonic HPF guard -> manual-only pitch/offline-speed -> gentle edge trim + cosine fades
+    /// -> context-aware internal silence compression -> pure linear peak-safe broadcast loudness leveling (-19.5 dBFS, peak ceiling 0.88, ZERO tanh clipping!) -> calibrated pause silence.
     nonisolated static func polishSynthesizedClausePCM(
         _ rawSamples: [Float],
         sampleRate: Int,
@@ -5092,22 +5230,33 @@ final class LocalAIRuntimeEngine: @unchecked Sendable {
         userPitchMultiplier: Double = 1.0,
         speed: Double = 1.0,
         pauseMs: Int = 0,
-        applyClarityDSP: Bool = true
+        applyClarityDSP: Bool = true,
+        hasInternalPunctuation: Bool = true,
+        offlineTimeStretchSpeed: Double = 1.0
     ) -> [Float] {
         guard !rawSamples.isEmpty, sampleRate > 0 else { return rawSamples }
 
         var work = applyClarityDSP ? applyStudioVocalClarityDSP(rawSamples, sampleRate: sampleRate) : rawSamples
 
-        // NEVER engage AVAudioUnitTimePitch automatically on Vietnamese speech (preserves 6-tone clarity & eliminates warble/rè).
-        // Only apply offline pitch shift when the user explicitly drags the manual pitch slider >= 5% away from 1.0.
+        work = trimSpeechSilenceEdges(work, sampleRate: sampleRate)
+        work = compressExcessiveInternalSilences(
+            work,
+            sampleRate: sampleRate,
+            speed: speed,
+            hasInternalPunctuation: hasInternalPunctuation
+        )
+
+        // Apply offline AVAudioUnitTimePitch ONLY when explicitly requested (manual pitch != 1.0 or one-shot WAV export speed != 1.0).
+        // Live streaming playback applies user speed in real-time hardware via LocalClauseStreamPlayer.AVAudioUnitTimePitch (0 ms latency, 0% THD bypass at 1.0x!).
         let safeUserPitch = max(0.65, min(1.5, userPitchMultiplier))
-        if abs(safeUserPitch - 1.0) >= 0.05 {
-            let userCents = Float(max(-600.0, min(600.0, 1200.0 * log2(safeUserPitch))))
-            work = applyExpressivePitchCents(work, sampleRate: sampleRate, cents: userCents)
+        let safeOfflineRate = max(0.5, min(2.0, offlineTimeStretchSpeed))
+        let wantsPitch = abs(safeUserPitch - 1.0) >= 0.05
+        let wantsOfflineRate = abs(safeOfflineRate - 1.0) >= 0.025
+        if wantsPitch || wantsOfflineRate {
+            let userCents: Float = wantsPitch ? Float(max(-600.0, min(600.0, 1200.0 * log2(safeUserPitch)))) : 0.0
+            work = applyExpressiveTimePitch(work, sampleRate: sampleRate, rate: Float(safeOfflineRate), cents: userCents)
         }
 
-        work = trimSpeechSilenceEdges(work, sampleRate: sampleRate)
-        work = compressExcessiveInternalSilences(work, sampleRate: sampleRate, speed: speed)
         if applyClarityDSP && sampleRate < 24_000 {
             work = applyTransparentNoiseFloorExpander(work, sampleRate: sampleRate)
         }
