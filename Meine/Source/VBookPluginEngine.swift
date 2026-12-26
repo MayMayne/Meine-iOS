@@ -1917,7 +1917,7 @@ enum VBookJSRuntime {
         }
         let browserLeases = BrowserLeaseTracker()
 
-        let nativeBridgeKeys: [NSString] = [
+        let nativeBridgeKeys: [String] = [
             "__nativeFetch", "__nativeFetchAll", "__vbookResolveStreamfree", "__vbookCryptoJSAesDecrypt",
             "__nativeBrowserLaunch", "__nativeBrowserLoadHtml",
             "__nativeBrowserEval", "__nativeBrowserGetVar", "__nativeBrowserClose",
@@ -1934,7 +1934,7 @@ enum VBookJSRuntime {
         defer {
             ctx.exceptionHandler = nil
             for k in nativeBridgeKeys {
-                ctx.setObject(nil, forKeyedSubscript: k)
+                ctx.setObject(nil, forKeyedSubscript: k as NSString)
             }
             domRegistry.nodes.removeAll()
             graphicsRegistry.clear()

@@ -221,9 +221,12 @@ def _is_safe_string_context(src: str, lit_start: int, lit_end: int) -> bool:
     if UNSAFE_BEFORE_RX.search(window):
         return False
 
-    # Never rewrite StaticString casts
+    # Never rewrite StaticString casts or explicit NSString / [NSString] typed literals
     after_slice = src[lit_end : min(len(src), lit_end + 32)].lstrip()
     if after_slice.startswith("as StaticString"):
+        return False
+    ns_window = src[max(0, lit_start - 300) : lit_start]
+    if re.search(r":\s*\[?\s*NSString\s*\]?\s*=\s*(?:\[[^\]]*)?$", ns_window):
         return False
 
     return True
