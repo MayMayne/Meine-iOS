@@ -15988,8 +15988,10 @@ final class MeineLogicTests: XCTestCase {
             firstClauseMaxChars: 55
         )
         XCTAssertGreaterThanOrEqual(clauses.count, 3)
-        XCTAssertTrue(clauses[0].clause.contains("Ôi trời đẹp quá! Bạn có nghe thấy không?"), "Short consecutive sentences should merge fluidly into one neural arc")
-        XCTAssertEqual(clauses[0].pauseMs, 115, "Strong punctuation stop should use crisp 115ms cadence without sluggish dead air")
+        XCTAssertEqual(clauses[0].clause, "Ôi trời đẹp quá!", "Real sentence stop (!) must flush deterministically so VieNeu never skips punctuation")
+        XCTAssertEqual(clauses[0].pauseMs, 225, "Exclamation/question stop should use crisp 225ms cadence")
+        XCTAssertEqual(clauses[1].clause, "Bạn có nghe thấy không?")
+        XCTAssertEqual(clauses[1].pauseMs, 225)
         for item in clauses {
             guard let last = item.clause.trimmingCharacters(in: .whitespacesAndNewlines).last else {
                 XCTFail("Empty clause emitted")
@@ -16996,15 +16998,16 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertEqual(inlineUnpunctQuote.count, 1, "Unpunctuated inline quote must stay 1 unbroken clause without fake periods, got: \(inlineUnpunctQuote)")
 
-        // 5. Abbreviations (`TP.`) must not trigger a false sentence break, and tiny 1-word parentheticals must not split into stuttering shards
+        // 5. Abbreviations (`TP.` -> `thành phố`, `Mr. Nam`) must not trigger a false sentence break, and tiny 1-word parentheticals must not split into stuttering shards
         let abbrevClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
-            "Anh sống ở TP. Hồ Chí Minh từ nhỏ.",
+            "Mr. Nam sống ở TP. Hồ Chí Minh từ nhỏ.",
             maxChars: 220,
             firstClauseMaxChars: 180,
             dialogueModulation: true,
             trailingParagraphPauseMs: 0
         )
-        XCTAssertEqual(abbrevClauses.count, 1, "Abbreviation 'TP.' must not split sentence, got: \(abbrevClauses)")
+        XCTAssertEqual(abbrevClauses.count, 1, "Abbreviations 'Mr.' and 'TP.' must not split sentence, got: \(abbrevClauses)")
+        XCTAssertTrue(abbrevClauses[0].clause.contains("thành phố Hồ Chí Minh"), "TP. must expand naturally to 'thành phố', got: \(abbrevClauses[0].clause)")
 
         let parenClauses = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
             "Hắn (một kẻ điên) cười lớn.",

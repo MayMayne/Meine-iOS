@@ -393,8 +393,22 @@ final class VietnameseIPAEngine: @unchecked Sendable {
         text.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
     }
 
+    private static let dottedVietnameseAbbreviations: [(pattern: String, replacement: String)] = [
+        (#"(?<![\p{L}\p{M}])TP\.(?=\s*[\p{L}])"#, "thành phố "),
+        (#"(?<![\p{L}\p{M}])PGS\.(?=\s*[\p{L}])"#, "phó giáo sư "),
+        (#"(?<![\p{L}\p{M}])GS\.(?=\s*[\p{L}])"#, "giáo sư "),
+        (#"(?<![\p{L}\p{M}])ThS\.(?=\s*[\p{L}])"#, "thạc sĩ "),
+        (#"(?<![\p{L}\p{M}])TS\.(?=\s*[\p{L}])"#, "tiến sĩ "),
+        (#"(?<![\p{L}\p{M}])BS\.(?=\s*[\p{L}])"#, "bác sĩ "),
+        (#"(?<![\p{L}\p{M}])KS\.(?=\s*[\p{L}])"#, "kỹ sư ")
+    ]
+
     func normalizeVietnameseText(_ raw: String, preserveNewlines: Bool = false) -> String {
-        var s = Self.expandVietnameseAcronyms(raw.precomposedStringWithCanonicalMapping)
+        var preAcronym = raw.precomposedStringWithCanonicalMapping
+        for entry in Self.dottedVietnameseAbbreviations {
+            preAcronym = preAcronym.replacingOccurrences(of: entry.pattern, with: entry.replacement, options: .regularExpression)
+        }
+        var s = Self.expandVietnameseAcronyms(preAcronym)
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .replacingOccurrences(of: "\u{00A0}", with: " ")
@@ -685,6 +699,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
 
             let chars = Array(trimmedSpan)
             var i = 0
+            var sentenceCommaCount = 0
             while i < chars.count {
                 let ch = chars[i]
 
@@ -697,9 +712,11 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     if isTail {
                         buffer.append("...")
                         flushBuffer(pauseMs: max(270, endPauseMs))
+                        sentenceCommaCount = 0
                     } else if Self.speakableWordCount(buffer) >= 2 {
                         buffer.append("...")
                         flushBuffer(pauseMs: 270)
+                        sentenceCommaCount = 0
                     } else {
                         buffer.append(", ")
                     }
@@ -709,7 +726,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                 buffer.append(ch)
 
                 if ch == "!" || ch == "?" || ch == "." {
-                    // Do not split at abbreviations like `TP. HCM` or `Mr. Nam`
+                    // Do not split at abbreviations like `Mr. Nam` or `Dr. Bình`
                     if ch == "." && i + 1 < chars.count && Self.endsWithAbbreviation(String(buffer.dropLast())) {
                         i += 1
                         continue
@@ -722,11 +739,13 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     let stopPause = (ch == "!" || ch == "?") ? 225 : 205
                     if isTail {
                         flushBuffer(pauseMs: endPauseMs > 0 ? endPauseMs : stopPause)
+                        sentenceCommaCount = 0
                     } else if Self.speakableWordCount(buffer) >= 1 {
                         // Look ahead: avoid leaving an orphaned 1-word fragment if it's purely non-alphanumeric
                         let restPreview = String(chars[(i + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
                         if Self.hasSpeakableContent(restPreview) {
                             flushBuffer(pauseMs: stopPause)
+                            sentenceCommaCount = 0
                         }
                     }
                 } else if ch == ";" || ch == ":" {
@@ -741,9 +760,10 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                        bufTrim.count >= 12, Self.speakableWordCount(bufTrim) >= 3,
                        nextSeg.count >= 12, Self.speakableWordCount(nextSeg) >= 3 {
                         flushBuffer(pauseMs: 150, terminalFallback: ",")
+                        sentenceCommaCount += 1
                     }
                 } else if ch == "," {
-                    // Measure the full enclosing sentence to decide whether VieNeu soft_attn risks skipping commas:
+                    // Measure the full enclosing sentence (including already-flushed commas in this sentence) so VieNeu soft_attn never skips commas:
                     // Short 1-comma sentences (< 60 chars) stay 1 fluid arc; multi-comma (>= 2) or long (>= 60 chars)
                     // sentences split deterministically at `,` (115ms) whenever both sides have >= 3 words & >= 12 chars.
                     var k = i + 1
@@ -756,7 +776,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                     }
                     let distToStop = k - (i + 1)
                     let commasBefore = buffer.dropLast().filter { $0 == "," || $0 == ";" || $0 == ":" }.count
-                    let totalSentenceCommas = commasBefore + 1 + remainingCommas
+                    let totalSentenceCommas = sentenceCommaCount + commasBefore + 1 + remainingCommas
                     let totalSentenceLen = buffer.count + distToStop
 
                     var nextBoundary = i + 1
@@ -771,6 +791,7 @@ final class VietnameseIPAEngine: @unchecked Sendable {
                        bufTrim.count >= 12, Self.speakableWordCount(bufTrim) >= 3,
                        nextSeg.count >= 12, Self.speakableWordCount(nextSeg) >= 3 {
                         flushBuffer(pauseMs: 115, terminalFallback: ",")
+                        sentenceCommaCount += 1
                     }
                 }
                 i += 1
