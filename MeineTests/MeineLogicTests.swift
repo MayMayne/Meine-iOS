@@ -15989,9 +15989,9 @@ final class MeineLogicTests: XCTestCase {
         )
         XCTAssertGreaterThanOrEqual(clauses.count, 3)
         XCTAssertEqual(clauses[0].clause, "Ôi trời đẹp quá!", "Real sentence stop (!) must flush deterministically so VieNeu never skips punctuation")
-        XCTAssertEqual(clauses[0].pauseMs, 225, "Exclamation/question stop should use crisp 225ms cadence")
+        XCTAssertEqual(clauses[0].pauseMs, 145, "Exclamation/question stop should use crisp 145ms cadence")
         XCTAssertEqual(clauses[1].clause, "Bạn có nghe thấy không?")
-        XCTAssertEqual(clauses[1].pauseMs, 225)
+        XCTAssertEqual(clauses[1].pauseMs, 145)
         for item in clauses {
             guard let last = item.clause.trimmingCharacters(in: .whitespacesAndNewlines).last else {
                 XCTFail("Empty clause emitted")
@@ -16963,7 +16963,8 @@ final class MeineLogicTests: XCTestCase {
         XCTAssertEqual(multiStop[1].pauseMs, 145)
         XCTAssertEqual(multiStop[2].clause, "Anh còn chưa nói hết lời mà.")
 
-        // 2. Long multi-comma sentence (>= 95 chars with 3+ commas) splits cleanly with fluid 55ms breath pauses
+        // 2. Long multi-comma sentence (>= 95 chars with 3+ commas) splits cleanly with fluid 55ms breath pause,
+        //    then keeps the remaining <= 95-char tail as ONE natural fluid arc (zero choppy shard restarts!)
         let multiComma = VietnameseIPAEngine.shared.splitIntoRichSynthesisClauses(
             "Đêm khuya thanh vắng ngoài hiên, ánh trăng dịu dàng soi xuống, mặt hồ yên ả lặng im, gió thổi nhẹ qua hàng tre rì rào.",
             maxChars: 220,
@@ -16971,10 +16972,9 @@ final class MeineLogicTests: XCTestCase {
             dialogueModulation: true,
             trailingParagraphPauseMs: 0
         )
-        XCTAssertEqual(multiComma.count, 4, "Long 3-comma sentence must split cleanly at each comma, got: \(multiComma)")
+        XCTAssertEqual(multiComma.count, 2, "Long 3-comma sentence must flush initial clause at 55ms and keep remaining <= 95-char arc fluid, got: \(multiComma)")
         XCTAssertEqual(multiComma[0].pauseMs, 55)
-        XCTAssertEqual(multiComma[1].pauseMs, 55)
-        XCTAssertEqual(multiComma[2].pauseMs, 55)
+        XCTAssertEqual(multiComma[1].pauseMs, 130)
 
         // 3. Long unpunctuated sentence (< 180 chars) MUST stay 1 unbroken clause with ZERO fake commas or freestyle breaks
         let longUnpunctuated = "Cậu bước chậm rãi dọc theo con đường mòn dẫn ra bờ sông trong buổi chiều lộng gió đầy kỷ niệm năm ấy khi nắng chiều vừa buông xuống."
